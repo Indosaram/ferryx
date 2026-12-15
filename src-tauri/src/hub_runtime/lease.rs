@@ -50,7 +50,9 @@ impl PendingLease {
         relay_mode_off: Box<dyn Fn() -> bool + Send + Sync>,
     ) -> Self {
         Self {
-            unreachable_role: crate::daemon::supervisor_lease_role::boot_unreachable_role(persisted),
+            unreachable_role: crate::daemon::supervisor_lease_role::boot_unreachable_role(
+                persisted,
+            ),
             provisional: std::sync::atomic::AtomicBool::new(false),
             relay_mode_off,
         }
@@ -59,8 +61,10 @@ impl PendingLease {
     /// The boot wait passed without a relay client: applies the provisional rule. True when
     /// this machine may now run the hub provisionally.
     pub(super) fn relay_unreachable(&self) -> bool {
-        let provisional = self.unreachable_role == crate::daemon::supervisor_lease_role::Role::Provisional;
-        self.provisional.store(provisional, std::sync::atomic::Ordering::SeqCst);
+        let provisional =
+            self.unreachable_role == crate::daemon::supervisor_lease_role::Role::Provisional;
+        self.provisional
+            .store(provisional, std::sync::atomic::Ordering::SeqCst);
         provisional
     }
 }
@@ -92,23 +96,38 @@ impl LeaseGate for PendingLease {
 /// Reads [`BootLeaseFacts`] from this machine's data directory.
 pub(super) async fn boot_lease_facts() -> BootLeaseFacts {
     use crate::daemon::supervisor_lease_client::{lease_file_path, load_persisted};
-    let enrolled = crate::ipc::run_blocking(|| Ok(crate::account::enroll_client::load_enrollment_record().is_some()))
-        .await
-        .unwrap_or(false);
+    let enrolled = crate::ipc::run_blocking(|| {
+        Ok(crate::account::enroll_client::load_enrollment_record().is_some())
+    })
+    .await
+    .unwrap_or(false);
     let persisted = load_persisted(lease_file_path()).await;
-    BootLeaseFacts { enrolled, persisted }
+    BootLeaseFacts {
+        enrolled,
+        persisted,
+    }
 }
 
 /// The pending lease a boot without a relay client holds, `None` for an account-less install
 /// that never saw a lease-capable relay (it runs unleased with fence 0, as before).
-pub(super) fn boot_pending_lease(facts: BootLeaseFacts, remote: Arc<RemoteGatewayState>) -> Option<Arc<PendingLease>> {
-    let BootLeaseFacts { enrolled, persisted } = facts;
+pub(super) fn boot_pending_lease(
+    facts: BootLeaseFacts,
+    remote: Arc<RemoteGatewayState>,
+) -> Option<Arc<PendingLease>> {
+    let BootLeaseFacts {
+        enrolled,
+        persisted,
+    } = facts;
     if !crate::daemon::supervisor_lease_role::boot_requires_lease(enrolled, persisted.as_ref()) {
         return None;
     }
-    let relay_mode_off =
-        Box::new(move || remote.config.read().mode != crate::remote::state::RemoteNetworkMode::Relay);
-    Some(Arc::new(PendingLease::new(&persisted.unwrap_or_default(), relay_mode_off)))
+    let relay_mode_off = Box::new(move || {
+        remote.config.read().mode != crate::remote::state::RemoteNetworkMode::Relay
+    });
+    Some(Arc::new(PendingLease::new(
+        &persisted.unwrap_or_default(),
+        relay_mode_off,
+    )))
 }
 
 /// Waits [`BOOT_UNREACHABLE_AFTER`] for a relay client; without one the pending lease applies
@@ -116,13 +135,20 @@ pub(super) fn boot_pending_lease(facts: BootLeaseFacts, remote: Arc<RemoteGatewa
 /// aborts this wait when it binds a relay.
 ///
 /// [`BOOT_UNREACHABLE_AFTER`]: crate::daemon::supervisor_lease_client::BOOT_UNREACHABLE_AFTER
-pub(super) async fn provisional_after_boot_wait(pending: Arc<PendingLease>, wanted: tokio::sync::watch::Sender<bool>) {
+pub(super) async fn provisional_after_boot_wait(
+    pending: Arc<PendingLease>,
+    wanted: tokio::sync::watch::Sender<bool>,
+) {
     tokio::time::sleep(crate::daemon::supervisor_lease_client::BOOT_UNREACHABLE_AFTER).await;
     if pending.relay_unreachable() {
-        tracing::info!("no relay client at boot: hub runs provisionally (last holder, single machine)");
+        tracing::info!(
+            "no relay client at boot: hub runs provisionally (last holder, single machine)"
+        );
         wanted.send_replace(true);
     } else {
-        tracing::info!("no relay client at boot: hub stays on standby until the relay arbitrates the lease");
+        tracing::info!(
+            "no relay client at boot: hub stays on standby until the relay arbitrates the lease"
+        );
     }
 }
 
@@ -173,10 +199,17 @@ pub(super) fn set_lease_gate(gate: Option<Arc<dyn LeaseGate>>) {
 /// standby would not take over), from the checkpoint state's promotion `status`.
 pub(super) fn checkpoint_status_fields(
     status: crate::supervisor_checkpoint::PromotionStatus,
-) -> (Option<String>, Option<u64>, Option<ferryx_hub::control::PromotionBlock>) {
+) -> (
+    Option<String>,
+    Option<u64>,
+    Option<ferryx_hub::control::PromotionBlock>,
+) {
     let block = status
         .block_code
-        .map(|code| ferryx_hub::control::PromotionBlock { code, message: status.block_reason.unwrap_or_default() });
+        .map(|code| ferryx_hub::control::PromotionBlock {
+            code,
+            message: status.block_reason.unwrap_or_default(),
+        });
     (status.checkpoint_id, status.checkpoint_age_secs, block)
 }
 
@@ -203,7 +236,9 @@ pub(super) fn status_adoptable(
 
 /// The supervisor lease as `status` and the snapshot report it. `pool` is the open hub
 /// database (for checkpoint hosts it could not map); `None` before the hub opened.
-pub(super) async fn live_lease(pool: Option<&ferryx_hub::goals::SqlitePool>) -> ferryx_hub::control::LiveLease {
+pub(super) async fn live_lease(
+    pool: Option<&ferryx_hub::goals::SqlitePool>,
+) -> ferryx_hub::control::LiveLease {
     let unmapped_hosts = match pool {
         Some(pool) => ferryx_hub::control::unmapped_hosts(pool).await,
         None => Vec::new(),
@@ -241,7 +276,9 @@ pub(super) fn machines_without_lease(
     let Some(peers) = peers else {
         return Vec::new();
     };
-    let total = peers.account_machine_count.map_or(0, |count| count as usize);
+    let total = peers
+        .account_machine_count
+        .map_or(0, |count| count as usize);
     let missing = total.saturating_sub(peers.capable.len());
     if missing == 0 {
         return Vec::new();
@@ -253,11 +290,20 @@ pub(super) fn machines_without_lease(
         .filter(|host| host.online)
         .filter(|host| !peers.capable.contains(&host.machine_id))
         .filter(|host| seen.insert(host.machine_id.clone()))
-        .map(|host| if host.display_label.is_empty() { host.machine_id.clone() } else { host.display_label.clone() })
+        .map(|host| {
+            if host.display_label.is_empty() {
+                host.machine_id.clone()
+            } else {
+                host.display_label.clone()
+            }
+        })
         .collect();
     let unnamed = missing.saturating_sub(names.len());
     if unnamed > 0 {
-        names.push(format!("{unnamed} unpaired machine{}", if unnamed == 1 { "" } else { "s" }));
+        names.push(format!(
+            "{unnamed} unpaired machine{}",
+            if unnamed == 1 { "" } else { "s" }
+        ));
     }
     names
 }
@@ -265,7 +311,10 @@ pub(super) fn machines_without_lease(
 /// The lease fields `gate` answers (role, holder, fence, expiry), plus the pairing, drop
 /// counter and checkpoint fields. No lease client: a holder with fence 0 (unleased hub).
 pub(super) fn lease_status(gate: Option<&dyn LeaseGate>) -> ferryx_hub::control::LiveLease {
-    lease_status_with(gate, crate::supervisor_checkpoint::promotion_status(unix_now()))
+    lease_status_with(
+        gate,
+        crate::supervisor_checkpoint::promotion_status(unix_now()),
+    )
 }
 
 /// [`lease_status`] with the checkpoint fields taken from `checkpoints`.
@@ -275,7 +324,8 @@ pub(super) fn lease_status_with(
 ) -> ferryx_hub::control::LiveLease {
     use crate::daemon::supervisor_lease_role::Role;
     use ferryx_hub::control::{LeaseRole, LiveLease};
-    let (checkpoint_id, checkpoint_age, promotion_block_reason) = checkpoint_status_fields(checkpoints);
+    let (checkpoint_id, checkpoint_age, promotion_block_reason) =
+        checkpoint_status_fields(checkpoints);
     let mut lease = LiveLease {
         role: LeaseRole::Holder,
         holder_paired: holder_paired(),
@@ -288,16 +338,23 @@ pub(super) fn lease_status_with(
     let Some(gate) = gate else {
         return lease;
     };
-    lease.lease_unavailable = gate
-        .unavailable()
-        .map(|(code, message)| ferryx_hub::control::PromotionBlock { code: code.to_owned(), message: message.to_owned() });
+    lease.lease_unavailable =
+        gate.unavailable()
+            .map(|(code, message)| ferryx_hub::control::PromotionBlock {
+                code: code.to_owned(),
+                message: message.to_owned(),
+            });
     match gate.current_role() {
         Role::Holder { fence } => {
             lease.fence = fence;
             lease.lease_expires_in = gate.lease_expires_in();
         }
         Role::Provisional => {}
-        Role::Standby { holder_machine_id, holder_label, fence } => {
+        Role::Standby {
+            holder_machine_id,
+            holder_label,
+            fence,
+        } => {
             lease.role = LeaseRole::Standby;
             lease.holder_machine_id = holder_machine_id;
             lease.holder_label = holder_label;
@@ -337,9 +394,13 @@ pub(super) fn install_holder_gate(lease: Option<Arc<dyn LeaseGate>>) {
     // other hub slots), so a standby installed by one test never gates another's sends.
     #[cfg(test)]
     let lease = lease.map(|lease| -> Arc<dyn LeaseGate> {
-        Arc::new(ThreadScopedLease { lease, thread: std::thread::current().id() })
+        Arc::new(ThreadScopedLease {
+            lease,
+            thread: std::thread::current().id(),
+        })
     });
-    let gate = lease.map(|lease| -> ferryx_hub::holder::HolderGate { Arc::new(move || lease.may_act_now()) });
+    let gate = lease
+        .map(|lease| -> ferryx_hub::holder::HolderGate { Arc::new(move || lease.may_act_now()) });
     ferryx_hub::holder::install(gate);
 }
 
@@ -371,14 +432,18 @@ pub(super) fn standby_holder() -> Option<(Option<String>, Option<String>)> {
         return None;
     }
     match standby_error(&lease.current_role()) {
-        HubStartError::Standby { holder_machine_id, holder_label } => Some((holder_machine_id, holder_label)),
+        HubStartError::Standby {
+            holder_machine_id,
+            holder_label,
+        } => Some((holder_machine_id, holder_label)),
         _ => Some((None, None)),
     }
 }
 
 /// SUPERVISOR_STANDBY (409) naming the holder, when this daemon is on standby.
 pub(crate) fn standby_refusal() -> Option<ferryx_hub::supervisor::request::RequestFailure> {
-    standby_holder().map(|(id, label)| ferryx_hub::holder::standby_failure(id.as_deref(), label.as_deref()))
+    standby_holder()
+        .map(|(id, label)| ferryx_hub::holder::standby_failure(id.as_deref(), label.as_deref()))
 }
 
 /// The control.sock answer to an op only the lease holder may run, when this daemon is on
@@ -409,7 +474,10 @@ pub(super) fn standby_control_refusal(op: &ferryx_hub::control::ControlOp) -> Op
 /// The control.sock answer to `report`, `report_mutate` or `report_adopt`; a standby refuses
 /// them before anything is stored. `None` for any other op.
 #[cfg(any(unix, test))]
-pub(super) async fn report_control_reply(launch: &HubLaunch, op: &ferryx_hub::control::ControlOp) -> Option<Value> {
+pub(super) async fn report_control_reply(
+    launch: &HubLaunch,
+    op: &ferryx_hub::control::ControlOp,
+) -> Option<Value> {
     use ferryx_hub::control::ControlOp;
     if let Some(refusal) = standby_control_refusal(op) {
         return Some(refusal);
@@ -417,7 +485,12 @@ pub(super) async fn report_control_reply(launch: &HubLaunch, op: &ferryx_hub::co
     let pool = &launch.hub.pool;
     Some(match op {
         ControlOp::Report(request) => {
-            ferryx_hub::control::report_reply(pool, &launch.hub.owner_session().storage_key(), request).await
+            ferryx_hub::control::report_reply(
+                pool,
+                &launch.hub.owner_session().storage_key(),
+                request,
+            )
+            .await
         }
         ControlOp::ReportMutate(request) => ferryx_hub::report_mutation::reply(pool, request).await,
         ControlOp::ReportAdopt(request) => ferryx_hub::report_adoption::reply(pool, request).await,
@@ -437,17 +510,24 @@ pub(crate) fn stand_by_for_test(holder: Option<(&str, &str)>) {
             false
         }
         fn current_role(&self) -> Role {
-            Role::Standby { holder_machine_id: Some(self.0.clone()), holder_label: Some(self.1.clone()), fence: Some(1) }
+            Role::Standby {
+                holder_machine_id: Some(self.0.clone()),
+                holder_label: Some(self.1.clone()),
+                fence: Some(1),
+            }
         }
         async fn try_acquire(&self) -> Option<Role> {
             Some(self.current_role())
         }
     }
-    set_lease_gate(holder.map(|(id, label)| Arc::new(Standby(id.to_owned(), label.to_owned())) as Arc<dyn LeaseGate>));
+    set_lease_gate(holder.map(|(id, label)| {
+        Arc::new(Standby(id.to_owned(), label.to_owned())) as Arc<dyn LeaseGate>
+    }));
 }
 
 /// Hook observations a standby could not apply (they belong to the holder's hub).
-pub(super) static OBSERVE_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) static OBSERVE_DROPPED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// How many local pane observations this standby dropped instead of writing its own hub DB.
 pub fn observe_dropped() -> u64 {
@@ -461,7 +541,10 @@ pub(super) fn drop_observation_on_standby(what: &str, observation: impl FnOnce()
     let Some((holder_machine_id, holder_label)) = standby_holder() else {
         return false;
     };
-    let holder = holder_link::Holder { machine_id: holder_machine_id, label: holder_label };
+    let holder = holder_link::Holder {
+        machine_id: holder_machine_id,
+        label: holder_label,
+    };
     if holder.machine_id.is_none() && holder.label.is_none() {
         if holder_paired() {
             note_dropped(what, &holder);
@@ -479,7 +562,12 @@ pub(super) fn drop_observation_on_standby(what: &str, observation: impl FnOnce()
     runtime.spawn(async move {
         let hosts = holder_link::DaemonPairedHosts(DaemonClient::new());
         let sent = holder_link::LINK
-            .forward(&holder, &hosts, &holder_link::AccountService, holder_observe(observation))
+            .forward(
+                &holder,
+                &hosts,
+                &holder_link::AccountService,
+                holder_observe(observation),
+            )
             .await;
         match sent {
             Ok(_) => OBSERVE_DROPPED.store(0, std::sync::atomic::Ordering::Relaxed),
@@ -540,10 +628,16 @@ pub async fn apply_observation(
     }
     ensure_open().await;
     let Some((hub, _)) = supervisor_view() else {
-        return Err(RequestFailure::new("SUPERVISOR_UNAVAILABLE", "the supervisor hub is not open in this daemon"));
+        return Err(RequestFailure::new(
+            "SUPERVISOR_UNAVAILABLE",
+            "the supervisor hub is not open in this daemon",
+        ));
     };
     let Some(machine_id) = machine_id else {
-        return Err(RequestFailure::new("FORBIDDEN", "the observing device names no machine"));
+        return Err(RequestFailure::new(
+            "FORBIDDEN",
+            "the observing device names no machine",
+        ));
     };
     let Some(host_id) = observer_host(hosts, machine_id) else {
         return Err(RequestFailure::new(
@@ -556,8 +650,14 @@ pub async fn apply_observation(
 
 /// The paired host key this holder binds `machine_id`'s panes under
 /// (`<origin>/host/<machine>`), when it paired that machine.
-pub(super) fn observer_host(hosts: &[crate::paired_host::inventory::HostView], machine_id: &str) -> Option<String> {
-    hosts.iter().find(|host| host.machine_id == machine_id).map(|host| host.host_id.clone())
+pub(super) fn observer_host(
+    hosts: &[crate::paired_host::inventory::HostView],
+    machine_id: &str,
+) -> Option<String> {
+    hosts
+        .iter()
+        .find(|host| host.machine_id == machine_id)
+        .map(|host| host.host_id.clone())
 }
 
 pub(super) async fn apply_observation_to(
@@ -566,21 +666,37 @@ pub(super) async fn apply_observation_to(
     observation: Value,
 ) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
     use ferryx_hub::supervisor::request::RequestFailure;
-    let invalid = |what: &str| RequestFailure::new("INVALID_REQUEST", format!("observation: {what}"));
-    let text = |key: &str| observation[key].as_str().map(str::to_owned).ok_or_else(|| invalid(key));
+    let invalid =
+        |what: &str| RequestFailure::new("INVALID_REQUEST", format!("observation: {what}"));
+    let text = |key: &str| {
+        observation[key]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| invalid(key))
+    };
     let storage = |error: HubError| RequestFailure::new("STORAGE", error.to_string());
     match observation["kind"].as_str() {
         Some("keystrokes") => {
-            let now_ms = observation["nowMs"].as_u64().ok_or_else(|| invalid("nowMs"))?;
-            let recorded = record_forwarded_keystrokes(pool, &KEYSTROKE_BURSTS, host_id, &text("sessionId")?, now_ms)
-                .await
-                .map_err(storage)?;
+            let now_ms = observation["nowMs"]
+                .as_u64()
+                .ok_or_else(|| invalid("nowMs"))?;
+            let recorded = record_forwarded_keystrokes(
+                pool,
+                &KEYSTROKE_BURSTS,
+                host_id,
+                &text("sessionId")?,
+                now_ms,
+            )
+            .await
+            .map_err(storage)?;
             Ok(json!({ "ok": true, "recorded": recorded, "hostId": host_id }))
         }
         Some("agentControlInput") => {
             let op: AgentControlOp =
                 serde_json::from_value(observation["op"].clone()).map_err(|_| invalid("op"))?;
-            let recorded = record_forwarded_control_turn(pool, host_id, &op).await.map_err(storage)?;
+            let recorded = record_forwarded_control_turn(pool, host_id, &op)
+                .await
+                .map_err(storage)?;
             Ok(json!({ "ok": true, "recorded": recorded, "hostId": host_id }))
         }
         Some("workerReport") => {
@@ -609,11 +725,18 @@ pub(super) async fn apply_observation_to(
 pub(super) fn standby_error(role: &crate::daemon::supervisor_lease_role::Role) -> HubStartError {
     use crate::daemon::supervisor_lease_role::Role;
     match role {
-        Role::Standby { holder_machine_id, holder_label, .. } => HubStartError::Standby {
+        Role::Standby {
+            holder_machine_id,
+            holder_label,
+            ..
+        } => HubStartError::Standby {
             holder_machine_id: holder_machine_id.clone(),
             holder_label: holder_label.clone(),
         },
-        _ => HubStartError::Standby { holder_machine_id: None, holder_label: None },
+        _ => HubStartError::Standby {
+            holder_machine_id: None,
+            holder_label: None,
+        },
     }
 }
 
@@ -622,9 +745,10 @@ pub(super) fn standby_error(role: &crate::daemon::supervisor_lease_role::Role) -
 #[cfg(any(unix, test))]
 pub(super) fn standby_reply(error: &HubStartError) -> Value {
     let holder = match error {
-        HubStartError::Standby { holder_machine_id, holder_label } => {
-            holder_label.clone().or_else(|| holder_machine_id.clone())
-        }
+        HubStartError::Standby {
+            holder_machine_id,
+            holder_label,
+        } => holder_label.clone().or_else(|| holder_machine_id.clone()),
         _ => None,
     };
     json!({ "status": "standby", "op": "start", "holder": holder })
@@ -649,10 +773,11 @@ pub(super) async fn spawn_lease_client(
     carried: Option<crate::daemon::supervisor_lease_client::LiveGrant>,
 ) -> (Arc<dyn LeaseGate>, tokio::task::JoinHandle<()>) {
     use crate::daemon::supervisor_lease_client::spawn_supervisor_lease_client;
-    let enrollment = crate::ipc::run_blocking(|| Ok(crate::account::enroll_client::load_enrollment_record()))
-        .await
-        .ok()
-        .flatten();
+    let enrollment =
+        crate::ipc::run_blocking(|| Ok(crate::account::enroll_client::load_enrollment_record()))
+            .await
+            .ok()
+            .flatten();
     let account = enrollment.map(|record| record.account_id);
     let machine_id = lease_machine_id().await;
     // A handover successor renews the lease its predecessor handed over at commit (same
@@ -664,15 +789,21 @@ pub(super) async fn spawn_lease_client(
     let wanted = Arc::new(wanted);
     install_lease_stop(Some(Arc::clone(&wanted)));
     // A rebind to a replaced relay resumes the grant the replaced client still held.
-    let config = crate::daemon::supervisor_lease_client::LeaseClientConfig { resumed: carried, ..config };
+    let config = crate::daemon::supervisor_lease_client::LeaseClientConfig {
+        resumed: carried,
+        ..config
+    };
     let (handle, task) =
-        spawn_supervisor_lease_client(config, Arc::new(relay), Arc::new(HubLeaseSwitch { wanted })).await;
+        spawn_supervisor_lease_client(config, Arc::new(relay), Arc::new(HubLeaseSwitch { wanted }))
+            .await;
     // A later handover commit freezes this client and hands its lease to the successor.
-    let handover: Arc<dyn crate::daemon::handover::SupervisorLeaseHandover> = Arc::new(handle.state().clone());
+    let handover: Arc<dyn crate::daemon::handover::SupervisorLeaseHandover> =
+        Arc::new(handle.state().clone());
     handover_manager.set_supervisor_lease(Some(handover));
     // Supervisor inputs are stamped with this lease's fence, checked right before each send;
     // a rebound client replaces the previous client's source.
-    let source: Arc<dyn crate::agent_control::fence::SupervisorFenceSource> = Arc::new(handle.state().clone());
+    let source: Arc<dyn crate::agent_control::fence::SupervisorFenceSource> =
+        Arc::new(handle.state().clone());
     crate::agent_control::fence::install_source(Some(source));
     // A move drives this client; a rebound client replaces the previous client's handle.
     *LEASE_HANDLE.write().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
@@ -728,13 +859,19 @@ pub(super) static HUB_PUBLISHED: std::sync::LazyLock<tokio::sync::watch::Sender<
 
 /// The holder another machine is for `role`, as the holder link knows it; `None` when this
 /// machine holds (or may hold) the lease or the holder's machine is unknown.
-pub(super) fn holder_of_role(role: &crate::daemon::supervisor_lease_role::Role, own_machine_id: &str) -> Option<holder_link::Holder> {
+pub(super) fn holder_of_role(
+    role: &crate::daemon::supervisor_lease_role::Role,
+    own_machine_id: &str,
+) -> Option<holder_link::Holder> {
     match role {
-        crate::daemon::supervisor_lease_role::Role::Standby { holder_machine_id: Some(id), holder_label, .. }
-            if id != own_machine_id =>
-        {
-            Some(holder_link::Holder { machine_id: Some(id.clone()), label: holder_label.clone() })
-        }
+        crate::daemon::supervisor_lease_role::Role::Standby {
+            holder_machine_id: Some(id),
+            holder_label,
+            ..
+        } if id != own_machine_id => Some(holder_link::Holder {
+            machine_id: Some(id.clone()),
+            label: holder_label.clone(),
+        }),
         _ => None,
     }
 }
@@ -747,7 +884,13 @@ pub(super) async fn follow_holder_pairing(
     roles: tokio::sync::watch::Receiver<crate::daemon::supervisor_lease_role::Role>,
     own_machine_id: String,
 ) {
-    follow_holder_pairing_with(roles, own_machine_id, &holder_link::LINK, crate::supervisor_move::pair_to_holder).await;
+    follow_holder_pairing_with(
+        roles,
+        own_machine_id,
+        &holder_link::LINK,
+        crate::supervisor_move::pair_to_holder,
+    )
+    .await;
 }
 
 /// [`follow_holder_pairing`] on `link`, pairing through `pair` once per newly named holder
@@ -818,7 +961,11 @@ pub(super) async fn follow_relay<C, R, B, Fut>(
         if standby {
             wanted.send_replace(false);
         }
-        tracing::info!(standby, carried = carried.is_some(), "supervisor lease client bound to the published relay");
+        tracing::info!(
+            standby,
+            carried = carried.is_some(),
+            "supervisor lease client bound to the published relay"
+        );
     }
 }
 
@@ -829,20 +976,26 @@ pub(super) fn lease_client_config(
     account: Option<String>,
     handover_manager: &crate::daemon::handover::HandoverManager,
 ) -> crate::daemon::supervisor_lease_client::LeaseClientConfig {
-    let mut config = crate::daemon::supervisor_lease_client::LeaseClientConfig::system(machine_id, account);
+    let mut config =
+        crate::daemon::supervisor_lease_client::LeaseClientConfig::system(machine_id, account);
     config.handed_over = handover_manager.take_handed_supervisor_lease();
     config
 }
 
 /// The lease client handle a move drives, installed with the lease gate.
-pub(super) static LEASE_HANDLE: std::sync::RwLock<Option<crate::daemon::supervisor_lease_client::SupervisorLeaseHandle>> =
-    std::sync::RwLock::new(None);
+pub(super) static LEASE_HANDLE: std::sync::RwLock<
+    Option<crate::daemon::supervisor_lease_client::SupervisorLeaseHandle>,
+> = std::sync::RwLock::new(None);
 
 /// Wakes the checkpoint publisher when a lease client is installed.
 pub(super) static LEASE_INSTALLED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-pub(crate) fn lease_handle() -> Option<crate::daemon::supervisor_lease_client::SupervisorLeaseHandle> {
-    LEASE_HANDLE.read().unwrap_or_else(|e| e.into_inner()).clone()
+pub(crate) fn lease_handle() -> Option<crate::daemon::supervisor_lease_client::SupervisorLeaseHandle>
+{
+    LEASE_HANDLE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 pub(crate) fn unix_now() -> u64 {

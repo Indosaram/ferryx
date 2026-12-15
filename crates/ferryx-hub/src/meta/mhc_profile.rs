@@ -209,7 +209,9 @@ refused one does not.
 ";
 /// Whether `advertised` includes [`WORK_CORRECT_CAPABILITY`].
 pub fn engine_corrects(advertised: &[String]) -> bool {
-    advertised.iter().any(|name| name == WORK_CORRECT_CAPABILITY)
+    advertised
+        .iter()
+        .any(|name| name == WORK_CORRECT_CAPABILITY)
 }
 /// The contract for an engine advertising `advertised`: [`PROFILE_INSTRUCTIONS`], plus
 /// [`FOLLOW_UP_INSTRUCTIONS`] when the engine can send `correct`.
@@ -930,9 +932,17 @@ impl MhcProfile {
                 let scope_key = scope.key();
                 let hub_events = scope.project_id.is_none()
                     && scope.channel_key == crate::supervisor::system_work::SYSTEM_CHANNEL;
-                let system_tools: &[&str] = if hub_events { &SYSTEM_CONVERSATION_EXCLUDED_TOOLS } else { &[] };
+                let system_tools: &[&str] = if hub_events {
+                    &SYSTEM_CONVERSATION_EXCLUDED_TOOLS
+                } else {
+                    &[]
+                };
                 let tools = std::iter::once(self.effect_tools())
-                    .chain(CONVERSATION_EXCLUDED_TOOLS.iter().map(|tool| (*tool).to_owned()))
+                    .chain(
+                        CONVERSATION_EXCLUDED_TOOLS
+                            .iter()
+                            .map(|tool| (*tool).to_owned()),
+                    )
                     .chain(system_tools.iter().map(|tool| (*tool).to_owned()))
                     .collect::<Vec<_>>()
                     .join(",");
@@ -1349,8 +1359,8 @@ mod tests {
     struct TempDir(PathBuf);
     impl TempDir {
         fn new() -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("ferryx-mhc-profile-{}", uuid::Uuid::new_v4()));
+            let dir =
+                std::env::temp_dir().join(format!("ferryx-mhc-profile-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
@@ -1426,8 +1436,13 @@ mod tests {
             project_id: Some("p-1".into()),
             channel_key: crate::supervisor::system_work::SYSTEM_CHANNEL.into(),
         }));
-        assert_eq!(project.context["tools_exclude"], "bash,edit,write,ask_user_question");
-        let system = profile.role_spec(&SessionRole::Conversation(crate::supervisor::system_work::system_scope()));
+        assert_eq!(
+            project.context["tools_exclude"],
+            "bash,edit,write,ask_user_question"
+        );
+        let system = profile.role_spec(&SessionRole::Conversation(
+            crate::supervisor::system_work::system_scope(),
+        ));
         assert_eq!(system.context["memory_write"], "deny");
     }
 
@@ -1487,7 +1502,10 @@ mod tests {
         for role in &BACKGROUND_ROLES {
             assert_eq!(explicit.model_for(role), pair("judge", "small"), "{role:?}");
         }
-        assert_eq!(explicit.model_for(&scope()), pair("mahoquot", "claude-opus-5-5"));
+        assert_eq!(
+            explicit.model_for(&scope()),
+            pair("mahoquot", "claude-opus-5-5")
+        );
 
         env.extend([
             ("FERRYX_HUB_MHC_PROVIDER", "owner"),
@@ -1513,7 +1531,11 @@ mod tests {
         );
         let profile = profile(config);
         for role in &BACKGROUND_ROLES {
-            assert_eq!(profile.model_for(role), pair("mahoquot", "claude-opus-5-5"), "{role:?}");
+            assert_eq!(
+                profile.model_for(role),
+                pair("mahoquot", "claude-opus-5-5"),
+                "{role:?}"
+            );
         }
     }
 
@@ -1544,23 +1566,38 @@ mod tests {
         profile.prepare().unwrap();
         let path = profile.instructions_path();
         assert_eq!(path, profile.cwd().join("AGENTS.md"));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), PROFILE_INSTRUCTIONS);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            PROFILE_INSTRUCTIONS
+        );
         // The pinned engine can send `correct` and gets the follow-up rule; an older one does not.
         profile.write_instructions(&pinned()).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), engine_contract(&pinned()));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            engine_contract(&pinned())
+        );
         profile.write_instructions(&older()).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), engine_contract(&older()));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            engine_contract(&older())
+        );
         assert_ne!(engine_contract(&pinned()), engine_contract(&older()));
     }
 
     fn pinned() -> Vec<String> {
-        PINNED_ENGINE_CAPABILITIES.iter().map(|capability| (*capability).to_owned()).collect()
+        PINNED_ENGINE_CAPABILITIES
+            .iter()
+            .map(|capability| (*capability).to_owned())
+            .collect()
     }
 
     /// The pinned engine's capabilities without [`WORK_CORRECT_CAPABILITY`]: an engine older
     /// than mhc v2026.12.10.4, which has no tool that sends `correct`.
     fn older() -> Vec<String> {
-        pinned().into_iter().filter(|name| name != WORK_CORRECT_CAPABILITY).collect()
+        pinned()
+            .into_iter()
+            .filter(|name| name != WORK_CORRECT_CAPABILITY)
+            .collect()
     }
 
     /// The contract teaches the inline check separator admission splits a requirement on.
@@ -1618,7 +1655,11 @@ mod tests {
             "### Nothing to say",
         ] {
             for contract in [&base, &correcting] {
-                assert_eq!(contract.matches(header).count(), 1, "{header:?} must appear exactly once");
+                assert_eq!(
+                    contract.matches(header).count(),
+                    1,
+                    "{header:?} must appear exactly once"
+                );
             }
         }
         let follow_up = "### Follow-ups to running work";
@@ -1627,9 +1668,19 @@ mod tests {
         for term in ["one line naming the work", "answer exactly `NO_REPLY`"] {
             assert!(base.contains(term), "the contract must say {term:?}");
         }
-        for term in [crate::supervisor::admission::SUPERVISOR_GOAL_LIVE, "`correct`", "`goalId`"] {
-            assert!(correcting.contains(term), "the correcting contract must say {term:?}");
-            assert!(!base.contains(term), "an older engine's contract must not say {term:?}");
+        for term in [
+            crate::supervisor::admission::SUPERVISOR_GOAL_LIVE,
+            "`correct`",
+            "`goalId`",
+        ] {
+            assert!(
+                correcting.contains(term),
+                "the correcting contract must say {term:?}"
+            );
+            assert!(
+                !base.contains(term),
+                "an older engine's contract must not say {term:?}"
+            );
         }
         assert!(!base.contains(follow_up));
         assert!(crate::chat::reply::is_explicit_silence("NO_REPLY"));
@@ -1656,7 +1707,9 @@ mod tests {
         // The trailer is written by `transcript::turn_message`; the contract teaches its shape.
         let trailer = crate::supervisor::transcript::turn_message(
             "take this session",
-            &[crate::supervisor::panel_contract::SessionRef::new("local", "s-1")],
+            &[crate::supervisor::panel_contract::SessionRef::new(
+                "local", "s-1",
+            )],
         );
         let marker = trailer
             .rfind('[')
@@ -1686,10 +1739,16 @@ mod tests {
         assert_eq!(parse_pid_record("abc 67890"), None);
 
         assert!(is_mhc_cmdline("mhc"));
-        assert!(is_mhc_cmdline("/usr/local/bin/mhc --mode rpc --multi-session"));
-        assert!(is_mhc_cmdline("/Applications/Ferryx Dev/mhc --mode rpc --multi-session"));
+        assert!(is_mhc_cmdline(
+            "/usr/local/bin/mhc --mode rpc --multi-session"
+        ));
+        assert!(is_mhc_cmdline(
+            "/Applications/Ferryx Dev/mhc --mode rpc --multi-session"
+        ));
         assert!(is_mhc_cmdline("/opt/bin/mhc\0--mode\0rpc\0"));
-        assert!(is_mhc_cmdline(r"C:\Program Files\Ferryx\mhc.exe --mode rpc"));
+        assert!(is_mhc_cmdline(
+            r"C:\Program Files\Ferryx\mhc.exe --mode rpc"
+        ));
         assert!(!is_mhc_cmdline(""));
         assert!(!is_mhc_cmdline("/bin/zsh"));
         assert!(!is_mhc_cmdline("python3 /tmp/script.py /path/mhc"));

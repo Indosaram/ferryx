@@ -233,7 +233,9 @@ impl HostLoad {
         Self {
             load: sample.idle_ratio().map_or(0.0, |idle| (1.0 - idle) * 100.0),
             mem_free_pct,
-            disk_free_gb: sample.disk_free_bytes.map_or(u64::MAX, |free| free / BYTES_PER_GIB),
+            disk_free_gb: sample
+                .disk_free_bytes
+                .map_or(u64::MAX, |free| free / BYTES_PER_GIB),
             active_lanes,
         }
     }
@@ -337,7 +339,11 @@ mod tests {
             ..ok
         }
         .admit(&thresholds));
-        assert!(!HostLoad { disk_free_gb: 4, ..ok }.admit(&thresholds));
+        assert!(!HostLoad {
+            disk_free_gb: 4,
+            ..ok
+        }
+        .admit(&thresholds));
     }
 
     fn sample() -> ResourceSample {
@@ -357,29 +363,55 @@ mod tests {
     #[test]
     fn the_gate_reads_the_shared_resource_metrics_and_ignores_the_load_average() {
         let load = HostLoad::from_sample(&sample(), 1);
-        assert!((load.load - 5.0).abs() < 1e-9, "busy share, not the load average: {}", load.load);
+        assert!(
+            (load.load - 5.0).abs() < 1e-9,
+            "busy share, not the load average: {}",
+            load.load
+        );
         assert_eq!(load.mem_free_pct, 60);
         assert_eq!(load.disk_free_gb, 20);
-        assert!(load.admit(&thresholds()), "a run queue of 99 with idle cores is admitted");
+        assert!(
+            load.admit(&thresholds()),
+            "a run queue of 99 with idle cores is admitted"
+        );
 
-        let critical = ResourceSample { memory_pressure: Some(MemoryPressure::Critical), ..sample() };
+        let critical = ResourceSample {
+            memory_pressure: Some(MemoryPressure::Critical),
+            ..sample()
+        };
         assert_eq!(HostLoad::from_sample(&critical, 1).mem_free_pct, 0);
         assert!(!HostLoad::from_sample(&critical, 1).admit(&thresholds()));
 
-        let low_disk = ResourceSample { disk_free_bytes: Some(4 * BYTES_PER_GIB), ..sample() };
+        let low_disk = ResourceSample {
+            disk_free_bytes: Some(4 * BYTES_PER_GIB),
+            ..sample()
+        };
         assert!(!HostLoad::from_sample(&low_disk, 1).admit(&thresholds()));
 
-        let busy = ResourceSample { cpu_idle_ratio: Some(0.0), ..sample() };
-        assert!(!HostLoad::from_sample(&busy, 1).admit(&thresholds()), "every core busy is over 10%");
+        let busy = ResourceSample {
+            cpu_idle_ratio: Some(0.0),
+            ..sample()
+        };
         assert!(
-            HostLoad::from_sample(&busy, 1).admit(&GuardThresholds { load_alert: DEFAULT_LOAD_ALERT, ..thresholds() }),
+            !HostLoad::from_sample(&busy, 1).admit(&thresholds()),
+            "every core busy is over 10%"
+        );
+        assert!(
+            HostLoad::from_sample(&busy, 1).admit(&GuardThresholds {
+                load_alert: DEFAULT_LOAD_ALERT,
+                ..thresholds()
+            }),
             "by default CPU alone never refuses"
         );
     }
 
     #[test]
     fn unreadable_metrics_admit() {
-        let blank = ResourceSample { sampled_at_ms: 1, cpu_count: 4, ..ResourceSample::default() };
+        let blank = ResourceSample {
+            sampled_at_ms: 1,
+            cpu_count: 4,
+            ..ResourceSample::default()
+        };
         let load = HostLoad::from_sample(&blank, 0);
         assert_eq!(load.load, 0.0);
         assert_eq!(load.mem_free_pct, 100);

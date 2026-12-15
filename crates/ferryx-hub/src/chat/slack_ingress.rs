@@ -341,7 +341,9 @@ pub async fn enrich(
 ) -> Option<Value> {
     let thread_ts = super::slack_turn::reply_thread_ts(input.event);
     let root = match (thread_ts, input.root_known) {
-        (Some(thread_ts), false) => add_reply_context(input.channel, thread_ts, content, files).await,
+        (Some(thread_ts), false) => {
+            add_reply_context(input.channel, thread_ts, content, files).await
+        }
         _ => None,
     };
     if input.dm {
@@ -433,9 +435,8 @@ async fn add_reply_context(
     let root = root?;
     let parent_files = files_of(&root);
     // The root is quoted like the thread context block quotes it: redacted, then capped.
-    let mut quoted = super::slack_turn::thread_context::quote_text(
-        str_field(&root, "text").unwrap_or_default(),
-    );
+    let mut quoted =
+        super::slack_turn::thread_context::quote_text(str_field(&root, "text").unwrap_or_default());
     if let Some(summary) = attachment_summary(&parent_files) {
         quoted = if quoted.is_empty() {
             summary

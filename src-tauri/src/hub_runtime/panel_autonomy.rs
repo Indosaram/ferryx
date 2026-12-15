@@ -9,7 +9,6 @@ use async_trait::async_trait;
 use ferryx_hub::supervisor::adapters::SupervisorAgentControl;
 use ferryx_hub::supervisor::autonomy::{Autonomy, PanelPublisher};
 use ferryx_hub::supervisor::health::SessionHealthClassifier;
-use ferryx_hub::supervisor::session_control::AgentSessionControl;
 use ferryx_hub::supervisor::panel_contract::{
     ActionEntry, Escalation, FleetSession, SessionControl, SessionRef, StandingRule,
 };
@@ -17,6 +16,7 @@ use ferryx_hub::supervisor::recovery::{
     CardError, Clock, PauseGate, RecoveryDeps, RecoveryEscalations, RecoveryScheduler, SystemClock,
     CARD_PREFIX,
 };
+use ferryx_hub::supervisor::session_control::AgentSessionControl;
 use ferryx_hub::supervisor::Admission;
 
 use super::HubLaunch;
@@ -66,10 +66,14 @@ pub async fn hand_to_supervisor(
     host_id: &str,
     session_id: &str,
     instruction: &str,
-) -> Option<
-    Result<Admission, ferryx_hub::supervisor::admission::AdmissionError>,
-> {
-    hand_to_supervisor_local(&super::SupervisorCaller::Desktop, host_id, session_id, instruction).await
+) -> Option<Result<Admission, ferryx_hub::supervisor::admission::AdmissionError>> {
+    hand_to_supervisor_local(
+        &super::SupervisorCaller::Desktop,
+        host_id,
+        session_id,
+        instruction,
+    )
+    .await
 }
 
 /// [`hand_to_supervisor`] on this daemon's own hub only (never forwards), admitted from
@@ -79,11 +83,17 @@ pub async fn hand_to_supervisor_local(
     host_id: &str,
     session_id: &str,
     instruction: &str,
-) -> Option<
-    Result<Admission, ferryx_hub::supervisor::admission::AdmissionError>,
-> {
+) -> Option<Result<Admission, ferryx_hub::supervisor::admission::AdmissionError>> {
     let installed = current()?;
-    Some(hand_over(&installed, caller.adapter(), (host_id, session_id), instruction).await)
+    Some(
+        hand_over(
+            &installed,
+            caller.adapter(),
+            (host_id, session_id),
+            instruction,
+        )
+        .await,
+    )
 }
 
 /// The contract of a handed-over goal: one requirement, the owner's instruction, built the way
@@ -94,8 +104,10 @@ pub async fn hand_to_supervisor_local(
 /// being admitted empty.
 pub(crate) fn handover_requirements(
     instruction: &str,
-) -> Result<Vec<ferryx_hub::goals::contract::RequirementSpec>, ferryx_hub::supervisor::admission::AdmissionError>
-{
+) -> Result<
+    Vec<ferryx_hub::goals::contract::RequirementSpec>,
+    ferryx_hub::supervisor::admission::AdmissionError,
+> {
     use ferryx_hub::supervisor::admission::AdmissionError;
     if instruction.trim().is_empty() {
         return Err(AdmissionError::Refused {
@@ -135,12 +147,14 @@ async fn hand_over(
     // The fleet names the pane's working directory; a pane it does not list can be neither
     // located on a project nor given a cwd, so it is refused.
     let session_ref = SessionRef::new(host_id, session_id);
-    let fleet = installed.session_tools.fleet().await.map_err(|error| {
-        AdmissionError::Refused {
+    let fleet = installed
+        .session_tools
+        .fleet()
+        .await
+        .map_err(|error| AdmissionError::Refused {
             code: "SUPERVISOR_FLEET_UNAVAILABLE",
             message: format!("the fleet was not listed: {error}"),
-        }
-    })?;
+        })?;
     let Some(session) = fleet.iter().find(|known| known.session_ref == session_ref) else {
         return Err(AdmissionError::Refused {
             code: "SUPERVISOR_SESSION_UNKNOWN",
@@ -202,9 +216,16 @@ async fn hand_over(
         host_id: host_id.to_owned(),
         session_id: session_id.to_owned(),
     };
-    handover::handover(pool, &super::generation_runtime(), request, bound, is_shell, hub_dispatched)
-        .await
-        .map_err(AdmissionError::Store)
+    handover::handover(
+        pool,
+        &super::generation_runtime(),
+        request,
+        bound,
+        is_shell,
+        hub_dispatched,
+    )
+    .await
+    .map_err(AdmissionError::Store)
 }
 
 /// The autonomy service opened over `hub`, if that is the one installed.
@@ -221,12 +242,14 @@ pub fn recovery() -> Option<Arc<RecoveryScheduler>> {
 
 /// The stores the panel reads: the installed autonomy service's, or none.
 pub(super) fn panel_sources() -> ferryx_hub::fleet::PanelSources {
-    current().map_or_else(Default::default, |installed| ferryx_hub::fleet::PanelSources {
-        log: Some(installed.autonomy.action_log()),
-        rules: Some(installed.autonomy.rule_store()),
-        escalations: Some(installed.autonomy.escalation_source()),
-        // The panel snapshot adds the goal list from the hub that serves supervisor state.
-        work: None,
+    current().map_or_else(Default::default, |installed| {
+        ferryx_hub::fleet::PanelSources {
+            log: Some(installed.autonomy.action_log()),
+            rules: Some(installed.autonomy.rule_store()),
+            escalations: Some(installed.autonomy.escalation_source()),
+            // The panel snapshot adds the goal list from the hub that serves supervisor state.
+            work: None,
+        }
     })
 }
 
@@ -262,7 +285,10 @@ pub fn build_recovery(
 /// An owner's tap on a recovery card (`recovery:<incident>`), carried out by the recovery
 /// scheduler. `None` when `prompt_id` is not a recovery card, so the caller answers it as an
 /// ordinary pane prompt. A recovery card has no pane prompt behind it: nothing is typed.
-pub async fn answer_recovery_card(prompt_id: &str, option_index: Option<u32>) -> Option<Result<(), CardError>> {
+pub async fn answer_recovery_card(
+    prompt_id: &str,
+    option_index: Option<u32>,
+) -> Option<Result<(), CardError>> {
     if !prompt_id.starts_with(CARD_PREFIX) {
         return None;
     }
@@ -373,7 +399,10 @@ pub(super) struct PairedFleet {
 
 impl ferryx_hub::sessions::live::PairedHosts for PairedFleet {
     fn hosts(&self) -> Vec<ferryx_hub::sessions::live::PairedHost> {
-        self.state.paired_fleet().map(|watcher| watcher.hosts()).unwrap_or_default()
+        self.state
+            .paired_fleet()
+            .map(|watcher| watcher.hosts())
+            .unwrap_or_default()
     }
 }
 
@@ -390,11 +419,16 @@ pub(super) async fn install(launch: &HubLaunch) {
     let bridge: Arc<dyn ferryx_hub::agent_control::AgentControl> = launch.bridge.clone();
     // One owner-guarded, host-routed, supervisor-marked agent control under every session tool
     // and every autonomous answer (T6's `AgentSessionControl` runs on top of it).
-    let control: Arc<dyn ferryx_hub::agent_control::AgentControl> =
-        Arc::new(SupervisorAgentControl::new(bridge, local_host_ids(), pool.clone()));
-    let session_control: Arc<dyn SessionControl> = Arc::new(AgentSessionControl::new(control.clone()));
+    let control: Arc<dyn ferryx_hub::agent_control::AgentControl> = Arc::new(
+        SupervisorAgentControl::new(bridge, local_host_ids(), pool.clone()),
+    );
+    let session_control: Arc<dyn SessionControl> =
+        Arc::new(AgentSessionControl::new(control.clone()));
     let channel = OwnerChannel {
-        sessions: Some(SessionRefresh { state: Arc::downgrade(&state), sources: Arc::new(panel_sources) }),
+        sessions: Some(SessionRefresh {
+            state: Arc::downgrade(&state),
+            sources: Arc::new(panel_sources),
+        }),
     };
     // The engine judges a prompt the rules, the contract and the owner's past answers could not
     // settle (todo 7). Without an installed engine the gate escalates as before.
@@ -403,7 +437,14 @@ pub(super) async fn install(launch: &HubLaunch) {
             Arc::new(ferryx_hub::supervisor::prompt_judge::EnginePromptJudge::new(engine))
                 as Arc<dyn ferryx_hub::supervisor::prompt_judge::PromptJudge>
         });
-    let autonomy = match Autonomy::open_with(pool.clone(), session_control.clone(), Arc::new(channel), judge).await {
+    let autonomy = match Autonomy::open_with(
+        pool.clone(),
+        session_control.clone(),
+        Arc::new(channel),
+        judge,
+    )
+    .await
+    {
         Ok(autonomy) => autonomy,
         Err(error) => {
             tracing::warn!(%error, "supervisor autonomy was not opened; the panel stays empty");
@@ -414,7 +455,9 @@ pub(super) async fn install(launch: &HubLaunch) {
     let scheduler = build_recovery(
         &autonomy,
         session_control,
-        Arc::new(FullFleet { state: Arc::clone(&state) }),
+        Arc::new(FullFleet {
+            state: Arc::clone(&state),
+        }),
         Arc::new(SystemClock),
     );
     let tools = Arc::new(
@@ -461,7 +504,9 @@ pub struct PendingOwnerAnswer {
 
 impl PendingOwnerAnswer {
     pub async fn recorded(self) {
-        self.autonomy.record_owner_answer(self.answer, self.option_index).await;
+        self.autonomy
+            .record_owner_answer(self.answer, self.option_index)
+            .await;
     }
 }
 
@@ -482,15 +527,27 @@ pub(crate) fn owner_answer_with(
     host_id: Option<&str>,
     op: &AgentControlOp,
 ) -> Option<PendingOwnerAnswer> {
-    let AgentControlOp::Answer { session_id, prompt_id, answer, request_id, .. } = op else {
+    let AgentControlOp::Answer {
+        session_id,
+        prompt_id,
+        answer,
+        request_id,
+        ..
+    } = op
+    else {
         return None;
     };
     if ferryx_hub::supervisor::adapters::is_supervisor_request(request_id.as_deref()) {
         return None;
     }
     let option_index = usize::try_from(answer.option_index?).ok()?;
-    let claimed = autonomy.peek_owner_answer(|host| host_is(host_id, host), session_id, prompt_id)?;
-    Some(PendingOwnerAnswer { autonomy: Arc::clone(autonomy), answer: claimed, option_index })
+    let claimed =
+        autonomy.peek_owner_answer(|host| host_is(host_id, host), session_id, prompt_id)?;
+    Some(PendingOwnerAnswer {
+        autonomy: Arc::clone(autonomy),
+        answer: claimed,
+        option_index,
+    })
 }
 
 /// Whether a session ref's host is the computer an answer was typed on: `None` is this one.
@@ -510,7 +567,11 @@ pub fn owner_prompt_answer_of(
     let option_index = key?.trim().parse::<usize>().ok()?;
     let autonomy = installed()?;
     let claimed = autonomy.peek_owner_answer(|host| host_is(None, host), session_id, prompt_id)?;
-    Some(PendingOwnerAnswer { autonomy, answer: claimed, option_index })
+    Some(PendingOwnerAnswer {
+        autonomy,
+        answer: claimed,
+        option_index,
+    })
 }
 
 /// The option a keystroke picks on a tracked prompt: one ASCII digit `1..=option_count`. Enter
@@ -539,16 +600,26 @@ pub(crate) fn typed_answer_with(
         session_id,
         |prompt| typed_option_index(bytes, prompt.options.len()),
     )?;
-    Some(PendingOwnerAnswer { autonomy: Arc::clone(autonomy), answer, option_index })
+    Some(PendingOwnerAnswer {
+        autonomy: Arc::clone(autonomy),
+        answer,
+        option_index,
+    })
 }
 
 /// One daemon observation: a blocked or prompting pane is read and handed to autonomy; any
 /// other reading only clears the card of a prompt that is gone. The read runs in its own task
 /// so the observer loop never waits on it.
-pub fn observed(state: &Arc<RemoteGatewayState>, observation: &crate::agent_control::events::AgentObservation) {
+pub fn observed(
+    state: &Arc<RemoteGatewayState>,
+    observation: &crate::agent_control::events::AgentObservation,
+) {
     let Some(autonomy) = installed() else { return };
     let blocked = observation.prompt_id.is_some()
-        || matches!(observation.state, crate::agent_control::AgentControlState::Blocked);
+        || matches!(
+            observation.state,
+            crate::agent_control::AgentControlState::Blocked
+        );
     if !blocked {
         let host = crate::remote::reference_chat::files::reference_host_id();
         autonomy.clear(&SessionRef::new(&host, &observation.session_id));
@@ -574,7 +645,13 @@ pub(crate) mod tests {
         async fn send(&self, _: &SessionRef, _: &str) -> ferryx_hub::error::Result<()> {
             Ok(())
         }
-        async fn answer(&self, _: &SessionRef, _: &str, _: Option<&str>, _: usize) -> ferryx_hub::error::Result<Option<String>> {
+        async fn answer(
+            &self,
+            _: &SessionRef,
+            _: &str,
+            _: Option<&str>,
+            _: usize,
+        ) -> ferryx_hub::error::Result<Option<String>> {
             Ok(None)
         }
         async fn read_tail(&self, _: &SessionRef, _: usize) -> ferryx_hub::error::Result<String> {
@@ -642,7 +719,10 @@ pub(crate) mod tests {
             session_id: "s1".into(),
             prompt_id: id.into(),
             screen_revision: format!("rev-{id}"),
-            answer: ReferencePromptAnswer { option_index: Some(1), ..Default::default() },
+            answer: ReferencePromptAnswer {
+                option_index: Some(1),
+                ..Default::default()
+            },
             request_id: request_id.map(str::to_owned),
         }
     }
@@ -673,15 +753,22 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn real_mutations_reach_the_owner_channel_and_owner_answers_are_learned() {
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        let autonomy = Autonomy::open(pool.clone(), Arc::new(NoControl), Arc::new(OwnerChannel::default()))
-            .await
-            .unwrap();
+        let autonomy = Autonomy::open(
+            pool.clone(),
+            Arc::new(NoControl),
+            Arc::new(OwnerChannel::default()),
+        )
+        .await
+        .unwrap();
         let mut frames = super::super::subscribe_panel_events();
 
         autonomy.observe(&blocked("p1")).await;
         let opened = next_of(&mut frames, super::super::PANEL_DECISION_EVENT).await;
         assert_eq!(opened["sessionRef"], "local:s1");
-        assert_eq!(opened["decision"]["prompt"]["question"], "Which package manager should I use?");
+        assert_eq!(
+            opened["decision"]["prompt"]["question"],
+            "Which package manager should I use?"
+        );
         let pending = autonomy.escalation_source().pending().await.unwrap();
         assert_eq!(pending.len(), 1);
 
@@ -690,14 +777,20 @@ pub(crate) mod tests {
         assert!(owner_answer_with(&autonomy, None, &supervisor).is_none());
         // The owner's, through the same op, is claimed and recorded once it went through.
         let owner = answer_op("p1", Some("phone-1"));
-        let claimed = owner_answer_with(&autonomy, None, &owner).expect("a tracked, unsettled prompt");
+        let claimed =
+            owner_answer_with(&autonomy, None, &owner).expect("a tracked, unsettled prompt");
         claimed.recorded().await;
         // The log line is published before the card resolves.
         let action = next_of(&mut frames, super::super::PANEL_ACTION_EVENT).await;
         assert_eq!(action["action"]["summary"], "You chose pnpm");
         let resolved = next_of(&mut frames, super::super::PANEL_DECISION_EVENT).await;
         assert!(resolved["decision"].is_null(), "{resolved}");
-        assert!(autonomy.escalation_source().pending().await.unwrap().is_empty());
+        assert!(autonomy
+            .escalation_source()
+            .pending()
+            .await
+            .unwrap()
+            .is_empty());
         // The same answer reported twice is learned once.
         assert!(owner_answer_with(&autonomy, None, &owner).is_none());
 
@@ -713,18 +806,27 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_forwarded_owner_answer_claims_only_the_paired_hosts_prompt() {
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        let autonomy = Autonomy::open(pool, Arc::new(NoControl), Arc::new(Silent)).await.unwrap();
+        let autonomy = Autonomy::open(pool, Arc::new(NoControl), Arc::new(Silent))
+            .await
+            .unwrap();
         let mut remote = blocked("p1");
         remote.session_ref = SessionRef::new("omarchy", "s1");
         remote.host_id = "omarchy".into();
         autonomy.observe(&remote).await;
         let owner = answer_op("p1", Some("phone-1"));
 
-        assert!(owner_answer_with(&autonomy, None, &owner).is_none(), "a local answer is not omarchy's");
+        assert!(
+            owner_answer_with(&autonomy, None, &owner).is_none(),
+            "a local answer is not omarchy's"
+        );
         assert!(owner_answer_with(&autonomy, Some("other"), &owner).is_none());
-        let claimed = owner_answer_with(&autonomy, Some("omarchy"), &owner).expect("omarchy's tracked prompt");
+        let claimed = owner_answer_with(&autonomy, Some("omarchy"), &owner)
+            .expect("omarchy's tracked prompt");
         claimed.recorded().await;
-        assert!(owner_answer_with(&autonomy, Some("omarchy"), &owner).is_none(), "learned once");
+        assert!(
+            owner_answer_with(&autonomy, Some("omarchy"), &owner).is_none(),
+            "learned once"
+        );
         let supervisor = answer_op("p1", Some("sup-tool-abc"));
         assert!(owner_answer_with(&autonomy, Some("omarchy"), &supervisor).is_none());
     }
@@ -752,7 +854,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_digit_with_no_tracked_prompt_records_nothing() {
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        let autonomy = Autonomy::open(pool, Arc::new(NoControl), Arc::new(Silent)).await.unwrap();
+        let autonomy = Autonomy::open(pool, Arc::new(NoControl), Arc::new(Silent))
+            .await
+            .unwrap();
 
         assert!(typed_answer_with(&autonomy, "s1", b"1").is_none());
         // A tracked prompt on another session is not this session's.
@@ -763,7 +867,11 @@ pub(crate) mod tests {
         assert!(typed_answer_with(&autonomy, "s1", b"9").is_none());
         let labels = autonomy
             .answer_history()
-            .recent_labels(&blocked("p1").pending_prompt.unwrap(), "/nonexistent/panel-autonomy-test", "claude")
+            .recent_labels(
+                &blocked("p1").pending_prompt.unwrap(),
+                "/nonexistent/panel-autonomy-test",
+                "claude",
+            )
             .await
             .unwrap();
         assert!(labels.is_empty());
@@ -791,12 +899,16 @@ pub(crate) mod tests {
                 recovery: build_recovery(
                     &autonomy,
                     Arc::new(NoControl),
-                    Arc::new(FixedFleet { sessions: Vec::new() }),
+                    Arc::new(FixedFleet {
+                        sessions: Vec::new(),
+                    }),
                     Arc::new(FakeClock::new(START_MS)),
                 ),
                 session_tools: Arc::new(ferryx_hub::meta::mhc_supervisor::SessionTools::new(
                     Arc::new(NoControl),
-                    Arc::new(FixedFleet { sessions: Vec::new() }),
+                    Arc::new(FixedFleet {
+                        sessions: Vec::new(),
+                    }),
                 )),
                 autonomy: Arc::clone(&autonomy),
             }),
@@ -811,14 +923,23 @@ pub(crate) mod tests {
 
         let labels = autonomy
             .answer_history()
-            .recent_labels(prompt.pending_prompt.as_ref().unwrap(), "/nonexistent/panel-autonomy-test", "claude")
+            .recent_labels(
+                prompt.pending_prompt.as_ref().unwrap(),
+                "/nonexistent/panel-autonomy-test",
+                "claude",
+            )
             .await
             .unwrap();
         assert_eq!(labels, vec!["pnpm".to_owned()]);
         let log = autonomy.action_log().list_today(0).await.unwrap();
         assert_eq!(log.len(), 1, "{log:?}");
         assert_eq!(log[0].summary, "You chose pnpm");
-        assert!(autonomy.escalation_source().pending().await.unwrap().is_empty());
+        assert!(autonomy
+            .escalation_source()
+            .pending()
+            .await
+            .unwrap()
+            .is_empty());
 
         assert!(typed_answer_of("s1", b"2").is_none(), "learned once");
         assert_eq!(autonomy.action_log().list_today(0).await.unwrap().len(), 1);
@@ -838,7 +959,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_panel_snapshot_reads_the_installed_real_sources() {
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        let autonomy = Autonomy::open(pool, Arc::new(NoControl), Arc::new(Silent)).await.unwrap();
+        let autonomy = Autonomy::open(pool, Arc::new(NoControl), Arc::new(Silent))
+            .await
+            .unwrap();
         autonomy.observe(&blocked("p2")).await;
         let sources = ferryx_hub::fleet::PanelSources {
             log: Some(autonomy.action_log()),
@@ -846,7 +969,8 @@ pub(crate) mod tests {
             escalations: Some(autonomy.escalation_source()),
             work: None,
         };
-        let snapshot = ferryx_hub::fleet::assemble_panel(&sources, vec![blocked("p2")], false, true, 0).await;
+        let snapshot =
+            ferryx_hub::fleet::assemble_panel(&sources, vec![blocked("p2")], false, true, 0).await;
         assert_eq!(snapshot.decisions.len(), 1);
         assert_eq!(snapshot.rules.len(), 4);
         assert_eq!(snapshot.sessions.len(), 1);
@@ -861,7 +985,9 @@ pub(crate) mod tests {
     /// restarted once and stalled again, so each has a card.
     pub(crate) async fn take_recovery_card() -> String {
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        let autonomy = Autonomy::open(pool.clone(), Arc::new(NoControl), Arc::new(Silent)).await.unwrap();
+        let autonomy = Autonomy::open(pool.clone(), Arc::new(NoControl), Arc::new(Silent))
+            .await
+            .unwrap();
         let stalled = |n: u32| {
             let mut s = outage_session();
             s.session_ref = SessionRef::new("mac-2", &format!("card{n}"));
@@ -873,7 +999,9 @@ pub(crate) mod tests {
         let scheduler = build_recovery(
             &autonomy,
             Arc::new(ScriptedControl::default()),
-            Arc::new(FixedFleet { sessions: (1..=4).map(stalled).collect() }),
+            Arc::new(FixedFleet {
+                sessions: (1..=4).map(stalled).collect(),
+            }),
             clock.clone(),
         );
         // The typed clock starts at first sight: the quiet stream stalls after the threshold, is
@@ -897,11 +1025,18 @@ pub(crate) mod tests {
         );
         let session_tools = Arc::new(ferryx_hub::meta::mhc_supervisor::SessionTools::new(
             Arc::new(NoControl),
-            Arc::new(FixedFleet { sessions: Vec::new() }),
+            Arc::new(FixedFleet {
+                sessions: Vec::new(),
+            }),
         ));
         super::super::slot_set(
             &super::super::PANEL_AUTONOMY,
-            Some(Installed { hub, autonomy, recovery: scheduler, session_tools }),
+            Some(Installed {
+                hub,
+                autonomy,
+                recovery: scheduler,
+                session_tools,
+            }),
         );
         cards[0].prompt.prompt_id.clone()
     }
@@ -971,9 +1106,14 @@ pub(crate) mod tests {
         let (pool, installed) = handover_fixture(HANDOVER_CWD).await;
         let instruction = "  finish the fetch cache and run the verifier  ";
 
-        let admission = hand_over(&installed, ferryx_hub::supervisor::ChannelProvider::Desktop, ("local", "s1"), instruction)
-            .await
-            .expect("a handover with an instruction is admitted");
+        let admission = hand_over(
+            &installed,
+            ferryx_hub::supervisor::ChannelProvider::Desktop,
+            ("local", "s1"),
+            instruction,
+        )
+        .await
+        .expect("a handover with an instruction is admitted");
         let goal = ferryx_hub::supervisor::goal_of(&pool, &admission.receipt.goal_id)
             .await
             .unwrap()
@@ -1012,14 +1152,23 @@ pub(crate) mod tests {
     async fn a_handover_with_no_instruction_is_refused_rather_than_admitted_empty() {
         let (pool, installed) = handover_fixture(HANDOVER_CWD).await;
 
-        let error = hand_over(&installed, ferryx_hub::supervisor::ChannelProvider::Desktop, ("local", "s1"), "  \n\t ")
-            .await
-            .expect_err("an empty instruction is refused");
+        let error = hand_over(
+            &installed,
+            ferryx_hub::supervisor::ChannelProvider::Desktop,
+            ("local", "s1"),
+            "  \n\t ",
+        )
+        .await
+        .expect_err("an empty instruction is refused");
         assert_eq!(error.code(), "SUPERVISOR_INSTRUCTION_REQUIRED");
         let snapshot = ferryx_hub::supervisor::request::snapshot(&pool)
             .await
             .unwrap();
-        assert_eq!(snapshot["goals"].as_array().unwrap().len(), 0, "nothing was admitted");
+        assert_eq!(
+            snapshot["goals"].as_array().unwrap().len(),
+            0,
+            "nothing was admitted"
+        );
     }
 
     /// A clock only the test moves.
@@ -1029,11 +1178,14 @@ pub(crate) mod tests {
 
     impl FakeClock {
         fn new(now_ms: i64) -> Self {
-            Self { now_ms: std::sync::atomic::AtomicI64::new(now_ms) }
+            Self {
+                now_ms: std::sync::atomic::AtomicI64::new(now_ms),
+            }
         }
 
         fn advance(&self, by_ms: i64) {
-            self.now_ms.fetch_add(by_ms, std::sync::atomic::Ordering::SeqCst);
+            self.now_ms
+                .fetch_add(by_ms, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -1068,14 +1220,25 @@ pub(crate) mod tests {
             Ok(())
         }
         async fn send(&self, session: &SessionRef, text: &str) -> ferryx_hub::error::Result<()> {
-            self.sends.lock().unwrap().push((session.as_str().to_owned(), text.to_owned()));
+            self.sends
+                .lock()
+                .unwrap()
+                .push((session.as_str().to_owned(), text.to_owned()));
             Ok(())
         }
-        async fn answer(&self, _: &SessionRef, _: &str, _: Option<&str>, _: usize) -> ferryx_hub::error::Result<Option<String>> {
+        async fn answer(
+            &self,
+            _: &SessionRef,
+            _: &str,
+            _: Option<&str>,
+            _: usize,
+        ) -> ferryx_hub::error::Result<Option<String>> {
             Ok(None)
         }
         async fn read_tail(&self, _: &SessionRef, _: usize) -> ferryx_hub::error::Result<String> {
-            Err(ferryx_hub::error::HubError::message("recovery never reads a screen tail"))
+            Err(ferryx_hub::error::HubError::message(
+                "recovery never reads a screen tail",
+            ))
         }
     }
 
@@ -1171,17 +1334,26 @@ pub(crate) mod tests {
     /// (its baseline pass) before the proxy outage starts: old scrollback is never news.
     async fn recovery_fixture() -> RecoveryFixture {
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        let autonomy = Autonomy::open(pool, Arc::new(NoControl), Arc::new(Silent)).await.unwrap();
+        let autonomy = Autonomy::open(pool, Arc::new(NoControl), Arc::new(Silent))
+            .await
+            .unwrap();
         let control = Arc::new(ScriptedControl::default());
         let clock = Arc::new(FakeClock::new(START_MS));
-        let fleet = Arc::new(TypedFleet { sessions: std::sync::Mutex::new(vec![outage_session()]) });
+        let fleet = Arc::new(TypedFleet {
+            sessions: std::sync::Mutex::new(vec![outage_session()]),
+        });
         let scheduler = build_recovery(&autonomy, control.clone(), fleet.clone(), clock.clone());
         scheduler.tick().await;
         // The agent's own typed report of the proxy outage.
-        fleet.report(Some(ferryx_hub::supervisor::panel_contract::HealthKind::UpstreamError {
-            status: Some(502),
-        }));
-        RecoveryFixture { autonomy, scheduler, control, clock }
+        fleet.report(Some(
+            ferryx_hub::supervisor::panel_contract::HealthKind::UpstreamError { status: Some(502) },
+        ));
+        RecoveryFixture {
+            autonomy,
+            scheduler,
+            control,
+            clock,
+        }
     }
 
     /// The real scheduler built by the daemon's wiring: a proxy outage on another computer's
@@ -1191,7 +1363,10 @@ pub(crate) mod tests {
         let fixture = recovery_fixture().await;
 
         fixture.scheduler.tick().await;
-        assert!(fixture.control.sends().is_empty(), "nothing is retried before the first backoff");
+        assert!(
+            fixture.control.sends().is_empty(),
+            "nothing is retried before the first backoff"
+        );
 
         // The default `upstreamRetry` backoff starts at 60 s.
         fixture.clock.advance(61_000);
@@ -1220,20 +1395,33 @@ pub(crate) mod tests {
         fn describe_session<'a>(
             &'a self,
             _: &'a str,
-        ) -> futures_util::future::BoxFuture<'a, Result<crate::remote::backend::RemoteSessionDetails, String>> {
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<crate::remote::backend::RemoteSessionDetails, String>,
+        > {
             Box::pin(async { Err("this pane cannot be read".to_owned()) })
         }
         fn attach_with_sequence<'a>(
             &'a self,
             _: &'a str,
             _: Option<u64>,
-        ) -> futures_util::future::BoxFuture<'a, Result<crate::terminal::SessionAttachment, String>> {
+        ) -> futures_util::future::BoxFuture<'a, Result<crate::terminal::SessionAttachment, String>>
+        {
             Box::pin(async { Err("this pane cannot be read".to_owned()) })
         }
-        fn write_input<'a>(&'a self, _: &'a str, _: &'a [u8]) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        fn write_input<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [u8],
+        ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
             Box::pin(async { Err("this pane takes no input".to_owned()) })
         }
-        fn resize<'a>(&'a self, _: &'a str, _: u16, _: u16) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        fn resize<'a>(
+            &'a self,
+            _: &'a str,
+            _: u16,
+            _: u16,
+        ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
             Box::pin(async { Err("this pane never resizes".to_owned()) })
         }
         fn signal<'a>(
@@ -1253,7 +1441,10 @@ pub(crate) mod tests {
     }
 
     fn local_pane_ref() -> SessionRef {
-        SessionRef::new(&crate::remote::reference_chat::files::reference_host_id(), LOCAL_PANE)
+        SessionRef::new(
+            &crate::remote::reference_chat::files::reference_host_id(),
+            LOCAL_PANE,
+        )
     }
 
     /// The paired hosts a fleet watcher follows: one working session `s1` on each, reported at
@@ -1281,8 +1472,10 @@ pub(crate) mod tests {
             Some(self.hosts.clone())
         }
         async fn list(&self, _: &str) -> Result<serde_json::Value, String> {
-            Ok(serde_json::json!({"sessions": [{"sessionId": "s1", "state": "working",
-                "stateSource": "provider", "cwd": "/work/ferryx", "agent": "claude", "observedAt": 1_000}]}))
+            Ok(
+                serde_json::json!({"sessions": [{"sessionId": "s1", "state": "working",
+                "stateSource": "provider", "cwd": "/work/ferryx", "agent": "claude", "observedAt": 1_000}]}),
+            )
         }
         async fn read(&self, _: &str, _: &str) -> Result<serde_json::Value, String> {
             Err("NOT_FOUND".to_owned())
@@ -1290,7 +1483,10 @@ pub(crate) mod tests {
         async fn attach(
             &self,
             _: &str,
-        ) -> Result<crate::paired_host::fleet_watcher::HostEvents, crate::paired_host::fleet_watcher::AttachError> {
+        ) -> Result<
+            crate::paired_host::fleet_watcher::HostEvents,
+            crate::paired_host::fleet_watcher::AttachError,
+        > {
             use futures_util::StreamExt;
             let boundary = serde_json::json!({
                 "sequence": "1", "revision": "1", "type": "inventoryInvalidated", "reason": "subscribe",
@@ -1302,7 +1498,9 @@ pub(crate) mod tests {
             .to_string();
             Ok(crate::paired_host::fleet_watcher::HostEvents {
                 own_host_id: None,
-                frames: Box::pin(futures_util::stream::iter([boundary]).chain(futures_util::stream::pending())),
+                frames: Box::pin(
+                    futures_util::stream::iter([boundary]).chain(futures_util::stream::pending()),
+                ),
             })
         }
     }
@@ -1312,7 +1510,11 @@ pub(crate) mod tests {
         state: &RemoteGatewayState,
         peers: PairedPeers,
     ) -> Arc<crate::paired_host::fleet_watcher::PairedFleetWatcher> {
-        let watcher = crate::paired_host::fleet_watcher::PairedFleetWatcher::spawn_with(Arc::new(peers), None, || true);
+        let watcher = crate::paired_host::fleet_watcher::PairedFleetWatcher::spawn_with(
+            Arc::new(peers),
+            None,
+            || true,
+        );
         state.set_paired_fleet(&watcher);
         watcher
     }
@@ -1325,7 +1527,9 @@ pub(crate) mod tests {
             while watcher.snapshot().is_empty() {
                 match changes.recv().await {
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("the watcher closed"),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        panic!("the watcher closed")
+                    }
                 }
             }
         })
@@ -1346,7 +1550,11 @@ pub(crate) mod tests {
 
         let snapshot = super::super::supervisor_panel(&state).await;
         assert!(snapshot.setup_required, "the hub is not running");
-        let refs: Vec<_> = snapshot.sessions.iter().map(|session| session.session_ref.clone()).collect();
+        let refs: Vec<_> = snapshot
+            .sessions
+            .iter()
+            .map(|session| session.session_ref.clone())
+            .collect();
         assert!(refs.contains(&local_pane_ref()), "{refs:?}");
         let paired = snapshot
             .sessions
@@ -1367,7 +1575,11 @@ pub(crate) mod tests {
         let watcher = watch(&state, PairedPeers { hosts: Vec::new() });
 
         let snapshot = super::super::supervisor_panel(&state).await;
-        let refs: Vec<_> = snapshot.sessions.iter().map(|session| session.session_ref.clone()).collect();
+        let refs: Vec<_> = snapshot
+            .sessions
+            .iter()
+            .map(|session| session.session_ref.clone())
+            .collect();
         assert_eq!(refs, vec![local_pane_ref()]);
         watcher.stop();
     }
@@ -1404,7 +1616,10 @@ pub(crate) mod tests {
         let sent: Vec<_> = std::iter::from_fn(|| desktop.try_recv().ok())
             .filter(|(event, _)| event == crate::daemon::server::SUPERVISOR_PANEL_EVENT)
             .collect();
-        assert!(sent.is_empty(), "the refresh is not a second desktop sender: {sent:?}");
+        assert!(
+            sent.is_empty(),
+            "the refresh is not a second desktop sender: {sent:?}"
+        );
 
         // The refresh has returned, so anything it sent the owner channel is already queued: the
         // marker published now must be the first frame there naming this host.
@@ -1413,11 +1628,17 @@ pub(crate) mod tests {
         let first = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 match owner_channel.recv().await {
-                    Ok(frame) if frame["sessionRef"].as_str().is_some_and(|raw| raw.starts_with(&host_id)) => {
+                    Ok(frame)
+                        if frame["sessionRef"]
+                            .as_str()
+                            .is_some_and(|raw| raw.starts_with(&host_id)) =>
+                    {
                         return frame
                     }
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("the owner channel closed"),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        panic!("the owner channel closed")
+                    }
                 }
             }
         })

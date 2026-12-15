@@ -31,7 +31,8 @@ Answer \"promise\" only when the message commits the assistant to do or report s
 (for example: will check and let you know, will report back, will share after organizing). \
 Answer \"none\" for a finished answer, a question, or a statement of what was already done.";
 
-const DELIVERS_INSTRUCTIONS: &str = "The state has an earlier promise the assistant made and a newer \
+const DELIVERS_INSTRUCTIONS: &str =
+    "The state has an earlier promise the assistant made and a newer \
 message the assistant sent in the same thread. Answer \"delivers\" only when the newer message \
 actually delivers what was promised (the result, the report, the answer). Answer \"cannot\" only \
 when the newer message says the promised work can no longer be done (no access, the job is gone, \
@@ -321,7 +322,15 @@ pub async fn track(
         let due = detected.due.unwrap_or_else(|| default_due(at));
         let lane = lane_of_thread(pool, thread_ref).await?;
         tracked.recorded = Some(
-            record(pool, thread_ref, message_ref, &detected.what, due, lane.as_deref()).await?,
+            record(
+                pool,
+                thread_ref,
+                message_ref,
+                &detected.what,
+                due,
+                lane.as_deref(),
+            )
+            .await?,
         );
     }
     Ok(tracked)
@@ -333,11 +342,12 @@ pub async fn lane_of_thread(pool: &SqlitePool, thread_ref: &str) -> Result<Optio
     if !thread_ref.contains(':') {
         return Ok(None);
     }
-    let lane: Option<String> =
-        sqlx::query_scalar("SELECT key FROM lanes WHERE thread_channel_id = ? ORDER BY key LIMIT 1")
-            .bind(format!("slack:{thread_ref}"))
-            .fetch_optional(pool)
-            .await?;
+    let lane: Option<String> = sqlx::query_scalar(
+        "SELECT key FROM lanes WHERE thread_channel_id = ? ORDER BY key LIMIT 1",
+    )
+    .bind(format!("slack:{thread_ref}"))
+    .fetch_optional(pool)
+    .await?;
     Ok(lane)
 }
 
@@ -400,7 +410,8 @@ pub async fn abandon(pool: &SqlitePool, id: &str, reason: &str) -> Result<Option
     }))
 }
 
-const OWNER_CLOSE_INSTRUCTIONS: &str = "The state has a promise the assistant made and the owner's \
+const OWNER_CLOSE_INSTRUCTIONS: &str =
+    "The state has a promise the assistant made and the owner's \
 later reply in the same thread. Answer \"called_off\" only when the reply tells the assistant the \
 promised work is no longer needed or already handled. Answer \"keep\" for anything else, \
 including questions, thanks, or new requests.";
@@ -465,7 +476,13 @@ fn follow_up_body(what: &str, due_at: &str) -> String {
     }
 }
 
-async fn wake_lane(conn: &mut sqlx::SqliteConnection, lane_key: &str, commitment_id: &str, body: &str, now: DateTime<Utc>) -> Result<()> {
+async fn wake_lane(
+    conn: &mut sqlx::SqliteConnection,
+    lane_key: &str,
+    commitment_id: &str,
+    body: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
     let lead: Option<String> =
         sqlx::query_scalar("SELECT lead_session_key FROM lanes WHERE key = ?")
             .bind(lane_key)
@@ -521,14 +538,30 @@ pub async fn sweep(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<FollowUp
             Some((channel, thread)) => (channel, Some(thread)),
             None => (thread_ref.as_str(), None),
         };
-        let session = crate::chat::session::SessionKey::new("slack", None::<String>, channel, thread, "owner");
+        let session = crate::chat::session::SessionKey::new(
+            "slack",
+            None::<String>,
+            channel,
+            thread,
+            "owner",
+        );
         let report = crate::report_gate::Report::new(
-            format!("commitment:{id}:overdue"), "commitment", format!("commitment:{id}"),
-            crate::report_gate::Salience::Result, &body_ko,
-        ).with_state("overdue");
+            format!("commitment:{id}:overdue"),
+            "commitment",
+            format!("commitment:{id}"),
+            crate::report_gate::Salience::Result,
+            &body_ko,
+        )
+        .with_state("overdue");
         let (_, outbox_id) = crate::report_gate::queue_delivery_in(
-            &mut tx, &session.storage_key(), &report, false, &body_ko, None,
-        ).await?;
+            &mut tx,
+            &session.storage_key(),
+            &report,
+            false,
+            &body_ko,
+            None,
+        )
+        .await?;
         if let Some(lane) = lane_key.as_deref() {
             let wake = format!("overdue owner commitment {id}: {what}");
             wake_lane(&mut tx, lane, &id, &wake, now).await?;
@@ -573,10 +606,14 @@ mod tests {
     async fn promise_is_detected_with_a_relative_due() {
         let judge = Judge::forced("promise");
         let sent = at("2026-10-30T01:00:00Z");
-        let detected = detect_at(&judge, "지금 로그 보고 있어요. 30분 안에 확인해서 알려드릴게요.", sent)
-            .await
-            .expect("detect")
-            .expect("a promise");
+        let detected = detect_at(
+            &judge,
+            "지금 로그 보고 있어요. 30분 안에 확인해서 알려드릴게요.",
+            sent,
+        )
+        .await
+        .expect("detect")
+        .expect("a promise");
         assert_eq!(detected.due, Some(at("2026-10-30T01:30:00Z")));
         assert!(detected.what.contains("알려드릴게요"));
         assert_eq!(default_due(sent), at("2026-10-30T03:00:00Z"));
@@ -608,9 +645,14 @@ mod tests {
         .expect("replayed record");
         assert_eq!(id, again);
 
-        assert!(sweep(&pool, at("2026-10-30T02:59:00Z")).await.expect("early sweep").is_empty());
+        assert!(sweep(&pool, at("2026-10-30T02:59:00Z"))
+            .await
+            .expect("early sweep")
+            .is_empty());
 
-        let follow_ups = sweep(&pool, at("2026-10-30T03:10:00Z")).await.expect("sweep");
+        let follow_ups = sweep(&pool, at("2026-10-30T03:10:00Z"))
+            .await
+            .expect("sweep");
         assert_eq!(follow_ups.len(), 1);
         let follow_up = &follow_ups[0];
         assert_eq!(follow_up.commitment_id, id);
@@ -619,28 +661,38 @@ mod tests {
         assert!(follow_up.body_ko.contains("빌드 실패 원인"));
         assert!(follow_up.body_ko.contains("아직"));
 
-        assert!(sweep(&pool, at("2026-10-30T04:00:00Z")).await.expect("second sweep").is_empty());
+        assert!(sweep(&pool, at("2026-10-30T04:00:00Z"))
+            .await
+            .expect("second sweep")
+            .is_empty());
 
-        let wakes: Vec<(String, String)> = sqlx::query_as(
-            "SELECT lane_key, kind FROM lane_events WHERE kind = ?",
-        )
-        .bind(OVERDUE_EVENT_KIND)
-        .fetch_all(&pool)
-        .await
-        .expect("lane events");
-        assert_eq!(wakes, vec![("report-gate".to_owned(), OVERDUE_EVENT_KIND.to_owned())]);
+        let wakes: Vec<(String, String)> =
+            sqlx::query_as("SELECT lane_key, kind FROM lane_events WHERE kind = ?")
+                .bind(OVERDUE_EVENT_KIND)
+                .fetch_all(&pool)
+                .await
+                .expect("lane events");
+        assert_eq!(
+            wakes,
+            vec![("report-gate".to_owned(), OVERDUE_EVENT_KIND.to_owned())]
+        );
 
         let outbox_id = follow_up.outbox_id.expect("durable follow-up");
-        let (key, text, delivered): (String, String, Option<String>) = sqlx::query_as(
-            "SELECT session_key, text, delivered_at FROM chat_outbox WHERE id = ?",
-        ).bind(outbox_id).fetch_one(&pool).await.unwrap();
+        let (key, text, delivered): (String, String, Option<String>) =
+            sqlx::query_as("SELECT session_key, text, delivered_at FROM chat_outbox WHERE id = ?")
+                .bind(outbox_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         let session = crate::chat::session::SessionKey::from_storage_key(&key).unwrap();
         assert_eq!(session.channel_id, "C1");
         assert_eq!(session.thread_id.as_deref(), Some("1000.1"));
         assert_eq!(text, follow_up.body_ko);
         assert!(delivered.is_none());
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
-            .fetch_one(&pool).await.unwrap();
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(count, 1);
 
         let state: String = sqlx::query_scalar("SELECT state FROM commitments WHERE id = ?")
@@ -655,25 +707,48 @@ mod tests {
     async fn failed_follow_up_queue_leaves_the_commitment_open_for_retry() {
         let pool = pool().await;
         let now = at("2026-10-30T03:00:00Z");
-        let id = record(&pool, "C1:1000.1", "C1:1000.2", "로그 확인해서 알려드릴게요", now, Some("report-gate"))
-            .await.unwrap();
+        let id = record(
+            &pool,
+            "C1:1000.1",
+            "C1:1000.2",
+            "로그 확인해서 알려드릴게요",
+            now,
+            Some("report-gate"),
+        )
+        .await
+        .unwrap();
         sqlx::query("CREATE TRIGGER reject_follow_up BEFORE INSERT ON chat_outbox BEGIN SELECT RAISE(ABORT, 'test failure'); END")
             .execute(&pool).await.unwrap();
         assert!(sweep(&pool, now).await.is_err());
         let state: String = sqlx::query_scalar("SELECT state FROM commitments WHERE id = ?")
-            .bind(&id).fetch_one(&pool).await.unwrap();
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(state, "open");
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_suppressions")
-            .fetch_one(&pool).await.unwrap();
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(count, 0);
-        sqlx::query("DROP TRIGGER reject_follow_up").execute(&pool).await.unwrap();
+        sqlx::query("DROP TRIGGER reject_follow_up")
+            .execute(&pool)
+            .await
+            .unwrap();
         let (first, second) = tokio::join!(sweep(&pool, now), sweep(&pool, now));
         let first = first.unwrap();
         let second = second.unwrap();
         assert_eq!(first.len() + second.len(), 1);
-        assert!(first.iter().chain(&second).all(|follow_up| follow_up.outbox_id.is_some()));
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE kind = 'commitment_overdue'")
-            .fetch_one(&pool).await.unwrap();
+        assert!(first
+            .iter()
+            .chain(&second)
+            .all(|follow_up| follow_up.outbox_id.is_some()));
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM lane_events WHERE kind = 'commitment_overdue'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(count, 1);
     }
 
@@ -681,18 +756,32 @@ mod tests {
     async fn fulfilled_promise_gets_no_follow_up() {
         let pool = pool().await;
         let sent = at("2026-10-30T01:00:00Z");
-        let id = record(&pool, "C1:2000.1", "C1:2000.2", "정리해서 공유드릴게요", default_due(sent), None)
-            .await
-            .expect("record");
+        let id = record(
+            &pool,
+            "C1:2000.1",
+            "C1:2000.2",
+            "정리해서 공유드릴게요",
+            default_due(sent),
+            None,
+        )
+        .await
+        .expect("record");
         assert_eq!(
-            fulfil(&pool, "C1:2000.1", "C1:2000.2").await.expect("self fulfil"),
+            fulfil(&pool, "C1:2000.1", "C1:2000.2")
+                .await
+                .expect("self fulfil"),
             None
         );
         assert_eq!(
-            fulfil(&pool, "C1:2000.1", "C1:2000.5").await.expect("fulfil"),
+            fulfil(&pool, "C1:2000.1", "C1:2000.5")
+                .await
+                .expect("fulfil"),
             Some(id.clone())
         );
-        assert!(sweep(&pool, at("2026-10-31T00:00:00Z")).await.expect("sweep").is_empty());
+        assert!(sweep(&pool, at("2026-10-31T00:00:00Z"))
+            .await
+            .expect("sweep")
+            .is_empty());
         let fulfilled_by: Option<String> =
             sqlx::query_scalar("SELECT fulfilled_by FROM commitments WHERE id = ?")
                 .bind(&id)
@@ -712,13 +801,28 @@ mod tests {
     async fn abandoned_promise_gets_one_line_and_no_follow_up() {
         let pool = pool().await;
         let sent = at("2026-10-30T01:00:00Z");
-        let id = record(&pool, "C1:3000.1", "C1:3000.2", "확인 후 다시 말씀드릴게요", default_due(sent), None)
+        let id = record(
+            &pool,
+            "C1:3000.1",
+            "C1:3000.2",
+            "확인 후 다시 말씀드릴게요",
+            default_due(sent),
+            None,
+        )
+        .await
+        .expect("record");
+        let line = abandon(&pool, &id, "로그인 권한이 없습니다")
             .await
-            .expect("record");
-        let line = abandon(&pool, &id, "로그인 권한이 없습니다").await.expect("abandon");
+            .expect("abandon");
         assert!(line.expect("one line").contains("로그인 권한"));
-        assert_eq!(abandon(&pool, &id, "again").await.expect("second abandon"), None);
-        assert!(sweep(&pool, at("2026-10-31T00:00:00Z")).await.expect("sweep").is_empty());
+        assert_eq!(
+            abandon(&pool, &id, "again").await.expect("second abandon"),
+            None
+        );
+        assert!(sweep(&pool, at("2026-10-31T00:00:00Z"))
+            .await
+            .expect("sweep")
+            .is_empty());
     }
 
     #[tokio::test]
@@ -761,29 +865,57 @@ mod tests {
         let pool = pool().await;
         let due = at("2026-10-30T03:00:00Z");
         for n in 0..10 {
-            record(&pool, &format!("D1:{n}.0"), &format!("D1:{n}.0"), &format!("other {n}"), due, None)
-                .await
-                .expect("record other thread");
+            record(
+                &pool,
+                &format!("D1:{n}.0"),
+                &format!("D1:{n}.0"),
+                &format!("other {n}"),
+                due,
+                None,
+            )
+            .await
+            .expect("record other thread");
         }
-        let older = record(&pool, "D1:100.0", "D1:100.0", "same thread older", due, None)
-            .await
-            .expect("record");
-        let newer = record(&pool, "D1:100.0", "D1:100.5", "same thread newer", due, None)
-            .await
-            .expect("record");
+        let older = record(
+            &pool,
+            "D1:100.0",
+            "D1:100.0",
+            "same thread older",
+            due,
+            None,
+        )
+        .await
+        .expect("record");
+        let newer = record(
+            &pool,
+            "D1:100.0",
+            "D1:100.5",
+            "same thread newer",
+            due,
+            None,
+        )
+        .await
+        .expect("record");
         record(&pool, "D2:1.0", "D2:1.0", "another conversation", due, None)
             .await
             .expect("record");
 
-        let found = candidates(&pool, "D1", "D1:100.0", "D1:101.0").await.expect("candidates");
+        let found = candidates(&pool, "D1", "D1:100.0", "D1:101.0")
+            .await
+            .expect("candidates");
         assert_eq!(found.len(), MAX_CANDIDATES as usize);
         assert_eq!(found[0].id, newer);
         assert_eq!(found[1].id, older);
         assert_eq!(found[2].what, "other 9");
         assert!(found.iter().all(|c| c.thread_ref.starts_with("D1")));
 
-        let own = candidates(&pool, "D1", "D1:100.0", "D1:100.5").await.expect("candidates");
-        assert!(own.iter().all(|c| c.id != newer), "a message is not its own candidate");
+        let own = candidates(&pool, "D1", "D1:100.0", "D1:100.5")
+            .await
+            .expect("candidates");
+        assert!(
+            own.iter().all(|c| c.id != newer),
+            "a message is not its own candidate"
+        );
     }
 
     /// A scripted judge that answers `promise` for texts containing "PROMISE", `delivers`
@@ -792,16 +924,27 @@ mod tests {
     fn tag_judge() -> Judge {
         Judge::scripted(|_, state, options| {
             if options.contains(&"promise") {
-                return if state.contains("PROMISE") { "promise" } else { "none" }.to_owned();
+                return if state.contains("PROMISE") {
+                    "promise"
+                } else {
+                    "none"
+                }
+                .to_owned();
             }
             let (promise, newer) = state.split_once("newer message:").unwrap_or((state, ""));
             let tags: Vec<&str> = promise
                 .split_whitespace()
                 .filter_map(|word| word.strip_prefix("tag="))
                 .collect();
-            if tags.iter().any(|tag| newer.contains(&format!("DONE:{tag}"))) {
+            if tags
+                .iter()
+                .any(|tag| newer.contains(&format!("DONE:{tag}")))
+            {
                 "delivers"
-            } else if tags.iter().any(|tag| newer.contains(&format!("CANNOT:{tag}"))) {
+            } else if tags
+                .iter()
+                .any(|tag| newer.contains(&format!("CANNOT:{tag}")))
+            {
                 "cannot"
             } else {
                 "not_yet"
@@ -814,18 +957,39 @@ mod tests {
     async fn the_owner_calling_a_promise_off_closes_only_that_thread() {
         let pool = pool().await;
         let sent = at("2026-10-30T00:00:00Z");
-        let mine = record(&pool, "D1:7.1", "D1:7.2", "정리해서 공유드릴게요", default_due(sent), None)
-            .await
-            .expect("record");
-        let other = record(&pool, "D1:8.1", "D1:8.2", "확인 후 다시 말씀드릴게요", default_due(sent), None)
-            .await
-            .expect("record");
+        let mine = record(
+            &pool,
+            "D1:7.1",
+            "D1:7.2",
+            "정리해서 공유드릴게요",
+            default_due(sent),
+            None,
+        )
+        .await
+        .expect("record");
+        let other = record(
+            &pool,
+            "D1:8.1",
+            "D1:8.2",
+            "확인 후 다시 말씀드릴게요",
+            default_due(sent),
+            None,
+        )
+        .await
+        .expect("record");
         let keep = Judge::forced("keep");
-        assert!(owner_reply(&pool, &keep, "D1:7.1", "고마워").await.expect("keep").is_empty());
+        assert!(owner_reply(&pool, &keep, "D1:7.1", "고마워")
+            .await
+            .expect("keep")
+            .is_empty());
         let off = Judge::forced("called_off");
-        let closed = owner_reply(&pool, &off, "D1:7.1", "그건 안 해도 돼").await.expect("called off");
+        let closed = owner_reply(&pool, &off, "D1:7.1", "그건 안 해도 돼")
+            .await
+            .expect("called off");
         assert_eq!(closed, vec![mine]);
-        let follow_ups = sweep(&pool, at("2026-10-31T00:00:00Z")).await.expect("sweep");
+        let follow_ups = sweep(&pool, at("2026-10-31T00:00:00Z"))
+            .await
+            .expect("sweep");
         assert_eq!(follow_ups.len(), 1);
         assert_eq!(follow_ups[0].commitment_id, other);
     }
@@ -835,9 +999,16 @@ mod tests {
     async fn the_owner_calls_a_promise_off_after_internal_checks_spent_their_budget() {
         use std::os::unix::fs::PermissionsExt;
         let pool = pool().await;
-        let promise = record(&pool, "D1:9.1", "D1:9.2", "정리해서 공유드릴게요", default_due(at("2026-10-30T00:00:00Z")), None)
-            .await
-            .expect("record");
+        let promise = record(
+            &pool,
+            "D1:9.1",
+            "D1:9.2",
+            "정리해서 공유드릴게요",
+            default_due(at("2026-10-30T00:00:00Z")),
+            None,
+        )
+        .await
+        .expect("record");
         let dir = std::env::temp_dir().join(format!("fx-owner-close-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("typesafe-judge");
@@ -858,7 +1029,9 @@ mod tests {
             .with_pool(pool.clone())
             .with_bin(&bin)
             .with_budget_caps(10, 2);
-        let closed = owner_reply(&pool, &judge, "D1:9.1", "그건 안 해도 돼").await.expect("called off");
+        let closed = owner_reply(&pool, &judge, "D1:9.1", "그건 안 해도 돼")
+            .await
+            .expect("called off");
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(closed, vec![promise]);
     }
@@ -868,14 +1041,30 @@ mod tests {
         let pool = pool().await;
         let judge = tag_judge();
         let sent = at("2026-10-30T00:00:00Z");
-        let promise = track(&pool, &judge, "D1", "D1:k", "D1:k.1", "PROMISE 확인해서 알려드릴게요 tag=k", sent)
-            .await
-            .expect("track promise")
-            .recorded
-            .expect("recorded");
-        let told = track(&pool, &judge, "D1", "D1:k", "D1:k.2", "CANNOT:k 로그인 권한이 없어 못 합니다", sent)
-            .await
-            .expect("track cannot");
+        let promise = track(
+            &pool,
+            &judge,
+            "D1",
+            "D1:k",
+            "D1:k.1",
+            "PROMISE 확인해서 알려드릴게요 tag=k",
+            sent,
+        )
+        .await
+        .expect("track promise")
+        .recorded
+        .expect("recorded");
+        let told = track(
+            &pool,
+            &judge,
+            "D1",
+            "D1:k",
+            "D1:k.2",
+            "CANNOT:k 로그인 권한이 없어 못 합니다",
+            sent,
+        )
+        .await
+        .expect("track cannot");
         assert_eq!(told.abandoned, vec![promise.clone()]);
         assert!(told.fulfilled.is_empty());
         let state: String = sqlx::query_scalar("SELECT state FROM commitments WHERE id = ?")
@@ -884,7 +1073,10 @@ mod tests {
             .await
             .expect("state");
         assert_eq!(state, "abandoned");
-        assert!(sweep(&pool, at("2026-10-31T00:00:00Z")).await.expect("sweep").is_empty());
+        assert!(sweep(&pool, at("2026-10-31T00:00:00Z"))
+            .await
+            .expect("sweep")
+            .is_empty());
     }
 
     #[tokio::test]
@@ -899,12 +1091,22 @@ mod tests {
         .expect("lane");
         let judge = tag_judge();
         let sent = at("2026-10-30T00:00:00Z");
-        let id = track(&pool, &judge, "C1", "C1:50.1", "C1:50.2", "PROMISE 끝나면 보고드릴게요 tag=n", sent)
+        let id = track(
+            &pool,
+            &judge,
+            "C1",
+            "C1:50.1",
+            "C1:50.2",
+            "PROMISE 끝나면 보고드릴게요 tag=n",
+            sent,
+        )
+        .await
+        .expect("track")
+        .recorded
+        .expect("recorded");
+        let follow_ups = sweep(&pool, at("2026-10-31T00:00:00Z"))
             .await
-            .expect("track")
-            .recorded
-            .expect("recorded");
-        let follow_ups = sweep(&pool, at("2026-10-31T00:00:00Z")).await.expect("sweep");
+            .expect("sweep");
         assert_eq!(follow_ups.len(), 1);
         assert_eq!(follow_ups[0].commitment_id, id);
         assert_eq!(follow_ups[0].lane_key.as_deref(), Some("nightly"));
@@ -914,18 +1116,30 @@ mod tests {
         .fetch_one(&pool)
         .await
         .expect("wake");
-        assert_eq!(wake, ("lead-nightly".to_owned(), OVERDUE_EVENT_KIND.to_owned()));
+        assert_eq!(
+            wake,
+            ("lead-nightly".to_owned(), OVERDUE_EVENT_KIND.to_owned())
+        );
 
-        let unbound = track(&pool, &judge, "C1", "C1:60.1", "C1:60.2", "PROMISE 알려드릴게요 tag=u", sent)
-            .await
-            .expect("track")
-            .recorded
-            .expect("recorded");
-        let lane: Option<String> = sqlx::query_scalar("SELECT lane_key FROM commitments WHERE id = ?")
-            .bind(&unbound)
-            .fetch_one(&pool)
-            .await
-            .expect("lane_key");
+        let unbound = track(
+            &pool,
+            &judge,
+            "C1",
+            "C1:60.1",
+            "C1:60.2",
+            "PROMISE 알려드릴게요 tag=u",
+            sent,
+        )
+        .await
+        .expect("track")
+        .recorded
+        .expect("recorded");
+        let lane: Option<String> =
+            sqlx::query_scalar("SELECT lane_key FROM commitments WHERE id = ?")
+                .bind(&unbound)
+                .fetch_one(&pool)
+                .await
+                .expect("lane_key");
         assert_eq!(lane, None);
     }
 
@@ -949,9 +1163,17 @@ mod tests {
             .expect("track promise");
             ids.push(tracked.recorded.expect("recorded"));
         }
-        let tracked = track(&pool, &judge, "D1", "D1:z", "D1:z", "DONE:a DONE:c 결과입니다", sent)
-            .await
-            .expect("track delivery");
+        let tracked = track(
+            &pool,
+            &judge,
+            "D1",
+            "D1:z",
+            "D1:z",
+            "DONE:a DONE:c 결과입니다",
+            sent,
+        )
+        .await
+        .expect("track delivery");
         let mut fulfilled = tracked.fulfilled.clone();
         fulfilled.sort();
         let mut expected = vec![ids[0].clone(), ids[2].clone()];
@@ -959,7 +1181,9 @@ mod tests {
         assert_eq!(fulfilled, expected);
         assert_eq!(tracked.recorded, None);
 
-        let follow_ups = sweep(&pool, at("2026-10-31T00:00:00Z")).await.expect("sweep");
+        let follow_ups = sweep(&pool, at("2026-10-31T00:00:00Z"))
+            .await
+            .expect("sweep");
         assert_eq!(follow_ups.len(), 1);
         assert_eq!(follow_ups[0].commitment_id, ids[1]);
     }
@@ -988,7 +1212,9 @@ mod tests {
             .await
             .expect("track delivery");
         assert_eq!(tracked.fulfilled, vec![ids[1].clone()]);
-        let follow_ups = sweep(&pool, at("2026-10-31T00:00:00Z")).await.expect("sweep");
+        let follow_ups = sweep(&pool, at("2026-10-31T00:00:00Z"))
+            .await
+            .expect("sweep");
         assert_eq!(follow_ups.len(), 1);
         assert_eq!(follow_ups[0].commitment_id, ids[0]);
     }
@@ -998,14 +1224,30 @@ mod tests {
         let pool = pool().await;
         let judge = tag_judge();
         let sent = at("2026-10-30T00:00:00Z");
-        let first = track(&pool, &judge, "D1", "D1:1", "D1:1", "PROMISE 끝나면 보고드릴게요 tag=x", sent)
-            .await
-            .expect("track")
-            .recorded
-            .expect("recorded");
-        let second = track(&pool, &judge, "D1", "D1:2", "D1:2", "DONE:x PROMISE 지켜보겠습니다 tag=y", sent)
-            .await
-            .expect("track");
+        let first = track(
+            &pool,
+            &judge,
+            "D1",
+            "D1:1",
+            "D1:1",
+            "PROMISE 끝나면 보고드릴게요 tag=x",
+            sent,
+        )
+        .await
+        .expect("track")
+        .recorded
+        .expect("recorded");
+        let second = track(
+            &pool,
+            &judge,
+            "D1",
+            "D1:2",
+            "D1:2",
+            "DONE:x PROMISE 지켜보겠습니다 tag=y",
+            sent,
+        )
+        .await
+        .expect("track");
         assert_eq!(second.fulfilled, vec![first]);
         assert!(second.recorded.is_some());
     }
@@ -1256,7 +1498,10 @@ mod tests {
         for (promise, fulfilled_by) in AUDITED_PAIRS {
             if fulfilled_by.is_none() {
                 let text = audited_text(promise);
-                assert!(has_promise_marker(text), "row {promise} has no promise marker");
+                assert!(
+                    has_promise_marker(text),
+                    "row {promise} has no promise marker"
+                );
             }
         }
     }
@@ -1284,7 +1529,9 @@ mod tests {
                 .map(|(what, _)| what)
                 .unwrap_or_default();
             let delivered = AUDITED_PAIRS.iter().any(|(promise, fulfilled_by)| {
-                *fulfilled_by == Some(row) && !what.is_empty() && audited_text(*promise).contains(what)
+                *fulfilled_by == Some(row)
+                    && !what.is_empty()
+                    && audited_text(*promise).contains(what)
             });
             (if delivered { "delivers" } else { "not_yet" }).to_owned()
         })
@@ -1311,21 +1558,33 @@ mod tests {
                 continue;
             }
             *current.lock().expect("current row") = row;
-            let channel = thread_ref.split_once(':').map_or(thread_ref, |(channel, _)| channel);
-            track(&pool, &judge, channel, thread_ref, &format!("row-{row}"), text, now)
-                .await
-                .expect("track");
+            let channel = thread_ref
+                .split_once(':')
+                .map_or(thread_ref, |(channel, _)| channel);
+            track(
+                &pool,
+                &judge,
+                channel,
+                thread_ref,
+                &format!("row-{row}"),
+                text,
+                now,
+            )
+            .await
+            .expect("track");
         }
-        for follow_up in sweep(&pool, last + Duration::hours(24)).await.expect("final sweep") {
+        for follow_up in sweep(&pool, last + Duration::hours(24))
+            .await
+            .expect("final sweep")
+        {
             follow_ups.push((follow_up.commitment_id, last + Duration::hours(24)));
         }
 
-        let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
-            "SELECT id, message_ref, state, fulfilled_by FROM commitments",
-        )
-        .fetch_all(&pool)
-        .await
-        .expect("commitments");
+        let rows: Vec<(String, String, String, Option<String>)> =
+            sqlx::query_as("SELECT id, message_ref, state, fulfilled_by FROM commitments")
+                .fetch_all(&pool)
+                .await
+                .expect("commitments");
         let row_of = |id: &str| {
             rows.iter()
                 .find(|row| row.0 == id)
@@ -1335,7 +1594,11 @@ mod tests {
         };
         let mut followed: Vec<u32> = follow_ups.iter().map(|(id, _)| row_of(id)).collect();
         followed.sort_unstable();
-        assert_eq!(followed, vec![17, 85, 87, 89, 180, 181], "one follow-up each");
+        assert_eq!(
+            followed,
+            vec![17, 85, 87, 89, 180, 181],
+            "one follow-up each"
+        );
 
         for (promise, fulfilled_by) in AUDITED_PAIRS {
             let Some(row) = rows.iter().find(|row| row.1 == format!("row-{promise}")) else {
@@ -1368,6 +1631,9 @@ mod tests {
             .expect("row 89 follow-up");
         assert!(followed_89 < fulfilled_at);
 
-        assert!(sweep(&pool, last + Duration::hours(48)).await.expect("resweep").is_empty());
+        assert!(sweep(&pool, last + Duration::hours(48))
+            .await
+            .expect("resweep")
+            .is_empty());
     }
 }

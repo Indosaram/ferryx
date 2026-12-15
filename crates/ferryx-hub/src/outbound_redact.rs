@@ -99,8 +99,7 @@ static PLAIN_PARAM_NAMES: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 /// Percent escapes, single or double encoded.
-static PERCENT_ESCAPE: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"%(?:25)?([0-9A-Fa-f]{2})"));
+static PERCENT_ESCAPE: LazyLock<Regex> = LazyLock::new(|| regex(r"%(?:25)?([0-9A-Fa-f]{2})"));
 /// A URL parameter in a query (`?a=`, `&a=`, `&amp;a=`) or a fragment (`#token=`); the value
 /// ends before `)` so a markdown link survives.
 static URL_PARAMS: LazyLock<Regex> =
@@ -474,8 +473,18 @@ const STORED_COPIES: [(&str, &str, &str, StoredShape); 5] = [
     ("chat_outbox", "text", "", StoredShape::Text),
     ("chat_outbox", "send_chunks_json", "", StoredShape::Chunks),
     ("chat_outbox", "blocks_json", "", StoredShape::Blocks),
-    ("messages", "content", " AND role = 'assistant'", StoredShape::Text),
-    ("cron_remediation_outcomes", "message", "", StoredShape::Text),
+    (
+        "messages",
+        "content",
+        " AND role = 'assistant'",
+        StoredShape::Text,
+    ),
+    (
+        "cron_remediation_outcomes",
+        "message",
+        "",
+        StoredShape::Text,
+    ),
 ];
 
 /// Builds before outbound redaction kept codes, tokens and personal data in the outbox, the
@@ -688,14 +697,30 @@ mod tests {
                     '["FERRYX_MACHINE_TOKEN=abc123def456ghi"]',
                     '[{"type":"section","text":{"type":"mrkdwn","text":"임시비밀번호 3786349"}}]'),
                    (2, 'slack:C1', 'slack', 'PR #3786 merged at 2026-12-14 03:06', '2026-12-14', 'not json 483920', NULL)"#).await;
-        seed(&pool, "INSERT INTO messages(id, session_key, role, content) VALUES
+        seed(
+            &pool,
+            "INSERT INTO messages(id, session_key, role, content) VALUES
             ('a1', 'slack:C1', 'assistant', 'token xoxb-1234567890-abcdef'),
-            ('u1', 'slack:C1', 'user', '인증번호 483920 왔어')").await;
-        seed(&pool, "INSERT INTO cron_remediation_outcomes(problem_id, job_id, message, created_at)
-            VALUES (7, 'job', 'job: Bearer abcdefghijklmnop', '2026-12-14')").await;
+            ('u1', 'slack:C1', 'user', '인증번호 483920 왔어')",
+        )
+        .await;
+        seed(
+            &pool,
+            "INSERT INTO cron_remediation_outcomes(problem_id, job_id, message, created_at)
+            VALUES (7, 'job', 'job: Bearer abcdefghijklmnop', '2026-12-14')",
+        )
+        .await;
 
-        assert_eq!(scrub_stored(&pool).await.unwrap(), 5, "3 outbox columns, 1 reply, 1 outcome");
-        assert_eq!(scrub_stored(&pool).await.unwrap(), 0, "the second run changes nothing");
+        assert_eq!(
+            scrub_stored(&pool).await.unwrap(),
+            5,
+            "3 outbox columns, 1 reply, 1 outcome"
+        );
+        assert_eq!(
+            scrub_stored(&pool).await.unwrap(),
+            0,
+            "the second run changes nothing"
+        );
 
         let (text, chunks, blocks): (String, String, String) = sqlx::query_as(
             "SELECT text, send_chunks_json, blocks_json FROM chat_outbox WHERE id = 1",
@@ -706,7 +731,10 @@ mod tests {
         println!("scrubbed outbox row: {text} | {chunks} | {blocks}");
         assert_eq!(text, "Slack 확인 코드 [redacted]");
         assert_eq!(chunks, r#"["FERRYX_MACHINE_TOKEN=[redacted]"]"#);
-        assert!(blocks.contains(REDACTED) && !blocks.contains("3786349"), "{blocks}");
+        assert!(
+            blocks.contains(REDACTED) && !blocks.contains("3786349"),
+            "{blocks}"
+        );
         let blocks: Value = serde_json::from_str(&blocks).unwrap();
         assert_eq!(blocks[0]["type"], "section", "the block layout is kept");
 
@@ -716,7 +744,10 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(clean, "PR #3786 merged at 2026-12-14 03:06");
-        assert_eq!(unreadable, "not json 483920", "unreadable JSON is left, not broken");
+        assert_eq!(
+            unreadable, "not json 483920",
+            "unreadable JSON is left, not broken"
+        );
 
         let reply: String = sqlx::query_scalar("SELECT content FROM messages WHERE id = 'a1'")
             .fetch_one(&pool)
@@ -727,7 +758,10 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(owner, "인증번호 483920 왔어", "owner-authored rows are never rewritten");
+        assert_eq!(
+            owner, "인증번호 483920 왔어",
+            "owner-authored rows are never rewritten"
+        );
         let outcome: String = sqlx::query_scalar("SELECT message FROM cron_remediation_outcomes")
             .fetch_one(&pool)
             .await
@@ -764,14 +798,19 @@ mod tests {
     #[tokio::test]
     async fn scrub_stored_drops_an_outcome_that_masks_to_a_duplicate() {
         let pool = crate::storage::memory().await.unwrap();
-        seed(&pool, "INSERT INTO cron_remediation_outcomes(problem_id, job_id, message, created_at)
+        seed(
+            &pool,
+            "INSERT INTO cron_remediation_outcomes(problem_id, job_id, message, created_at)
             VALUES (7, 'job', 'job: token xoxb-aaaaaaaaaa1', '2026-12-14'),
-                   (7, 'job', 'job: token xoxb-bbbbbbbbbb2', '2026-12-14')").await;
+                   (7, 'job', 'job: token xoxb-bbbbbbbbbb2', '2026-12-14')",
+        )
+        .await;
         assert_eq!(scrub_stored(&pool).await.unwrap(), 2);
-        let lines: Vec<String> = sqlx::query_scalar("SELECT message FROM cron_remediation_outcomes")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
+        let lines: Vec<String> =
+            sqlx::query_scalar("SELECT message FROM cron_remediation_outcomes")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
         assert_eq!(lines, vec!["job: token [redacted]".to_owned()]);
         assert_eq!(scrub_stored(&pool).await.unwrap(), 0);
     }

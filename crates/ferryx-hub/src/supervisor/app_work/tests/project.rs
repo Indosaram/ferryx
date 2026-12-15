@@ -11,7 +11,12 @@ async fn a_mentioned_sessions_cwd_names_the_project_and_its_host() {
         &pool,
         fleet_with(mention.clone(), "host-a", "/home/owner/code/other/src/deep"),
     );
-    let turn = AppTurnGuard::begin_with_mentions(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-m1", WORK, vec![mention]);
+    let turn = AppTurnGuard::begin_with_mentions(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-m1",
+        WORK,
+        vec![mention],
+    );
 
     tools
         .handle(app(Some(turn.token()), submit()))
@@ -34,7 +39,12 @@ async fn a_mentioned_session_outranks_a_project_name_in_the_message() {
         &pool,
         fleet_with(mention.clone(), "host-a", "/home/owner/code/pane"),
     );
-    let turn = AppTurnGuard::begin_with_mentions(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-m2", WORK, vec![mention]);
+    let turn = AppTurnGuard::begin_with_mentions(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-m2",
+        WORK,
+        vec![mention],
+    );
 
     tools
         .handle(app(Some(turn.token()), submit()))
@@ -51,8 +61,15 @@ async fn a_mentioned_session_outranks_a_project_name_in_the_message() {
 async fn a_unique_project_name_in_the_owner_message_decides_the_project() {
     let pool = many_project_pool().await;
     let projects = projects(&pool).await;
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
-    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-n1", "FERRYX에서 README 오타 고쳐줘");
+    let tools = AppWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
+    let turn = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-n1",
+        "FERRYX에서 README 오타 고쳐줘",
+    );
 
     tools
         .handle(app(Some(turn.token()), submit()))
@@ -69,8 +86,15 @@ async fn a_unique_project_name_in_the_owner_message_decides_the_project() {
 async fn a_submit_project_hint_resolves_without_a_question() {
     let pool = many_project_pool().await;
     let projects = projects(&pool).await;
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
-    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-h1", WORK);
+    let tools = AppWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
+    let turn = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-h1",
+        WORK,
+    );
 
     tools
         .handle(app(Some(turn.token()), submit_hinted("ferryx")))
@@ -86,8 +110,15 @@ async fn a_submit_project_hint_resolves_without_a_question() {
 #[tokio::test]
 async fn an_unknown_submit_project_hint_asks_the_numbered_question() {
     let pool = many_project_pool().await;
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
-    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-h2", WORK);
+    let tools = AppWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
+    let turn = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-h2",
+        WORK,
+    );
 
     let outcome = tools
         .handle(app(Some(turn.token()), submit_hinted("nope")))
@@ -103,11 +134,27 @@ async fn an_unknown_submit_project_hint_asks_the_numbered_question() {
 async fn a_submit_cwd_hint_inside_a_checkout_resolves_the_project() {
     let pool = many_project_pool().await;
     let projects = projects(&pool).await;
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
-    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-h3", WORK);
+    let tools = AppWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
+    let turn = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-h3",
+        WORK,
+    );
     let call = match submit() {
-        WorkToolCall::Submit { title, requirements, worker, project, .. } => WorkToolCall::Submit {
-            title, requirements, worker, project,
+        WorkToolCall::Submit {
+            title,
+            requirements,
+            worker,
+            project,
+            ..
+        } => WorkToolCall::Submit {
+            title,
+            requirements,
+            worker,
+            project,
             cwd: Some("/home/owner/code/pane/src".into()),
             checks: Vec::new(),
         },
@@ -125,8 +172,15 @@ async fn a_submit_cwd_hint_inside_a_checkout_resolves_the_project() {
 async fn the_proposal_title_also_names_the_project() {
     let pool = many_project_pool().await;
     let projects = projects(&pool).await;
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
-    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-n2", WORK);
+    let tools = AppWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
+    let turn = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-n2",
+        WORK,
+    );
     let titled = WorkToolCall::Submit {
         title: "Fix the typo in pane's README".into(),
         requirements: vec!["the typo is fixed | check: command [\"cargo\",\"test\"]".into()],
@@ -147,8 +201,15 @@ async fn the_proposal_title_also_names_the_project() {
 #[tokio::test]
 async fn two_matching_projects_are_refused_and_the_owner_picks() {
     let pool = many_project_pool().await;
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
-    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-n3", "fix ferryx and pane");
+    let tools = AppWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
+    let turn = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-n3",
+        "fix ferryx and pane",
+    );
 
     let outcome = tools
         .handle(app(Some(turn.token()), submit()))
@@ -165,8 +226,15 @@ async fn two_matching_projects_are_refused_and_the_owner_picks() {
 #[tokio::test]
 async fn a_name_inside_another_word_names_no_project() {
     let pool = many_project_pool().await;
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
-    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-n4", "fix the ferryxhub typo");
+    let tools = AppWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
+    let turn = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-n4",
+        "fix the ferryxhub typo",
+    );
 
     let outcome = tools
         .handle(app(Some(turn.token()), submit()))
@@ -188,8 +256,15 @@ async fn a_project_on_two_hosts_names_no_host() {
     bind_project_host(&pool, &ferryx, "host-b", "/srv/ferryx/.git")
         .await
         .unwrap();
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
-    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-h1", "fix the ferryx README");
+    let tools = AppWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
+    let turn = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-h1",
+        "fix the ferryx README",
+    );
 
     let outcome = tools
         .handle(app(Some(turn.token()), submit()))
@@ -206,8 +281,15 @@ async fn a_project_on_two_hosts_names_no_host() {
 #[tokio::test]
 async fn a_project_choice_lists_the_project_names() {
     let pool = many_project_pool().await;
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
-    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-c1", "고쳐줘");
+    let tools = AppWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
+    let turn = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-c1",
+        "고쳐줘",
+    );
 
     let outcome = tools
         .handle(app(Some(turn.token()), submit()))
@@ -229,9 +311,16 @@ async fn a_project_choice_lists_the_project_names() {
 async fn the_project_named_in_answer_to_the_question_is_admitted() {
     let pool = many_project_pool().await;
     let projects = projects(&pool).await;
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+    let tools = AppWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
 
-    let asked = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-c2", "고쳐줘");
+    let asked = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-c2",
+        "고쳐줘",
+    );
     let outcome = tools
         .handle(app(Some(asked.token()), submit()))
         .await
@@ -239,7 +328,11 @@ async fn the_project_named_in_answer_to_the_question_is_admitted() {
     assert_eq!(outcome["missing"], "project");
     assert_eq!(goals(&pool).await, 0);
 
-    let answer = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-c3", "ferryx");
+    let answer = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-c3",
+        "ferryx",
+    );
     let admitted = tools
         .handle(app(Some(answer.token()), submit()))
         .await
@@ -258,14 +351,25 @@ async fn the_project_named_in_answer_to_the_question_is_admitted() {
 async fn an_answer_to_the_question_ignores_the_proposal_title() {
     let pool = many_project_pool().await;
     let projects = projects(&pool).await;
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
-    let asked = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-c4", "고쳐줘");
+    let tools = AppWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
+    let asked = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-c4",
+        "고쳐줘",
+    );
     tools
         .handle(app(Some(asked.token()), submit()))
         .await
         .unwrap();
 
-    let answer = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-c5", "ferryx");
+    let answer = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-c5",
+        "ferryx",
+    );
     let titled = WorkToolCall::Submit {
         title: "Fix the typo in pane's README".into(),
         requirements: vec!["the typo is fixed | check: command [\"cargo\",\"test\"]".into()],
@@ -275,7 +379,10 @@ async fn an_answer_to_the_question_ignores_the_proposal_title() {
         checks: Vec::new(),
     };
 
-    tools.handle(app(Some(answer.token()), titled)).await.unwrap();
+    tools
+        .handle(app(Some(answer.token()), titled))
+        .await
+        .unwrap();
 
     let (project_id, _) = goal_target(&pool).await;
     assert_eq!(project_id, project_id_of(&projects, "ferryx"));
@@ -286,8 +393,15 @@ async fn an_answer_to_the_question_ignores_the_proposal_title() {
 #[tokio::test]
 async fn without_a_question_the_same_title_still_names_two_projects() {
     let pool = many_project_pool().await;
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
-    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-c6", "ferryx");
+    let tools = AppWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
+    let turn = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-c6",
+        "ferryx",
+    );
     let titled = WorkToolCall::Submit {
         title: "Fix the typo in pane's README".into(),
         requirements: vec!["the typo is fixed | check: command [\"cargo\",\"test\"]".into()],
@@ -311,14 +425,21 @@ async fn only_a_project_question_arms_the_next_answer() {
     let pool = many_project_pool().await;
     let projects = projects(&pool).await;
     let ferryx = project_id_of(&projects, "ferryx").to_owned();
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+    let tools = AppWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
     assert_eq!(asked_project(&pool).await, None);
 
     // A host question is not a project question.
     bind_project_host(&pool, &ferryx, "host-b", "/srv/ferryx/.git")
         .await
         .unwrap();
-    let host = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-c7", "fix the ferryx README");
+    let host = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-c7",
+        "fix the ferryx README",
+    );
     let outcome = tools
         .handle(app(Some(host.token()), submit()))
         .await
@@ -327,7 +448,11 @@ async fn only_a_project_question_arms_the_next_answer() {
     assert_eq!(asked_project(&pool).await, None);
 
     // A project question is, and it names the turn that asked.
-    let asked = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-c8", "고쳐줘");
+    let asked = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-c8",
+        "고쳐줘",
+    );
     tools
         .handle(app(Some(asked.token()), submit()))
         .await
@@ -335,7 +460,11 @@ async fn only_a_project_question_arms_the_next_answer() {
     assert_eq!(asked_project(&pool).await.as_deref(), Some("app:req-c8"));
 
     // The turn that answers it records its own outcome instead.
-    let answer = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-c9", "other");
+    let answer = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-c9",
+        "other",
+    );
     let admitted = tools
         .handle(app(Some(answer.token()), submit()))
         .await
@@ -588,7 +717,13 @@ async fn router_keeps_app_calls_with_the_app_handler() {
     let pool = owner_pool().await;
     let other = Arc::new(OtherScope::default());
     let mut tools = WorkToolRouter::default();
-    tools.register(WorkScopeKind::App, Arc::new(AppWorkTools::new(pool, crate::supervisor::SupervisorRuntime::of_test_thread())));
+    tools.register(
+        WorkScopeKind::App,
+        Arc::new(AppWorkTools::new(
+            pool,
+            crate::supervisor::SupervisorRuntime::of_test_thread(),
+        )),
+    );
     tools.register(WorkScopeKind::Slack, other.clone());
     let slack = ConversationScope {
         project_id: None,
@@ -600,7 +735,11 @@ async fn router_keeps_app_calls_with_the_app_handler() {
         .unwrap();
     assert_eq!(reply["handledBy"], "slack");
     assert_eq!(other.calls.load(Ordering::SeqCst), 1);
-    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-8", WORK);
+    let turn = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-8",
+        WORK,
+    );
     let refused = tools
         .handle(app(Some(turn.token()), WorkToolCall::ListSessions))
         .await
@@ -614,7 +753,11 @@ async fn router_keeps_app_calls_with_the_app_handler() {
 async fn binding_beats_conflicting_model_hint() {
     let pool = many_project_pool().await;
     let projects = projects(&pool).await;
-    let turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-bind-1", WORK);
+    let turn = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-bind-1",
+        WORK,
+    );
     let pane_id = project_id_of(&projects, "pane").to_owned();
 
     let actor = ActorContext {
@@ -629,7 +772,14 @@ async fn binding_beats_conflicting_model_hint() {
             ..OwnerChoices::default()
         },
     };
-    let mut work = submit_from_call("Work on ferryx", &[r#"done | check: command ["cargo","test"]"#.into()], &[], WorkerPreference::Any, &actor).unwrap();
+    let mut work = submit_from_call(
+        "Work on ferryx",
+        &[r#"done | check: command ["cargo","test"]"#.into()],
+        &[],
+        WorkerPreference::Any,
+        &actor,
+    )
+    .unwrap();
     work.project_id = Some(project_id_of(&projects, "ferryx").to_owned());
 
     let (resolved, inferred) = resolve_for_turn(
@@ -659,7 +809,12 @@ async fn symlink_escaping_session_cwd_is_ignored() {
         &pool,
         fleet_with(mention.clone(), "host-a", "/tmp/escaped_outside"),
     );
-    let turn = AppTurnGuard::begin_with_mentions(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-sym1", "fix bug", vec![mention]);
+    let turn = AppTurnGuard::begin_with_mentions(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-sym1",
+        "fix bug",
+        vec![mention],
+    );
 
     let outcome = tools
         .handle(app(Some(turn.token()), submit()))
@@ -690,9 +845,16 @@ async fn multiple_hosts_asked_and_answered_by_explicit_question_id() {
     bind_project_host(&pool, &ferryx, "host-b", "/srv/ferryx/.git")
         .await
         .unwrap();
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+    let tools = AppWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
 
-    let asked = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-mh1", "fix the ferryx README");
+    let asked = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-mh1",
+        "fix the ferryx README",
+    );
     let outcome = tools
         .handle(app(Some(asked.token()), submit()))
         .await
@@ -709,7 +871,12 @@ async fn multiple_hosts_asked_and_answered_by_explicit_question_id() {
     .await
     .unwrap();
 
-    let answer = AppTurnGuard::begin_for_question(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-mh2", "host-b", &question_id);
+    let answer = AppTurnGuard::begin_for_question(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-mh2",
+        "host-b",
+        &question_id,
+    );
     let admitted = tools
         .handle(app(Some(answer.token()), submit()))
         .await
@@ -725,9 +892,16 @@ async fn multiple_hosts_asked_and_answered_by_explicit_question_id() {
 #[tokio::test]
 async fn explicit_question_id_stale_or_invalid_answer_gets_refusal() {
     let pool = many_project_pool().await;
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+    let tools = AppWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
 
-    let asked = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-stale1", "고쳐줘");
+    let asked = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-stale1",
+        "고쳐줘",
+    );
     let outcome = tools
         .handle(app(Some(asked.token()), submit()))
         .await
@@ -743,7 +917,12 @@ async fn explicit_question_id_stale_or_invalid_answer_gets_refusal() {
     .unwrap();
 
     // Invalid answer (out of bounds option 99).
-    let invalid_turn = AppTurnGuard::begin_for_question(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-stale2", "99", &question_id);
+    let invalid_turn = AppTurnGuard::begin_for_question(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-stale2",
+        "99",
+        &question_id,
+    );
     let err = tools
         .handle(app(Some(invalid_turn.token()), submit()))
         .await
@@ -751,7 +930,12 @@ async fn explicit_question_id_stale_or_invalid_answer_gets_refusal() {
     assert_eq!(err.code, "SUPERVISOR_QUESTION_INVALID");
 
     // Valid answer succeeds.
-    let valid_turn = AppTurnGuard::begin_for_question(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-stale3", "1", &question_id);
+    let valid_turn = AppTurnGuard::begin_for_question(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-stale3",
+        "1",
+        &question_id,
+    );
     let ok = tools
         .handle(app(Some(valid_turn.token()), submit()))
         .await
@@ -759,7 +943,12 @@ async fn explicit_question_id_stale_or_invalid_answer_gets_refusal() {
     assert_eq!(ok["outcome"], "admitted");
 
     // Now answering the same question again is stale.
-    let stale_turn = AppTurnGuard::begin_for_question(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-stale4", "1", &question_id);
+    let stale_turn = AppTurnGuard::begin_for_question(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-stale4",
+        "1",
+        &question_id,
+    );
     let err = tools
         .handle(app(Some(stale_turn.token()), submit()))
         .await
@@ -771,9 +960,16 @@ async fn explicit_question_id_stale_or_invalid_answer_gets_refusal() {
 #[tokio::test]
 async fn silence_leaves_question_open() {
     let pool = many_project_pool().await;
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+    let tools = AppWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
 
-    let asked = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-silence1", "고쳐줘");
+    let asked = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-silence1",
+        "고쳐줘",
+    );
     let outcome = tools
         .handle(app(Some(asked.token()), submit()))
         .await
@@ -790,9 +986,16 @@ async fn silence_leaves_question_open() {
     assert_eq!(status_before, "open");
 
     // A turn that sends no question id.
-    let silent = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-silence2", "hello");
+    let silent = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-silence2",
+        "hello",
+    );
     let status_res = tools
-        .handle(app(Some(silent.token()), WorkToolCall::Status { goal_id: None }))
+        .handle(app(
+            Some(silent.token()),
+            WorkToolCall::Status { goal_id: None },
+        ))
         .await
         .unwrap();
     assert!(status_res["outcomes"].as_array().unwrap().is_empty());

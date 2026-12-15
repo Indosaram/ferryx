@@ -104,8 +104,7 @@ pub fn classify_inbox_action(card: &InboxCard) -> (Effect, String, String) {
 /// Words that make a drafted action an outward message. The proposed action is model text in
 /// whatever language triage wrote it, so every listed language is checked for every owner.
 const OUTWARD_WORDS: &[&str] = &[
-    "send", "reply", "respond", "answer", "forward",
-    "답장", "회신", "발송", "보내", "답변", "전달",
+    "send", "reply", "respond", "answer", "forward", "답장", "회신", "발송", "보내", "답변", "전달",
 ];
 
 /// True when the drafted `action` speaks to the sender: it names `author` or says to send or
@@ -422,18 +421,32 @@ async fn matching_precedent(
 /// its card reached the gate. Nothing is recorded when the transaction fails, so
 /// [`present_ready`] retries it.
 async fn post_slack(
-    pool: &SqlitePool, channel: &str, report: &crate::report_gate::Report, ask: &Ask, stale: bool,
+    pool: &SqlitePool,
+    channel: &str,
+    report: &crate::report_gate::Report,
+    ask: &Ask,
+    stale: bool,
 ) -> Result<crate::report_gate::Decision> {
     use crate::storage::WriteTx;
     let session = crate::chat::session::SessionKey::new(
-        "slack", None::<String>, channel, None::<String>, "inbox",
+        "slack",
+        None::<String>,
+        channel,
+        None::<String>,
+        "inbox",
     );
     let text = format!("{}\n{}", report.body, ask.reason);
     let blocks = approval::card_blocks(ask.proposal_id, &ask.command, &text, ask.allow_always);
     let mut tx = pool.begin_write().await?;
     let (decision, outbox) = crate::report_gate::queue_card_in(
-        &mut tx, &session.storage_key(), report, stale, &text, &blocks,
-    ).await?;
+        &mut tx,
+        &session.storage_key(),
+        report,
+        stale,
+        &text,
+        &blocks,
+    )
+    .await?;
     let receipt = match outbox {
         Some(id) => format!("outbox:{id}"),
         None => format!("gate:{}", decision.as_str()),
@@ -471,10 +484,19 @@ mod tests {
 
     #[test]
     fn an_outward_draft_is_recognized_in_korean_and_english_for_any_owner() {
-        for locale in [crate::locale::OwnerLocale::korean(), crate::locale::OwnerLocale::english_utc()] {
+        for locale in [
+            crate::locale::OwnerLocale::korean(),
+            crate::locale::OwnerLocale::english_utc(),
+        ] {
             crate::locale::with(locale, || {
-                for text in ["Reply that Friday works", "금요일 가능하다고 회신", "견적서를 보내 드리기", "Forward the invoice"] {
-                    let (effect, _, _) = classify_inbox_action(&card("i", "ann", text, Action::Draft));
+                for text in [
+                    "Reply that Friday works",
+                    "금요일 가능하다고 회신",
+                    "견적서를 보내 드리기",
+                    "Forward the invoice",
+                ] {
+                    let (effect, _, _) =
+                        classify_inbox_action(&card("i", "ann", text, Action::Draft));
                     assert_eq!(effect, Effect::ExternalSend, "{text}");
                 }
                 let (effect, _, _) =
@@ -483,10 +505,18 @@ mod tests {
             });
         }
         let english = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
-            let ask = Ask { command: "c".into(), reason: "r".into(), proposal_id: 1, allow_always: true };
+            let ask = Ask {
+                command: "c".into(),
+                reason: "r".into(),
+                proposal_id: 1,
+                allow_always: true,
+            };
             card_report(&card("i", "ann", "x", Action::Draft), &ask).body
         });
-        assert_eq!(english, "A task for a message you received needs your approval.");
+        assert_eq!(
+            english,
+            "A task for a message you received needs your approval."
+        );
     }
 
     async fn seed(pool: &SqlitePool, id: &str, author: &str) {
@@ -735,14 +765,35 @@ mod tests {
     async fn an_age_expired_proposal_is_reissued_as_a_fresh_actionable_one() {
         use crate::report_gate::{submit_checked, Decision};
         let pool = crate::storage::memory().await.unwrap();
-        seed_bot_decision(&pool, "w6-reissue", "bob@example.com", "prepare summary note").await;
-        let draft = card("w6-reissue", "bob@example.com", "prepare summary note", Action::Draft);
+        seed_bot_decision(
+            &pool,
+            "w6-reissue",
+            "bob@example.com",
+            "prepare summary note",
+        )
+        .await;
+        let draft = card(
+            "w6-reissue",
+            "bob@example.com",
+            "prepare summary note",
+            Action::Draft,
+        );
         let mut asked: Vec<Ask> = Vec::new();
-        evaluate_with_ledger(&pool, &draft, || async { Ok(()) }, |ask| asked.push(ask), true)
-            .await.unwrap();
+        evaluate_with_ledger(
+            &pool,
+            &draft,
+            || async { Ok(()) },
+            |ask| asked.push(ask),
+            true,
+        )
+        .await
+        .unwrap();
         let first = asked[0].proposal_id;
         let first_report = card_report(&draft, &asked[0]);
-        assert_eq!(submit_checked(&pool, &first_report, false).await.unwrap(), Decision::Sent);
+        assert_eq!(
+            submit_checked(&pool, &first_report, false).await.unwrap(),
+            Decision::Sent
+        );
         assert_eq!(
             submit_checked(&pool, &first_report, false).await.unwrap(),
             Decision::Duplicate,
@@ -750,25 +801,51 @@ mod tests {
         );
         sqlx::query("UPDATE action_proposals SET platform_message_id = 'outbox:1', created_at = ? WHERE id = ?")
             .bind("2026-10-13T00:00:00+00:00").bind(first).execute(&pool).await.unwrap();
-        let now = chrono::DateTime::parse_from_rfc3339("2026-11-12T00:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-12T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
         assert_eq!(approval::sweep_aged_proposals(&pool, now).await.unwrap(), 1);
-        evaluate_with_ledger(&pool, &draft, || async { Ok(()) }, |ask| asked.push(ask), true)
-            .await.unwrap();
+        evaluate_with_ledger(
+            &pool,
+            &draft,
+            || async { Ok(()) },
+            |ask| asked.push(ask),
+            true,
+        )
+        .await
+        .unwrap();
         let second = asked[1].proposal_id;
-        assert_ne!(second, first, "the dead proposal is never handed back as live");
-        assert_eq!(asked[1].command, asked[0].command, "same item, same action: only the proposal differs");
+        assert_ne!(
+            second, first,
+            "the dead proposal is never handed back as live"
+        );
+        assert_eq!(
+            asked[1].command, asked[0].command,
+            "same item, same action: only the proposal differs"
+        );
         let second_report = card_report(&draft, &asked[1]);
         assert_eq!(second_report.topic_key, first_report.topic_key);
         let reissued = submit_checked(&pool, &second_report, false).await.unwrap();
-        assert_ne!(reissued, Decision::Duplicate, "the reissued card must reach the owner");
+        assert_ne!(
+            reissued,
+            Decision::Duplicate,
+            "the reissued card must reach the owner"
+        );
         assert_eq!(reissued, Decision::Sent);
-        assert_eq!(submit_checked(&pool, &second_report, false).await.unwrap(), Decision::Duplicate);
+        assert_eq!(
+            submit_checked(&pool, &second_report, false).await.unwrap(),
+            Decision::Duplicate
+        );
         assert!(matches!(
-            approval::resolve_at(&pool, second, approval::Choice::Once, "UOWNER", now).await.unwrap(),
+            approval::resolve_at(&pool, second, approval::Choice::Once, "UOWNER", now)
+                .await
+                .unwrap(),
             approval::Resolution::Approved { .. }
         ));
         assert_eq!(
-            approval::resolve_at(&pool, first, approval::Choice::Once, "UOWNER", now).await.unwrap(),
+            approval::resolve_at(&pool, first, approval::Choice::Once, "UOWNER", now)
+                .await
+                .unwrap(),
             approval::Resolution::AlreadyAnswered("expired".into())
         );
     }
@@ -776,7 +853,12 @@ mod tests {
     #[tokio::test]
     async fn a_card_for_a_closed_item_is_dropped_as_stale() {
         let pool = crate::storage::memory().await.unwrap();
-        let card = card("item-stale", "bob@example.com", "prepare summary note", Action::Draft);
+        let card = card(
+            "item-stale",
+            "bob@example.com",
+            "prepare summary note",
+            Action::Draft,
+        );
         let ask = Ask {
             command: "draft:item-stale".into(),
             reason: "요약 메모 초안을 만들까요?".into(),
@@ -787,11 +869,15 @@ mod tests {
         assert!(!card_is_stale("open"));
         let report = card_report(&card, &ask);
         assert_eq!(
-            crate::report_gate::submit_checked(&pool, &report, true).await.unwrap(),
+            crate::report_gate::submit_checked(&pool, &report, true)
+                .await
+                .unwrap(),
             crate::report_gate::Decision::Stale
         );
         assert_eq!(
-            crate::report_gate::submit_checked(&pool, &report, false).await.unwrap(),
+            crate::report_gate::submit_checked(&pool, &report, false)
+                .await
+                .unwrap(),
             crate::report_gate::Decision::Sent
         );
     }
@@ -800,27 +886,58 @@ mod tests {
     #[tokio::test]
     async fn a_failed_card_post_keeps_its_buttons_for_retry() {
         let pool = crate::storage::memory().await.unwrap();
-        let card = card("retry-card", "bob@example.com", "draft summary", Action::Draft);
-        let ask = Ask { command: card.proposed_action.clone(), reason: "요약 초안을 승인해주세요.".into(),
-            proposal_id: 1, allow_always: true };
+        let card = card(
+            "retry-card",
+            "bob@example.com",
+            "draft summary",
+            Action::Draft,
+        );
+        let ask = Ask {
+            command: card.proposed_action.clone(),
+            reason: "요약 초안을 승인해주세요.".into(),
+            proposal_id: 1,
+            allow_always: true,
+        };
         let report = card_report(&card, &ask);
-        let (base, calls) = crate::chat::slack_web::mock::serve_scripted("UBOT", vec![
-            ("chat.postMessage", vec![json!({"ok":false,"error":"service_unavailable"}),
-                json!({"ok":true,"channel":"C1","ts":"100.2"})]),
-        ]).await;
+        let (base, calls) = crate::chat::slack_web::mock::serve_scripted(
+            "UBOT",
+            vec![(
+                "chat.postMessage",
+                vec![
+                    json!({"ok":false,"error":"service_unavailable"}),
+                    json!({"ok":true,"channel":"C1","ts":"100.2"}),
+                ],
+            )],
+        )
+        .await;
         crate::chat::slack::with_test_api(base, "xoxb-test".into(), async {
-            assert_eq!(post_slack(&pool, "C1", &report, &ask, false).await.unwrap(),
-                crate::report_gate::Decision::Sent);
+            assert_eq!(
+                post_slack(&pool, "C1", &report, &ask, false).await.unwrap(),
+                crate::report_gate::Decision::Sent
+            );
             assert_eq!(crate::chat::reply::pending(&pool).await.unwrap().len(), 1);
             assert_eq!(crate::chat::reply::flush_pending(&pool).await.unwrap(), 1);
-        }).await;
+        })
+        .await;
         assert!(crate::chat::reply::pending(&pool).await.unwrap().is_empty());
         let calls = calls.lock().unwrap();
-        let posts: Vec<_> = calls.iter().filter(|(method, _)| method == "chat.postMessage").collect();
+        let posts: Vec<_> = calls
+            .iter()
+            .filter(|(method, _)| method == "chat.postMessage")
+            .collect();
         assert_eq!(posts.len(), 2);
         assert_eq!(posts[0].1["blocks"], posts[1].1["blocks"]);
-        assert_eq!(posts[1].1["blocks"][2]["elements"].as_array().unwrap().len(), 3);
-        assert_eq!(posts[1].1["blocks"][2]["elements"][0]["value"], "omon:inbox:1:once");
+        assert_eq!(
+            posts[1].1["blocks"][2]["elements"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            posts[1].1["blocks"][2]["elements"][0]["value"],
+            "omon:inbox:1:once"
+        );
     }
 
     async fn seed_bot_decision(pool: &SqlitePool, id: &str, author: &str, action_text: &str) {
@@ -839,8 +956,14 @@ mod tests {
 
     #[cfg(feature = "hub-slack")]
     fn lead_key() -> String {
-        crate::chat::session::SessionKey::new("slack", None::<String>, "C1", None::<String>, "UOWNER")
-            .storage_key()
+        crate::chat::session::SessionKey::new(
+            "slack",
+            None::<String>,
+            "C1",
+            None::<String>,
+            "UOWNER",
+        )
+        .storage_key()
     }
 
     #[cfg(feature = "hub-slack")]
@@ -848,30 +971,60 @@ mod tests {
     async fn a_card_whose_enqueue_failed_is_presented_again_on_the_next_pass() {
         let (base, calls) = crate::chat::slack_web::mock::serve("UBOT").await;
         let pool = crate::storage::memory().await.unwrap();
-        seed_bot_decision(&pool, "item-retry", "bob@example.com", "prepare summary note").await;
+        seed_bot_decision(
+            &pool,
+            "item-retry",
+            "bob@example.com",
+            "prepare summary note",
+        )
+        .await;
         sqlx::query("CREATE TRIGGER reject_outbox BEFORE INSERT ON chat_outbox BEGIN SELECT RAISE(ABORT, 'test failure'); END")
             .execute(&pool).await.unwrap();
         let lead = lead_key();
         crate::chat::slack::with_test_api(base, "xoxb-test".into(), async {
-            assert_eq!(present_ready(&pool, &Action::Draft, &lead).await.unwrap(), 0);
+            assert_eq!(
+                present_ready(&pool, &Action::Draft, &lead).await.unwrap(),
+                0
+            );
             let (state, receipt): (String, Option<String>) = sqlx::query_as(
-                "SELECT state, platform_message_id FROM action_proposals WHERE origin = 'inbox'")
-                .fetch_one(&pool).await.unwrap();
+                "SELECT state, platform_message_id FROM action_proposals WHERE origin = 'inbox'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
             assert_eq!((state.as_str(), receipt), ("pending", None));
-            sqlx::query("DROP TRIGGER reject_outbox").execute(&pool).await.unwrap();
-            assert_eq!(present_ready(&pool, &Action::Draft, &lead).await.unwrap(), 1);
-            assert_eq!(present_ready(&pool, &Action::Draft, &lead).await.unwrap(), 0);
-        }).await;
+            sqlx::query("DROP TRIGGER reject_outbox")
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                present_ready(&pool, &Action::Draft, &lead).await.unwrap(),
+                1
+            );
+            assert_eq!(
+                present_ready(&pool, &Action::Draft, &lead).await.unwrap(),
+                0
+            );
+        })
+        .await;
         let proposals: Vec<(i64, Option<String>)> = sqlx::query_as(
-            "SELECT id, platform_message_id FROM action_proposals WHERE origin = 'inbox'")
-            .fetch_all(&pool).await.unwrap();
+            "SELECT id, platform_message_id FROM action_proposals WHERE origin = 'inbox'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
         assert_eq!(proposals.len(), 1, "the retry reuses the same proposal row");
         assert!(proposals[0].1.as_deref().unwrap().starts_with("outbox:"));
         let calls = calls.lock().unwrap();
-        let posts: Vec<_> = calls.iter().filter(|(method, _)| method == "chat.postMessage").collect();
+        let posts: Vec<_> = calls
+            .iter()
+            .filter(|(method, _)| method == "chat.postMessage")
+            .collect();
         assert_eq!(posts.len(), 1);
-        assert_eq!(posts[0].1["blocks"][2]["elements"][0]["value"],
-            format!("omon:inbox:{}:once", proposals[0].0));
+        assert_eq!(
+            posts[0].1["blocks"][2]["elements"][0]["value"],
+            format!("omon:inbox:{}:once", proposals[0].0)
+        );
     }
 
     #[cfg(feature = "hub-slack")]
@@ -879,43 +1032,89 @@ mod tests {
     async fn the_posted_card_button_approves_its_proposal_through_the_slack_frame() {
         let (base, calls) = crate::chat::slack_web::mock::serve("UBOT").await;
         let pool = crate::storage::memory().await.unwrap();
-        seed_bot_decision(&pool, "item-e2e", "bob@example.com", "reply to bob@example.com").await;
+        seed_bot_decision(
+            &pool,
+            "item-e2e",
+            "bob@example.com",
+            "reply to bob@example.com",
+        )
+        .await;
         let lead = lead_key();
         let control = crate::agent_control::RecordingControl::default();
         let router = crate::chat::router::ProfileRouter::new(vec![]);
         crate::chat::slack::with_test_api(base, "xoxb-test".into(), async {
-            assert_eq!(present_ready(&pool, &Action::Draft, &lead).await.unwrap(), 1);
+            assert_eq!(
+                present_ready(&pool, &Action::Draft, &lead).await.unwrap(),
+                1
+            );
             let blocks = {
                 let calls = calls.lock().unwrap();
-                calls.iter().find(|(method, _)| method == "chat.postMessage").unwrap().1["blocks"].clone()
+                calls
+                    .iter()
+                    .find(|(method, _)| method == "chat.postMessage")
+                    .unwrap()
+                    .1["blocks"]
+                    .clone()
             };
             let elements = blocks[2]["elements"].as_array().unwrap();
             // A tainted outward send offers no "always" button.
             assert_eq!(elements.len(), 2);
             let value = elements[0]["value"].as_str().unwrap().to_owned();
-            let frame = |user: &str| json!({"envelope_id": "e1", "type": "interactive", "payload": {
+            let frame = |user: &str| {
+                json!({"envelope_id": "e1", "type": "interactive", "payload": {
                 "type": "block_actions", "user": {"id": user}, "channel": {"id": "C1"},
                 "container": {"message_ts": "1700000000.000000"},
                 "message": {"ts": "1700000000.000000", "blocks": blocks},
-                "actions": [{"action_id": value, "value": value}]}}).to_string();
+                "actions": [{"action_id": value, "value": value}]}})
+                .to_string()
+            };
             for user in ["USTRANGER", "UOWNER", "UOWNER"] {
-                crate::chat::slack::apply_frame_with(&frame(user), "UOWNER", "meta", &router,
-                    &control, Some(&pool), None).await.unwrap();
+                crate::chat::slack::apply_frame_with(
+                    &frame(user),
+                    "UOWNER",
+                    "meta",
+                    &router,
+                    &control,
+                    Some(&pool),
+                    None,
+                )
+                .await
+                .unwrap();
             }
-        }).await;
-        assert!(control.ops().is_empty(), "an inbox approval never reaches a pane");
-        let state: String = sqlx::query_scalar("SELECT state FROM action_proposals WHERE origin = 'inbox'")
-            .fetch_one(&pool).await.unwrap();
+        })
+        .await;
+        assert!(
+            control.ops().is_empty(),
+            "an inbox approval never reaches a pane"
+        );
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM action_proposals WHERE origin = 'inbox'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(state, "approved");
         let events: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM lane_events WHERE kind = 'action_loop' AND lead_session_key = ?")
-            .bind(&lead).fetch_one(&pool).await.unwrap();
+            "SELECT COUNT(*) FROM lane_events WHERE kind = 'action_loop' AND lead_session_key = ?",
+        )
+        .bind(&lead)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(events, 1, "a replayed click hands the item over once");
         let calls = calls.lock().unwrap();
-        let updates = calls.iter().filter(|(method, _)| method == "chat.update").count();
-        let ephemerals = calls.iter().filter(|(method, _)| method == "chat.postEphemeral").count();
+        let updates = calls
+            .iter()
+            .filter(|(method, _)| method == "chat.update")
+            .count();
+        let ephemerals = calls
+            .iter()
+            .filter(|(method, _)| method == "chat.postEphemeral")
+            .count();
         assert_eq!(updates, 1);
-        assert_eq!(ephemerals, 2, "the stranger and the replay are told privately");
+        assert_eq!(
+            ephemerals, 2,
+            "the stranger and the replay are told privately"
+        );
     }
 
     #[cfg(feature = "hub-slack")]

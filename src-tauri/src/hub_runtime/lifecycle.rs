@@ -2,7 +2,8 @@ use super::*;
 
 /// The tasks an open hub runs besides its generation and the control listener: the checkpoint
 /// publisher and the lease client with its followers. Aborted when the hub parks again.
-pub(super) static BOOT_TASKS: ferryx_hub::lifecycle::TaskRegistry = ferryx_hub::lifecycle::TaskRegistry::new();
+pub(super) static BOOT_TASKS: ferryx_hub::lifecycle::TaskRegistry =
+    ferryx_hub::lifecycle::TaskRegistry::new();
 
 /// Serializes opening and parking the hub.
 pub(super) static HUB_TRANSITION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -76,7 +77,10 @@ pub(super) async fn park() {
     let (Some((hub, running)), Some(inputs)) = (supervisor_view(), slot_get(&HUB_INPUTS)) else {
         return;
     };
-    if HUB_TASKS.is_retired() || running.lock().await.is_some() || follows_holder(&boot_lease_facts().await) {
+    if HUB_TASKS.is_retired()
+        || running.lock().await.is_some()
+        || follows_holder(&boot_lease_facts().await)
+    {
         return;
     }
     BOOT_TASKS.abort_all();
@@ -98,22 +102,35 @@ pub(super) async fn park() {
 /// enrolled, and not known to be its account's only lease machine. Its stopped hub stays open
 /// so the lease client keeps naming the holder that pane observations are forwarded to.
 pub(super) fn follows_holder(facts: &BootLeaseFacts) -> bool {
-    facts.enrolled && facts.persisted.as_ref().is_none_or(|lease| lease.account_machine_count != Some(1))
+    facts.enrolled
+        && facts
+            .persisted
+            .as_ref()
+            .is_none_or(|lease| lease.account_machine_count != Some(1))
 }
 
 /// The hub database `config` names (else the default).
 pub(super) fn hub_database(config: &HubConfig) -> std::path::PathBuf {
-    config.database_path.clone().unwrap_or_else(ferryx_hub::hub::default_database_path)
+    config
+        .database_path
+        .clone()
+        .unwrap_or_else(ferryx_hub::hub::default_database_path)
 }
 
 /// The database of the hub `start` parked.
 pub(super) fn parked_database() -> std::path::PathBuf {
-    hub_database(&slot_get(&HUB_INPUTS).map(|inputs| inputs.config).unwrap_or_default())
+    hub_database(
+        &slot_get(&HUB_INPUTS)
+            .map(|inputs| inputs.config)
+            .unwrap_or_default(),
+    )
 }
 
 /// The existing hub database on a short-lived connection without migrations, `None` when there
 /// is none or it cannot be opened. The caller closes it with [`ferryx_hub::storage::close_fully`].
-pub(super) async fn existing_pool(database: &std::path::Path) -> Option<ferryx_hub::goals::SqlitePool> {
+pub(super) async fn existing_pool(
+    database: &std::path::Path,
+) -> Option<ferryx_hub::goals::SqlitePool> {
     match ferryx_hub::storage::connect_existing(database).await {
         Ok(pool) => Some(pool),
         Err(error) => {
@@ -172,7 +189,10 @@ pub(super) async fn start_generation(
     let lease = lease_gate();
     // The admission gate reads this daemon's sampler instead of its own `/proc` probes.
     ferryx_hub::lanes::guard::install_resource_source(Box::new(hub_resource_sample));
-    gated_start(running, &launch.hub.pool, lease.as_deref(), || open_generation(launch)).await
+    gated_start(running, &launch.hub.pool, lease.as_deref(), || {
+        open_generation(launch)
+    })
+    .await
 }
 
 /// Clears the persisted stop and runs `spawn` into the empty slot, but only on the lease holder:
@@ -193,7 +213,10 @@ where
     }
     if let Some(lease) = lease {
         if !lease.allows_hub() {
-            let role = lease.try_acquire().await.unwrap_or_else(|| lease.current_role());
+            let role = lease
+                .try_acquire()
+                .await
+                .unwrap_or_else(|| lease.current_role());
             if !lease.allows_hub() {
                 return Err(standby_error(&role));
             }
@@ -290,19 +313,30 @@ pub(super) async fn open_generation(launch: &HubLaunch) -> Generation {
     launch.effects.flush_pending(&launch.hub.pool).await;
     if launch.config.supervisor_pane {
         let preset = ferryx_hub::meta::pane::SupervisorPanePreset::from_parts(
-            launch.config.supervisor_cwd.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
+            launch
+                .config
+                .supervisor_cwd
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
             Vec::new(),
         );
         tracing::info!(title = %preset.title, "supervisor pane preset is armed");
         if !preset.command.is_empty() {
-            launch.effects.launch_pane(launch, &preset.cwd.to_string_lossy(), &preset.command).await;
+            launch
+                .effects
+                .launch_pane(launch, &preset.cwd.to_string_lossy(), &preset.command)
+                .await;
         }
     }
     launch.effects.spawn(launch).await
 }
 
 /// The generation a booting hub runs: none while the owner stopped it, none on a standby.
-pub(super) async fn boot_generation(launch: &HubLaunch, stopped: bool, lease: Option<&dyn LeaseGate>) -> Option<Generation> {
+pub(super) async fn boot_generation(
+    launch: &HubLaunch,
+    stopped: bool,
+    lease: Option<&dyn LeaseGate>,
+) -> Option<Generation> {
     let standby = lease.is_some_and(|lease| !lease.allows_hub());
     if stopped || standby {
         return None;
@@ -372,7 +406,8 @@ pub(super) fn staged_database(database: &std::path::Path) -> Option<std::path::P
 pub(super) async fn seal_staged_database(incoming: std::path::PathBuf) -> Result<(), HubError> {
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         let conn = rusqlite::Connection::open(&incoming).map_err(|error| error.to_string())?;
-        conn.busy_timeout(ferryx_hub::storage::BUSY_TIMEOUT).map_err(|error| error.to_string())?;
+        conn.busy_timeout(ferryx_hub::storage::BUSY_TIMEOUT)
+            .map_err(|error| error.to_string())?;
         let busy: i64 = conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
             .map_err(|error| error.to_string())?;
@@ -453,7 +488,11 @@ pub(super) async fn promote_generation() -> Option<Generation> {
         }
     }
     let forced_on = std::env::var("FERRYX_HUB").ok().as_deref() == Some("on");
-    if !forced_on && ferryx_hub::control::is_stopped(&launch.hub.pool).await.unwrap_or(true) {
+    if !forced_on
+        && ferryx_hub::control::is_stopped(&launch.hub.pool)
+            .await
+            .unwrap_or(true)
+    {
         tracing::info!("supervisor lease held; hub stays stopped until hub start");
         return None;
     }
@@ -501,7 +540,10 @@ pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
     let config = HubConfig::load().map_err(|error| error.to_string())?;
     if let Some(dir) = crate::supervisor_checkpoint::checkpoint_dir() {
         let store = crate::supervisor_checkpoint::CheckpointStore::new(dir);
-        let newest = tokio::task::spawn_blocking(move || store.newest()).await.ok().flatten();
+        let newest = tokio::task::spawn_blocking(move || store.newest())
+            .await
+            .ok()
+            .flatten();
         crate::supervisor_checkpoint::shared().set_local(newest);
     }
     // This daemon owns the hub from here; a later handover commit ends it again.
@@ -525,14 +567,25 @@ pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
         Some(incoming) => tokio::fs::try_exists(&incoming).await.unwrap_or(false),
         None => false,
     };
-    boot(HubInputs { server, config }, persisted_stop && !staged, boot_lease_facts, open_hub).await
+    boot(
+        HubInputs { server, config },
+        persisted_stop && !staged,
+        boot_lease_facts,
+        open_hub,
+    )
+    .await
 }
 
 /// The boot decision of [`start`]: park the hub (only the control listener) or open it through
 /// `open`. Everything from publishing [`HUB_INPUTS`] to the end of the open runs under
 /// [`HUB_TRANSITION`]: a supervisor surface that sees the hub parked meanwhile waits behind it
 /// and then finds it open, so the hub is never opened twice (two publishers, two lease clients).
-pub(super) async fn boot<FF, FFut, O, OF>(inputs: HubInputs, stopped: bool, facts: FF, open: O) -> Result<(), String>
+pub(super) async fn boot<FF, FFut, O, OF>(
+    inputs: HubInputs,
+    stopped: bool,
+    facts: FF,
+    open: O,
+) -> Result<(), String>
 where
     FF: FnOnce() -> FFut,
     FFut: std::future::Future<Output = BootLeaseFacts>,
@@ -564,12 +617,17 @@ pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Re
     #[cfg(any(feature = "hub-slack", feature = "hub-discord"))]
     let profiles = ferryx_hub::chat::router::ProfileRouter::new(config.profile_routes.clone());
     #[cfg(any(feature = "hub-slack", feature = "hub-discord"))]
-    let meta_session_id = config.meta_session_id.clone().unwrap_or_else(|| "meta".into());
+    let meta_session_id = config
+        .meta_session_id
+        .clone()
+        .unwrap_or_else(|| "meta".into());
     let bridge = Arc::new(DaemonBridge::new(
         DaemonClient::new(),
         Some(Arc::clone(server.remote_state())),
     ));
-    let hub = Hub::open(config.clone(), bridge.clone()).await.map_err(|error| error.to_string())?;
+    let hub = Hub::open(config.clone(), bridge.clone())
+        .await
+        .map_err(|error| error.to_string())?;
     // Stored replies, the supervisor pane and the owner-directive refresh are side effects of
     // a running hub: they happen in `open_generation`, on the lease holder only.
     if let Err(error) = ferryx_hub::lanes::kibitzer::ensure_schema(&hub.pool).await {
@@ -577,7 +635,9 @@ pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Re
     }
     // Fail closed: a fresh or unreadable hub database does not open Slack next to omo.
     let forced_on = std::env::var("FERRYX_HUB").ok().as_deref() == Some("on");
-    let persisted_stop = ferryx_hub::control::is_stopped(&hub.pool).await.unwrap_or(true);
+    let persisted_stop = ferryx_hub::control::is_stopped(&hub.pool)
+        .await
+        .unwrap_or(true);
     let stopped = !forced_on && persisted_stop;
     // Only machines whose owner has not stopped the hub take part in auto-promotion.
     crate::supervisor_checkpoint::shared().set_hub_stopped(persisted_stop);
@@ -608,7 +668,8 @@ pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Re
         move |relay: crate::remote::relay_client::RelayClient, wanted, carried| {
             let handover_manager = Arc::clone(&handover);
             async move {
-                let (gate, task) = spawn_lease_client(relay, wanted, handover_manager, carried).await;
+                let (gate, task) =
+                    spawn_lease_client(relay, wanted, handover_manager, carried).await;
                 BOOT_TASKS.track(&task);
                 (gate, task)
             }
@@ -637,14 +698,29 @@ pub(super) async fn start_booted<C, R, B, Fut, S>(
 where
     C: Send + 'static,
     R: FnMut() -> Option<C> + Send + 'static,
-    B: FnMut(C, tokio::sync::watch::Sender<bool>, Option<crate::daemon::supervisor_lease_client::LiveGrant>) -> Fut
+    B: FnMut(
+            C,
+            tokio::sync::watch::Sender<bool>,
+            Option<crate::daemon::supervisor_lease_client::LiveGrant>,
+        ) -> Fut
         + Send
         + 'static,
-    Fut: std::future::Future<Output = (Arc<dyn LeaseGate>, tokio::task::JoinHandle<()>)> + Send + 'static,
+    Fut: std::future::Future<Output = (Arc<dyn LeaseGate>, tokio::task::JoinHandle<()>)>
+        + Send
+        + 'static,
     S: FnOnce(Arc<tokio::sync::Mutex<Option<Generation>>>, HubLaunch) + Send,
 {
     let pending = boot_pending_lease(facts, Arc::clone(launch.server.remote_state()));
-    start_opened(launch, stopped, relay_published, relay, bind, pending, serve).await
+    start_opened(
+        launch,
+        stopped,
+        relay_published,
+        relay,
+        bind,
+        pending,
+        serve,
+    )
+    .await
 }
 
 /// The rest of [`start`] once the hub is open: the supervisor lease decides which of the
@@ -666,10 +742,16 @@ pub(super) async fn start_opened<C, R, B, Fut, S>(
 where
     C: Send + 'static,
     R: FnMut() -> Option<C> + Send + 'static,
-    B: FnMut(C, tokio::sync::watch::Sender<bool>, Option<crate::daemon::supervisor_lease_client::LiveGrant>) -> Fut
+    B: FnMut(
+            C,
+            tokio::sync::watch::Sender<bool>,
+            Option<crate::daemon::supervisor_lease_client::LiveGrant>,
+        ) -> Fut
         + Send
         + 'static,
-    Fut: std::future::Future<Output = (Arc<dyn LeaseGate>, tokio::task::JoinHandle<()>)> + Send + 'static,
+    Fut: std::future::Future<Output = (Arc<dyn LeaseGate>, tokio::task::JoinHandle<()>)>
+        + Send
+        + 'static,
     S: FnOnce(Arc<tokio::sync::Mutex<Option<Generation>>>, HubLaunch) + Send,
 {
     let (wanted, lease_decisions) = tokio::sync::watch::channel(false);
@@ -700,7 +782,11 @@ where
     // cancelled rather than posted late.
     launch.effects.self_check(&launch).await;
     let running = boot_hub(&launch, stopped, lease.as_deref()).await;
-    let follower = tokio::spawn(follow_lease(lease_decisions, Arc::clone(&running), promote_generation));
+    let follower = tokio::spawn(follow_lease(
+        lease_decisions,
+        Arc::clone(&running),
+        promote_generation,
+    ));
     let bind_wanted = wanted.clone();
     let relays = tokio::spawn(follow_relay(
         relay_published,
@@ -722,7 +808,8 @@ where
 
 /// Whether the hub HTTP listener is bound, for `hub status`. The guard clears it when the
 /// listener task ends or is aborted by `hub stop`.
-pub(super) static HTTP_BOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(super) static HTTP_BOUND: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 pub(super) struct HttpBound;
 
@@ -748,7 +835,10 @@ pub(super) fn live_hub(
 ) -> ferryx_hub::control::LiveHub {
     ferryx_hub::control::LiveHub {
         running,
-        http_addr: config.tracker_addr.clone().unwrap_or_else(|| "127.0.0.1:9119".into()),
+        http_addr: config
+            .tracker_addr
+            .clone()
+            .unwrap_or_else(|| "127.0.0.1:9119".into()),
         http_bound: running && HTTP_BOUND.load(std::sync::atomic::Ordering::SeqCst),
         #[cfg(feature = "hub-slack")]
         slack_configured: ferryx_hub::chat::slack::app_token().is_some(),

@@ -130,7 +130,12 @@ fn clip(text: &str) -> String {
 
 /// The running line: `작업 중: <headline> · N분[ · <tool>]` (English `Working on: ... · N min`),
 /// then the turn's latest progress note on its own line.
-fn working_line(headline: &str, minutes: i64, tool: Option<&str>, progress: Option<&str>) -> String {
+fn working_line(
+    headline: &str,
+    minutes: i64,
+    tool: Option<&str>,
+    progress: Option<&str>,
+) -> String {
     let mut body = if crate::locale::current().is_korean() {
         format!("작업 중: {headline} · {minutes}분")
     } else {
@@ -154,7 +159,11 @@ fn final_line(minutes: i64, outcome: &Result<(), String>) -> String {
         Ok(()) => format!("Done · {minutes} min"),
         Err(reason) => {
             let reason: String = reason.chars().take(REASON_CHARS).collect();
-            if korean { format!("실패 · {reason}") } else { format!("Failed · {reason}") }
+            if korean {
+                format!("실패 · {reason}")
+            } else {
+                format!("Failed · {reason}")
+            }
         }
     }
 }
@@ -249,7 +258,12 @@ impl StatusMessage {
         }
         let minutes = (now - self.started_at).num_minutes().max(0);
         let tool = last_tool(&self.storage_key);
-        let body = working_line(&self.headline, minutes, tool.as_deref(), self.progress.as_deref());
+        let body = working_line(
+            &self.headline,
+            minutes,
+            tool.as_deref(),
+            self.progress.as_deref(),
+        );
         if !may_post(&self.storage_key, &body) {
             return;
         }
@@ -292,7 +306,12 @@ impl StatusMessage {
             }
             Some(ts) => {
                 let tool = last_tool(&self.storage_key);
-                let body = working_line(&self.headline, minutes, tool.as_deref(), self.progress.as_deref());
+                let body = working_line(
+                    &self.headline,
+                    minutes,
+                    tool.as_deref(),
+                    self.progress.as_deref(),
+                );
                 if !may_post(&self.storage_key, &body) {
                     return;
                 }
@@ -376,13 +395,19 @@ mod tests {
 
     #[test]
     fn status_lines_follow_the_owner_locale_and_end_without_a_bare_status_post() {
-        assert_eq!(working_line("deploy", 3, Some("read"), None), "작업 중: deploy · 3분 · read");
+        assert_eq!(
+            working_line("deploy", 3, Some("read"), None),
+            "작업 중: deploy · 3분 · read"
+        );
         assert_eq!(final_line(5, &Ok(())), "완료 · 5분");
         assert_eq!(final_line(5, &Err("boom".into())), "실패 · boom");
         // A succeeded turn, or one that posted its own answer or notice, deletes the line.
         assert!(deleted_on_finish(&Ok(()), false));
         assert!(deleted_on_finish(&Err("boom".into()), true));
-        assert!(!deleted_on_finish(&Err("stopped by the owner".into()), false));
+        assert!(!deleted_on_finish(
+            &Err("stopped by the owner".into()),
+            false
+        ));
         crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
             assert_eq!(
                 working_line("deploy", 3, None, Some("Checking the logs.")),
@@ -395,10 +420,14 @@ mod tests {
                 "Handling alert: CI failed"
             );
             // Quiet hours follow the owner's zone: 03:00 UTC is quiet in UTC, not in Seoul.
-            let at = DateTime::parse_from_rfc3339("2026-10-23T03:00:00Z").unwrap().with_timezone(&Utc);
+            let at = DateTime::parse_from_rfc3339("2026-10-23T03:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc);
             assert!(in_quiet_hours(at));
         });
-        let at = DateTime::parse_from_rfc3339("2026-10-23T03:00:00Z").unwrap().with_timezone(&Utc);
+        let at = DateTime::parse_from_rfc3339("2026-10-23T03:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
         assert!(!in_quiet_hours(at));
     }
 
@@ -406,24 +435,52 @@ mod tests {
     async fn progress_notes_edit_the_status_message_instead_of_posting() {
         let (base, calls) = super::super::slack_web::mock::serve("UBOT").await;
         let home = SessionKey::new("slack", Some("T1"), "CHOME", Some("1.1"), "");
-        let start = DateTime::parse_from_rfc3339("2026-10-23T12:00:00+09:00").unwrap().with_timezone(&Utc);
+        let start = DateTime::parse_from_rfc3339("2026-10-23T12:00:00+09:00")
+            .unwrap()
+            .with_timezone(&Utc);
         super::super::slack::with_test_api(base, "xoxb-test".into(), async {
-            let mut status = StatusMessage::new(&home.storage_key(), "CHOME", Some("1.1"), "find page 18", start, STATUS_INTERVAL);
+            let mut status = StatusMessage::new(
+                &home.storage_key(),
+                "CHOME",
+                Some("1.1"),
+                "find page 18",
+                start,
+                STATUS_INTERVAL,
+            );
             // Before the status message exists, a note is only remembered.
             status.note_progress("찾아보겠습니다.", start).await;
             assert!(calls.lock().unwrap().is_empty());
             status.tick(start + chrono::Duration::minutes(3)).await;
             for note in ["확인하겠습니다.", "검색 중입니다."] {
-                status.note_progress(note, start + chrono::Duration::minutes(4)).await;
+                status
+                    .note_progress(note, start + chrono::Duration::minutes(4))
+                    .await;
             }
-            status.finish(start + chrono::Duration::minutes(6), Ok(()), true).await;
+            status
+                .finish(start + chrono::Duration::minutes(6), Ok(()), true)
+                .await;
         })
         .await;
         let calls = calls.lock().unwrap().clone();
         let methods: Vec<&str> = calls.iter().map(|(method, _)| method.as_str()).collect();
-        assert_eq!(methods, ["chat.postMessage", "chat.update", "chat.update", "chat.delete"], "{calls:?}");
-        assert_eq!(calls[0].1["text"], "작업 중: find page 18 · 3분\n찾아보겠습니다.");
-        assert_eq!(calls[2].1["text"], "작업 중: find page 18 · 4분\n검색 중입니다.");
+        assert_eq!(
+            methods,
+            [
+                "chat.postMessage",
+                "chat.update",
+                "chat.update",
+                "chat.delete"
+            ],
+            "{calls:?}"
+        );
+        assert_eq!(
+            calls[0].1["text"],
+            "작업 중: find page 18 · 3분\n찾아보겠습니다."
+        );
+        assert_eq!(
+            calls[2].1["text"],
+            "작업 중: find page 18 · 4분\n검색 중입니다."
+        );
         assert_eq!(calls[3].1["ts"], calls[1].1["ts"]);
     }
 }

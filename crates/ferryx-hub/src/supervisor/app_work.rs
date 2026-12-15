@@ -192,7 +192,11 @@ impl AppWorkTools {
     }
 
     /// The same tools serving `channel`'s scope instead of the app's.
-    pub(crate) fn on(pool: SqlitePool, runtime: Arc<SupervisorRuntime>, channel: OwnerChannel) -> Self {
+    pub(crate) fn on(
+        pool: SqlitePool,
+        runtime: Arc<SupervisorRuntime>,
+        channel: OwnerChannel,
+    ) -> Self {
         Self {
             pool,
             runtime,
@@ -217,9 +221,23 @@ impl AppWorkTools {
         engine_corrects: bool,
     ) -> Result<SubmitOutcome, admission::AdmissionError> {
         if self.channel.owner_authored {
-            admission::handle_message(&self.pool, &self.runtime, actor, Some(work), engine_corrects).await
+            admission::handle_message(
+                &self.pool,
+                &self.runtime,
+                actor,
+                Some(work),
+                engine_corrects,
+            )
+            .await
         } else {
-            admission::submit_work_held(&self.pool, &self.runtime, actor, work, HUB_EVENT_NEEDS_OWNER).await
+            admission::submit_work_held(
+                &self.pool,
+                &self.runtime,
+                actor,
+                work,
+                HUB_EVENT_NEEDS_OWNER,
+            )
+            .await
         }
     }
 }
@@ -252,7 +270,10 @@ impl WorkToolHandler for AppWorkTools {
             } => {
                 let actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
                 let mut work = submit_from_call(&title, &requirements, &checks, worker, &actor)?;
-                if let Some(identity) = identity_of(&self.pool, &owner).await.map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))? {
+                if let Some(identity) = identity_of(&self.pool, &owner)
+                    .await
+                    .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
+                {
                     if let Some(hinted) = project_of_hints(
                         &self.pool,
                         &identity.supervisor_id,
@@ -267,7 +288,11 @@ impl WorkToolHandler for AppWorkTools {
                     }
                 }
                 let question = turn.and_then(|token| {
-                    turns.lock().live.get(&token).and_then(|live| live.question.clone())
+                    turns
+                        .lock()
+                        .live
+                        .get(&token)
+                        .and_then(|live| live.question.clone())
                 });
                 let answered = match &question {
                     Some(question) => {
@@ -276,11 +301,21 @@ impl WorkToolHandler for AppWorkTools {
                         let answer = actor.source_body.replace(question_id, " ");
                         let answer = answer.trim().trim_start_matches([':', '-', ',']).trim();
                         let answered = super::questions::answer_question(
-                            &self.pool, &owner, question_id, answer,
-                        ).await.map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
+                            &self.pool,
+                            &owner,
+                            question_id,
+                            answer,
+                        )
+                        .await
+                        .map_err(|error| {
+                            WorkToolRejection::new(error.code(), &error.to_string())
+                        })?;
                         match (answered, question) {
                             (None, QuestionAnswer::Named(_)) => {
-                                return Err(WorkToolRejection::new("SUPERVISOR_QUESTION_INVALID", "That clarification is stale or the answer is invalid."));
+                                return Err(WorkToolRejection::new(
+                                    "SUPERVISOR_QUESTION_INVALID",
+                                    "That clarification is stale or the answer is invalid.",
+                                ));
                             }
                             // A bare number that picks none of the options answers nothing: the
                             // model's own submit stands.
@@ -305,15 +340,23 @@ impl WorkToolHandler for AppWorkTools {
                         "project" => {
                             work.project_id = Some(selected.clone());
                             if work.host_id.is_none() {
-                                if let Ok(Some(host_id)) = single_host(&self.pool, &selected).await {
+                                if let Ok(Some(host_id)) = single_host(&self.pool, &selected).await
+                                {
                                     work.host_id = Some(host_id);
                                 }
                             }
                         }
                         "host" => work.host_id = Some(selected),
-                        _ => return Err(WorkToolRejection::new("SUPERVISOR_QUESTION_INVALID", "Unsupported clarification.")),
+                        _ => {
+                            return Err(WorkToolRejection::new(
+                                "SUPERVISOR_QUESTION_INVALID",
+                                "Unsupported clarification.",
+                            ))
+                        }
                     }
-                    let mut outcome = self.admit(&actor, &work, request.engine_corrects).await
+                    let mut outcome = self
+                        .admit(&actor, &work, request.engine_corrects)
+                        .await
                         .map_err(|error| refused(&error))?;
                     // A typo the hub read as a project name is named in the reply.
                     if let Some(project_id) = &typo_project {
@@ -323,12 +366,14 @@ impl WorkToolHandler for AppWorkTools {
                         }
                     }
                     turns.push_outcome(turn, &outcome);
-                    return serde_json::to_value(outcome).map_err(|error| WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string()));
+                    return serde_json::to_value(outcome).map_err(|error| {
+                        WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
+                    });
                 }
                 // The owner's own words pause or resume the ownership loop of a session the
                 // supervisor already owns; nothing is admitted and no text reaches the pane.
-                if let Some(command) = OwnershipCommand::of(&actor.source_body)
-                    .filter(|_| self.channel.owner_authored)
+                if let Some(command) =
+                    OwnershipCommand::of(&actor.source_body).filter(|_| self.channel.owner_authored)
                 {
                     let outcome = ownership_turn(&self.pool, &self.runtime, &owner, command, turn)
                         .await
@@ -426,11 +471,15 @@ impl WorkToolHandler for AppWorkTools {
                     {
                         let identity = identity_of(&self.pool, &owner)
                             .await
-                            .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
-                            .ok_or_else(|| WorkToolRejection::new(
-                                "SUPERVISOR_IDENTITY_MISSING",
-                                "no supervisor identity for this owner",
-                            ))?;
+                            .map_err(|error| {
+                                WorkToolRejection::new(error.code(), &error.to_string())
+                            })?
+                            .ok_or_else(|| {
+                                WorkToolRejection::new(
+                                    "SUPERVISOR_IDENTITY_MISSING",
+                                    "no supervisor identity for this owner",
+                                )
+                            })?;
                         let options = if missing == "project" {
                             project_options(
                                 &self.pool,
@@ -440,7 +489,8 @@ impl WorkToolHandler for AppWorkTools {
                             )
                             .await
                         } else {
-                            host_options(&self.pool, work.project_id.as_deref().unwrap_or_default()).await
+                            host_options(&self.pool, work.project_id.as_deref().unwrap_or_default())
+                                .await
                         }
                         .map_err(|error| refused(&error))?;
                         let options = match &confirming {
@@ -496,7 +546,9 @@ impl WorkToolHandler for AppWorkTools {
                     _ => None,
                 };
                 if self.channel.owner_authored {
-                    if let Err(error) = record_project_choice(&self.pool, &owner, legacy_answer_marker).await {
+                    if let Err(error) =
+                        record_project_choice(&self.pool, &owner, legacy_answer_marker).await
+                    {
                         tracing::warn!(%error, owner = %owner, "legacy project answer marker was not recorded");
                     }
                 }
@@ -526,7 +578,9 @@ impl WorkToolHandler for AppWorkTools {
                         super::questions::show_recommendation(&mut live.outcomes, &shown, &now);
                     }
                 }
-                Ok(json!({ "questionId": question_id, "recommended": option_index, "question": now }))
+                Ok(
+                    json!({ "questionId": question_id, "recommended": option_index, "question": now }),
+                )
             }
             WorkToolCall::Correct { goal_id, text } => {
                 // Only the owner's own live turn corrects: a hub event or a forwarded message

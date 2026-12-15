@@ -642,14 +642,19 @@ mod tests {
             assert!(!held, "a held chunk is not reported as delivered");
             assert_eq!(answer, crate::chat::slack_turn::PostOutcome::Delivered);
             let posts = posts(&calls);
-            assert!(posts.iter().any(|body| text_of(body) == "continuation answer 61 s later"));
+            assert!(posts
+                .iter()
+                .any(|body| text_of(body) == "continuation answer 61 s later"));
             assert!(!posts.iter().any(|body| text_of(body) == "cron 12"));
             assert_eq!(posts.len(), 13);
             let counted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbound_sent")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-            assert_eq!(counted, 13, "the sent counts live in the store and survive a restart");
+            assert_eq!(
+                counted, 13,
+                "the sent counts live in the store and survive a restart"
+            );
             let restarted = RateCap {
                 pool,
                 clock: Clock::Manual(clock.clone()),

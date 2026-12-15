@@ -331,7 +331,10 @@ struct Inner {
     cancel: watch::Sender<u64>,
     /// The installed work-tool handler, with the supervisor runtime of the hub generation that
     /// installed it (whose turns its tools look a request's turn token up in).
-    work: RwLock<(Arc<dyn WorkToolHandler>, Arc<crate::supervisor::SupervisorRuntime>)>,
+    work: RwLock<(
+        Arc<dyn WorkToolHandler>,
+        Arc<crate::supervisor::SupervisorRuntime>,
+    )>,
     /// Decisions waiting for a slot; mirrored in [`SupervisorHealth::queued_decisions`].
     queued: AtomicUsize,
     /// `0` unsupervised, [`STOPPED`] after teardown, otherwise the supervising token.
@@ -380,7 +383,10 @@ struct LiveGuard {
 impl Drop for LiveGuard {
     fn drop(&mut self) {
         let mut live = self.inner.live();
-        if live.get(&self.key).is_some_and(|turn| turn.serial == self.serial) {
+        if live
+            .get(&self.key)
+            .is_some_and(|turn| turn.serial == self.serial)
+        {
             live.remove(&self.key);
         }
     }
@@ -426,11 +432,15 @@ impl Inner {
     }
 
     fn free_slots(&self) -> MutexGuard<'_, Vec<usize>> {
-        self.free_slots.lock().unwrap_or_else(PoisonError::into_inner)
+        self.free_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn conversations(&self) -> MutexGuard<'_, HashMap<String, ConversationEntry>> {
-        self.conversations.lock().unwrap_or_else(PoisonError::into_inner)
+        self.conversations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn live(&self) -> MutexGuard<'_, HashMap<String, LiveTurn>> {
@@ -463,13 +473,18 @@ impl Inner {
         match pool {
             Some((pool, runtime)) => {
                 tokio::spawn(async move {
-                    if let Err(error) = crate::usage::record_call(&pool, runtime.roles(), &call).await {
+                    if let Err(error) =
+                        crate::usage::record_call(&pool, runtime.roles(), &call).await
+                    {
                         tracing::warn!(%error, "a supervisor engine call was not recorded");
                     }
                 });
             }
             None => {
-                let mut kept = self.unrecorded.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut kept = self
+                    .unrecorded
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 if kept.len() >= UNRECORDED_KEPT {
                     kept.remove(0);
                 }
@@ -480,20 +495,42 @@ impl Inner {
 
     /// The spend-guard pool, when the hub has installed one.
     fn spend_pool(&self) -> Option<sqlx::SqlitePool> {
-        self.spend.read().unwrap_or_else(PoisonError::into_inner).clone()
+        self.spend
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Records an mhc spend offer and fences the role at the third offer in ten minutes.
     fn record_spend_offer(&self, role: &str, refusal: crate::spend_guard::Refusal, event: &Value) {
-        let Some(pool) = self.spend_pool() else { return };
+        let Some(pool) = self.spend_pool() else {
+            return;
+        };
         let id = crate::spend_guard::offer_id(event);
-        let detail = event.get("message").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let detail = event
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
         let now = chrono::Utc::now().timestamp_millis();
         let role = role.to_owned();
         tokio::spawn(async move {
-            match crate::spend_guard::record_offer(&pool, &role, refusal, id.as_deref(), &detail, now).await {
-                Ok(true) => tracing::warn!(%role, kind = refusal.as_str(), "three spend offers in ten minutes; the session is fenced"),
-                Ok(false) => tracing::info!(%role, kind = refusal.as_str(), "a spend offer was cancelled"),
+            match crate::spend_guard::record_offer(
+                &pool,
+                &role,
+                refusal,
+                id.as_deref(),
+                &detail,
+                now,
+            )
+            .await
+            {
+                Ok(true) => {
+                    tracing::warn!(%role, kind = refusal.as_str(), "three spend offers in ten minutes; the session is fenced")
+                }
+                Ok(false) => {
+                    tracing::info!(%role, kind = refusal.as_str(), "a spend offer was cancelled")
+                }
                 Err(error) => tracing::warn!(%error, %role, "a spend offer could not be recorded"),
             }
         });
@@ -501,13 +538,20 @@ impl Inner {
 
     /// Fences the role's session when the provider signals overage.
     fn fence_overage(&self, role: &str, event: &Value) {
-        let Some(pool) = self.spend_pool() else { return };
-        let reason = event.get("message").and_then(Value::as_str).unwrap_or("overage");
+        let Some(pool) = self.spend_pool() else {
+            return;
+        };
+        let reason = event
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("overage");
         let role = role.to_owned();
         let reason = reason.to_owned();
         tokio::spawn(async move {
             let now = chrono::Utc::now().timestamp_millis();
-            if let Err(error) = crate::spend_guard::fence_overage(&pool, &role, "overage", now).await {
+            if let Err(error) =
+                crate::spend_guard::fence_overage(&pool, &role, "overage", now).await
+            {
                 tracing::warn!(%error, %role, "an overage signal could not be persisted: {reason}");
             }
         });
@@ -516,13 +560,21 @@ impl Inner {
     /// Marks a role's spend session quota-blocked when the turn cannot be attributed to a lane.
     /// The role key is a supervisor session, so no lane is mislabelled.
     fn mark_quota_blocked(&self, role: &str, event: &Value) {
-        let Some(pool) = self.spend_pool() else { return };
-        let reason = event.get("message").and_then(Value::as_str).unwrap_or("quota").to_owned();
+        let Some(pool) = self.spend_pool() else {
+            return;
+        };
+        let reason = event
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("quota")
+            .to_owned();
         let role = role.to_owned();
         tokio::spawn(async move {
             let now = chrono::Utc::now().timestamp_millis();
             match crate::spend_guard::fence_overage(&pool, &role, "quota_blocked", now).await {
-                Ok(()) => tracing::warn!(%role, detail = %reason, "the provider quota is exhausted"),
+                Ok(()) => {
+                    tracing::warn!(%role, detail = %reason, "the provider quota is exhausted")
+                }
                 Err(error) => tracing::warn!(%error, %role, "a quota block could not be persisted"),
             }
         });
@@ -531,14 +583,24 @@ impl Inner {
     /// Blocks a lane when its attributed turn reports an exhausted quota. The guard emits the
     /// lead notice once; repeated signals are idempotent.
     fn mark_lane_quota_blocked(&self, lane: &str, event: &Value) {
-        let Some(pool) = self.spend_pool() else { return };
-        let reason = event.get("message").and_then(Value::as_str).unwrap_or("quota").to_owned();
+        let Some(pool) = self.spend_pool() else {
+            return;
+        };
+        let reason = event
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("quota")
+            .to_owned();
         let lane = lane.to_owned();
         tokio::spawn(async move {
             let now = chrono::Utc::now().timestamp_millis();
             match crate::spend_guard::mark_quota_blocked(&pool, &lane, &reason, now).await {
-                Ok(notice) => tracing::warn!(%lane, detail = %reason, notice, "the provider quota is exhausted"),
-                Err(error) => tracing::warn!(%error, %lane, "a lane quota block could not be persisted"),
+                Ok(notice) => {
+                    tracing::warn!(%lane, detail = %reason, notice, "the provider quota is exhausted")
+                }
+                Err(error) => {
+                    tracing::warn!(%error, %lane, "a lane quota block could not be persisted")
+                }
             }
         });
     }
@@ -746,7 +808,14 @@ impl MhcSupervisor {
     /// The supervisor runtime of the hub generation that installed the work-tool handler; one
     /// no generation shares until a handler is installed.
     pub fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
-        Arc::clone(&self.inner.work.read().unwrap_or_else(PoisonError::into_inner).1)
+        Arc::clone(
+            &self
+                .inner
+                .work
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .1,
+        )
     }
 
     /// The turns of [`Self::runtime`]: a turn that converses through this engine registers there
@@ -947,7 +1016,11 @@ impl MhcSupervisor {
     /// Sends authenticated owner-authored text to the serialized owner-ingest session, once per
     /// source message id. The caller has already excluded quoted/forwarded content, worker
     /// reports, supervisor replies and task-only overrides.
-    pub async fn ingest_owner(&self, source_message_id: &str, text: &str) -> Result<IngestOutcome, SupervisorFault> {
+    pub async fn ingest_owner(
+        &self,
+        source_message_id: &str,
+        text: &str,
+    ) -> Result<IngestOutcome, SupervisorFault> {
         let source = source_message_id.trim();
         if source.is_empty() || source.len() > 256 || source.chars().any(char::is_control) {
             return Err(SupervisorFault::protocol(
@@ -988,9 +1061,9 @@ impl MhcSupervisor {
     /// with the same source id. Never sent to a memory-write-denied session.
     pub async fn owner_memory(&self, name: &str, data: Value) -> Result<Value, MemoryRequestError> {
         if !OWNER_MEMORY_REQUESTS.contains(&name) {
-            return Err(MemoryRequestError::Fault(SupervisorFault::protocol(&format!(
-                "{name} is not an owner memory request"
-            ))));
+            return Err(MemoryRequestError::Fault(SupervisorFault::protocol(
+                &format!("{name} is not an owner memory request"),
+            )));
         }
         let inner = &self.inner;
         let _order = inner.ingest_order.lock().await;
@@ -1019,7 +1092,9 @@ impl MhcSupervisor {
                 code: Some(code), ..
             }) if code == "unknown_session" || code == "session_closing" => {
                 engine.forget(&spec.key);
-                Err(MemoryRequestError::Fault(SupervisorFault::session_closed(&code)))
+                Err(MemoryRequestError::Fault(SupervisorFault::session_closed(
+                    &code,
+                )))
             }
             Err(RequestError::Refused {
                 code: Some(code),

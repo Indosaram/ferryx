@@ -674,7 +674,9 @@ mod tests {
     use super::*;
 
     async fn liveness_pool() -> sqlx::SqlitePool {
-        let pool = crate::storage::memory().await.expect("memory migrations apply");
+        let pool = crate::storage::memory()
+            .await
+            .expect("memory migrations apply");
         // One connection: seed dispatches without the goal/supervisor/project chain.
         sqlx::query("PRAGMA foreign_keys = OFF")
             .execute(&pool)
@@ -720,7 +722,13 @@ mod tests {
         .expect("seed dispatch");
     }
 
-    async fn seed_job(pool: &sqlx::SqlitePool, id: &str, enabled: i64, failures: i64, payload: &str) {
+    async fn seed_job(
+        pool: &sqlx::SqlitePool,
+        id: &str,
+        enabled: i64,
+        failures: i64,
+        payload: &str,
+    ) {
         sqlx::query(
             "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, consecutive_failures)
              VALUES(?, 'every 2h', ?, ?, ?)",
