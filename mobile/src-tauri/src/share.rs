@@ -109,9 +109,15 @@ async fn share_staged(_window: &tauri::WebviewWindow, _path: PathBuf) -> Result<
 /// The Kotlin bridge's refusal codes and what the user is told for each.
 #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
 const ANDROID_EXPORT_FAILURES: [(&str, &str); 3] = [
-    ("EXPORT_BUSY", "another export is already waiting for the save dialog"),
+    (
+        "EXPORT_BUSY",
+        "another export is already waiting for the save dialog",
+    ),
     ("EXPORT_UNAVAILABLE", "the save dialog is not available"),
-    ("EXPORT_WRITE_FAILED", "the transcript was not saved: the chosen file could not be written"),
+    (
+        "EXPORT_WRITE_FAILED",
+        "the transcript was not saved: the chosen file could not be written",
+    ),
 ];
 
 #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
@@ -146,17 +152,32 @@ fn save_through_dialog(file_name: &str, text: &str) -> Result<bool, String> {
     let context = ndk_context::android_context();
     // SAFETY: ndk-context hands out the process JavaVM and the application context global
     // reference that Tauri's activity registered; both outlive this call.
-    let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }.map_err(|_| android_export_failure(Some("EXPORT_UNAVAILABLE")))?;
+    let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }
+        .map_err(|_| android_export_failure(Some("EXPORT_UNAVAILABLE")))?;
     let app_context = unsafe { JObject::from_raw(context.context().cast()) };
-    let mut guard = vm.attach_current_thread().map_err(|_| android_export_failure(Some("EXPORT_UNAVAILABLE")))?;
+    let mut guard = vm
+        .attach_current_thread()
+        .map_err(|_| android_export_failure(Some("EXPORT_UNAVAILABLE")))?;
     let env: &mut JNIEnv = &mut guard;
     let outcome = (|| {
         // A native worker thread sees only the system class loader; app classes come from the
         // context's loader.
-        let loader = env.call_method(&app_context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
+        let loader = env
+            .call_method(
+                &app_context,
+                "getClassLoader",
+                "()Ljava/lang/ClassLoader;",
+                &[],
+            )?
+            .l()?;
         let name = env.new_string(BRIDGE_CLASS)?;
         let class = env
-            .call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)])?
+            .call_method(
+                &loader,
+                "loadClass",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[JValue::Object(&name)],
+            )?
             .l()?;
         let file_name = env.new_string(file_name)?;
         let text = env.new_string(text)?;
@@ -164,7 +185,11 @@ fn save_through_dialog(file_name: &str, text: &str) -> Result<bool, String> {
             &JClass::from(class),
             "saveText",
             "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z",
-            &[JValue::Object(&app_context), JValue::Object(&file_name), JValue::Object(&text)],
+            &[
+                JValue::Object(&app_context),
+                JValue::Object(&file_name),
+                JValue::Object(&text),
+            ],
         )?
         .z()
     })();
@@ -180,7 +205,11 @@ fn save_through_dialog(file_name: &str, text: &str) -> Result<bool, String> {
                 .and_then(|value| value.l())
                 .ok()
                 .filter(|object| !object.is_null())
-                .and_then(|object| env.get_string(&JString::from(object)).ok().map(String::from));
+                .and_then(|object| {
+                    env.get_string(&JString::from(object))
+                        .ok()
+                        .map(String::from)
+                });
             Err(android_export_failure(code.as_deref()))
         }
         Err(_) => Err(android_export_failure(None)),
@@ -205,12 +234,16 @@ mod tests {
     #[test]
     fn every_android_refusal_code_is_one_the_kotlin_bridge_throws() {
         let bridge = include_str!("../../android-templates/TranscriptExportBridge.kt");
-        assert!(bridge.contains("fun saveText(context: Context, fileName: String, text: String): Boolean"));
+        assert!(bridge
+            .contains("fun saveText(context: Context, fileName: String, text: String): Boolean"));
         for (code, message) in ANDROID_EXPORT_FAILURES {
             assert!(bridge.contains(&format!("\"{code}\"")), "{code}");
             assert_eq!(android_export_failure(Some(code)), message);
         }
-        assert_eq!(android_export_failure(Some("SOMETHING_ELSE")), "the transcript was not saved");
+        assert_eq!(
+            android_export_failure(Some("SOMETHING_ELSE")),
+            "the transcript was not saved"
+        );
         assert_eq!(android_export_failure(None), "the transcript was not saved");
     }
 
