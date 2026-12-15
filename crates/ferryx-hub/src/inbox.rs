@@ -1176,7 +1176,11 @@ pub async fn build_scheduled_digest(
     }
     let (expired, answered) = settle_digest_items(pool, now).await?;
     if expired + answered > 0 {
-        tracing::info!(expired, answered, "digest settled stale bot and answered owner items");
+        tracing::info!(
+            expired,
+            answered,
+            "digest settled stale bot and answered owner items"
+        );
     }
     let owner = digest_owner_rows(pool, now).await?;
     let bot = sqlx::query_as::<_, DigestRow>(concat!(
@@ -2362,30 +2366,58 @@ mod tests {
     #[tokio::test]
     async fn a_stale_bot_decision_expires_at_digest_build_and_a_fresh_one_stays() {
         let pool = crate::storage::memory().await.unwrap();
-        let now = DateTime::parse_from_rfc3339("2026-12-14T00:00:00Z").unwrap().with_timezone(&Utc);
+        let now = DateTime::parse_from_rfc3339("2026-12-14T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
         let days_ago = |d: i64| (now - TimeDelta::days(d)).to_rfc3339();
-        for (id, age, status) in [("old", 8, "open"), ("old-proposed", 9, "proposed"), ("fresh", 6, "open")] {
+        for (id, age, status) in [
+            ("old", 8, "open"),
+            ("old-proposed", 9, "proposed"),
+            ("fresh", 6, "open"),
+        ] {
             owner_row(&pool, id, "mail", id, ("Ann", id), &days_ago(age), status).await;
             sqlx::query("UPDATE inbox_decisions SET class = 'bot', reason = 'bot can reply' WHERE item_id = ?")
                 .bind(id).execute(&pool).await.unwrap();
         }
-        owner_row(&pool, "owner-old", "mail", "owner-old", ("Bob", "sign"), &days_ago(30), "open").await;
-        assert_eq!(settle_digest_items(&pool, now).await.unwrap(), (2, 0));
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT item_id, status, reason FROM inbox_decisions ORDER BY item_id",
+        owner_row(
+            &pool,
+            "owner-old",
+            "mail",
+            "owner-old",
+            ("Bob", "sign"),
+            &days_ago(30),
+            "open",
         )
-        .fetch_all(&pool).await.unwrap();
-        let rows: Vec<(&str, &str, &str)> =
-            rows.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())).collect();
-        assert_eq!(rows, vec![
-            ("fresh", "open", "bot can reply"),
-            ("old", "dismissed", "bot can reply [expired after 7d]"),
-            ("old-proposed", "dismissed", "bot can reply [expired after 7d]"),
-            ("owner-old", "open", "owner_must_act"),
-        ]);
+        .await;
+        assert_eq!(settle_digest_items(&pool, now).await.unwrap(), (2, 0));
+        let rows: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT item_id, status, reason FROM inbox_decisions ORDER BY item_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let rows: Vec<(&str, &str, &str)> = rows
+            .iter()
+            .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("fresh", "open", "bot can reply"),
+                ("old", "dismissed", "bot can reply [expired after 7d]"),
+                (
+                    "old-proposed",
+                    "dismissed",
+                    "bot can reply [expired after 7d]"
+                ),
+                ("owner-old", "open", "owner_must_act"),
+            ]
+        );
         // Idempotent: the suffix is added once.
         assert_eq!(settle_digest_items(&pool, now).await.unwrap(), (0, 0));
-        let items: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inbox_items").fetch_one(&pool).await.unwrap();
+        let items: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inbox_items")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(items, 4, "no row is deleted");
     }
 
@@ -2397,16 +2429,55 @@ mod tests {
     async fn an_owner_item_answered_in_its_thread_or_alert_thread_is_done() {
         use crate::chat::session::SessionKey;
         let pool = crate::storage::memory().await.unwrap();
-        let now = DateTime::parse_from_rfc3339("2026-12-14T00:00:00Z").unwrap().with_timezone(&Utc);
+        let now = DateTime::parse_from_rfc3339("2026-12-14T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
         let hours_ago = |h: i64| (now - TimeDelta::hours(h)).to_rfc3339();
-        owner_row(&pool, "slack-asked", "slack", "1700.1", ("Kim", "review this?"), &hours_ago(5), "open").await;
-        owner_row(&pool, "slack-early", "slack", "1700.9", ("Kim", "and this?"), &hours_ago(2), "open").await;
-        owner_row(&pool, "mail-alerted", "mail", "t-mail", ("Ann", "sign by friday"), &hours_ago(6), "open").await;
-        owner_row(&pool, "mail-quiet", "mail", "t-quiet", ("Bob", "call me"), &hours_ago(6), "open").await;
+        owner_row(
+            &pool,
+            "slack-asked",
+            "slack",
+            "1700.1",
+            ("Kim", "review this?"),
+            &hours_ago(5),
+            "open",
+        )
+        .await;
+        owner_row(
+            &pool,
+            "slack-early",
+            "slack",
+            "1700.9",
+            ("Kim", "and this?"),
+            &hours_ago(2),
+            "open",
+        )
+        .await;
+        owner_row(
+            &pool,
+            "mail-alerted",
+            "mail",
+            "t-mail",
+            ("Ann", "sign by friday"),
+            &hours_ago(6),
+            "open",
+        )
+        .await;
+        owner_row(
+            &pool,
+            "mail-quiet",
+            "mail",
+            "t-quiet",
+            ("Bob", "call me"),
+            &hours_ago(6),
+            "open",
+        )
+        .await;
         let say = |id: &'static str, thread: &'static str, at: String| {
             let pool = pool.clone();
             async move {
-                let key = SessionKey::new("slack", None::<String>, "C1", Some(thread), "UOWNER").storage_key();
+                let key = SessionKey::new("slack", None::<String>, "C1", Some(thread), "UOWNER")
+                    .storage_key();
                 sqlx::query("INSERT INTO messages(id, session_key, role, content, created_at) VALUES(?, ?, 'user', 'done', ?)")
                     .bind(id).bind(key).bind(at).execute(&pool).await.unwrap();
             }
@@ -2420,7 +2491,16 @@ mod tests {
                      VALUES(1, 'owner', 'slack', 'alert', ?, ?, 'D1', '1800.5'), (2, 'owner', 'slack', 'alert', ?, ?, 'D1', '1800.7')")
             .bind(&alert_at).bind(&alert_at).bind(&alert_at).bind(&alert_at).execute(&pool).await.unwrap();
         // mail-admitted's alert 1900.1 got an owner turn whose transcript was cleared since.
-        owner_row(&pool, "mail-admitted", "mail", "t-adm", ("Cho", "pay the invoice"), &hours_ago(6), "open").await;
+        owner_row(
+            &pool,
+            "mail-admitted",
+            "mail",
+            "t-adm",
+            ("Cho", "pay the invoice"),
+            &hours_ago(6),
+            "open",
+        )
+        .await;
         sqlx::query("INSERT INTO chat_outbox(id, session_key, platform, text, created_at, delivered_at, posted_channel, posted_ts)
                      VALUES(3, 'owner', 'slack', 'alert', ?, ?, 'D1', '1900.1')")
             .bind(&alert_at).bind(&alert_at).execute(&pool).await.unwrap();
@@ -2448,11 +2528,32 @@ mod tests {
     #[tokio::test]
     async fn an_item_listed_in_two_delivered_digests_is_not_listed_in_the_third() {
         let pool = crate::storage::memory().await.unwrap();
-        let now = DateTime::parse_from_rfc3339("2026-12-14T00:00:00Z").unwrap().with_timezone(&Utc);
+        let now = DateTime::parse_from_rfc3339("2026-12-14T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
         let hours_ago = |h: i64| (now - TimeDelta::hours(h)).to_rfc3339();
-        owner_row(&pool, "repeat", "mail", "t-repeat", ("Ann", "sign the lease"), &hours_ago(2), "open").await;
-        owner_row(&pool, "other", "mail", "t-other", ("Bob", "call the bank"), &hours_ago(1), "open").await;
-        let listed = |text: &Option<String>, what: &str| text.as_deref().is_some_and(|t| t.contains(what));
+        owner_row(
+            &pool,
+            "repeat",
+            "mail",
+            "t-repeat",
+            ("Ann", "sign the lease"),
+            &hours_ago(2),
+            "open",
+        )
+        .await;
+        owner_row(
+            &pool,
+            "other",
+            "mail",
+            "t-other",
+            ("Bob", "call the bank"),
+            &hours_ago(1),
+            "open",
+        )
+        .await;
+        let listed =
+            |text: &Option<String>, what: &str| text.as_deref().is_some_and(|t| t.contains(what));
         let first = build_scheduled_digest(&pool, now).await.unwrap();
         assert!(listed(&first, "sign the lease"), "{first:?}");
         // Delivery failed: built again, nothing counted yet.
@@ -2462,7 +2563,9 @@ mod tests {
         let (seen, count): (Option<String>, i64) = sqlx::query_as(
             "SELECT digest_seen_at, digest_listed FROM inbox_decisions WHERE item_id = 'repeat'",
         )
-        .fetch_one(&pool).await.unwrap();
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert!(seen.is_some());
         assert_eq!(count, 1);
         let second = build_scheduled_digest(&pool, now).await.unwrap();
@@ -2474,12 +2577,21 @@ mod tests {
         let third = build_scheduled_digest(&pool, now).await.unwrap();
         assert!(!listed(&third, "sign the lease"), "{third:?}");
         assert!(listed(&third, "call the bank before 5pm"), "{third:?}");
-        let status: String = sqlx::query_scalar("SELECT status FROM inbox_decisions WHERE item_id = 'repeat'")
-            .fetch_one(&pool).await.unwrap();
-        assert_eq!(status, "open", "left out of the digest, never closed or deleted");
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM inbox_decisions WHERE item_id = 'repeat'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            status, "open",
+            "left out of the digest, never closed or deleted"
+        );
         // A changed key starts the count again.
         sqlx::query("UPDATE inbox_decisions SET due_at = ? WHERE item_id = 'repeat'")
-            .bind((now + TimeDelta::hours(10)).to_rfc3339()).execute(&pool).await.unwrap();
+            .bind((now + TimeDelta::hours(10)).to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
         let fourth = build_scheduled_digest(&pool, now).await.unwrap();
         assert!(listed(&fourth, "sign the lease"), "{fourth:?}");
     }
