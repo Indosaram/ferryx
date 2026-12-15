@@ -11,7 +11,8 @@
 //!   messages, discards client data and streams paced output on request. Prints `READY` once the
 //!   relay accepted the control channel. Without `--advertise-ws-bridge` it sets
 //!   `FERRYX_RELAY_WS_BRIDGE=0`, so the daemon omits the ws-bridge capability and the relay keeps
-//!   the duplex bridge.
+//!   the duplex bridge. `--gateway-thread` runs the synthetic gateway on its own OS thread named
+//!   [`GATEWAY_THREAD`], so `run.sh --split-gateway` can tell its CPU from the relay client's.
 //! - `probe`: waits (bounded) for the relay's `/healthz`; exits 3 with `relay not reachable`.
 //! - `m1`: timed GETs of the capabilities body through the relay; one JSON line per run.
 //! - `truncated`: one identity GET, one GET whose gateway connection fails after 1 MiB of a
@@ -56,6 +57,9 @@ const CONN_HEADER: &str = "x-relay-perf-conn";
 /// The `truncated` framing sends this much of a chunked body, then fails the connection.
 const TRUNCATE_AFTER_BYTES: usize = 1024 * 1024;
 const TERMINAL_ID: &str = "relay-perf";
+/// Name of the synthetic gateway's thread under `--gateway-thread`; `run.sh` sums the CPU of the
+/// daemon's threads with this name (at most 15 bytes, the kernel's `comm` limit).
+const GATEWAY_THREAD: &str = "relay-perf-gw";
 const MIB: f64 = 1024.0 * 1024.0;
 /// Samples are taken every 200 ms; a window closes on the first sample at or after its end.
 const SAMPLE_SLACK_MS: u64 = 600;
@@ -351,8 +355,8 @@ async fn daemon(args: &Args) -> Outcome {
         std::env::set_var("FERRYX_RELAY_WS_BRIDGE", "0");
     }
 
-    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
+    let listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .and_then(|listener| listener.set_nonblocking(true).map(|()| listener))
         .map_err(|err| format!("cannot bind the synthetic gateway: {err}"))?;
     let gateway_addr = listener
         .local_addr()
@@ -369,13 +373,34 @@ async fn daemon(args: &Args) -> Outcome {
                     .collect::<Vec<u8>>(),
             ),
         });
-    let server = tokio::spawn(async move {
+    let serve = async move {
         axum::serve(
-            listener,
+            tokio::net::TcpListener::from_std(listener)?,
             router.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await
-    });
+    };
+    let server = if args.flag("gateway-thread") {
+        // A current-thread runtime on one named thread: all gateway work is charged to it.
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name(GATEWAY_THREAD.to_owned())
+            .spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .and_then(|runtime| runtime.block_on(serve));
+                let _ = done_tx.send(result);
+            })
+            .map_err(|err| format!("cannot start the gateway thread: {err}"))?;
+        tokio::spawn(async move {
+            done_rx
+                .await
+                .unwrap_or_else(|_| Err(std::io::Error::other("gateway thread panicked")))
+        })
+    } else {
+        tokio::spawn(serve)
+    };
 
     let client = RelayClient::with_gateway(relay.clone(), token, gateway_addr.to_string())
         .with_machine_id(machine_id);
@@ -721,6 +746,8 @@ struct ProcSample {
     ms: u64,
     ticks: u64,
     rss_kib: u64,
+    /// utime+stime of the daemon's [`GATEWAY_THREAD`] threads (daemon samples only).
+    gateway_ticks: Option<u64>,
 }
 
 struct SocketSample {
@@ -742,7 +769,7 @@ fn sample_fields(path: &str) -> Result<Vec<Vec<u64>>, String> {
         .collect())
 }
 
-/// `<ms> <utime+stime ticks> <VmRSS KiB> [VmHWM KiB]` per line.
+/// `<ms> <utime+stime ticks> <VmRSS KiB> [VmHWM KiB [gateway thread ticks]]` per line.
 fn proc_samples(path: &str) -> Result<Vec<ProcSample>, String> {
     Ok(sample_fields(path)?
         .into_iter()
@@ -751,6 +778,7 @@ fn proc_samples(path: &str) -> Result<Vec<ProcSample>, String> {
             ms: fields[0],
             ticks: fields[1],
             rss_kib: fields[2],
+            gateway_ticks: fields.get(4).copied(),
         })
         .collect())
 }
@@ -772,6 +800,18 @@ fn cpu_seconds(samples: &[ProcSample], start: u64, end: u64, clk_tck: f64) -> Op
     let before = samples.iter().rev().find(|sample| sample.ms <= start)?;
     let after = samples.iter().find(|sample| sample.ms >= end)?;
     Some(after.ticks.saturating_sub(before.ticks) as f64 / clk_tck)
+}
+
+/// [`cpu_seconds`] of the gateway thread alone, over the same window samples.
+fn gateway_cpu_seconds(
+    samples: &[ProcSample],
+    start: u64,
+    end: u64,
+    clk_tck: f64,
+) -> Option<f64> {
+    let before = samples.iter().rev().find(|sample| sample.ms <= start)?;
+    let after = samples.iter().find(|sample| sample.ms >= end)?;
+    Some(after.gateway_ticks?.saturating_sub(before.gateway_ticks?) as f64 / clk_tck)
 }
 
 fn rss_delta_kib(samples: &[ProcSample], start: u64, end: u64) -> Option<f64> {
@@ -922,6 +962,9 @@ fn summarize(args: &Args) -> Outcome {
     }
     let (mut relay_per_mib, mut daemon_per_mib, mut wan_per_mib, mut payload) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut gateway_per_mib, mut bridge_per_mib) = (Vec::new(), Vec::new());
+    // Only a `--gateway-thread` daemon has a named gateway thread to charge.
+    let split_gateway = meta["gatewayThread"].as_u64() == Some(1);
     let (mut rtts, mut run_p95) = (Vec::new(), Vec::new());
     let mut per_run = Vec::new();
     for row in runs {
@@ -935,6 +978,15 @@ fn summarize(args: &Args) -> Outcome {
         let daemon_cpu = cpu_seconds(&daemon, start, end, daemon_clk)
             .ok_or_else(|| format!("daemon samples do not cover m2 run {}", row["run"]))?;
         let wan = socket_bytes(&sockets, start, end);
+        let gateway_cpu = if split_gateway {
+            let gateway_cpu = gateway_cpu_seconds(&daemon, start, end, daemon_clk)
+                .ok_or_else(|| format!("no gateway thread samples for m2 run {}", row["run"]))?;
+            gateway_per_mib.push(gateway_cpu / mib);
+            bridge_per_mib.push((daemon_cpu - gateway_cpu) / mib);
+            Some(gateway_cpu)
+        } else {
+            None
+        };
         let run_rtts: Vec<f64> = row["rttMs"]
             .as_array()
             .map(|values| values.iter().filter_map(Value::as_f64).collect())
@@ -951,6 +1003,7 @@ fn summarize(args: &Args) -> Outcome {
             "payloadMib": mib,
             "relayCpuS": relay_cpu,
             "daemonCpuS": daemon_cpu,
+            "gatewayCpuS": gateway_cpu,
             "wanBytes": wan,
             "rttMs": stats(&run_rtts),
         }));
@@ -974,6 +1027,10 @@ fn summarize(args: &Args) -> Outcome {
         "m6": {
             "daemonCpuSPerMib": stats(&daemon_per_mib),
             "wanBytesPerPayloadMib": stats(&wan_per_mib),
+            // The daemon total split into the synthetic gateway thread and everything else (the
+            // relay client and its bridge); present only with `--split-gateway`.
+            "gatewayCpuSPerMib": split_gateway.then(|| stats(&gateway_per_mib)),
+            "bridgeCpuSPerMib": split_gateway.then(|| stats(&bridge_per_mib)),
         },
     });
     // Written aside and renamed, so a document at `out` is always a finished one.
