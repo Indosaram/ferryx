@@ -170,56 +170,12 @@ agent_pid=$SSH_AGENT_PID
 ssh-add -q "$identity" 2>>"$out/run.log" || fail 1 "cannot load $identity into the run's ssh agent"
 
 token=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
-relay_sha=$(vps "sudo -n sha256sum '$relay_bin'" | awk '{print $1}')
-relay_clk=$(vps 'getconf CLK_TCK')
-{
-  echo "## isolation $(date -u +%FT%TZ)"
-  echo "relay binary: $relay_bin sha256=$relay_sha"
-  echo "\$ sudo iptables -C $rule"
-  vps "sudo -n iptables -C $rule" 2>&1 && echo "exit 0 (already present)" || echo "exit $? (absent; inserting)"
-} >>"$out/isolation.txt"
-if ! vps "sudo -n iptables -C $rule" 2>/dev/null; then
-  rule_inserted=1
-  vps "sudo -n iptables -I $rule" || fail 1 "cannot insert the iptables DROP rule for port $port"
-fi
-{
-  echo "\$ sudo iptables -C $rule"
-  vps "sudo -n iptables -C $rule" 2>&1; echo "exit $?"
-  echo "\$ sudo iptables -S INPUT"
-  vps 'sudo -n iptables -S INPUT'
-} >>"$out/isolation.txt" 2>&1
-vps "sudo -n iptables -C $rule" 2>/dev/null || fail 1 "iptables DROP rule for port $port is not in place"
-
-staging=1
-printf 'FERRYX_RELAY_MACHINE_TOKENS=%s\n' "$token" | vps "set -e
-  sudo -n install -d -o ferryx -g ferryx -m 700 ${PERF_DIR%/*} $PERF_DIR $PERF_DIR/home $PERF_DIR/account
-  sudo -n -u ferryx sh -c 'umask 077; cat > $PERF_DIR/token.env'
-  $AS_FERRYX systemd-run --user --quiet --collect --unit $UNIT \
-    -p EnvironmentFile=$PERF_DIR/token.env \
-    --setenv=HOME=$PERF_DIR/home \
-    --setenv=FERRYX_ACCOUNT_DATA_DIR=$PERF_DIR/account \
-    --setenv=FERRYX_RELAY_KEY_FILE=$PERF_DIR/machine_keys.json \
-    --setenv=FERRYX_RELAY_PORT=$port \
-    --setenv=FERRYX_DEPLOYMENT_MODE=selfhost \
-    --setenv=FERRYX_RELAY_REQUIRE_E2E=0 \
-    --setenv=MALLOC_ARENA_MAX=2 \
-    --setenv=RUST_LOG=warn \
-    '$relay_bin'" || fail 1 "cannot start the staging unit $UNIT"
-if ! vps "for i in \$(seq 1 75); do [ -n \"\$(sudo -n ss -Htln 'sport = :$port')\" ] && exit 0; sleep 0.2; done; exit 1"; then
-  vps "sudo -n journalctl _SYSTEMD_USER_UNIT=$UNIT.service -n 30 --no-pager" >>"$out/run.log" 2>&1 || true
-  fail 1 "staging relay did not listen on $port within 15s"
-fi
-relay_pid=$(vps "$AS_FERRYX systemctl --user show -p MainPID --value $UNIT")
-case "$relay_pid" in ''|0|*[!0-9]*) fail 1 "staging unit has no main pid" ;; esac
-log "staging relay up: pid $relay_pid, port $port, binary $relay_bin ($relay_sha)"
-
 remote_run=$(ssh -o BatchMode=yes "$harness_target" 'd=$HOME/code/ferryx-wt/.evidence/relay-perf-wave2/run-$(date +%Y%m%d%H%M%S)-$$; mkdir -p "$d" && echo "$d"')
 printf '%s\n' "$token" | ssh -o BatchMode=yes "$harness_target" "umask 077; cat > '$remote_run/token'"
 
 ssh -o BatchMode=yes "$harness_target" "cat > '$remote_run/harness.sh'" <<'HARNESS'
 set -euo pipefail
-RUN=$1 rev=$2 vps_addr=$3 vps_ip=$4 relay_pid=$5 port=$6 cport=$7 runs_m1=$8 runs_m2=$9
-m2_secs=${10} machine=${11} advertise=${12} label=${13} relay_sha=${14} relay_bin=${15} relay_clk=${16}
+phase=$1 RUN=$2 rev=$3 label=$4
 cd "$RUN"
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
 C=$HOME/code/ferryx T=$HOME/code/ferryx-wt LPORT=18443 W='' pids=()
@@ -231,11 +187,12 @@ cleanup() {
   wait 2>/dev/null || true
   if [ -n "$W" ]; then git -C "$C" worktree remove --force "$W" || true; git -C "$C" worktree prune || true; fi
   rm -rf "$TARGET" "$BUILD_DIR"
-  rm -f token relay_perf
+  [ "$phase" = build ] && [ "$rc" = 0 ] || rm -f token relay_perf
   exit "$rc"
 }
 trap cleanup EXIT
 
+if [ "$phase" = build ]; then
 export PATH=$HOME/.cargo/bin:$PATH
 log "building the harness at $rev"
 [ -d "$C/.git" ] || git clone -q https://github.com/Indosaram/ferryx "$C"
@@ -250,7 +207,14 @@ fi
 cp "$TARGET/release/examples/relay_perf" ./relay_perf
 git -C "$C" worktree remove --force "$W"; git -C "$C" worktree prune; W=''
 rm -rf "$TARGET" "$BUILD_DIR"
+echo "$harness_commit" >harness-commit.txt
 log "harness $harness_commit built"
+exit 0
+fi
+
+vps_addr=$5 vps_ip=$6 relay_pid=$7 port=$8 cport=$9 runs_m1=${10} runs_m2=${11} m2_secs=${12} machine=${13}
+advertise=${14} relay_sha=${15} relay_bin=${16} relay_clk=${17}
+harness_commit=$(cat harness-commit.txt)
 
 if command -v nc >/dev/null 2>&1; then
   outside="nc -z -w 3 $vps_ip $port"; ext=0; nc -z -w 3 "$vps_ip" "$port" >outside.out 2>&1 || ext=$?
@@ -258,7 +222,7 @@ else
   outside="bash /dev/tcp/$vps_ip/$port (nc not installed)"; ext=0
   timeout 5 bash -c "exec 3<>/dev/tcp/$vps_ip/$port" >outside.out 2>&1 || ext=$?
 fi
-{ echo "\$ $outside   # from $(hostname)"; cat outside.out; echo "exit $ext"; } >outside-reachability.txt
+{ echo "\$ $outside   # from $(uname -n)"; cat outside.out; echo "exit $ext"; } >outside-reachability.txt
 cat outside-reachability.txt
 [ "$ext" != 0 ] || { log "staging port $port is reachable from outside; refusing to measure"; exit 4; }
 
@@ -329,7 +293,7 @@ sleep 1
 cat >meta.json <<META
 {"label":"$label","relayBin":"$relay_bin","relaySha256":"$relay_sha","relayPid":$relay_pid,
  "stagingPort":$port,"connectPort":$cport,"relayMode":"legacy token, FERRYX_DEPLOYMENT_MODE=selfhost, FERRYX_RELAY_REQUIRE_E2E=0, plain HTTP",
- "harnessHost":"$(hostname)","harnessKernel":"$(uname -sr)","harnessRev":"$rev","harnessCommit":"$harness_commit",
+ "harnessHost":"$(uname -n)","harnessKernel":"$(uname -sr)","harnessRev":"$rev","harnessCommit":"$harness_commit",
  "advertiseWsBridge":$advertise,"wsBridgeEffective":false,"m1Runs":$runs_m1,"m2Runs":$runs_m2,"m2Secs":$m2_secs,
  "m2BytesPerSec":2097152,"m2MsgBytes":1024,"m2ProbeHz":10,"m2Direction":"host to browser (terminal output)",
  "sampler":"/proc/<pid>/stat utime+stime and /proc/<pid>/status VmRSS/VmHWM every 200 ms; pidstat is not installed on the relay host",
@@ -342,11 +306,56 @@ META
   --daemon-clk-tck "$(getconf CLK_TCK)" --m1-runs "$runs_m1" --m2-runs "$runs_m2" --meta meta.json --out "$label.json"
 log "summary written"
 HARNESS
+ssh -A -o BatchMode=yes "$harness_target" bash -l "$remote_run/harness.sh" build "$remote_run" "$rev" "$label" \
+  </dev/null >>"$out/harness.log" 2>&1 || fail 1 "harness build failed on $harness_host; see $out/harness.log"
+
+relay_sha=$(vps "sudo -n sha256sum '$relay_bin'" | awk '{print $1}')
+relay_clk=$(vps 'getconf CLK_TCK')
+{
+  echo "## isolation $(date -u +%FT%TZ)"
+  echo "relay binary: $relay_bin sha256=$relay_sha"
+  echo "\$ sudo iptables -C $rule"
+  vps "sudo -n iptables -C $rule" 2>&1 && echo "exit 0 (already present)" || echo "exit $? (absent; inserting)"
+} >>"$out/isolation.txt"
+if ! vps "sudo -n iptables -C $rule" 2>/dev/null; then
+  rule_inserted=1
+  vps "sudo -n iptables -I $rule" || fail 1 "cannot insert the iptables DROP rule for port $port"
+fi
+{
+  echo "\$ sudo iptables -C $rule"
+  vps "sudo -n iptables -C $rule" 2>&1; echo "exit $?"
+  echo "\$ sudo iptables -S INPUT"
+  vps 'sudo -n iptables -S INPUT'
+} >>"$out/isolation.txt" 2>&1
+vps "sudo -n iptables -C $rule" 2>/dev/null || fail 1 "iptables DROP rule for port $port is not in place"
+
+staging=1
+printf 'FERRYX_RELAY_MACHINE_TOKENS=%s\n' "$token" | vps "set -e
+  sudo -n install -d -o ferryx -g ferryx -m 700 ${PERF_DIR%/*} $PERF_DIR $PERF_DIR/home $PERF_DIR/account
+  sudo -n -u ferryx sh -c 'umask 077; cat > $PERF_DIR/token.env'
+  $AS_FERRYX systemd-run --user --quiet --collect --unit $UNIT \
+    -p EnvironmentFile=$PERF_DIR/token.env \
+    --setenv=HOME=$PERF_DIR/home \
+    --setenv=FERRYX_ACCOUNT_DATA_DIR=$PERF_DIR/account \
+    --setenv=FERRYX_RELAY_KEY_FILE=$PERF_DIR/machine_keys.json \
+    --setenv=FERRYX_RELAY_PORT=$port \
+    --setenv=FERRYX_DEPLOYMENT_MODE=selfhost \
+    --setenv=FERRYX_RELAY_REQUIRE_E2E=0 \
+    --setenv=MALLOC_ARENA_MAX=2 \
+    --setenv=RUST_LOG=warn \
+    '$relay_bin'" || fail 1 "cannot start the staging unit $UNIT"
+if ! vps "for i in \$(seq 1 75); do [ -n \"\$(sudo -n ss -Htln 'sport = :$port')\" ] && exit 0; sleep 0.2; done; exit 1"; then
+  vps "sudo -n journalctl _SYSTEMD_USER_UNIT=$UNIT.service -n 30 --no-pager" >>"$out/run.log" 2>&1 || true
+  fail 1 "staging relay did not listen on $port within 15s"
+fi
+relay_pid=$(vps "$AS_FERRYX systemctl --user show -p MainPID --value $UNIT")
+case "$relay_pid" in ''|0|*[!0-9]*) fail 1 "staging unit has no main pid" ;; esac
+log "staging relay up: pid $relay_pid, port $port, binary $relay_bin ($relay_sha)"
+
 harness_rc=0
-ssh -A -o BatchMode=yes "$harness_target" bash -l "$remote_run/harness.sh" \
-  "$remote_run" "$rev" "$vps_addr" "$vps_ip" "$relay_pid" "$port" "$connect_port" "$runs_m1" "$runs_m2" \
-  "$m2_secs" "$MACHINE_ID" "$advertise" "$label" "$relay_sha" "$relay_bin" "$relay_clk" \
-  </dev/null >>"$out/harness.log" 2>&1 || harness_rc=$?
+ssh -A -o BatchMode=yes "$harness_target" bash -l "$remote_run/harness.sh" measure "$remote_run" "$rev" "$label" \
+  "$vps_addr" "$vps_ip" "$relay_pid" "$port" "$connect_port" "$runs_m1" "$runs_m2" "$m2_secs" "$MACHINE_ID" \
+  "$advertise" "$relay_sha" "$relay_bin" "$relay_clk" </dev/null >>"$out/harness.log" 2>&1 || harness_rc=$?
 
 ssh -o BatchMode=yes "$harness_target" "rm -f '$remote_run/token' '$remote_run/relay_perf'; tar -C '$remote_run' -czf - ." \
   | tar -xzf - -C "$out/raw" || log "could not copy the raw results back from $harness_host"
