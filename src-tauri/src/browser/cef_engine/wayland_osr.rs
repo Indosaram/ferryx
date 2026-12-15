@@ -41,7 +41,7 @@ pub enum OffscreenUnavailable {
     /// The compositor does not offer `wp_viewporter`, which maps a frame onto a pane at any
     /// scale.
     NoViewporter,
-    /// The installed engine predates off-screen tabs (`156.2.0-ferryx.1`).
+    /// The installed engine predates off-screen tabs (older than `156.2.0-ferryx.3`).
     EngineTooOld,
 }
 

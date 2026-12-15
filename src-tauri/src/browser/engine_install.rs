@@ -281,32 +281,23 @@ pub fn dir_version(dir: &Path) -> String {
     version_of(&name).to_string()
 }
 
-/// The first engine version that paints tabs off screen on `os` (`std::env::consts::OS`):
-/// Linux engines do since ferryx.2 (native Wayland), macOS and Windows engines since ferryx.3
-/// (headless). Earlier engines ignore `--ferryx-osr`.
-pub fn first_offscreen_version(os: &str) -> &'static str {
-    if os == "linux" {
-        "156.2.0-ferryx.2"
-    } else {
-        "156.2.0-ferryx.3"
-    }
-}
+/// The first engine version that paints tabs off screen, on every OS. The published
+/// `156.2.0-ferryx.2` archives predate `engine/osr.rs` on all three platforms: their Linux
+/// `ferryx_engine` holds no `ferryx-osr` switch nor `osr-buffer`/`osr-frame` lines, so it
+/// ignores `--ferryx-osr`, opens an X11 window (and exits without an X server), and never
+/// paints a frame Ferryx could read.
+pub const FIRST_OFFSCREEN_VERSION: &str = "156.2.0-ferryx.3";
 
-/// Whether engine `version` paints its tabs off screen on `os`. A dev engine (no version in its
+/// Whether engine `version` paints its tabs off screen. A dev engine (no version in its
 /// directory name) is taken to be current.
-pub fn version_supports_offscreen(os: &str, version: &str) -> bool {
-    let earlier: &[&str] = if os == "linux" {
-        &["156.2.0-ferryx.1"]
-    } else {
-        &["156.2.0-ferryx.1", "156.2.0-ferryx.2"]
-    };
-    !earlier.contains(&version)
+pub fn version_supports_offscreen(version: &str) -> bool {
+    !["156.2.0-ferryx.1", "156.2.0-ferryx.2"].contains(&version)
 }
 
 /// Whether the engine in `engine_dir` can paint its tabs off screen (a native Wayland session,
 /// or a headless engine on any OS).
 pub fn supports_offscreen(engine_dir: &Path) -> bool {
-    version_supports_offscreen(std::env::consts::OS, &dir_version(engine_dir))
+    version_supports_offscreen(&dir_version(engine_dir))
 }
 
 /// `156.2.0-ferryx.1_0123456789ab` -> `156.2.0-ferryx.1`; a pre-pointer dir is just the version.
@@ -1230,13 +1221,10 @@ mod tests {
         assert!(!supports_offscreen(Path::new(
             "/data/browser-engine/156.2.0-ferryx.1"
         )));
-        // ferryx.2 paints off screen on Linux only; ferryx.3 everywhere.
-        assert_eq!(
-            supports_offscreen(Path::new(
-                "/data/browser-engine/156.2.0-ferryx.2_0123456789ab"
-            )),
-            cfg!(target_os = "linux")
-        );
+        // The published ferryx.2 predates off-screen tabs on every OS; ferryx.3 paints them.
+        assert!(!supports_offscreen(Path::new(
+            "/data/browser-engine/156.2.0-ferryx.2_0123456789ab"
+        )));
         assert!(supports_offscreen(Path::new(
             "/data/browser-engine/156.2.0-ferryx.3_0123456789ab"
         )));
@@ -1246,15 +1234,11 @@ mod tests {
     }
 
     #[test]
-    fn macos_and_windows_need_ferryx_3_for_off_screen_tabs() {
-        for os in ["macos", "windows"] {
-            assert!(!version_supports_offscreen(os, "156.2.0-ferryx.2"), "{os}");
-            assert!(version_supports_offscreen(os, "156.2.0-ferryx.3"), "{os}");
-            assert_eq!(first_offscreen_version(os), "156.2.0-ferryx.3");
-        }
-        assert!(version_supports_offscreen("linux", "156.2.0-ferryx.2"));
-        assert!(!version_supports_offscreen("linux", "156.2.0-ferryx.1"));
-        assert_eq!(first_offscreen_version("linux"), "156.2.0-ferryx.2");
+    fn every_os_needs_ferryx_3_for_off_screen_tabs() {
+        assert!(!version_supports_offscreen("156.2.0-ferryx.1"));
+        assert!(!version_supports_offscreen("156.2.0-ferryx.2"));
+        assert!(version_supports_offscreen("156.2.0-ferryx.3"));
+        assert!(version_supports_offscreen(FIRST_OFFSCREEN_VERSION));
     }
 
     #[test]

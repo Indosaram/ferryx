@@ -94,25 +94,23 @@ pub fn headless_profile_dir(data_root: &Path) -> PathBuf {
     crate::browser::data_paths::named_profile_dir(data_root, HEADLESS_PROFILE_ID)
 }
 
-/// Whether a headless tab can open on `os` (`std::env::consts::OS`), given whether an engine is
-/// published for this platform and the version of the engine installed (`None`: none is).
-/// An engine that cannot paint off screen is refused with a typed error: a headless tab never
-/// falls back to a window.
+/// Whether a headless tab can open, given whether an engine is published for this platform and
+/// the version of the engine installed (`None`: none is). An engine that cannot paint off
+/// screen is refused with a typed error: a headless tab never falls back to a window.
 pub fn engine_readiness(
-    os: &str,
     published: bool,
     installed: Option<&str>,
 ) -> Result<(), RemoteBrowserError> {
     let unsupported = |installed: Option<&str>| RemoteBrowserError::EngineOffscreenUnsupported {
         installed: installed.map(str::to_string),
-        required: engine_install::first_offscreen_version(os).to_string(),
+        required: engine_install::FIRST_OFFSCREEN_VERSION.to_string(),
     };
     match installed {
-        Some(version) if engine_install::version_supports_offscreen(os, version) => Ok(()),
+        Some(version) if engine_install::version_supports_offscreen(version) => Ok(()),
         Some(version) => Err(unsupported(Some(version))),
         None if !published => Err(RemoteBrowserError::EngineNotInstalled { installable: false }),
         // Installing the published engine is only offered when it could serve the tab.
-        None if engine_install::version_supports_offscreen(os, engine_install::ENGINE_VERSION) => {
+        None if engine_install::version_supports_offscreen(engine_install::ENGINE_VERSION) => {
             Err(RemoteBrowserError::EngineNotInstalled { installable: true })
         }
         None => Err(unsupported(None)),
@@ -574,7 +572,9 @@ pub fn encode_frame(
     }
     let rgb: Vec<u8> = frame
         .bgra
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]])
         .collect();
     let mut image = image::RgbImage::from_raw(width, height, rgb)
@@ -760,7 +760,6 @@ mod cef {
             let installed = cef_engine::engine_dir(&self.data_root)
                 .map(|dir| engine_install::dir_version(&dir));
             engine_readiness(
-                std::env::consts::OS,
                 engine_install::platform_key().is_some(),
                 installed.as_deref(),
             )
@@ -820,11 +819,7 @@ mod cef {
         }
 
         fn frame(&self, tab: &str) -> Option<HeadlessFrame> {
-            cef_engine::headless_osr::frame(tab).map(|frame| HeadlessFrame {
-                width: frame.width,
-                height: frame.height,
-                bgra: frame.bgra,
-            })
+            offscreen_frame(tab)
         }
 
         fn evaluate<'a>(
@@ -864,6 +859,15 @@ mod cef {
                 Ok(())
             })
         }
+    }
+
+    /// The latest page of `tab`, as the engine's off-screen frames left it.
+    pub(super) fn offscreen_frame(tab: &str) -> Option<HeadlessFrame> {
+        cef_engine::headless_osr::frame(tab).map(|frame| HeadlessFrame {
+            width: frame.width,
+            height: frame.height,
+            bgra: frame.bgra,
+        })
     }
 
     /// Hands the engine's tab events on, and answers what a headless tab has nobody to ask:

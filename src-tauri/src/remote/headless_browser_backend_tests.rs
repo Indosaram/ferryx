@@ -1,6 +1,8 @@
 use super::*;
 use crate::remote::activity_lease::ActivityLease;
 
+pub(crate) type FrameSource = Box<dyn Fn(&str) -> Option<HeadlessFrame> + Send + Sync>;
+
 /// An engine that opens no process: tabs, frames, page answers and installs are scripted.
 pub(crate) struct FakeEngine {
     readiness: Mutex<Result<(), RemoteBrowserError>>,
@@ -8,6 +10,8 @@ pub(crate) struct FakeEngine {
     pub(crate) closed: Mutex<Vec<String>>,
     events: Mutex<Option<TabEvents>>,
     frame: Mutex<Option<HeadlessFrame>>,
+    /// When set, a tab's frame is read from here instead of `frame`.
+    pub(crate) frame_source: Mutex<Option<FrameSource>>,
     eval_answer: Mutex<String>,
     /// Held installs wait for this to be sent before they finish.
     install_gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
@@ -27,6 +31,7 @@ impl FakeEngine {
             closed: Mutex::new(Vec::new()),
             events: Mutex::new(None),
             frame: Mutex::new(None),
+            frame_source: Mutex::new(None),
             eval_answer: Mutex::new("undefined".into()),
             install_gate: Mutex::new(None),
             open_failure: Mutex::new(None),
@@ -86,8 +91,11 @@ impl HeadlessEngine for FakeEngine {
         Ok(())
     }
 
-    fn frame(&self, _tab: &str) -> Option<HeadlessFrame> {
-        self.frame.lock().clone()
+    fn frame(&self, tab: &str) -> Option<HeadlessFrame> {
+        match self.frame_source.lock().as_ref() {
+            Some(source) => source(tab),
+            None => self.frame.lock().clone(),
+        }
     }
 
     fn evaluate<'a>(
@@ -121,57 +129,36 @@ fn scope() -> DesktopScope {
 }
 
 #[test]
-fn linux_serves_headless_tabs_with_the_published_engine() {
-    assert_eq!(
-        engine_readiness("linux", true, Some("156.2.0-ferryx.2")),
-        Ok(())
-    );
-    assert_eq!(
-        engine_readiness("linux", true, None),
-        Err(RemoteBrowserError::EngineNotInstalled { installable: true })
-    );
-    assert_eq!(
-        engine_readiness("linux", true, Some("156.2.0-ferryx.1")),
-        Err(RemoteBrowserError::EngineOffscreenUnsupported {
-            installed: Some("156.2.0-ferryx.1".into()),
-            required: "156.2.0-ferryx.2".into(),
-        })
-    );
-}
-
-#[test]
-fn macos_and_windows_refuse_an_engine_that_cannot_paint_off_screen() {
-    for os in ["macos", "windows"] {
+fn every_os_refuses_an_engine_that_cannot_paint_off_screen() {
+    // The published ferryx.2 has no off-screen tabs on any OS (its Linux build exits without an
+    // X server and never paints a frame), so it is a typed refusal, not a tab with no frames.
+    for installed in ["156.2.0-ferryx.1", "156.2.0-ferryx.2"] {
         assert_eq!(
-            engine_readiness(os, true, Some("156.2.0-ferryx.2")),
+            engine_readiness(true, Some(installed)),
             Err(RemoteBrowserError::EngineOffscreenUnsupported {
-                installed: Some("156.2.0-ferryx.2".into()),
+                installed: Some(installed.into()),
                 required: "156.2.0-ferryx.3".into(),
             }),
-            "{os}"
-        );
-        assert_eq!(
-            engine_readiness(os, true, Some("156.2.0-ferryx.3")),
-            Ok(()),
-            "{os}"
+            "{installed}"
         );
     }
-    // The published engine cannot serve the tab there, so no install is offered either.
-    if !engine_install::version_supports_offscreen("macos", engine_install::ENGINE_VERSION) {
-        assert_eq!(
-            engine_readiness("macos", true, None),
-            Err(RemoteBrowserError::EngineOffscreenUnsupported {
-                installed: None,
-                required: "156.2.0-ferryx.3".into(),
-            })
-        );
-    }
+    assert_eq!(engine_readiness(true, Some("156.2.0-ferryx.3")), Ok(()));
+    // Installing is offered only when the published engine could serve the tab.
+    let expected = if engine_install::version_supports_offscreen(engine_install::ENGINE_VERSION) {
+        Err(RemoteBrowserError::EngineNotInstalled { installable: true })
+    } else {
+        Err(RemoteBrowserError::EngineOffscreenUnsupported {
+            installed: None,
+            required: "156.2.0-ferryx.3".into(),
+        })
+    };
+    assert_eq!(engine_readiness(true, None), expected);
 }
 
 #[test]
 fn a_platform_with_no_published_engine_is_not_installable() {
     assert_eq!(
-        engine_readiness("linux", false, None),
+        engine_readiness(false, None),
         Err(RemoteBrowserError::EngineNotInstalled { installable: false })
     );
 }

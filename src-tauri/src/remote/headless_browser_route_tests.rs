@@ -423,6 +423,101 @@ async fn closing_a_tab_the_headless_browser_does_not_own_is_not_found() {
     assert!(engine.closed.lock().is_empty());
 }
 
+/// A daemon's headless tab, end to end: the engine's off-screen frame lands in the tab's copy
+/// (`headless_osr`, which `cef_engine::read_events` feeds from each `osr-buffer` and `osr-frame`
+/// line), and a viewer subscribed on the tab's browser socket receives that page as a
+/// screencast frame. A frame that never reaches the socket fails here.
+#[cfg(all(
+    feature = "desktop",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
+#[tokio::test]
+async fn an_off_screen_frame_reaches_a_subscribed_viewer_socket() {
+    use crate::browser::cef_engine::headless_osr;
+    use crate::remote::browser_protocol::{decode_binary_frame, BrowserImageFormat};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let engine = FakeEngine::ready();
+    *engine.frame_source.lock() = Some(Box::new(super::cef::offscreen_frame));
+    let gateway = Gateway::start(Some(engine.clone())).await;
+    let control = gateway.token(DevicePermission::Control);
+    let (status, body) = gateway.open(Some(&control), "https://example.com").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let opened: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let browser_id = opened["browserId"].as_str().unwrap().to_string();
+    let tab = engine.opened.lock()[0].0.clone();
+
+    // The engine announces a 2x2 buffer of one slot, then a frame that paints all of it red.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ferryx-osr-route-test");
+    std::fs::write(&path, [0u8, 0, 255, 255].repeat(4)).unwrap();
+    headless_osr::set_buffer(&tab, 1, 2, 2, 8, 1, path.to_str().unwrap()).unwrap();
+    let whole = ferryx_browser_engine_protocol::Rect {
+        x: 0,
+        y: 0,
+        width: 2,
+        height: 2,
+    };
+    assert!(headless_osr::present(&tab, 1, 0, &[whole]));
+
+    let ticket: serde_json::Value = gateway
+        .client
+        .post(format!("{}/api/v1/socket-ticket", gateway.base))
+        .bearer_auth(&control)
+        .json(&serde_json::json!({ "target": format!("/api/v1/browser/{browser_id}") }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ticket = ticket["ticket"].as_str().expect("a socket ticket");
+    let address = gateway.base.trim_start_matches("http://");
+    let url = format!("ws://{address}/api/v1/browser/{browser_id}?ticket={ticket}");
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let subscribe = serde_json::json!({
+        "type": "browserSubscribe",
+        "requestId": "sub-1",
+        "viewerInstanceId": "viewer-1",
+        "options": { "format": "png", "intervalMs": 50, "maxEdge": 2048 },
+    });
+    socket
+        .send(Message::Text(subscribe.to_string().into()))
+        .await
+        .unwrap();
+
+    // The hello and the subscription answer come first; the frame follows within the deadline.
+    let mut replies = Vec::new();
+    let frame = loop {
+        let message = tokio::time::timeout(std::time::Duration::from_secs(10), socket.next())
+            .await
+            .unwrap_or_else(|_| panic!("no screencast frame within the deadline: {replies:?}"))
+            .expect("the browser socket stays open")
+            .unwrap();
+        match message {
+            Message::Binary(bytes) => break decode_binary_frame(&bytes).expect("a screencast frame"),
+            Message::Text(text) => {
+                let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_ne!(reply["type"], "browserError", "{reply}");
+                replies.push(reply);
+            }
+            _ => {}
+        }
+    };
+    let types: Vec<_> = replies.iter().map(|reply| reply["type"].clone()).collect();
+    assert_eq!(types, ["browserHello", "browserSubscribed"]);
+    assert_eq!(frame.format, BrowserImageFormat::Png);
+    let page = image::load_from_memory(&frame.image_bytes)
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(page.dimensions(), (2, 2));
+    assert!(page.pixels().all(|pixel| pixel.0 == [255, 0, 0]));
+
+    drop(socket);
+    headless_osr::forget(&tab);
+}
+
 type EventsSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
