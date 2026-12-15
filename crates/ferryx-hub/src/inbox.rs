@@ -1507,12 +1507,23 @@ mod tests {
     }
 
     /// A failing cron job stores "cron script failed with Some(1): boom" as both its snippet
-    /// and its proposed action; its digest line says only the cause.
+    /// and its proposed action; once its problem has been quiet for a day the owner section
+    /// lists it, and its line says only the cause.
     #[tokio::test]
     async fn a_cron_failure_line_says_only_the_cause() {
         let pool = crate::storage::memory().await.unwrap();
         let now = Utc::now();
         let at = (now - TimeDelta::hours(1)).to_rfc3339();
+        let quiet = (now - TimeDelta::hours(40)).to_rfc3339();
+        sqlx::query(
+            "INSERT INTO cron_problems(id, job_id, summary, created_at, status, kind, signature, detail, updated_at)
+             VALUES('p1', 'job-a', 'boom', ?, 'needs_owner', 'failed', 'sig', 'boom', ?)",
+        )
+        .bind(&quiet)
+        .bind(&quiet)
+        .execute(&pool)
+        .await
+        .unwrap();
         let mut tx = pool.begin_write().await.unwrap();
         crate::schedule::upsert_cron_owner_item(
             &mut tx,
@@ -1529,7 +1540,10 @@ mod tests {
         .unwrap();
         tx.commit().await.unwrap();
         let digest = build_scheduled_digest(&pool, now).await.unwrap().unwrap();
-        assert!(digest.lines().any(|line| line == "- [크론] job-a: boom"), "{digest}");
+        assert!(
+            digest.lines().any(|line| line == "- [크론] job-a: boom"),
+            "{digest}"
+        );
     }
 
     /// Every section at once and each of them oversized (forty owner items with long links,
@@ -1595,9 +1609,15 @@ mod tests {
         let digest = build_scheduled_digest(&pool, now).await.unwrap().unwrap();
         assert!(digest.len() <= DIGEST_MAX_BYTES, "{} bytes", digest.len());
         assert_eq!(crate::chat::mrkdwn::render(&digest).len(), 1);
-        assert!(digest.starts_with("## 대표 확인 필요 — 40곳, 40건\n- [메일] "), "{digest}");
+        assert!(
+            digest.starts_with("## 대표 확인 필요 — 40곳, 40건\n- [메일] "),
+            "{digest}"
+        );
         assert!(digest.contains("\n## 다시 로그인 필요\n"), "{digest}");
-        assert!(digest.contains("\n봇이 처리할 수 있는 항목 5건"), "{digest}");
+        assert!(
+            digest.contains("\n봇이 처리할 수 있는 항목 5건"),
+            "{digest}"
+        );
         assert!(
             digest
                 .lines()
