@@ -1301,6 +1301,56 @@ async fn ssh_input_probe(path: &str) {
     server.stop().await;
 }
 
+/// SSH-pane keystrokes keep the host awake like local-pane ones; a terminal report the client's
+/// terminal sends back (here a focus-in) is not the user typing and does not.
+#[tokio::test]
+async fn ssh_pane_input_extends_the_awake_lease_but_a_terminal_report_does_not() {
+    use crate::remote::backend::RemoteRecoveryStatus;
+    use crate::terminal::remote::RemoteConnectionState::Connected;
+    let mut backend = SocketBackend::new(None);
+    let (tx, _) = tokio::sync::watch::channel(RemoteRecoveryStatus {
+        state: Connected,
+        generation: 7,
+    });
+    Arc::get_mut(&mut backend).unwrap().recovery_tx = Some(tx);
+    let state = socket_state(backend.clone());
+    let (token, _) = pair(&state, DevicePermission::Control);
+    let server = SecurityServer::start(Arc::clone(&state)).await;
+    let mut socket = open_ws_stream(server.addr, "/api/v1/terminal/session", Some(&token)).await;
+    recovery_status(&mut socket, "connected", "7").await;
+    frame(&mut socket).await;
+    let attached = state
+        .activity_lease
+        .last_activity()
+        .expect("the attach is activity");
+
+    write_client_ws_frame(
+        &mut socket,
+        1,
+        br#"{"type":"remoteWrite","generation":"7","data":"\u001b[I"}"#,
+    )
+    .await;
+    // The backend echoes every accepted write, so its frame shows the report was handled.
+    frame(&mut socket).await;
+    assert_eq!(backend.completed_inputs.load(Ordering::SeqCst), 1);
+    assert_eq!(state.activity_lease.last_activity(), Some(attached));
+
+    write_client_ws_frame(
+        &mut socket,
+        1,
+        br#"{"type":"remoteWrite","generation":"7","data":"typed"}"#,
+    )
+    .await;
+    frame(&mut socket).await;
+    assert_eq!(backend.completed_inputs.load(Ordering::SeqCst), 2);
+    assert!(state
+        .activity_lease
+        .last_activity()
+        .is_some_and(|at| at > attached));
+    drop(socket);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn ssh_reconnect_safety_web_raw_status_input_probe() {
     ssh_input_probe("/api/v1/terminal/session").await;

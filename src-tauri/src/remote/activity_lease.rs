@@ -5,7 +5,12 @@
 //! - a remote WebSocket attach ([`ActivityLease::attach`]), as long as the client sent input
 //!   within [`IDLE_RELEASE`];
 //! - a chat turn running for a remote device ([`ActivityLease::hold_during_turn`]);
-//! - authenticated remote HTTP activity within the sliding [`HTTP_ACTIVITY_LEASE`].
+//! - a remote device's user write over HTTP within the sliding [`HTTP_ACTIVITY_LEASE`] (reads,
+//!   heartbeats and other client-timed requests do not count; see the gateway's
+//!   `is_user_activity`).
+//!
+//! Only a paired device's bearer counts as remote. The loopback browser session and the desktop's
+//! own in-process chat are local use and never take the lease.
 //!
 //! The guard is released while the host runs on battery below [`BATTERY_FLOOR_PERCENT`] and
 //! taken again once it charges or climbs back above it.
@@ -28,7 +33,7 @@ use tokio::time::Instant;
 
 use crate::power::sleep_inhibit::{on_battery_below, SystemAwakeGuard};
 
-/// How long one authenticated HTTP request, a detach or a finished turn keeps the host awake.
+/// How long one remote user write, a detach or a finished turn keeps the host awake.
 pub const HTTP_ACTIVITY_LEASE: Duration = Duration::from_secs(5 * 60);
 /// How long an open socket keeps the host awake after the client's last input or activity.
 pub const IDLE_RELEASE: Duration = Duration::from_secs(30 * 60);
@@ -188,6 +193,11 @@ impl ActivityLease {
     }
 
     #[cfg(test)]
+    pub(crate) fn last_activity(&self) -> Option<Instant> {
+        self.shared.demand.lock().last_activity
+    }
+
+    #[cfg(test)]
     pub(crate) fn wanted(&self) -> bool {
         self.shared.demand.lock().wanted_at(Instant::now())
     }
@@ -205,7 +215,7 @@ impl ActivityLease {
         }
     }
 
-    /// Records client input or authenticated remote HTTP activity.
+    /// Records remote client input or a remote device's user write.
     pub fn touch(&self) {
         self.shared.touch();
     }
