@@ -1439,7 +1439,7 @@ mod tests {
     #[test]
     fn the_contract_teaches_the_project_assistant_tokens() {
         let dir = TempDir::new();
-        let profile = MhcProfile::new(dir.path(), routed(&OWNER_ENV));
+        let profile = MhcProfile::new(dir.path(), MhcProfileConfig::default());
         profile.prepare().unwrap();
         let path = profile.instructions_path();
         let written = std::fs::read_to_string(&path).unwrap();
