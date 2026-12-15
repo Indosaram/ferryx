@@ -496,7 +496,9 @@ async fn an_off_screen_frame_reaches_a_subscribed_viewer_socket() {
             .expect("the browser socket stays open")
             .unwrap();
         match message {
-            Message::Binary(bytes) => break decode_binary_frame(&bytes).expect("a screencast frame"),
+            Message::Binary(bytes) => {
+                break decode_binary_frame(&bytes).expect("a screencast frame")
+            }
             Message::Text(text) => {
                 let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
                 assert_ne!(reply["type"], "browserError", "{reply}");

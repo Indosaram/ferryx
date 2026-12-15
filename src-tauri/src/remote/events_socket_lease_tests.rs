@@ -137,7 +137,10 @@ async fn a_closed_events_socket_releases_the_awake_lease_after_the_http_lease() 
         .await
         .expect("the gateway notices the close at once, not at its next event");
     assert!(
-        matches!(answer, None | Some(Ok(ClientMessage::Close(_))) | Some(Err(_))),
+        matches!(
+            answer,
+            None | Some(Ok(ClientMessage::Close(_))) | Some(Err(_))
+        ),
         "{answer:?}"
     );
     let detached = Instant::now();
@@ -150,17 +153,33 @@ async fn a_closed_events_socket_releases_the_awake_lease_after_the_http_lease() 
         gateway.request("GET", history, &token, None).await;
         let presence = serde_json::json!({ "visible": true });
         gateway
-            .request("POST", "/api/v1/push/panel-presence", &token, Some(presence))
+            .request(
+                "POST",
+                "/api/v1/push/panel-presence",
+                &token,
+                Some(presence),
+            )
             .await;
-        assert!(lease.borrow().held, "released {:?} after the close", detached.elapsed());
+        assert!(
+            lease.borrow().held,
+            "released {:?} after the close",
+            detached.elapsed()
+        );
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
-    assert_eq!(state.activity_lease.last_activity(), tail_started, "a poll moved the lease");
+    assert_eq!(
+        state.activity_lease.last_activity(),
+        tail_started,
+        "a poll moved the lease"
+    );
 
-    tokio::time::timeout(Duration::from_secs(20), lease.wait_for(|status| !status.held))
-        .await
-        .expect("the lease ends once the tail has run")
-        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        lease.wait_for(|status| !status.held),
+    )
+    .await
+    .expect("the lease ends once the tail has run")
+    .unwrap();
     let held_for = detached.elapsed();
     assert!(
         held_for >= HTTP_ACTIVITY_LEASE && held_for < HTTP_ACTIVITY_LEASE + SOON,
