@@ -98,21 +98,31 @@ pub async fn any_open_record(pool: &SqlitePool) -> Result<bool, sqlx::Error> {
     .await
 }
 
-/// The first line of a [`project_picture`].
-pub const PICTURE_TITLE: &str = "Project picture (from the Ferryx supervisor):";
-/// Most open record entries a picture carries: the newest ones.
-pub const PICTURE_MAX_ENTRIES: usize = 12;
-/// Longest picture, in characters; lines past it are dropped and the last one is cut.
-pub const PICTURE_MAX_CHARS: usize = 3000;
-/// Longest session title in a picture line.
-const PICTURE_TITLE_CHARS: usize = 80;
+/// What follows [`project_record::PICTURE_HEADER`] on the first line of a
+/// [`session_project_picture`], telling the session who wrote it.
+pub const SESSION_PICTURE_SOURCE: &str = "(from the Ferryx supervisor):";
+/// The line a [`session_project_picture`] puts before its session lines.
+pub const SESSION_PICTURE_SESSIONS: &str =
+    "Agent sessions of this project now (yours may be one of them):";
+/// Most open record entries a session picture carries: the newest ones.
+pub const SESSION_PICTURE_MAX_ENTRIES: usize = 12;
+/// Longest session picture, in characters; lines past it are dropped and the last one is cut.
+pub const SESSION_PICTURE_MAX_CHARS: usize = 3000;
+/// Longest session title in a session picture line.
+const SESSION_LINE_TITLE_CHARS: usize = 80;
 
-/// The picture of the project whose repository is `repo_identity` for a new agent session:
-/// its open record entries ([`project_record::render_block`], at most [`PICTURE_MAX_ENTRIES`])
-/// and, when `sessions` is given, one line per non-stale one of them in this project. `None`
-/// when no project has that repository, the project has no open entry, or the owner explicitly
-/// switched its injection off. At most [`PICTURE_MAX_CHARS`] characters.
-pub async fn project_picture(
+/// The picture of the project whose repository is `repo_identity` for a new agent session (the
+/// owner-facing one is [`project_record::project_picture`]): its open record entries
+/// ([`project_record::render_block`], at most [`SESSION_PICTURE_MAX_ENTRIES`]) and, when
+/// `sessions` is given, one line per non-stale one of them in this project. `None` when no
+/// project has that repository, the project has no open entry, or the owner explicitly switched
+/// its injection off. At most [`SESSION_PICTURE_MAX_CHARS`] characters.
+///
+/// The session asking is not excluded from `sessions`: the `AgentMemoryBlock` request it comes
+/// through carries only the session's working directory, and a directory cannot tell the asking
+/// session from another agent in the same checkout, which is the case the list is there to show.
+/// So the list may name the asking session, and its heading says so.
+pub async fn session_project_picture(
     pool: &SqlitePool,
     repo_identity: &str,
     sessions: Option<&[FleetSession]>,
@@ -133,11 +143,14 @@ pub async fn project_picture(
     let block = project_record::render_block(pool, &project_id).await?;
     let mut record = block.lines();
     let header = record.next().unwrap_or(project_record::BLOCK_HEADER);
-    let entries: Vec<&str> = record.take(PICTURE_MAX_ENTRIES).collect();
+    let entries: Vec<&str> = record.take(SESSION_PICTURE_MAX_ENTRIES).collect();
     if entries.is_empty() {
         return Ok(None);
     }
-    let mut lines = vec![PICTURE_TITLE.to_owned(), header.to_owned()];
+    let mut lines = vec![
+        format!("{} {SESSION_PICTURE_SOURCE}", project_record::PICTURE_HEADER),
+        header.to_owned(),
+    ];
     lines.extend(entries.into_iter().map(str::to_owned));
     if let Some(sessions) = sessions {
         let hosts: Vec<(String, String, String)> = sqlx::query_as(
@@ -156,11 +169,11 @@ pub async fn project_picture(
             .map(picture_session_line)
             .collect();
         if !own.is_empty() {
-            lines.push("Other agent sessions of this project now:".to_owned());
+            lines.push(SESSION_PICTURE_SESSIONS.to_owned());
             lines.extend(own);
         }
     }
-    Ok(Some(capped(&lines, PICTURE_MAX_CHARS)))
+    Ok(Some(capped(&lines, SESSION_PICTURE_MAX_CHARS)))
 }
 
 fn picture_session_line(session: &FleetSession) -> String {
@@ -178,7 +191,7 @@ fn picture_session_line(session: &FleetSession) -> String {
         or_dash(
             one_line(&session.title)
                 .chars()
-                .take(PICTURE_TITLE_CHARS)
+                .take(SESSION_LINE_TITLE_CHARS)
                 .collect()
         ),
         or_dash(one_line(&session.agent)),
