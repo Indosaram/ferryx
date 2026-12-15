@@ -425,7 +425,7 @@ mod tests {
             .map(|i| format!("cron line {i}\nsecond line"))
             .collect();
         let text = collapse_text(&texts);
-        println!("collapse line: {text}");
+        eprintln!("collapse line: {text}");
         assert!(text.starts_with("8개 메시지를 묶었어요"), "{text}");
         for i in 0..5 {
             assert!(text.contains(&format!("- cron line {i}")), "{text}");
@@ -558,7 +558,7 @@ mod tests {
             assert_eq!(flushed, 1);
             let posts = posts(&calls);
             for body in &posts {
-                println!("posted: {}", text_of(body).replace('\n', " | "));
+                eprintln!("posted: {}", text_of(body).replace('\n', " | "));
             }
             let plain: Vec<&str> = posts
                 .iter()

@@ -728,7 +728,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        println!("scrubbed outbox row: {text} | {chunks} | {blocks}");
+        eprintln!("scrubbed outbox row: {text} | {chunks} | {blocks}");
         assert_eq!(text, "Slack 확인 코드 [redacted]");
         assert_eq!(chunks, r#"["FERRYX_MACHINE_TOKEN=[redacted]"]"#);
         assert!(
@@ -849,7 +849,7 @@ mod tests {
             ("답입니다.\n<analysis>never closed", "답입니다."),
         ] {
             let once = strip_scaffolding(raw);
-            println!("strip_scaffolding: {raw:?} => {once:?}");
+            eprintln!("strip_scaffolding: {raw:?} => {once:?}");
             assert_eq!(once, want, "{raw}");
             assert_eq!(strip_scaffolding(&once), once, "second pass of {raw}");
         }
@@ -873,7 +873,7 @@ mod tests {
 
     fn masked(text: &str) -> String {
         let once = redact_with(text, "");
-        println!("redact: {text:?} => {once:?}");
+        eprintln!("redact: {text:?} => {once:?}");
         once
     }
 
@@ -994,7 +994,7 @@ mod tests {
     #[test]
     fn literals_inside_the_marker_stay_intact() {
         let once = redact_with("a red car", "red");
-        println!("redact literal red: \"a red car\" => {once:?}");
+        eprintln!("redact literal red: \"a red car\" => {once:?}");
         assert_eq!(once, "a [redacted] car");
         assert_eq!(redact_with(&once, "red"), once);
         assert_eq!(
@@ -1335,15 +1335,13 @@ mod tests {
 
         fn assert_masked(bodies: &[String]) {
             assert!(!bodies.is_empty());
+            let six_digits = regex::Regex::new(r"[0-9]{6}").unwrap();
             for body in bodies {
-                println!("captured slack body: {body}");
+                eprintln!("captured slack body: {body}");
                 assert!(body.contains("[redacted]"), "{body}");
                 assert!(!body.contains("483920"), "{body}");
                 assert!(!body.contains("sgq3Lap"), "{body}");
-                assert!(
-                    !regex::Regex::new(r"[0-9]{6}").unwrap().is_match(body),
-                    "{body}"
-                );
+                assert!(!six_digits.is_match(body), "{body}");
             }
         }
 
@@ -1399,7 +1397,7 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-            println!("stored outbox text: {stored}");
+            eprintln!("stored outbox text: {stored}");
             assert_eq!(stored, "메일: 인증번호 [redacted] (Atlassian)");
             assert_masked(&posted_texts(&calls));
         }
@@ -1438,7 +1436,7 @@ mod tests {
                     .fetch_one(&pool)
                     .await
                     .unwrap();
-            println!("stored chunk json: {chunks}");
+            eprintln!("stored chunk json: {chunks}");
             assert!(
                 chunks.contains("[redacted]") && !chunks.contains("3786349"),
                 "{chunks}"

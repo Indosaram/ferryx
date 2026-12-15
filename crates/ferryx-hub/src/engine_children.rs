@@ -248,10 +248,14 @@ pub struct ReapReport {
     pub live_owner: usize,
 }
 
+/// One `engine_children` row as `reap_previous` selects it: id, owner_pid, owner_started, pid,
+/// pgid, started, command_sha256, program.
+type ReapRow = (i64, i64, String, i64, i64, String, String, String);
+
 /// Terminates the engine groups recorded by other, no longer running hub processes and deletes
 /// their rows. Rows of `generation` and of any live hub process are left alone.
 pub async fn reap_previous(pool: &SqlitePool, generation: &str) -> Result<ReapReport> {
-    let rows: Vec<(i64, i64, String, i64, i64, String, String, String)> = sqlx::query_as(
+    let rows: Vec<ReapRow> = sqlx::query_as(
         "SELECT id, owner_pid, owner_started, pid, pgid, started, command_sha256, program \
          FROM engine_children WHERE generation <> ?",
     )

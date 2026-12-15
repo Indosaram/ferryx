@@ -3598,7 +3598,9 @@ mod lifecycle_tests {
         let error = ack_timeout_error(cwd.to_str(), Some(home.clone()))
             .await
             .to_string();
-        println!("QA failure: ack timeout with the bot-P1 reflection lock held -> error {error:?}");
+        eprintln!(
+            "QA failure: ack timeout with the bot-P1 reflection lock held -> error {error:?}"
+        );
         assert!(error.starts_with(REFLECTION_BUSY), "{error}");
         assert!(error.contains(TURN_START_ACK_TIMEOUT), "{error}");
         // Still an ACK timeout: ambiguous, never retried.
@@ -3609,7 +3611,7 @@ mod lifecycle_tests {
         ));
         assert!(!retry_eligible(&result));
         let korean = owner_failure_text(&error);
-        println!("QA failure: owner text {korean:?}");
+        eprintln!("QA failure: owner text {korean:?}");
         assert!(korean.contains("메모리 정리(reflection)"), "{korean}");
         crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
             let english = owner_failure_text(&error);
@@ -3687,10 +3689,10 @@ mod lifecycle_tests {
         std::fs::create_dir_all(cwd.join(".omo")).unwrap();
         let before = r#"{"memory":{"agent":"bot-P1","dream":{"idle_minutes":5}},"_migrations":["2026-08-reasoning-unification"]}"#;
         std::fs::write(&config, before).unwrap();
-        println!("QA happy: bot workspace .omo/omo.json before {before}");
+        eprintln!("QA happy: bot workspace .omo/omo.json before {before}");
         workspace_in(&root, Some("P1")).unwrap();
         let after = std::fs::read_to_string(&config).unwrap();
-        println!(
+        eprintln!(
             "QA happy: bot workspace .omo/omo.json after {}",
             after.trim()
         );

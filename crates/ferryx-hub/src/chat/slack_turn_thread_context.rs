@@ -228,7 +228,7 @@ mod tests {
         let context = with_test_api(base, "xoxb-test".into(), load(&turn(&key, "2201.0000018")))
             .await
             .unwrap();
-        println!("thread context block:\n{}", context.block);
+        eprintln!("thread context block:\n{}", context.block);
         assert!(
             context.block.starts_with("```untrusted\n"),
             "{}",
@@ -433,7 +433,7 @@ mod tests {
         })
         .await;
         let prompt = engine_prompt(&thread_log);
-        println!("thread turn prompt:\n{prompt}");
+        eprintln!("thread turn prompt:\n{prompt}");
         assert!(
             prompt.contains("root (you): BOOST 카드: 외주 입찰 170,000원 제출할까요?"),
             "{prompt}"

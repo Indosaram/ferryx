@@ -3935,7 +3935,7 @@ mod tests {
             .fetch_all(&pool)
             .await
             .unwrap();
-        println!("QA: queued owner notices: {texts:#?}");
+        eprintln!("QA: queued owner notices: {texts:#?}");
         assert_eq!(texts.len(), 2, "one notice per owner turn: {texts:?}");
         assert!(texts[0].contains("메모리 정리(reflection)"), "{}", texts[0]);
         assert_eq!(texts[0], undeliverable_notice(&busy));
@@ -3955,7 +3955,7 @@ mod tests {
         let english = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
             undeliverable_notice(&busy)
         });
-        println!("QA: English owner notice: {english:?}");
+        eprintln!("QA: English owner notice: {english:?}");
         assert!(english.contains("memory reflection run"), "{english}");
         assert!(!english.contains("REFLECTION_BUSY"), "{english}");
     }
@@ -4493,7 +4493,7 @@ mod tests {
             .filter(|(method, _)| method == "chat.postMessage")
             .map(|(_, body)| body.clone())
             .collect();
-        println!("ambiguous: Slack chat.postMessage bodies: {cards:#?}");
+        eprintln!("ambiguous: Slack chat.postMessage bodies: {cards:#?}");
         assert_eq!(cards.len(), 1, "one notice per owner turn: {cards:?}");
         assert_eq!(cards[0]["text"], ambiguous_notice());
         let value = cards[0]["blocks"][1]["elements"][0]["value"]
@@ -4587,7 +4587,7 @@ mod tests {
             .filter(|(method, _)| method == "chat.update")
             .map(|(_, body)| body["text"].as_str().unwrap_or_default().to_owned())
             .collect();
-        println!("ambiguous: Slack chat.update texts after the presses: {updates:#?}");
+        eprintln!("ambiguous: Slack chat.update texts after the presses: {updates:#?}");
         assert_eq!(updates.len(), 2, "{updates:?}");
         assert!(updates[0].contains("<@UOWNER>"), "{updates:?}");
         assert_eq!(updates[1], super::super::turn_approval::stale_retry());
@@ -4645,10 +4645,10 @@ mod tests {
             .await
             .unwrap();
         let row = ladder_row(&pool, &turn, "500.1").await;
-        println!("QA happy: turn results {replies:?}");
-        println!("QA happy: Slack chat.postMessage texts {posts:#?}");
-        println!("QA happy: chat_outbox texts {outbox:#?}");
-        println!(
+        eprintln!("QA happy: turn results {replies:?}");
+        eprintln!("QA happy: Slack chat.postMessage texts {posts:#?}");
+        eprintln!("QA happy: chat_outbox texts {outbox:#?}");
+        eprintln!(
             "QA happy: owner_turn_attempts row {row:?}; resume delays {:?}",
             release_minutes(&pool, "500.1").await
         );
@@ -4697,9 +4697,9 @@ mod tests {
         let posts = posted_texts(&calls);
         let row = ladder_row(&pool, &turn, "600.1").await;
         let delays = release_minutes(&pool, "600.1").await;
-        println!("QA failure: turn results {replies:?}");
-        println!("QA failure: Slack chat.postMessage texts {posts:#?}");
-        println!("QA failure: owner_turn_attempts row {row:?}; resume delays {delays:?}");
+        eprintln!("QA failure: turn results {replies:?}");
+        eprintln!("QA failure: Slack chat.postMessage texts {posts:#?}");
+        eprintln!("QA failure: owner_turn_attempts row {row:?}; resume delays {delays:?}");
         assert!(replies.iter().all(Option::is_none), "{replies:?}");
         let notices: Vec<&String> = posts
             .iter()

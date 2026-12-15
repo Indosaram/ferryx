@@ -106,7 +106,7 @@ fn fail_closed(text: &str) -> Option<&'static str> {
         .chars()
         .map(|c| if "'\"`()$\\{}".contains(c) { ' ' } else { c })
         .collect();
-    for part in flat.split(|c| matches!(c, ';' | '&' | '|' | '\n')) {
+    for part in flat.split([';', '&', '|', '\n']) {
         let tokens: Vec<String> = part.split_whitespace().map(scan_token).collect();
         if let Some(why) = scan_tokens(&tokens) {
             return Some(why);
