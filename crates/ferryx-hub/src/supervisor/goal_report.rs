@@ -66,6 +66,24 @@ pub fn report_key(goal_id: &str, revision: i64, state: RunState) -> String {
     format!("goal-report:{goal_id}:r{revision}:{}", state.as_str())
 }
 
+/// The settle state a report of a goal in `state` is stored under: a degraded goal waiting on
+/// setup is its own report, so the failure after the last automatic retry is reported again.
+fn report_state(state: RunState, setup_wait: bool) -> String {
+    if setup_wait && state == RunState::Degraded {
+        format!("{}:setup", state.as_str())
+    } else {
+        state.as_str().to_owned()
+    }
+}
+
+/// [`report_key`] of a degraded goal waiting on setup.
+pub fn setup_wait_key(goal_id: &str, revision: i64) -> String {
+    format!(
+        "{}:setup",
+        report_key(goal_id, revision, RunState::Degraded)
+    )
+}
+
 /// Whether `state` is a settle the owner must hear about.
 pub fn is_settled(state: RunState) -> bool {
     matches!(
@@ -133,6 +151,24 @@ struct Facts<'a> {
     change: Option<String>,
     run: Vec<String>,
     not_run: Vec<String>,
+    /// A degraded goal held for a configuration launch failure with automatic retries left: it
+    /// waits on setup and is not reported as failed.
+    setup_wait: bool,
+}
+
+/// The headline word and next step of a goal waiting on setup.
+fn setup_wait_words() -> (String, String) {
+    (
+        format!(
+            "{}{}",
+            crate::lanes::threads::ThreadStatus::Waiting.prefix(),
+            crate::locale::text("설정 대기", "waiting on setup")
+        ),
+        crate::locale::text(
+            "설정이 갖춰지면 자동으로 다시 시도해요. 바로 다시 하려면 말씀해 주세요.",
+            "It retries automatically once the setup is fixed; tell me to retry now if you like.",
+        ),
+    )
 }
 
 /// The report body: outcome headline, then the five parts, without any line that looks like a
@@ -140,6 +176,11 @@ struct Facts<'a> {
 fn body_of(facts: &Facts<'_>) -> String {
     let Some(word) = outcome(facts.state) else {
         return String::new();
+    };
+    let (word, next) = if facts.setup_wait && facts.state == RunState::Degraded {
+        setup_wait_words()
+    } else {
+        (word.to_owned(), next_step(facts.state).to_owned())
     };
     let detail = facts
         .detail
@@ -155,7 +196,7 @@ fn body_of(facts: &Facts<'_>) -> String {
         facts.title,
         list_or_none(&facts.run),
         list_or_none(&facts.not_run),
-        next_step(facts.state),
+        next,
     );
     text.lines()
         .filter(|line| !looks_like_secret(line))
@@ -380,6 +421,12 @@ pub async fn report_settled(
             .fetch_optional(pool)
             .await?;
     let (run, not_run) = checks_of(pool, &goal.lane_key).await?;
+    let setup_wait = goal.run_state == RunState::Degraded
+        && goal
+            .state_detail
+            .as_deref()
+            .is_some_and(super::is_config_launch_failure)
+        && super::auto_retry_count(pool, goal_id).await? < super::AUTO_RETRY_LIMIT;
     let body = body_of(&Facts {
         state: goal.run_state,
         title: &title,
@@ -387,11 +434,17 @@ pub async fn report_settled(
         change: pr.map(|(url, state)| format!("pull request {url} ({state})")),
         run,
         not_run,
+        setup_wait,
     });
     if body.trim().is_empty() {
         return Ok(false);
     }
-    let key = report_key(goal_id, goal.revision, goal.run_state);
+    let key = if setup_wait && goal.run_state == RunState::Degraded {
+        setup_wait_key(goal_id, goal.revision)
+    } else {
+        report_key(goal_id, goal.revision, goal.run_state)
+    };
+    let stored_state = report_state(goal.run_state, setup_wait);
     let notice = ReportNotice {
         goal_id: goal_id.to_owned(),
         state: goal.run_state,
@@ -416,7 +469,7 @@ pub async fn report_settled(
     )
     .bind(goal_id)
     .bind(goal.revision)
-    .bind(goal.run_state.as_str())
+    .bind(&stored_state)
     .fetch_one(pool)
     .await?;
     if already {
@@ -457,7 +510,7 @@ pub async fn report_settled(
     )
     .bind(goal_id)
     .bind(goal.revision)
-    .bind(goal.run_state.as_str())
+    .bind(&stored_state)
     .bind(provider.as_str())
     .bind(&channel_id)
     .bind(&thread_id)

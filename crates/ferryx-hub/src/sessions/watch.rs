@@ -12,6 +12,9 @@ use crate::error::Result;
 
 pub const DEFAULT_NOTIFY_AFTER: Duration = Duration::from_secs(30 * 60);
 pub const DEFAULT_QUIET_HOURS: (u32, u32) = (0, 8);
+/// Headline prefix of a bare turn end: a turn ending is not verified work, so it never carries
+/// the done check mark.
+pub const TURN_ENDED_PREFIX: &str = "⏹ ";
 
 /// Which owner-facing notices are posted to Slack or Discord.
 ///
@@ -429,7 +432,7 @@ fn session_notices(obs: &Observation, was_streaming: Option<bool>) -> Vec<Notice
                 "c",
                 "completion",
                 format!(
-                    "✅ {} · {} turn complete (`{shown}`)",
+                    "{TURN_ENDED_PREFIX}{} · {} turn ended (`{shown}`)",
                     obs.machine, obs.name
                 ),
             )
