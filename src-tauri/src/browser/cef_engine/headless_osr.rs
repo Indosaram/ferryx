@@ -10,7 +10,7 @@
 //! The file is read with positioned reads, not mapped: a shared mapping's writes are visible to
 //! reads of the same file on Linux, macOS and Windows alike, and no unsafe code is needed.
 
-use ferryx_browser_engine_protocol::osr::{bounding_box, normalize, BufferLayout};
+use ferryx_browser_engine_protocol::osr::{bounding_box, normalize, BufferLayout, BYTES_PER_PIXEL, MAX_SIDE};
 use ferryx_browser_engine_protocol::Rect;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -36,9 +36,39 @@ struct Surface {
 
 static SURFACES: LazyLock<Mutex<HashMap<String, Surface>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// The engine announced a new buffer for `tab`: opens it, then unlinks it so it goes with the
-/// last handle. The page copy restarts at the new size.
-pub fn set_buffer(tab: &str, generation: u32, layout: BufferLayout, path: &str) -> std::io::Result<()> {
+/// The layout an `OsrBuffer` announces, refused unless every frame fits: sides within
+/// [`MAX_SIDE`], a stride that holds a row and is no wider than the widest row, and the whole
+/// file within `i32::MAX` bytes (the `wl_shm` limit the Wayland path enforces too). Checked
+/// before anything is opened or allocated.
+pub fn checked_layout(width: u32, height: u32, stride: u32, slots: u32) -> std::io::Result<BufferLayout> {
+    let refused = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "unusable off-screen frame buffer layout");
+    if stride > MAX_SIDE * BYTES_PER_PIXEL {
+        return Err(refused());
+    }
+    let layout = BufferLayout::checked(width, height, stride, slots).ok_or_else(refused)?;
+    let total = (layout.stride as usize)
+        .checked_mul(layout.height as usize)
+        .and_then(|slot| slot.checked_mul(layout.slots as usize))
+        .ok_or_else(refused)?;
+    if total > i32::MAX as usize {
+        return Err(refused());
+    }
+    Ok(layout)
+}
+
+/// The engine announced a new buffer for `tab`: checks its layout, opens it, then unlinks it so
+/// it goes with the last handle. The page copy restarts at the new size.
+#[allow(clippy::too_many_arguments)]
+pub fn set_buffer(
+    tab: &str,
+    generation: u32,
+    width: u32,
+    height: u32,
+    stride: u32,
+    slots: u32,
+    path: &str,
+) -> std::io::Result<()> {
+    let layout = checked_layout(width, height, stride, slots)?;
     let file = File::open(path)?;
     // Windows keeps a file another process has mapped; the engine deletes it with the buffer.
     if let Err(error) = std::fs::remove_file(path) {
@@ -164,7 +194,8 @@ mod tests {
         let layout = BufferLayout::new(4, 3, 2).expect("layout");
         let path = buffer_file(dir.path(), layout);
         let tab = "headless-osr-damage";
-        set_buffer(tab, 7, layout, path.to_str().expect("utf-8")).expect("set_buffer");
+        set_buffer(tab, 7, layout.width, layout.height, layout.stride, layout.slots, path.to_str().expect("utf-8"))
+            .expect("set_buffer");
         assert!(!path.exists() || cfg!(windows), "the announced file is unlinked");
         assert_eq!(frame(tab), None, "no frame read yet");
 
@@ -198,8 +229,30 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = buffer_file(dir.path(), BufferLayout::new(4, 3, 1).expect("layout"));
         let layout = BufferLayout::new(4, 3, 3).expect("layout");
-        assert!(set_buffer("headless-osr-short", 1, layout, path.to_str().expect("utf-8")).is_err());
+        let path = path.to_str().expect("utf-8");
+        assert!(set_buffer("headless-osr-short", 1, layout.width, layout.height, layout.stride, layout.slots, path).is_err());
         assert_eq!(frame("headless-osr-short"), None);
+    }
+
+    #[test]
+    fn impossible_layouts_are_refused_before_the_file_is_touched() {
+        // No such file: a refusal must come from the layout check (InvalidInput), not the open.
+        let missing = "/nonexistent/ferryx-osr-headless-missing";
+        let refused = |width, height, stride, slots| {
+            set_buffer("headless-osr-bad", 1, width, height, stride, slots, missing).map_err(|error| error.kind())
+        };
+        // A stride of 2^31 bytes per row.
+        assert_eq!(refused(800, 600, 1 << 31, 3), Err(std::io::ErrorKind::InvalidInput));
+        // Taller than any frame the engine paints.
+        assert_eq!(refused(800, MAX_SIDE + 1, 800 * 4, 3), Err(std::io::ErrorKind::InvalidInput));
+        // Each side allowed, but three slots past i32::MAX bytes together.
+        assert_eq!(refused(MAX_SIDE, MAX_SIDE, MAX_SIDE * 4, 3), Err(std::io::ErrorKind::InvalidInput));
+        // A stride shorter than a row, or not whole pixels.
+        assert_eq!(refused(800, 600, 799 * 4, 3), Err(std::io::ErrorKind::InvalidInput));
+        assert_eq!(refused(800, 600, 800 * 4 + 2, 3), Err(std::io::ErrorKind::InvalidInput));
+        // A sane layout gets as far as opening the (missing) file.
+        assert_eq!(refused(800, 600, 800 * 4, 3), Err(std::io::ErrorKind::NotFound));
+        assert_eq!(frame("headless-osr-bad"), None);
     }
 
     #[test]

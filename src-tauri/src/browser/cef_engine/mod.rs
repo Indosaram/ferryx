@@ -1141,21 +1141,22 @@ fn read_events(stdout: std::process::ChildStdout, profile: &str, pid: u32, headl
                 continue;
             }
             // Frames of an off-screen tab go to its surface, never through the sink.
+            Event::OsrBuffer { tab, generation, width, height, stride, slots, path } if headless => {
+                if let Err(error) = headless_osr::set_buffer(tab, *generation, *width, *height, *stride, *slots, path) {
+                    tracing::warn!(%tab, %error, "could not open a headless tab's frame buffer");
+                }
+                continue;
+            }
             Event::OsrBuffer { tab, generation, width, height, stride, slots, path } => {
+                #[cfg(target_os = "linux")]
                 match ferryx_browser_engine_protocol::osr::BufferLayout::checked(*width, *height, *stride, *slots) {
-                    Some(layout) if headless => {
-                        if let Err(error) = headless_osr::set_buffer(tab, *generation, layout, path) {
-                            tracing::warn!(%tab, %error, "could not open a headless tab's frame buffer");
-                        }
-                    }
-                    #[cfg(target_os = "linux")]
                     Some(layout) => {
                         wayland_osr::set_buffer(tab, *generation, layout, path);
                     }
-                    #[cfg(not(target_os = "linux"))]
-                    Some(_) => {}
                     None => tracing::warn!(%tab, "an off-screen tab announced an unusable frame buffer"),
                 }
+                #[cfg(not(target_os = "linux"))]
+                let _ = (tab, generation, width, height, stride, slots, path);
                 continue;
             }
             // A headless tab's frame is copied out and its slot handed straight back; the sink
@@ -2020,6 +2021,47 @@ mod tests {
         // The restarted stand-in exits 0: an ordinary end closes the tab.
         assert_eq!(next().0, Event::Closed { tab: "crash-tab".into(), reason: ClosedReason::EngineExited });
         assert!(wait_forgotten("crash-tab"));
+    }
+
+    /// A headless engine's frames go through `read_events` end to end: the announced buffer is
+    /// opened, the frame is read into the tab's page copy before the sink hears of it, and the
+    /// slot goes back to the engine as `osr-release`. The stand-in echoes that line as a title,
+    /// then exits cleanly, which closes the tab.
+    #[cfg(unix)]
+    #[test]
+    fn a_headless_engines_frame_is_read_and_its_slot_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let buffer = dir.path().join("ferryx-osr-headless-e2e");
+        // One 2x2 slot, every byte 0x7f.
+        std::fs::write(&buffer, [0x7fu8; 2 * 2 * 4]).unwrap();
+        let profile = "headless-profile";
+        let tab = "headless-tab";
+        let (sender, receiver) = mpsc::channel();
+        let sender = Mutex::new(sender);
+        let sink: EventSink = Arc::new(move |_: &str, event: Event| {
+            let frame = matches!(event, Event::OsrFrame { .. }).then(|| headless_osr::frame("headless-tab")).flatten();
+            let _ = sender.lock().send((event, frame));
+        });
+        TABS.lock().insert(tab.into(), Tab { url: "https://a.test/".into(), ..Tab::new(profile) });
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            r#"printf '@ferryx osr-buffer headless-tab 1 2 2 8 1 %s\n@ferryx osr-frame headless-tab 1 0 0,0,2,2\n' "$0"; while read line; do case "$line" in osr-release*) echo "@ferryx title headless-tab $line"; exit 0;; esac; done"#,
+            buffer.to_str().unwrap(),
+        ]);
+        start(command, profile, HEADLESS_PARENT, sink, None).expect("stand-in engine starts");
+
+        let next = || receiver.recv_timeout(Duration::from_secs(15)).expect("engine event");
+        let (event, frame) = next();
+        assert_eq!(event, Event::OsrFrame { tab: tab.into(), generation: 1, slot: 0, damage: vec![Rect { x: 0, y: 0, width: 2, height: 2 }] });
+        let frame = frame.expect("the frame was read before the sink heard of it");
+        assert_eq!((frame.width, frame.height, frame.sequence), (2, 2, 1));
+        assert!(frame.bgra.iter().all(|byte| *byte == 0x7f));
+        let release = EngineCommand::OsrRelease { tab: tab.into(), generation: 1, slot: 0 }.to_line();
+        assert_eq!(next().0, Event::Title { tab: tab.into(), title: release });
+        assert_eq!(next().0, Event::Closed { tab: tab.into(), reason: ClosedReason::EngineExited });
+        assert!(wait_forgotten(tab));
+        headless_osr::forget(tab);
     }
 
     /// A crashed engine with no way to restart (or past its budget) reports the crash once,
