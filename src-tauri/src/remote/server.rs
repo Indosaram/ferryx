@@ -13378,15 +13378,15 @@ pub(super) fn ipc_refusal(error: crate::ipc::IpcError) -> Response {
 fn machine_control_device(
     state: &RemoteGatewayState,
     headers: &HeaderMap,
-) -> Result<DeviceInfo, Response> {
-    let device = authenticate_machine_request(state, headers).map_err(|response| *response)?;
+) -> Result<DeviceInfo, Box<Response>> {
+    let device = authenticate_machine_request(state, headers)?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {
-        return Err(machine_error(
+        return Err(Box::new(machine_error(
             StatusCode::FORBIDDEN,
             "MACHINE_ACCESS_REQUIRED",
-        ));
+        )));
     }
     Ok(device)
 }
@@ -13622,7 +13622,7 @@ async fn worktree_commit_route(
     body: TeamBody,
 ) -> Response {
     if let Err(response) = machine_control_device(&state, &headers) {
-        return response;
+        return *response;
     }
     let (workspace_id, slug, request) = match worktree_write_target(body) {
         Ok(target) => target,
@@ -13653,7 +13653,7 @@ async fn worktree_push_route(
     body: TeamBody,
 ) -> Response {
     if let Err(response) = machine_control_device(&state, &headers) {
-        return response;
+        return *response;
     }
     let (workspace_id, slug, request) = match worktree_write_target(body) {
         Ok(target) => target,
@@ -13862,7 +13862,7 @@ async fn worktree_land_route(
 ) -> Response {
     let device = match machine_control_device(&state, &headers) {
         Ok(device) => device,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let (workspace_id, slug, request): (_, _, RemoteConfirmedWriteBody) =
         match worktree_write_target(body) {
@@ -13902,7 +13902,7 @@ async fn github_pr_create_route(
 ) -> Response {
     let device = match machine_control_device(&state, &headers) {
         Ok(device) => device,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let (workspace_id, slug, request): (_, _, RemotePrCreateBody) =
         match worktree_write_target(body) {
@@ -13951,7 +13951,7 @@ async fn github_pr_merge_route(
 ) -> Response {
     let device = match machine_control_device(&state, &headers) {
         Ok(device) => device,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let (workspace_id, slug, request): (_, _, RemoteConfirmedWriteBody) =
         match worktree_write_target(body) {
@@ -14024,7 +14024,7 @@ async fn agent_account_toggle_route(
     body: Result<Json<AccountToggleBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     if let Err(response) = machine_control_device(&state, &headers) {
-        return response;
+        return *response;
     }
     let Ok(Json(AccountToggleBody {
         account_id,

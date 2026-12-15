@@ -185,6 +185,9 @@ mod tests {
     fn the_daemon_reads_the_app_identifier_from_the_tauri_config() {
         let identifier = app_identifier().expect("tauri.conf.json names an identifier");
         assert!(!identifier.is_empty());
-        assert!(!identifier.contains(['/', '\\']), "{identifier} is one path segment");
+        assert!(
+            !identifier.contains(['/', '\\']),
+            "{identifier} is one path segment"
+        );
     }
 }

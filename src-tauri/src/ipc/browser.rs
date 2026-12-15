@@ -6188,7 +6188,10 @@ pub async fn cmd_browser_engine_install<R: tauri::Runtime>(
         crate::browser::cef_engine::grant_sandbox_read(&dir).map_err(IpcError::from)?;
         #[cfg(not(target_os = "windows"))]
         let _ = dir;
-        Ok(engine_install::mark_inactive(engine_install::status(&data_dir, ENGINE_EXECUTABLE), inactive))
+        Ok(engine_install::mark_inactive(
+            engine_install::status(&data_dir, ENGINE_EXECUTABLE),
+            inactive,
+        ))
     })
     .await
 }
