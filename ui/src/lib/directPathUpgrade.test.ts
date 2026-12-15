@@ -980,7 +980,8 @@ describe("WebRTC direct upgrade", () => {
       openDirect: vi.fn(),
     });
     controller.start();
-    await vi.waitFor(() => expect(controller.stats().reason).toBe("capabilities_failed"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controller.stats().reason).toBe("capabilities_failed");
     expect(controller.stats().nextRetryAtMs).toBe(Date.now() + DIRECT_RETRY_INITIAL_MS);
     await vi.advanceTimersByTimeAsync(DIRECT_RETRY_INITIAL_MS);
     expect(readCapabilities).toHaveBeenCalledTimes(2);
