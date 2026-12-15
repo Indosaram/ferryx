@@ -737,13 +737,14 @@ fn group_digest_rows(rows: Vec<DigestRow>) -> Vec<DigestGroup> {
     groups
 }
 
-/// A cron failure snippet opens with "cron script failed with Some(N): "; the cause follows it.
+/// A cron failure snippet opens with "cron script failed [on HOST] with exit code N: " (or the
+/// older "with Some(N): "); the cause follows it.
 fn strip_cron_boilerplate(snippet: &str) -> &str {
     let trimmed = snippet.trim_start();
-    trimmed
-        .strip_prefix("cron script failed with ")
-        .and_then(|rest| rest.split_once(": "))
-        .map_or(trimmed, |(_, cause)| cause)
+    crate::cron_exec::split_script_failure(trimmed)
+        .map(|(_, cause)| cause)
+        .filter(|cause| !cause.is_empty())
+        .unwrap_or(trimmed)
 }
 
 /// One readable block per conversation: where, who, how many, when, and what was said.
@@ -1015,7 +1016,7 @@ mod tests {
                 "cron",
                 "omon",
                 "job-a: needs you - failed: again",
-                "again",
+                "cron script failed on maho-mac with exit code 1: again",
                 "2026-10-25T00:00:00+00:00",
             ),
         ];

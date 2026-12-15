@@ -2014,6 +2014,11 @@ pub fn problem_signature(kind: &str, detail: &str) -> String {
         let line = uuid.replace_all(line.trim(), "<uuid>");
         let line = hex.replace_all(&line, "<hex>");
         let line = digits.replace_all(&line, "#");
+        // Runs before 2026-12 recorded the exit status as `Some(N)`/`None`; keep their
+        // problems matching the same failure recorded as `exit code N`/`signal`.
+        let line = line
+            .replace(" with Some(#):", " with exit code #:")
+            .replace(" with None:", " with signal:");
         line.to_lowercase()
             .split_whitespace()
             .collect::<Vec<_>>()
@@ -3391,7 +3396,7 @@ mod tests {
         );
         let again = problem_signature(
             "failed",
-            "cron script failed with Some(1): 2026-10-14T11:12:13Z pid 17 req 00112233aabb connect refused",
+            "cron script failed with exit code 1: 2026-10-14T11:12:13Z pid 17 req 00112233aabb connect refused",
         );
         assert_eq!(noisy, again);
         tx.send(true).unwrap();

@@ -454,6 +454,19 @@ async fn post_slack_chunks(
         let text: String = sqlx::query_scalar("SELECT text FROM chat_outbox WHERE id = ?")
             .bind(id).fetch_one(pool).await?;
         super::slack::finish_outbox_post(session, &text, blocks.is_none()).await;
+        if let Err(error) = crate::mirror::mirror_hub_delivery(
+            pool,
+            &session.platform,
+            &posted.channel,
+            session.thread_id.as_deref(),
+            (!session.user_id.is_empty()).then_some(session.user_id.as_str()),
+            &text,
+            "hub:outbox",
+        )
+        .await
+        {
+            tracing::warn!(%error, outbox_id = id, channel = %posted.channel, "hub outbox delivery was not mirrored to session");
+        }
     }
     Ok(Some(posted))
 }
