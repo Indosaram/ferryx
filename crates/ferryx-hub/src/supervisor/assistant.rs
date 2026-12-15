@@ -29,6 +29,9 @@
 //! [`AssistantBrief`] writes the Projects section of the owner's briefs (todo 9) with one
 //! `[PROJECT_BRIEF]` turn in the same conversation, from the open record and the held brief
 //! items, and only when there is something to say; the secretary timer sends it.
+//!
+//! [`record_view`] is the owner's read of a project's record (`ferryx-cli supervisor assistant
+//! record`); the owner's switch and limits are [`settings::set_assistant`].
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -1077,6 +1080,81 @@ impl ProjectBrief for AssistantBrief {
     }
 }
 
+/// The owner's look at a project's record (`ferryx-cli supervisor assistant record`): the
+/// project whose id is `project` or, failing that, whose name is `project` ignoring ASCII case,
+/// with its open entries (newest first) and, with `include_closed`, the entries closed in the
+/// [`project_record::CLOSED_LIKE_DAYS`] before `now`, the ones that still keep a matching finding
+/// from being raised again. `None` when no project matches; a name two projects share is refused.
+pub async fn record_view(
+    pool: &SqlitePool,
+    project: &str,
+    include_closed: bool,
+    now: DateTime<Utc>,
+) -> Result<Option<Value>, SupervisorError> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT project_id, name FROM supervisor_projects
+          WHERE project_id = ? OR lower(name) = lower(?)
+          ORDER BY name, project_id",
+    )
+    .bind(project)
+    .bind(project)
+    .fetch_all(pool)
+    .await?;
+    let (project_id, name) = match rows.iter().find(|(id, _)| id == project) {
+        Some(row) => row.clone(),
+        None => match rows.as_slice() {
+            [] => return Ok(None),
+            [row] => row.clone(),
+            _ => {
+                return Err(SupervisorError::Invalid(format!(
+                    "{} projects are named {project:?}; name one by its project id",
+                    rows.len()
+                )))
+            }
+        },
+    };
+    let open: Vec<Value> = project_record::open_entries(pool, &project_id)
+        .await?
+        .iter()
+        .map(entry_view)
+        .collect();
+    let mut view = serde_json::json!({
+        "projectId": project_id,
+        "projectName": name,
+        "open": open,
+    });
+    if include_closed {
+        let closed: Vec<Value> = project_record::recently_closed(
+            pool,
+            &project_id,
+            project_record::CLOSED_LIKE_DAYS,
+            now,
+        )
+        .await?
+        .iter()
+        .map(entry_view)
+        .collect();
+        view["closed"] = Value::Array(closed);
+    }
+    Ok(Some(view))
+}
+
+/// One record entry as [`record_view`] shows it, with its short `R<id>`.
+fn entry_view(entry: &project_record::Entry) -> Value {
+    serde_json::json!({
+        "id": format!("R{}", entry.id),
+        "kind": entry.kind.as_str(),
+        "source": entry.source.as_str(),
+        "text": entry.text,
+        "evidence": entry.evidence,
+        "observedAt": stamp(entry.observed_at),
+        "followUpAt": entry.follow_up_at.map(stamp),
+        "closedAt": entry.closed_at.map(stamp),
+        "closeReason": entry.close_reason.map(project_record::CloseReason::as_str),
+        "supersededBy": entry.superseded_by.map(|id| format!("R{id}")),
+    })
+}
+
 /// The `[PROJECT_BRIEF]` message of a brief of `kind` and the ids of the held items it carries,
 /// or `None` when no project has a held brief item or an open blocker or risk. Per such project,
 /// in name order: its open record block, then its held items, oldest first, at most
@@ -1737,6 +1815,75 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_owner_record_view_shows_closed_entries_only_on_request() {
+        let (pool, sid, project) = fixture().await;
+        let open = add_entry(&pool, &project, "risk", "session:mac/s1").await;
+        let done = add_entry(&pool, &project, "blocker", "session:mac/s2").await;
+        project_record::close(
+            &pool,
+            &project,
+            done,
+            project_record::CloseReason::Done,
+            at(2, 0),
+        )
+        .await
+        .unwrap();
+
+        // By name, ignoring case: the open entry only.
+        let view = record_view(&pool, "X", false, at(3, 0))
+            .await
+            .unwrap()
+            .expect("the project is found by its name");
+        assert_eq!(view["projectId"], project.as_str());
+        let ids = |list: &Value| -> Vec<String> {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(ids(&view["open"]), [format!("R{open}")]);
+        assert!(view.get("closed").is_none());
+
+        // By id with closed entries: the done blocker, with its reason.
+        let all = record_view(&pool, &project, true, at(3, 0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ids(&all["closed"]), [format!("R{done}")]);
+        assert_eq!(all["closed"][0]["closeReason"], "done");
+        let later = record_view(
+            &pool,
+            &project,
+            true,
+            at(3, 0) + TimeDelta::days(project_record::CLOSED_LIKE_DAYS + 1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(ids(&later["closed"]).is_empty(), "closed beyond the window");
+
+        assert!(record_view(&pool, "nope", true, at(3, 0))
+            .await
+            .unwrap()
+            .is_none());
+        create_project(&pool, &sid, "X", "github.com/example/x2")
+            .await
+            .unwrap();
+        assert!(matches!(
+            record_view(&pool, "x", false, at(3, 0)).await,
+            Err(SupervisorError::Invalid(_))
+        ));
+        assert!(
+            record_view(&pool, &project, false, at(3, 0))
+                .await
+                .unwrap()
+                .is_some(),
+            "an id still names one project"
+        );
     }
 
     #[tokio::test]

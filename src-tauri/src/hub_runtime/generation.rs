@@ -662,13 +662,20 @@ pub(super) async fn spawn_generation(
             launch.hub.pool.clone(),
             Arc::clone(&supervisor),
         );
+        // Project wakes and briefs converse in their own scope with the hub-event tools.
+        let mut assistant_tools = ferryx_hub::supervisor::assistant::AssistantWorkTools::new(
+            launch.hub.pool.clone(),
+            Arc::clone(&supervisor),
+        );
         if let Some(sessions) = &sessions {
             work_tools = work_tools.with_sessions(sessions.clone());
             system_tools = system_tools.with_sessions(sessions.clone());
+            assistant_tools = assistant_tools.with_sessions(sessions.clone());
         }
         let mut router = WorkToolRouter::default();
         router.register(WorkScopeKind::App, std::sync::Arc::new(work_tools));
         router.register(WorkScopeKind::System, std::sync::Arc::new(system_tools));
+        router.register(WorkScopeKind::Assistant, std::sync::Arc::new(assistant_tools));
         #[cfg(any(feature = "hub-telegram", feature = "hub-discord"))]
         {
             let mut chats = ferryx_hub::chat::telegram::TelegramWorkTools::new(
@@ -696,6 +703,11 @@ pub(super) async fn spawn_generation(
             router.register(WorkScopeKind::Slack, std::sync::Arc::new(slack));
         }
         runtime.set_work_handler(std::sync::Arc::new(router), Arc::clone(&supervisor));
+        // An owner message that names a project gets its Project picture, live sessions read
+        // from this computer and the paired hosts.
+        runtime.set_fleet(Arc::new(panel_autonomy::FullFleet {
+            state: Arc::clone(launch.server.remote_state()),
+        }));
         // Bound with no await since the engine was configured, and before any connector of
         // this generation starts: a turn always takes this generation's runtime.
         runtime
@@ -958,6 +970,29 @@ pub(super) async fn spawn_generation(
             }
         }));
     }
+    // The project assistant wakes the engine only when a project changed: on every nudge (a lane
+    // event, a lane PR write, a changed PR lane, applied goal state) and on its fallback tick.
+    // Each tick reads the pause flag and the settings, so `ferryx-cli supervisor assistant`
+    // takes effect without a restart. Without an engine there is no assistant.
+    if let Some(engine) = mhc_supervisor.clone() {
+        let pool = launch.hub.pool.clone();
+        let fleet: Arc<dyn ferryx_hub::meta::mhc_supervisor::FleetSource> =
+            Arc::new(panel_autonomy::FullFleet {
+                state: Arc::clone(launch.server.remote_state()),
+            });
+        let home = launch.hub.owner_session().storage_key();
+        tasks.push(tokio::spawn(async move {
+            let assistant = ferryx_hub::supervisor::assistant::AssistantLoop::new(
+                pool,
+                engine,
+                fleet,
+                Arc::new(supervisor_prs),
+                assistant_owner_home().await,
+                Some(home),
+            );
+            assistant.serve().await;
+        }));
+    }
     // The Slack side of delivery: commitment and report-lesson sweeps and the Slack outbox.
     #[cfg(feature = "hub-slack")]
     if ferryx_hub::chat::slack_turn::installed().is_some() {
@@ -988,17 +1023,32 @@ pub(super) async fn spawn_generation(
                 runtime.model(),
             ))) as Arc<dyn ferryx_hub::secretary::brief::BriefPhraser>
         });
+        let brief_engine = mhc_supervisor.clone();
         tasks.push(tokio::spawn(async move {
+            // The Projects section of the briefs, written by the project assistant.
+            let projects = match brief_engine {
+                Some(engine) => {
+                    let brief = ferryx_hub::supervisor::assistant::AssistantBrief::new(
+                        pool.clone(),
+                        engine,
+                        assistant_owner_home().await,
+                    );
+                    Some(Arc::new(brief) as Arc<dyn ferryx_hub::secretary::ProjectBrief>)
+                }
+                None => None,
+            };
             match crate::ipc::run_blocking(|| Ok(crate::cli::calendar::open_registry())).await {
                 Ok(Ok(registry)) => ferryx_hub::secretary::install(ferryx_hub::secretary::Deps {
                     calendar: Some(Arc::new(registry)),
                     phraser,
+                    projects,
                     ..ferryx_hub::secretary::Deps::default()
                 }),
                 Ok(Err(error)) => {
                     tracing::warn!(%error, "calendar registry was not opened; the secretary runs without calendars");
                     ferryx_hub::secretary::install(ferryx_hub::secretary::Deps {
                         phraser,
+                        projects,
                         ..ferryx_hub::secretary::Deps::default()
                     });
                 }
@@ -1099,6 +1149,19 @@ pub(super) async fn spawn_generation(
         mhc_supervisor,
         supervisor,
         installed,
+    }
+}
+
+/// The owner home the project assistant checks the supervisor's enablement against, as the
+/// supervisor switch stamps it ([`ferryx_hub::supervisor::settings::current_owner_home`]); it
+/// reads the hub env file, so off the async runtime threads.
+async fn assistant_owner_home() -> Option<String> {
+    match tokio::task::spawn_blocking(ferryx_hub::supervisor::settings::current_owner_home).await {
+        Ok(home) => home,
+        Err(error) => {
+            tracing::warn!(%error, "the owner home was not read; the project assistant stays off");
+            None
+        }
     }
 }
 

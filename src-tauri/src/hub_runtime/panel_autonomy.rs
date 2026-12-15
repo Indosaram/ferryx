@@ -390,8 +390,8 @@ pub(super) async fn raw_fleet_sessions(state: &Arc<RemoteGatewayState>) -> Vec<F
 }
 
 /// The engine's `FleetSource`: this computer plus the paired hosts.
-struct FullFleet {
-    state: Arc<RemoteGatewayState>,
+pub(super) struct FullFleet {
+    pub(super) state: Arc<RemoteGatewayState>,
 }
 
 #[async_trait]
