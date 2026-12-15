@@ -1598,6 +1598,9 @@ pub enum DaemonRequest {
     /// Read-only live identity of every session: local PTY child pid and start time,
     /// host-scoped remote pid, reader and connection state. ListSessions is unchanged.
     DescribeLiveSessions,
+    /// Direct-path telemetry of this daemon (`ferryx-cli direct status`). An older daemon answers
+    /// an untyped "Malformed request", which the CLI reports as `daemon_too_old`.
+    DirectPathStatus,
     #[serde(rename_all = "camelCase")]
     DescribeSession {
         session_id: String,
@@ -2665,6 +2668,10 @@ pub enum DaemonResponse {
     DescribeLiveSessionsOk {
         epoch: u64,
         sessions: Vec<LiveSessionInfo>,
+    },
+    DirectPathStatusOk {
+        #[serde(flatten)]
+        status: crate::paired_host::direct_metrics::DirectPathStatusResponse,
     },
     #[serde(rename_all = "camelCase")]
     DescribeSessionOk {
@@ -3882,6 +3889,43 @@ mod tests {
             }
             other => panic!("unexpected response: {other:?}"),
         }
+    }
+
+    #[test]
+    fn daemon_roundtrips_direct_path_status() {
+        use crate::paired_host::direct_metrics::{DirectPathStatusResponse, DirectPeerStatus, DirectSide};
+        use crate::paired_host::route_view::HostRouteState;
+        let request = serde_json::to_string(&DaemonRequest::DirectPathStatus).unwrap();
+        assert_eq!(request, r#"{"type":"directPathStatus"}"#);
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&request).unwrap(),
+            DaemonRequest::DirectPathStatus
+        ));
+
+        let status = DirectPathStatusResponse {
+            peers: vec![DirectPeerStatus {
+                peer_id: "https://relay.example/host/m-1".into(),
+                side: DirectSide::Client,
+                attempts: 3,
+                successes: 1,
+                failures: [("transport".to_owned(), 2)].into_iter().collect(),
+                route: Some(HostRouteState::Direct),
+                last_change_unix_ms: Some(1_700_000_000_000),
+                rtt_samples: 1,
+                rtt_p50_ms: Some(12.5),
+                rtt_p95_ms: Some(12.5),
+            }],
+        };
+        let response = serde_json::to_value(DaemonResponse::DirectPathStatusOk { status: status.clone() }).unwrap();
+        assert_eq!(response["type"], "directPathStatusOk");
+        assert_eq!(response["peers"][0]["route"], "direct");
+        match serde_json::from_value::<DaemonResponse>(response).unwrap() {
+            DaemonResponse::DirectPathStatusOk { status: decoded } => assert_eq!(decoded, status),
+            other => panic!("unexpected response: {other:?}"),
+        }
+        // A daemon with nothing to report still answers a decodable, empty list.
+        let empty: DaemonResponse = serde_json::from_str(r#"{"type":"directPathStatusOk"}"#).unwrap();
+        assert!(matches!(empty, DaemonResponse::DirectPathStatusOk { status } if status.peers.is_empty()));
     }
 
     #[test]

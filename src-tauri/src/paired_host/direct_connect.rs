@@ -22,6 +22,7 @@ use super::direct::offer::{DirectConnectionOffer, DirectRole};
 use super::direct::punch::execute_nonce_punch;
 use super::direct::quic::create_quic_endpoint;
 use super::direct::stun::discover_public_endpoint;
+use super::direct_metrics::{DirectFailureReason, DirectSide};
 use super::direct_route::{DirectGuard, DirectRoutes, RETRY_BASE};
 use super::direct_wire::{
     check_answer, offer_session_id, DirectAnswerEnvelope, DirectOfferEnvelope, DIRECT_OFFER_PATH,
@@ -144,32 +145,39 @@ pub fn stop_direct(routes: &DirectRoutes, host_id: &str, generation: u64) {
 
 async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &DirectAttempt) {
     let host_id = attempt.host_id.as_str();
+    let metrics = routes.metrics();
     let mut failures: u32 = 0;
     loop {
         let Some(epoch) = routes.begin_attempt(host_id, Instant::now()) else {
             tokio::time::sleep(RETRY_BASE).await;
             continue;
         };
+        metrics.record_attempt(DirectSide::Client, host_id);
         match tokio::time::timeout(DIRECT_ATTEMPT_BUDGET, negotiate(http, attempt)).await {
             Ok(Ok((origin, conn, guard))) => {
                 if !routes.publish(host_id, epoch, origin, guard) {
                     continue;
                 }
+                metrics.record_success(DirectSide::Client, host_id);
+                metrics.record_rtt(DirectSide::Client, host_id, conn.rtt());
                 failures = 0;
                 let reason = conn.closed().await;
                 tracing::info!(host_id, %reason, "direct path lost; falling back to relay");
                 routes.mark_disconnected(host_id, epoch, Instant::now());
             }
             Ok(Err(DirectConnectError::Unsupported)) => {
+                metrics.record_failure(DirectSide::Client, host_id, DirectFailureReason::Unsupported);
                 log_attempt_failure(host_id, &DirectConnectError::Unsupported, failures.saturating_add(1));
                 routes.fail(host_id, epoch, Instant::now());
                 failures = failures.max(6);
             }
             Ok(Err(err)) => {
+                metrics.record_failure(DirectSide::Client, host_id, DirectFailureReason::from_connect_error(&err));
                 log_attempt_failure(host_id, &err, failures.saturating_add(1));
                 routes.fail(host_id, epoch, Instant::now());
             }
             Err(_) => {
+                metrics.record_failure(DirectSide::Client, host_id, DirectFailureReason::Timeout);
                 log_attempt_failure(host_id, &transport("whole negotiation timed out"), failures.saturating_add(1));
                 routes.fail(host_id, epoch, Instant::now());
             }
@@ -194,6 +202,21 @@ fn log_attempt_failure(host_id: &str, error: &DirectConnectError, consecutive_fa
 
 pub(crate) fn worker_backoff(failures: u32) -> Duration {
     super::direct_route::backoff(failures)
+}
+
+/// One negotiation within [`DIRECT_ATTEMPT_BUDGET`], outside the route cache and without retry.
+/// `ferryx-cli direct probe --route direct` measures over it, so a failed attempt surfaces as its
+/// reason instead of falling back to the relay. Returns the loopback origin and the guard that
+/// keeps the QUIC bridge alive.
+pub(crate) async fn connect_once(
+    http: &reqwest::Client,
+    attempt: &DirectAttempt,
+) -> Result<(String, DirectGuard), (DirectFailureReason, String)> {
+    match tokio::time::timeout(DIRECT_ATTEMPT_BUDGET, negotiate(http, attempt)).await {
+        Ok(Ok((origin, _conn, guard))) => Ok((origin, guard)),
+        Ok(Err(error)) => Err((DirectFailureReason::from_connect_error(&error), error.to_string())),
+        Err(_) => Err((DirectFailureReason::Timeout, "whole negotiation timed out".to_owned())),
+    }
 }
 
 pub(crate) fn offer_url(base_url: &str) -> Result<Url, DirectConnectError> {

@@ -7,6 +7,7 @@
 //! the client cannot punch until it holds the answer.
 use super::server::{authenticate_machine_request, load_gateway_identity, machine_error, Refusal};
 use crate::paired_host::direct::{generate_ephemeral_cert, DirectConnectionAnswer};
+use crate::paired_host::direct_metrics::{DirectFailureReason, DirectSide};
 use crate::paired_host::direct_trust::{trusted_key, DirectTrustStore};
 use crate::paired_host::direct_wire::{
     answer_session_id, check_offer_at, unix_now_ms, DirectAnswerEnvelope, DirectOfferEnvelope,
@@ -265,6 +266,33 @@ async fn negotiate(
         Err(WireError::Expired) => return Err(forbidden("DIRECT_OFFER_EXPIRED").into()),
         Err(WireError::BadSignature) => return Err(forbidden("DIRECT_BAD_SIGNATURE").into()),
     };
+    let metrics = &crate::paired_host::direct_metrics::GLOBAL_DIRECT_METRICS;
+    metrics.record_attempt(DirectSide::Host, &source);
+    match answer_offer(state, headers, envelope, identity, source.clone(), manager).await {
+        Ok(answer) => {
+            metrics.record_success(DirectSide::Host, &source);
+            Ok(answer)
+        }
+        Err(refusal) => {
+            let response = Response::from(refusal);
+            let reason = DirectFailureReason::from_offer_status(response.status().as_u16());
+            metrics.record_failure(DirectSide::Host, &source, reason);
+            Err(response.into())
+        }
+    }
+}
+
+/// The rest of [`negotiate`] once the offer is structurally valid and names its source, so
+/// every outcome from here on is counted against that peer.
+async fn answer_offer(
+    state: Arc<RemoteGatewayState>,
+    headers: &HeaderMap,
+    envelope: DirectOfferEnvelope,
+    identity: crate::remote::auth::MachineIdentity,
+    source: String,
+    manager: &DirectHostManager,
+) -> Result<DirectAnswerEnvelope, Refusal> {
+    let forbidden = |code| machine_error(StatusCode::FORBIDDEN, code);
     // Trust comes only from the local store; nothing the relay forwards can add it.
     let unavailable = || machine_error(StatusCode::SERVICE_UNAVAILABLE, "DIRECT_UNAVAILABLE");
     let store_dir = match &state.identity_dir {
