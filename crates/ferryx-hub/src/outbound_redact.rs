@@ -9,6 +9,10 @@ use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 use serde_json::Value;
+use sqlx::SqlitePool;
+
+use crate::error::Result;
+use crate::storage::WriteTx;
 
 pub const REDACTED: &str = "[redacted]";
 
@@ -361,6 +365,106 @@ pub fn redact_slack_body(method: &str, body: &mut Value) {
     }
 }
 
+/// How many stored rows one [`scrub_stored`] transaction reads and rewrites at most.
+const SCRUB_BATCH: i64 = 500;
+
+/// How a stored outbound copy is laid out in its column.
+#[derive(Clone, Copy)]
+enum StoredShape {
+    /// Plain message text.
+    Text,
+    /// A JSON array of the chunk texts a retry replays (`chat_outbox.send_chunks_json`).
+    Chunks,
+    /// Slack blocks or Telegram keyboard JSON; only reader-visible text fields are masked.
+    Blocks,
+}
+
+/// Every column that keeps a copy of text the hub sent out, with the rows it may rewrite.
+/// Inbox rows and user-authored transcript rows are not listed: they are never rewritten.
+const STORED_COPIES: [(&str, &str, &str, StoredShape); 5] = [
+    ("chat_outbox", "text", "", StoredShape::Text),
+    ("chat_outbox", "send_chunks_json", "", StoredShape::Chunks),
+    ("chat_outbox", "blocks_json", "", StoredShape::Blocks),
+    ("messages", "content", " AND role = 'assistant'", StoredShape::Text),
+    ("cron_remediation_outcomes", "message", "", StoredShape::Text),
+];
+
+/// Builds before outbound redaction kept codes, tokens and personal data in the outbox, the
+/// assistant transcript and the cron outcome lines (and builds before 2026.1028.1 kept one-time
+/// `--owner-token` values there). Rewrites every stored copy through [`redact`] plus
+/// `cron_remediate::redact_token`, 500 rows per transaction in rowid order. Runs at every hub
+/// start; the second run changes nothing. Returns how many rows changed.
+pub async fn scrub_stored(pool: &SqlitePool) -> Result<u64> {
+    let mut changed = 0;
+    for (table, column, filter, shape) in STORED_COPIES {
+        let select = format!(
+            "SELECT rowid, {column} FROM {table} WHERE rowid > ? AND {column} IS NOT NULL{filter} \
+             ORDER BY rowid LIMIT {SCRUB_BATCH}"
+        );
+        let mut after = 0_i64;
+        loop {
+            let mut tx = pool.begin_write().await?;
+            let rows: Vec<(i64, String)> = sqlx::query_as(&select)
+                .bind(after)
+                .fetch_all(&mut *tx)
+                .await?;
+            let Some(&(last, _)) = rows.last() else {
+                break;
+            };
+            for (rowid, stored) in &rows {
+                let Some(clean) = scrub_copy(stored, shape) else {
+                    continue;
+                };
+                // `OR IGNORE`: an outcome line can mask to one already stored for the same
+                // problem (`UNIQUE(problem_id, message)`); that raw duplicate is dropped below.
+                let updated = sqlx::query(&format!(
+                    "UPDATE OR IGNORE {table} SET {column} = ? WHERE rowid = ?"
+                ))
+                .bind(&clean)
+                .bind(rowid)
+                .execute(&mut *tx)
+                .await?;
+                if updated.rows_affected() == 0 {
+                    sqlx::query(&format!("DELETE FROM {table} WHERE rowid = ?"))
+                        .bind(rowid)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                changed += 1;
+            }
+            tx.commit().await?;
+            if (rows.len() as i64) < SCRUB_BATCH {
+                break;
+            }
+            after = last;
+        }
+    }
+    Ok(changed)
+}
+
+/// The masked form of one stored value, or `None` when it is already clean (or is JSON this
+/// build cannot read, which is left as it is rather than broken).
+fn scrub_copy(stored: &str, shape: StoredShape) -> Option<String> {
+    let text = |raw: &str| redact(&crate::cron_remediate::redact_token(raw));
+    match shape {
+        StoredShape::Text => Some(text(stored)).filter(|clean| clean != stored),
+        StoredShape::Chunks => {
+            let chunks: Vec<String> = serde_json::from_str(stored).ok()?;
+            let clean: Vec<String> = chunks.iter().map(String::as_str).map(text).collect();
+            if clean == chunks {
+                return None;
+            }
+            serde_json::to_string(&clean).ok()
+        }
+        StoredShape::Blocks => {
+            let blocks: Value = serde_json::from_str(stored).ok()?;
+            let mut clean = blocks.clone();
+            redact_text_fields(&mut clean);
+            (clean != blocks).then(|| clean.to_string())
+        }
+    }
+}
+
 /// Line openings that are agent mode banners or routing preambles, never part of an answer.
 const SCAFFOLD_LINE_PREFIXES: [&str; 3] = [
     "ULTRAWORK MODE ENABLED",
@@ -482,6 +586,106 @@ fn redact_text_fields(value: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn seed(pool: &SqlitePool, sql: &str) {
+        sqlx::query(sql).execute(pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scrub_stored_rewrites_every_outbound_copy_once() {
+        let pool = crate::storage::memory().await.unwrap();
+        seed(&pool, r#"INSERT INTO chat_outbox(id, session_key, platform, text, created_at, send_chunks_json, blocks_json)
+            VALUES (1, 'slack:C1', 'slack', 'Slack 확인 코드 169399', '2026-12-14',
+                    '["FERRYX_MACHINE_TOKEN=abc123def456ghi"]',
+                    '[{"type":"section","text":{"type":"mrkdwn","text":"임시비밀번호 3786349"}}]'),
+                   (2, 'slack:C1', 'slack', 'PR #3786 merged at 2026-12-14 03:06', '2026-12-14', 'not json 483920', NULL)"#).await;
+        seed(&pool, "INSERT INTO messages(id, session_key, role, content) VALUES
+            ('a1', 'slack:C1', 'assistant', 'token xoxb-1234567890-abcdef'),
+            ('u1', 'slack:C1', 'user', '인증번호 483920 왔어')").await;
+        seed(&pool, "INSERT INTO cron_remediation_outcomes(problem_id, job_id, message, created_at)
+            VALUES (7, 'job', 'job: Bearer abcdefghijklmnop', '2026-12-14')").await;
+
+        assert_eq!(scrub_stored(&pool).await.unwrap(), 5, "3 outbox columns, 1 reply, 1 outcome");
+        assert_eq!(scrub_stored(&pool).await.unwrap(), 0, "the second run changes nothing");
+
+        let (text, chunks, blocks): (String, String, String) = sqlx::query_as(
+            "SELECT text, send_chunks_json, blocks_json FROM chat_outbox WHERE id = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        println!("scrubbed outbox row: {text} | {chunks} | {blocks}");
+        assert_eq!(text, "Slack 확인 코드 [redacted]");
+        assert_eq!(chunks, r#"["FERRYX_MACHINE_TOKEN=[redacted]"]"#);
+        assert!(blocks.contains(REDACTED) && !blocks.contains("3786349"), "{blocks}");
+        let blocks: Value = serde_json::from_str(&blocks).unwrap();
+        assert_eq!(blocks[0]["type"], "section", "the block layout is kept");
+
+        let (clean, unreadable): (String, String) =
+            sqlx::query_as("SELECT text, send_chunks_json FROM chat_outbox WHERE id = 2")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(clean, "PR #3786 merged at 2026-12-14 03:06");
+        assert_eq!(unreadable, "not json 483920", "unreadable JSON is left, not broken");
+
+        let reply: String = sqlx::query_scalar("SELECT content FROM messages WHERE id = 'a1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(reply, "token [redacted]");
+        let owner: String = sqlx::query_scalar("SELECT content FROM messages WHERE id = 'u1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(owner, "인증번호 483920 왔어", "owner-authored rows are never rewritten");
+        let outcome: String = sqlx::query_scalar("SELECT message FROM cron_remediation_outcomes")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(outcome, "job: Bearer [redacted]");
+    }
+
+    #[tokio::test]
+    async fn scrub_stored_walks_every_batch() {
+        let pool = crate::storage::memory().await.unwrap();
+        let rows = 2 * SCRUB_BATCH + 3;
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+             INSERT INTO chat_outbox(session_key, platform, text, created_at)
+             SELECT 'slack:C1', 'slack', '인증번호 ' || (100000 + i), '2026-12-14' FROM n",
+        )
+        .bind(rows)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(scrub_stored(&pool).await.unwrap(), rows as u64);
+        let raw: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM chat_outbox WHERE text != '인증번호 [redacted]'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(raw, 0);
+        assert_eq!(scrub_stored(&pool).await.unwrap(), 0);
+    }
+
+    /// Two outcome lines of one problem that differ only in the secret mask to the same line;
+    /// `UNIQUE(problem_id, message)` keeps one, and the raw duplicate does not survive.
+    #[tokio::test]
+    async fn scrub_stored_drops_an_outcome_that_masks_to_a_duplicate() {
+        let pool = crate::storage::memory().await.unwrap();
+        seed(&pool, "INSERT INTO cron_remediation_outcomes(problem_id, job_id, message, created_at)
+            VALUES (7, 'job', 'job: token xoxb-aaaaaaaaaa1', '2026-12-14'),
+                   (7, 'job', 'job: token xoxb-bbbbbbbbbb2', '2026-12-14')").await;
+        assert_eq!(scrub_stored(&pool).await.unwrap(), 2);
+        let lines: Vec<String> = sqlx::query_scalar("SELECT message FROM cron_remediation_outcomes")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(lines, vec!["job: token [redacted]".to_owned()]);
+        assert_eq!(scrub_stored(&pool).await.unwrap(), 0);
+    }
 
     /// Audit samples (banners, handoff blocks, tags, reasoning blocks) lose their scaffolding,
     /// and stripping twice changes nothing.
