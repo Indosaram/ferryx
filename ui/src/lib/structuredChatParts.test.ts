@@ -8,7 +8,6 @@ import {
   structuredChatMessages,
   structuredChatRunning,
   structuredComposerCapabilities,
-  structuredFileChangePatch,
   structuredPartToReferencePart,
   structuredSettingsForControl,
 } from "./structuredChatParts";
@@ -41,7 +40,7 @@ describe("structured parts → reference parts", () => {
     });
   });
 
-  it("maps a tool call's lifecycle and a file change's patch body", () => {
+  it("maps a tool call's lifecycle and a file change to an edit row without its diff", () => {
     const tool = structuredPartToReferencePart(
       at(5, {
         type: "toolCall",
@@ -61,9 +60,17 @@ describe("structured parts → reference parts", () => {
       status: "completed",
       changes: [{ path: "src/a.ts", kind: "update", diff: "@@ -1 +1 @@\n-a\n+b" }],
     });
-    expect(structuredFileChangePatch(change as never)).toContain("src/a.ts");
     const view = structuredPartToReferencePart(change);
-    expect(view).toMatchObject({ kind: "diff", body: expect.stringContaining("src/a.ts") });
+    expect(view).toMatchObject({
+      kind: "tool",
+      name: "edit",
+      summary: "src/a.ts",
+      output: "update: src/a.ts",
+      status: "completed",
+      callId: "fc-1",
+    });
+    // The retired diff body an older journal still carries never reaches the drawing.
+    expect(JSON.stringify(view)).not.toContain("@@");
   });
 
   it("leaves an open approval to the card and keeps an answered one as a notice", () => {

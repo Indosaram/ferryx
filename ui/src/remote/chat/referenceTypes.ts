@@ -44,7 +44,7 @@ export const REFERENCE_OUTCOME_UNKNOWN_CODE = "OPERATION_OUTCOME_UNKNOWN";
 /** Rev3 capability: the history route accepts `after` and may return a replacement delta. */
 export const REFERENCE_HISTORY_DELTA_V1 = "referenceHistoryDeltaV1";
 
-/** Rev3 capability: the owning host serves a bounded payload for an opaque output or diff ref. */
+/** Rev3 capability: the owning host serves a bounded payload for an opaque output ref. */
 export const REFERENCE_PAYLOAD_V1 = "referencePayloadV1";
 
 /** Rev3 capability: the host accepts `agentContinue` startup for a new pane. */

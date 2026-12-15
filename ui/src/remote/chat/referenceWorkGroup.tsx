@@ -283,17 +283,6 @@ export function referenceTurnUsageText(meta: ReferenceTurnMeta | null | undefine
   return bits.length === 0 ? null : bits.join(" · ");
 }
 
-export function formatPayloadBytes(byteLength: number): string {
-  if (!Number.isFinite(byteLength) || byteLength < 0) return "";
-  if (byteLength < 1024) return `${byteLength} B`;
-  const kb = byteLength / 1024;
-  if (kb < 1024) {
-    const rounded = Math.round(kb * 10) / 10;
-    return `${rounded} KB`;
-  }
-  return `${Math.round((kb / 1024) * 10) / 10} MB`;
-}
-
 export function ReferenceStatusBadge({ status }: { status: string }) {
   return (
     <span
