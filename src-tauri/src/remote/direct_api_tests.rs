@@ -1,6 +1,14 @@
 use super::*;
-use crate::paired_host::direct::{DirectConnectionOffer, DirectRole};
-use crate::paired_host::direct_wire::offer_session_id;
+use crate::paired_host::direct::{
+    DirectConnectionOffer, DirectRole, STUN_ATTR_XOR_MAPPED_ADDRESS, STUN_BINDING_RESPONSE,
+    STUN_MAGIC_COOKIE, STUN_MAGIC_COOKIE_UPPER_16,
+};
+use crate::paired_host::direct_connect::{
+    check_nat_pair, post_offer, DirectAttempt, DirectConnectError, HostDirectCapabilities,
+};
+use crate::paired_host::direct_wire::{
+    check_answer, check_answer_v2, offer_session_id, DirectOfferV2,
+};
 use crate::remote::auth::load_or_generate_machine_identity;
 use crate::terminal::TerminalService;
 use ed25519_dalek::SigningKey;
@@ -151,7 +159,7 @@ async fn offer_for_another_machine_is_rejected() {
 async fn unknown_protocol_version_gets_no_direct() {
     let fx = fixture(true);
     let headers = bearer(&fx.state, DeviceAccessScope::Machine);
-    let body = offer_body(&client_key(), &fx.host_id, 2);
+    let body = offer_body(&client_key(), &fx.host_id, 3);
     let (status, text, binds) = post(&fx, headers, body, fixed_now).await;
     assert_eq!((status, binds), (404, 0));
     assert!(text.contains("DIRECT_UNSUPPORTED"), "{text}");
@@ -199,6 +207,297 @@ async fn router_mounts_offer_with_bearer_and_body_limit() {
     server.abort();
     assert_eq!(small.expect("bounded").unwrap().status().as_u16(), 401);
     assert_eq!(large.expect("bounded").unwrap().status().as_u16(), 413);
+}
+
+/// A loopback STUN server that answers every binding request with `mapped`, after running
+/// `on_request`.
+async fn fake_stun(
+    mapped: SocketAddrV4,
+    on_request: impl Fn() + Send + 'static,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap().to_string();
+    let task = tokio::spawn(async move {
+        let mut request = [0u8; 512];
+        while let Ok((len, from)) = socket.recv_from(&mut request).await {
+            if len < 20 {
+                continue;
+            }
+            on_request();
+            let mut response = [0u8; 32];
+            response[..20].copy_from_slice(&request[..20]);
+            response[..2].copy_from_slice(&STUN_BINDING_RESPONSE.to_be_bytes());
+            response[2..4].copy_from_slice(&12u16.to_be_bytes());
+            response[20..22].copy_from_slice(&STUN_ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+            response[22..24].copy_from_slice(&8u16.to_be_bytes());
+            response[25] = 1;
+            response[26..28]
+                .copy_from_slice(&(mapped.port() ^ STUN_MAGIC_COOKIE_UPPER_16).to_be_bytes());
+            response[28..32]
+                .copy_from_slice(&(u32::from(*mapped.ip()) ^ STUN_MAGIC_COOKIE).to_be_bytes());
+            let _ = socket.send_to(&response, from).await;
+        }
+    });
+    (addr, task)
+}
+
+fn mapped(port: u16) -> SocketAddrV4 {
+    SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), port)
+}
+
+fn stun_manager(stun_servers: Vec<String>) -> DirectHostManager {
+    DirectHostManager::new(DirectHostConfig {
+        now_ms: fixed_now,
+        stun_servers,
+        ..DirectHostConfig::default()
+    })
+}
+
+fn offer_v2_body(signer: &SigningKey, source: &str, target: &str, nat_class: NatClass) -> Vec<u8> {
+    serde_json::to_vec(&DirectOfferEnvelopeV2 {
+        version: 2,
+        source_machine_id: source.into(),
+        target_machine_id: target.into(),
+        offer: DirectOfferV2::new_at(
+            offer_session_id(source, target),
+            vec!["127.0.0.1:40000".parse().unwrap()],
+            vec![7; 32],
+            [3; 32],
+            NOW,
+            nat_class,
+            signer,
+        ),
+    })
+    .unwrap()
+}
+
+fn trust(fx: &Fixture, source: &str) {
+    let public = STANDARD.encode(client_key().verifying_key().to_bytes());
+    DirectTrustStore::at(fx._dir.path())
+        .provision(source, &public, false)
+        .unwrap();
+}
+
+fn host_key(fx: &Fixture) -> ed25519_dalek::VerifyingKey {
+    let identity = load_or_generate_machine_identity(fx._dir.path()).unwrap();
+    let bytes: [u8; 32] = STANDARD
+        .decode(identity.public_key)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    ed25519_dalek::VerifyingKey::from_bytes(&bytes).unwrap()
+}
+
+/// Posts `body` to a host whose gateway listens on loopback; returns the status and JSON body.
+async fn answer(
+    fx: &Fixture,
+    manager: &DirectHostManager,
+    body: &[u8],
+) -> (u16, serde_json::Value) {
+    *fx.state.bound_address.write() = Some("127.0.0.1:9".into());
+    let headers = bearer(&fx.state, DeviceAccessScope::Machine);
+    let response = tokio::time::timeout(
+        LIMIT,
+        handle_offer(Arc::clone(&fx.state), &headers, body, manager),
+    )
+    .await
+    .expect("bounded negotiation");
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn host_answers_v1_offer_from_old_client() {
+    let fx = fixture(true);
+    let (stun, _server) = fake_stun(mapped(40_000), || {}).await;
+    let manager = stun_manager(vec![stun]);
+    let body = offer_body(&client_key(), &fx.host_id, 1);
+    let (status, json) = answer(&fx, &manager, &body).await;
+    assert_eq!(status, 200, "{json}");
+    assert_eq!(json["version"], 1);
+    // The answer decodes as a v1 envelope, whose deny_unknown_fields refuses any v2 field.
+    let reply: DirectAnswerEnvelope = serde_json::from_value(json).unwrap();
+    assert_eq!(reply.answer.public_endpoint, mapped(40_000));
+    let pending: DirectOfferEnvelope = serde_json::from_slice(&body).unwrap();
+    assert_eq!(check_answer(&pending.offer, &reply, &host_key(&fx)), Ok(()));
+}
+
+#[tokio::test]
+async fn host_kill_switch_hides_v2_capability_and_refuses_v2() {
+    let fx = fixture(true);
+    let (stun, _server) = fake_stun(mapped(40_000), || {}).await;
+    let manager = DirectHostManager::new(DirectHostConfig {
+        now_ms: fixed_now,
+        stun_servers: vec![stun],
+        offer_v2: || false,
+        ..DirectHostConfig::default()
+    });
+    let v2 = offer_v2_body(&client_key(), CLIENT, &fx.host_id, NatClass::Unknown);
+    let (status, json) = answer(&fx, &manager, &v2).await;
+    assert_eq!(status, 404, "{json}");
+    assert_eq!(json["error"]["code"], "DIRECT_UNSUPPORTED");
+    assert_eq!(manager.udp_binds(), 0, "a refused v2 offer touches no UDP");
+    // v1 keeps working with the switch off.
+    let (status, json) = answer(&fx, &manager, &offer_body(&client_key(), &fx.host_id, 1)).await;
+    assert_eq!(
+        (status, json["version"].clone()),
+        (200, serde_json::json!(1))
+    );
+
+    // The capabilities document drops both v2 fields with the switch off, so a new client
+    // sends v1; with it on, a client reads both.
+    assert!(direct_capability_fields(false, NatClass::EndpointDependent).is_empty());
+    let on = serde_json::Value::Object(direct_capability_fields(true, NatClass::EndpointDependent));
+    assert_eq!(on["directOfferV2"], true);
+    assert_eq!(on["directNatClass"], "endpoint_dependent");
+    let parsed: HostDirectCapabilities = serde_json::from_value(on).unwrap();
+    assert!(parsed.direct_offer_v2);
+    let off: HostDirectCapabilities = serde_json::from_value(serde_json::Value::Object(
+        direct_capability_fields(false, NatClass::EndpointDependent),
+    ))
+    .unwrap();
+    assert_eq!(off, HostDirectCapabilities::default());
+}
+
+#[tokio::test]
+async fn v2_symmetric_nat_skip_requires_both_ends() {
+    const SOURCE: &str = "client-symmetric";
+    let fx = fixture(false);
+    trust(&fx, SOURCE);
+    // Two STUN servers that see different ports: this host maps per destination.
+    let (first, _a) = fake_stun(mapped(40_000), || {}).await;
+    let (second, _b) = fake_stun(mapped(40_001), || {}).await;
+    let manager = stun_manager(vec![first, second]);
+    let metrics = &crate::paired_host::direct_metrics::GLOBAL_DIRECT_METRICS;
+    let host_peer = |metrics: &crate::paired_host::direct_metrics::DirectPathMetrics| {
+        metrics
+            .snapshot()
+            .peers
+            .into_iter()
+            .find(|peer| peer.side == DirectSide::Host && peer.peer_id == SOURCE)
+            .unwrap_or_default()
+    };
+
+    // Both ends endpoint-dependent: the host refuses with the typed reason, and counts a skip,
+    // not an attempt or a failure.
+    let body = offer_v2_body(
+        &client_key(),
+        SOURCE,
+        &fx.host_id,
+        NatClass::EndpointDependent,
+    );
+    let (status, json) = answer(&fx, &manager, &body).await;
+    assert_eq!(status, 409, "{json}");
+    assert_eq!(json["error"]["code"], DIRECT_SYMMETRIC_NAT_CODE);
+    assert_eq!(host_nat_class(), NatClass::EndpointDependent);
+    let after_skip = host_peer(metrics);
+    assert_eq!(after_skip.skips.get("symmetric_nat"), Some(&1));
+    assert_eq!((after_skip.attempts, after_skip.failures.len()), (0, 0));
+
+    // One symmetric end, or an unknown one, is still answered in v2.
+    for own in [NatClass::EndpointIndependent, NatClass::Unknown] {
+        let body = offer_v2_body(&client_key(), SOURCE, &fx.host_id, own);
+        let (status, json) = answer(&fx, &manager, &body).await;
+        assert_eq!(status, 200, "{own:?}: {json}");
+        assert_eq!(json["answer"]["natClass"], "endpoint_dependent");
+        let reply: DirectAnswerEnvelopeV2 = serde_json::from_value(json).unwrap();
+        let pending: DirectOfferEnvelopeV2 = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            check_answer_v2(&pending.offer, &reply, &host_key(&fx)),
+            Ok(())
+        );
+        assert!(reply
+            .answer
+            .candidates
+            .contains(&std::net::SocketAddr::V4(mapped(40_000))));
+    }
+    assert_eq!(host_peer(metrics).attempts, 2);
+
+    // The client applies the same rule to the class the host publishes, before any offer.
+    let published: HostDirectCapabilities = serde_json::from_value(serde_json::Value::Object(
+        direct_capability_fields(true, host_nat_class()),
+    ))
+    .unwrap();
+    assert_eq!(
+        check_nat_pair(NatClass::EndpointDependent, published.direct_nat_class),
+        Err(DirectConnectError::SymmetricNat)
+    );
+    for own in [NatClass::EndpointIndependent, NatClass::Unknown] {
+        assert_eq!(
+            check_nat_pair(own, published.direct_nat_class),
+            Ok(()),
+            "{own:?}"
+        );
+    }
+    assert_eq!(
+        check_nat_pair(NatClass::EndpointDependent, NatClass::Unknown),
+        Ok(()),
+        "an old host publishes no class and is never skipped"
+    );
+
+    // A host refusal reaches the client as the typed reason, not as a transport fault.
+    let router = axum::Router::new().route(
+        "/host/abc/api/v1/direct/offer",
+        axum::routing::post(|| async {
+            machine_error(StatusCode::CONFLICT, DIRECT_SYMMETRIC_NAT_CODE)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let attempt = DirectAttempt {
+        host_id: "host".into(),
+        base_url: format!("http://{addr}/host/abc"),
+        bearer: "token".into(),
+        own_machine_id: SOURCE.into(),
+        host_machine_id: fx.host_id.clone(),
+        signing_key: client_key(),
+        host_key: host_key(&fx),
+    };
+    let envelope: DirectOfferEnvelopeV2 = serde_json::from_slice(&body).unwrap();
+    let refused = tokio::time::timeout(
+        LIMIT,
+        post_offer::<_, DirectAnswerEnvelopeV2>(&reqwest::Client::new(), &attempt, &envelope),
+    )
+    .await
+    .expect("bounded");
+    server.abort();
+    assert_eq!(refused.unwrap_err(), DirectConnectError::SymmetricNat);
+}
+
+#[tokio::test]
+async fn v2_offer_refused_when_lease_revoked_during_gathering() {
+    use crate::account::billing::lease::sign_lease;
+    let fx = fixture(true);
+    let account = SigningKey::from_bytes(&[41; 32]);
+    fx.state.set_host_lease_required(true);
+    let now_secs = NOW / 1000;
+    let lease = sign_lease(&account, &fx.host_id, "owner-key", now_secs + 3600).unwrap();
+    let public = STANDARD.encode(account.verifying_key().to_bytes());
+    fx.state
+        .host_lease
+        .set_lease(&public, &fx.host_id, &lease, now_secs)
+        .expect("lease");
+    // The account suspends this host while the offer is gathering candidates.
+    let state = Arc::clone(&fx.state);
+    let (first, _a) = fake_stun(mapped(40_000), move || state.host_lease.revoke()).await;
+    let (second, _b) = fake_stun(mapped(40_001), || {}).await;
+    let manager = stun_manager(vec![first, second]);
+    let body = offer_v2_body(&client_key(), CLIENT, &fx.host_id, NatClass::Unknown);
+    let (status, json) = answer(&fx, &manager, &body).await;
+    assert_eq!(status, 402, "{json}");
+    assert_eq!(json["error"]["code"], "REMOTE_SUSPENDED");
+    assert_eq!(
+        manager.active_tasks(),
+        0,
+        "no punch task starts after the revoke"
+    );
 }
 
 #[path = "direct_lease_tests.rs"]

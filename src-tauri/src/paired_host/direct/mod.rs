@@ -1,5 +1,6 @@
 pub mod bind;
 pub mod bridge;
+pub mod candidates;
 pub mod cert;
 pub mod datagram;
 pub mod offer;
@@ -9,6 +10,7 @@ pub mod stun;
 
 pub use bind::*;
 pub use bridge::*;
+pub use candidates::*;
 pub use cert::*;
 pub use datagram::{
     decode_datagram_frame, encode_datagram_frame, send_datagram_checked, spawn_datagram_reader,

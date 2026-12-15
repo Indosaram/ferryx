@@ -6497,6 +6497,16 @@ async fn get_capabilities(
                 serde_json::to_value(origins).unwrap_or(serde_json::Value::Null),
             );
         }
+        // Direct offer v2 and this host's NAT class (D1.2, D1.14), only to a caller that may
+        // send a direct offer.
+        if device.access_scope == DeviceAccessScope::Machine
+            && device.permission == DevicePermission::Control
+        {
+            fields.extend(super::direct_api::direct_capability_fields(
+                crate::paired_host::direct_wire::offer_v2_enabled(),
+                super::direct_api::host_nat_class(),
+            ));
+        }
     }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(document)).into_response())
 }

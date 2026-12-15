@@ -3090,6 +3090,7 @@ dependencies = [
  "hmac 0.12.1",
  "hyper",
  "hyper-util",
+ "if-addrs",
  "image",
  "javascriptcore-rs",
  "jwt-simple",

@@ -237,6 +237,8 @@ dirs = "6"
 aes-gcm = "0.10.3"
 zeroize = { version = "1.9", features = ["zeroize_derive"] }
 tempfile = "3.17"
+# Direct offer v2 host (LAN) candidates; the same version ferryx-rd-net uses.
+if-addrs = "0.13"
 quinn = { version = "=0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "=0.23.43", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "=1.15.1"

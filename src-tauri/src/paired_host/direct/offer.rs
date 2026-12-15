@@ -164,7 +164,7 @@ pub fn verify_answer(answer: &DirectConnectionAnswer, key: &VerifyingKey) -> Res
     answer.verify(key)
 }
 
-mod base64_bytes_32 {
+pub(crate) mod base64_bytes_32 {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde::{de::Error, Deserialize, Deserializer, Serializer};
 
@@ -179,7 +179,7 @@ mod base64_bytes_32 {
     }
 }
 
-mod base64_bytes_64 {
+pub(crate) mod base64_bytes_64 {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde::{de::Error, Deserialize, Deserializer, Serializer};
 

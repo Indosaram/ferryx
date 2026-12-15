@@ -1,5 +1,9 @@
 use super::*;
-use axum::{http::StatusCode, routing::post, Json, Router};
+use axum::{
+    http::StatusCode,
+    routing::{get, post},
+    Json, Router,
+};
 
 fn attempt(base_url: String) -> DirectAttempt {
     DirectAttempt {
@@ -48,9 +52,10 @@ fn offer_url_keeps_relay_host_prefix() {
 #[tokio::test]
 async fn older_host_without_the_route_means_unsupported() {
     let base = serve(Router::new()).await;
-    let err = post_offer(&reqwest::Client::new(), &attempt(base), &envelope())
-        .await
-        .unwrap_err();
+    let err =
+        post_offer::<_, DirectAnswerEnvelope>(&reqwest::Client::new(), &attempt(base), &envelope())
+            .await
+            .unwrap_err();
     assert_eq!(err, DirectConnectError::Unsupported);
 }
 
@@ -61,9 +66,10 @@ async fn forbidden_offer_stays_on_relay() {
         post(|| async { StatusCode::FORBIDDEN }),
     );
     let base = serve(router).await;
-    let err = post_offer(&reqwest::Client::new(), &attempt(base), &envelope())
-        .await
-        .unwrap_err();
+    let err =
+        post_offer::<_, DirectAnswerEnvelope>(&reqwest::Client::new(), &attempt(base), &envelope())
+            .await
+            .unwrap_err();
     assert_eq!(err, DirectConnectError::Unsupported);
 }
 
@@ -77,9 +83,10 @@ async fn unpaid_relay_offer_means_unsupported_not_transport() {
         post(|| async { StatusCode::PAYMENT_REQUIRED }),
     );
     let base = serve(router).await;
-    let err = post_offer(&reqwest::Client::new(), &attempt(base), &envelope())
-        .await
-        .unwrap_err();
+    let err =
+        post_offer::<_, DirectAnswerEnvelope>(&reqwest::Client::new(), &attempt(base), &envelope())
+            .await
+            .unwrap_err();
     assert_eq!(err, DirectConnectError::Unsupported);
 }
 
@@ -90,9 +97,10 @@ async fn garbage_answer_is_untrusted() {
         post(|| async { Json(serde_json::json!({ "version": 1, "answer": "nope" })) }),
     );
     let base = serve(router).await;
-    let err = post_offer(&reqwest::Client::new(), &attempt(base), &envelope())
-        .await
-        .unwrap_err();
+    let err =
+        post_offer::<_, DirectAnswerEnvelope>(&reqwest::Client::new(), &attempt(base), &envelope())
+            .await
+            .unwrap_err();
     assert_eq!(err, DirectConnectError::Untrusted);
 }
 
@@ -101,9 +109,13 @@ async fn unreachable_host_is_a_transport_error() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     drop(listener);
-    let err = post_offer(&reqwest::Client::new(), &attempt(format!("http://{addr}")), &envelope())
-        .await
-        .unwrap_err();
+    let err = post_offer::<_, DirectAnswerEnvelope>(
+        &reqwest::Client::new(),
+        &attempt(format!("http://{addr}")),
+        &envelope(),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err, DirectConnectError::Transport(_)));
 }
 
@@ -179,4 +191,61 @@ fn nat_diagnosis_reports_classes_and_blocked_udp() {
         "blocked"
     );
     assert_eq!(blocked.mapping, NatClass::Unknown);
+}
+
+#[tokio::test]
+async fn client_sends_v1_to_host_without_v2_capability() {
+    let http = reqwest::Client::new();
+    let capabilities = |document: serde_json::Value| {
+        Router::new().route(
+            "/host/abc/api/v1/capabilities",
+            get(move |headers: axum::http::HeaderMap| {
+                let document = document.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer token");
+                    Json(document)
+                }
+            }),
+        )
+    };
+    // An old host: a capabilities document without the field.
+    let old = serve(capabilities(serde_json::json!({
+        "apiVersion": 1,
+        "capabilities": ["machineWorkspaceV1"],
+    })))
+    .await;
+    assert_eq!(
+        select_offer_version(&http, &attempt(old), true).await,
+        OfferVersion::V1
+    );
+    // A host whose capabilities cannot be read at all.
+    let unreadable = serve(Router::new()).await;
+    assert_eq!(
+        select_offer_version(&http, &attempt(unreadable), true).await,
+        OfferVersion::V1
+    );
+    // A v2 host: v2 with the class it publishes, or unknown when it publishes none.
+    let new = serve(capabilities(serde_json::json!({
+        "directOfferV2": true,
+        "directNatClass": "endpoint_dependent",
+    })))
+    .await;
+    assert_eq!(
+        select_offer_version(&http, &attempt(new.clone()), true).await,
+        OfferVersion::V2 {
+            host_nat_class: NatClass::EndpointDependent
+        }
+    );
+    let classless = serve(capabilities(serde_json::json!({ "directOfferV2": true }))).await;
+    assert_eq!(
+        select_offer_version(&http, &attempt(classless), true).await,
+        OfferVersion::V2 {
+            host_nat_class: NatClass::Unknown
+        }
+    );
+    // The client kill switch (`FERRYX_DIRECT_OFFER_V2=0`) sends v1 even to a v2 host.
+    assert_eq!(
+        select_offer_version(&http, &attempt(new), false).await,
+        OfferVersion::V1
+    );
 }
