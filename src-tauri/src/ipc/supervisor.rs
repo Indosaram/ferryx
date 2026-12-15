@@ -773,9 +773,15 @@ fn acknowledge_request(
 ) -> Result<DaemonRequest, IpcError> {
     let (host_id, session_id) = agent_target(session_ref, local_host_id)?;
     Ok(match host_id {
-        None => DaemonRequest::AcknowledgeAgentOutcome { session_id, expected_episode },
+        None => DaemonRequest::AcknowledgeAgentOutcome {
+            session_id,
+            expected_episode,
+        },
         Some(host_id) => DaemonRequest::AgentControl {
-            request: AgentControlOp::Acknowledge { session_id, expected_episode },
+            request: AgentControlOp::Acknowledge {
+                session_id,
+                expected_episode,
+            },
             host_id: Some(host_id),
             // The owner's own read: never a supervisor request, so it carries no lease fence.
             supervisor_fence: None,
@@ -1254,9 +1260,17 @@ mod tests {
                 if session_id == "pane-1" && episode == "done:1"
         ));
         let own = acknowledge_request("studio:pane-1", "studio", None).unwrap();
-        assert!(matches!(own, DaemonRequest::AcknowledgeAgentOutcome { expected_episode: None, .. }));
+        assert!(matches!(
+            own,
+            DaemonRequest::AcknowledgeAgentOutcome {
+                expected_episode: None,
+                ..
+            }
+        ));
         let host = "https://relay.ferryx.dev/host/36b219b4-88e1-4612-9ac2-d41bd4830064";
-        let remote = acknowledge_request(&format!("{host}:aba9777f"), "studio", Some("done:7".into())).unwrap();
+        let remote =
+            acknowledge_request(&format!("{host}:aba9777f"), "studio", Some("done:7".into()))
+                .unwrap();
         assert!(matches!(
             remote,
             DaemonRequest::AgentControl {
@@ -1267,7 +1281,9 @@ mod tests {
             } if target == host && session_id == "aba9777f" && episode == "done:7"
         ));
         assert_eq!(
-            acknowledge_request("nohost", "studio", None).unwrap_err().code,
+            acknowledge_request("nohost", "studio", None)
+                .unwrap_err()
+                .code,
             IpcErrorCode::InvalidArgument
         );
     }

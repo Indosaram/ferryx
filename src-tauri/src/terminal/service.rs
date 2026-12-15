@@ -1662,7 +1662,9 @@ impl TerminalService {
         #[cfg(unix)]
         if let Some(keeper) = self.keeper().filter(|_| self.keeper_owns(session_id)) {
             authorize().map_err(PtyError::Other)?;
-            return self.close_keeper_session(keeper, session_id, authorize).await;
+            return self
+                .close_keeper_session(keeper, session_id, authorize)
+                .await;
         }
         self.pty_manager
             .close_authorized(session_id, std::time::Duration::from_secs(5), authorize)
@@ -2610,9 +2612,12 @@ mod keeper_install_tests {
         const ID: &str = "machine-close-revoked";
         let dir = tempfile::tempdir().expect("isolated runtime directory");
         let uid = unsafe { libc::getuid() };
-        let endpoint = ferryx_ptykeeper::endpoint::Endpoint::new(dir.path(), uid).expect("endpoint");
+        let endpoint =
+            ferryx_ptykeeper::endpoint::Endpoint::new(dir.path(), uid).expect("endpoint");
         let listener = endpoint.bind().expect("bind the keeper socket");
-        let server = Arc::new(ferryx_ptykeeper::keeper::Keeper::with_default_budget("machine-close-revoked-test"));
+        let server = Arc::new(ferryx_ptykeeper::keeper::Keeper::with_default_budget(
+            "machine-close-revoked-test",
+        ));
         let state = Arc::new(ferryx_ptykeeper::server::ServerState::new(server, uid));
         std::thread::spawn(move || ferryx_ptykeeper::server::serve(listener, state, endpoint));
 
@@ -2643,7 +2648,10 @@ mod keeper_install_tests {
         let service = TerminalService::default();
         service.install_keeper(Arc::clone(&keeper));
         assert!(service.keeper_serves(ID));
-        let pid = keeper.status(ID).expect("the keeper reports the session").pid;
+        let pid = keeper
+            .status(ID)
+            .expect("the keeper reports the session")
+            .pid;
 
         // Hold every pooled connection, so the close passes its up-front check and then waits.
         let capacity = pool.capacity();
@@ -2688,7 +2696,10 @@ mod keeper_install_tests {
         };
         // Revoke only once the close has passed its up-front check, then free the pool.
         let revoke = async {
-            checked_rx.recv().await.expect("the close passed its up-front check");
+            checked_rx
+                .recv()
+                .await
+                .expect("the close passed its up-front check");
             revoked.store(true, std::sync::atomic::Ordering::SeqCst);
             drop(releases);
         };
@@ -2698,8 +2709,14 @@ mod keeper_install_tests {
         .await
         .expect("the close settles once a connection is free");
 
-        assert!(closed.is_err(), "a close revoked while it waited must not report success");
-        assert!(service.keeper_serves(ID), "the refused close leaves the session served");
+        assert!(
+            closed.is_err(),
+            "a close revoked while it waited must not report success"
+        );
+        assert!(
+            service.keeper_serves(ID),
+            "the refused close leaves the session served"
+        );
         assert!(keeper.status(ID).is_some());
         assert_eq!(
             unsafe { libc::kill(pid as libc::pid_t, 0) },

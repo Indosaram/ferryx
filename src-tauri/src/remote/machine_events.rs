@@ -97,8 +97,7 @@ pub(crate) fn panel_session_removed_frame(host_id: &str, session_id: &str) -> St
 
 /// Whether `text` is a peer's heartbeat, which the host answers itself on the socket.
 fn is_heartbeat_ping(text: &str) -> bool {
-    serde_json::from_str::<Value>(text)
-        .is_ok_and(|frame| frame["type"] == "heartbeat.ping")
+    serde_json::from_str::<Value>(text).is_ok_and(|frame| frame["type"] == "heartbeat.ping")
 }
 
 /// Sessions removed while this socket ran, each with the agent bus head at its removal.
@@ -118,7 +117,10 @@ impl PanelTombstones {
         self.removed.insert(session_id.to_owned(), sequence);
     }
 
-    pub(crate) fn admits(&self, observation: &crate::agent_control::events::AgentObservation) -> bool {
+    pub(crate) fn admits(
+        &self,
+        observation: &crate::agent_control::events::AgentObservation,
+    ) -> bool {
         self.removed
             .get(&observation.session_id)
             .is_none_or(|floor| observation.sequence > *floor)
@@ -821,12 +823,18 @@ mod panel_frame_tests {
         older.sequence = 5;
         assert!(tombstones.admits(&older));
         tombstones.removed("s1", 6);
-        assert!(!tombstones.admits(&older), "queued before the removal: dropped");
+        assert!(
+            !tombstones.admits(&older),
+            "queued before the removal: dropped"
+        );
         older.sequence = 6;
         assert!(!tombstones.admits(&older));
         let mut later = observation();
         later.sequence = 7;
-        assert!(tombstones.admits(&later), "a reused id after the removal passes");
+        assert!(
+            tombstones.admits(&later),
+            "a reused id after the removal passes"
+        );
         later.session_id = "s2".into();
         later.sequence = 1;
         assert!(tombstones.admits(&later), "other sessions are untouched");

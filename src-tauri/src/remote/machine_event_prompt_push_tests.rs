@@ -308,7 +308,11 @@ async fn a_session_removed_on_the_host_reaches_a_non_owner_machine_socket_at_onc
     assert!(state.agent_events.remove_session("machine-session"));
     let removed = next_frame_of(&mut socket, "panel.sessionRemoved").await;
     assert_eq!(removed["sessionRef"], transition["sessionRef"]);
-    assert_eq!(removed.as_object().map(|frame| frame.len()), Some(2), "ids only: {removed}");
+    assert_eq!(
+        removed.as_object().map(|frame| frame.len()),
+        Some(2),
+        "ids only: {removed}"
+    );
 
     drop(socket);
     fixture.stop().await;
@@ -332,13 +336,17 @@ async fn a_removal_is_never_followed_by_an_older_panel_session_of_that_session()
         state.agent_events.publish(draft(&barrier, "p1"));
         let (mut removed, mut reached) = (false, false);
         while !(removed && reached) {
-            let frame = next_frame_of_any(&mut socket, &["panel.session", "panel.sessionRemoved"]).await;
+            let frame =
+                next_frame_of_any(&mut socket, &["panel.session", "panel.sessionRemoved"]).await;
             let reference = frame["sessionRef"].as_str().unwrap_or_default().to_owned();
             if reference.ends_with(&format!(":{gone}")) {
                 if frame["type"] == "panel.sessionRemoved" {
                     removed = true;
                 } else {
-                    assert!(!removed, "round {round}: a panel.session after its removal: {frame}");
+                    assert!(
+                        !removed,
+                        "round {round}: a panel.session after its removal: {frame}"
+                    );
                 }
             } else if reference.ends_with(&format!(":{barrier}")) {
                 reached = true;
@@ -358,9 +366,15 @@ async fn the_host_answers_a_text_heartbeat_on_the_machine_socket() {
     let mut socket = fixture.events_socket(&token).await;
     wait_for_boundary(&mut socket).await;
     let ping = crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_PING;
-    socket.send(tokio_tungstenite::tungstenite::Message::Text(ping.into())).await.unwrap();
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(ping.into()))
+        .await
+        .unwrap();
     let pong = next_frame_of(&mut socket, "heartbeat.pong").await;
-    assert_eq!(pong.to_string(), crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_PONG);
+    assert_eq!(
+        pong.to_string(),
+        crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_PONG
+    );
 
     drop(socket);
     fixture.stop().await;
@@ -379,8 +393,12 @@ where
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let message = socket.next().await.unwrap().unwrap();
-            let Ok(text) = message.to_text() else { continue };
-            let Ok(event) = serde_json::from_str::<Value>(text) else { continue };
+            let Ok(text) = message.to_text() else {
+                continue;
+            };
+            let Ok(event) = serde_json::from_str::<Value>(text) else {
+                continue;
+            };
             if kinds.iter().any(|kind| event["type"] == *kind) {
                 return event;
             }

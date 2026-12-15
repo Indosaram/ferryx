@@ -2688,7 +2688,9 @@ impl DaemonSessionService {
         if self.terminal_service.keeper_serves(id) {
             return Some(MachineProcess::Keeper);
         }
-        self.terminal_service.get_session(id).map(MachineProcess::Pty)
+        self.terminal_service
+            .get_session(id)
+            .map(MachineProcess::Pty)
     }
 
     /// True when this daemon can drive the session even though no local `PtySession`
