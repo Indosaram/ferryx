@@ -1732,9 +1732,9 @@ pub enum DaemonRequest {
     },
     /// Host load and per-session process cost, sampled by the daemon on demand.
     ResourceUsage,
-    /// The turn-diff sources this daemon recorded for terminal agents in the checkout at
-    /// `worktree_path` (`worktree::turn_snapshots`), optionally for one session. Read-only. An
-    /// older daemon refuses the unknown request, which the client reads as no source.
+    /// Compat for GUIs before mobile-standalone-diff-removal: terminal turns are no longer
+    /// snapshotted, so the daemon always answers an empty `TurnSourcesOk`. Remove at the next
+    /// DAEMON_PROTOCOL_VERSION bump.
     #[serde(rename_all = "camelCase")]
     TurnSources {
         worktree_path: String,
@@ -2498,8 +2498,9 @@ pub enum DaemonResponse {
         snapshot: crate::daemon::resource_usage::HostResourceSnapshot,
     },
     #[serde(rename_all = "camelCase")]
+    /// Always empty; see `DaemonRequest::TurnSources`.
     TurnSourcesOk {
-        sources: Vec<crate::worktree::turn_snapshots::TurnDiffSourceDto>,
+        sources: Vec<serde_json::Value>,
     },
     #[serde(rename_all = "camelCase")]
     AgentPromptGetOk {
@@ -3771,6 +3772,28 @@ impl LiveSessionInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_sources_compat_still_decodes_old_requests_and_replies() {
+        // The request an older GUI sends, with and without a session.
+        for line in [
+            r#"{"type":"turnSources","worktreePath":"/repo/wt","sessionId":"pty-1"}"#,
+            r#"{"type":"turnSources","worktreePath":"/repo/wt"}"#,
+        ] {
+            let request: DaemonRequest = serde_json::from_str(line).unwrap();
+            assert!(matches!(request, DaemonRequest::TurnSources { .. }), "{line}");
+        }
+        // An older daemon's reply still carries recorded sources; it decodes without a schema.
+        let reply: DaemonResponse = serde_json::from_str(
+            r#"{"type":"turnSourcesOk","sources":[{"label":"Terminal","availability":{"state":"unavailable","reason":"NO_TURN_BOUNDARY_SIGNAL"}}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(reply, DaemonResponse::TurnSourcesOk { ref sources } if sources.len() == 1), "{reply:?}");
+        assert_eq!(
+            serde_json::to_value(DaemonResponse::TurnSourcesOk { sources: Vec::new() }).unwrap(),
+            serde_json::json!({ "type": "turnSourcesOk", "sources": [] })
+        );
+    }
 
     #[test]
     fn a_browser_request_round_trips_with_and_without_a_host() {

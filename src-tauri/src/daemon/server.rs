@@ -6490,7 +6490,6 @@ impl DaemonServer {
         report: AgentStateIngressReport,
         line: Option<AgentStateReportLine>,
     ) {
-        let (session_id, hook_state) = (report.0.clone(), report.1.clone());
         if let Some((_, state)) = self
             .resolve_agent_state_report(
                 sessions,
@@ -6507,7 +6506,6 @@ impl DaemonServer {
                 .and_then(|line| crate::daemon::session_service::AgentReportObservation::from_report(&line.report))
                 .and_then(|observation| observation.last_action);
             states.publish_canonical_with_action(state, last_action);
-            sessions.record_turn_boundary(&session_id, &hook_state).await;
             if let Some(line) = line {
                 let store_path = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
                     .map(|data_dir| crate::attribution::companion_state_path(&data_dir));
@@ -9379,11 +9377,9 @@ impl DaemonServer {
                         Err(error) => daemon_error(format!("Resource sampling failed: {error}")),
                     }
                 }
-                Ok(DaemonRequest::TurnSources { worktree_path, session_id }) => DaemonResponse::TurnSourcesOk {
-                    sources: self
-                        .session_service
-                        .turn_sources(Path::new(&worktree_path), session_id.as_deref()),
-                },
+                // Compat for GUIs before mobile-standalone-diff-removal; remove at the next
+                // DAEMON_PROTOCOL_VERSION bump. Terminal turns are no longer snapshotted.
+                Ok(DaemonRequest::TurnSources { .. }) => DaemonResponse::TurnSourcesOk { sources: Vec::new() },
                 Ok(DaemonRequest::AgentPromptGet { session_id, registry_id }) => {
                     match crate::remote::server::agent_control_service::prompt_get(&self.remote_state, &session_id, registry_id).await {
                         Ok(prompt) => DaemonResponse::AgentPromptGetOk { prompt },

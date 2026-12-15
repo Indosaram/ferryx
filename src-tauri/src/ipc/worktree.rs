@@ -1,6 +1,6 @@
+use crate::daemon::protocol::DaemonResponse;
 #[cfg(feature = "desktop")]
-use crate::daemon::DaemonClient;
-use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
+use crate::daemon::{protocol::DaemonRequest, DaemonClient};
 use crate::ipc::{run_blocking, IpcError, IpcErrorCode};
 use crate::remote::companion_state::CompanionStateStore;
 use crate::remote::machine_protocol::GitWriteReceipt;
@@ -655,10 +655,6 @@ impl From<GitChangeError> for IpcError {
                 .with_details(serde_json::json!({ "reason": "empty_message" })),
             GitChangeError::DetachedHead => Self::new(IpcErrorCode::InvalidArgument, message)
                 .with_details(serde_json::json!({ "reason": "detached_head" })),
-            GitChangeError::InvalidCommit { sha } => {
-                Self::new(IpcErrorCode::InvalidArgument, message)
-                    .with_details(serde_json::json!({ "reason": "invalid_commit", "sha": sha }))
-            }
             GitChangeError::InvalidRevision { value } => {
                 Self::new(IpcErrorCode::InvalidArgument, message)
                     .with_details(serde_json::json!({ "reason": "invalid_revision", "value": value }))
@@ -693,20 +689,6 @@ impl From<GitChangeError> for IpcError {
 pub const GIT_HEAD_MOVED: &str = "GIT_HEAD_MOVED";
 /// Wire code of a git write refused because the expected branch is not checked out.
 pub const GIT_BRANCH_MOVED: &str = "GIT_BRANCH_MOVED";
-
-#[cfg(test)]
-mod turn_sources_tests {
-    use super::*;
-
-    #[test]
-    fn the_turn_sources_request_names_its_fields_in_camel_case() {
-        let request = DaemonRequest::TurnSources { worktree_path: "/repo/wt".into(), session_id: Some("pty-1".into()) };
-        assert_eq!(
-            serde_json::to_value(&request).unwrap(),
-            serde_json::json!({ "type": "turnSources", "worktreePath": "/repo/wt", "sessionId": "pty-1" })
-        );
-    }
-}
 
 #[cfg(test)]
 mod git_change_error_tests {
