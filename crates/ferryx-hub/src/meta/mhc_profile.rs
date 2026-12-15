@@ -365,7 +365,8 @@ pub const DECISION_EXCLUDED_TOOLS: [&str; 3] = ["create_goal", "update_goal", "o
 /// deadline. The conversation asks in its reply instead.
 pub const CONVERSATION_EXCLUDED_TOOLS: [&str; 1] = ["ask_user_question"];
 /// Owner 2026-12-09: a hub-event turn (the system conversation,
-/// [`crate::supervisor::system_work::system_scope`]) only reads and reports status. On top of
+/// [`crate::supervisor::system_work::system_scope`], and the project assistant's,
+/// [`crate::supervisor::assistant::assistant_scope`]) only reads and reports status. On top of
 /// the conversation's exclusions it never registers the engine-native tools that act outside
 /// the hub's work-tool dispatch: [`DECISION_EXCLUDED_TOOLS`] (`create_goal`, `update_goal`,
 /// `omo_browser_bridge`). The engine takes only a deny-list (`tools_exclude`, plus the effect set
@@ -866,7 +867,11 @@ impl MhcProfile {
             SessionRole::Conversation(scope) => {
                 let scope_key = scope.key();
                 let hub_events = scope.project_id.is_none()
-                    && scope.channel_key == crate::supervisor::system_work::SYSTEM_CHANNEL;
+                    && [
+                        crate::supervisor::system_work::SYSTEM_CHANNEL,
+                        crate::supervisor::assistant::ASSISTANT_CHANNEL,
+                    ]
+                    .contains(&scope.channel_key.as_str());
                 let system_tools: &[&str] = if hub_events {
                     &SYSTEM_CONVERSATION_EXCLUDED_TOOLS
                 } else {
@@ -1345,6 +1350,24 @@ mod tests {
             crate::supervisor::system_work::system_scope(),
         ));
         assert_eq!(system.context["memory_write"], "deny");
+        // The project assistant's conversation is a hub-event turn too.
+        let assistant = profile.role_spec(&SessionRole::Conversation(
+            crate::supervisor::assistant::assistant_scope(),
+        ));
+        assert_eq!(
+            assistant.context["tools_exclude"],
+            "bash,edit,write,ask_user_question,create_goal,update_goal,omo_browser_bridge"
+        );
+        assert_eq!(assistant.context["memory_write"], "deny");
+        assert_ne!(assistant.key, system.key);
+        let project_assistant = profile.role_spec(&SessionRole::Conversation(ConversationScope {
+            project_id: Some("p-1".into()),
+            channel_key: crate::supervisor::assistant::ASSISTANT_CHANNEL.into(),
+        }));
+        assert_eq!(
+            project_assistant.context["tools_exclude"],
+            "bash,edit,write,ask_user_question"
+        );
     }
 
     /// mhc's configuration is the only source of a supervisor session's model: no role opens

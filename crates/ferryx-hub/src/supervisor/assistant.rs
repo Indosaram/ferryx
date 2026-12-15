@@ -15,19 +15,35 @@
 //! never in quiet hours and at most `maxInterruptsPerDay` times a day (the assistant settings);
 //! everything else waits in `supervisor_assistant_brief_items` for the next brief, and a finding
 //! the record already closed is never said again.
+//!
+//! [`AssistantLoop`] wakes the supervisor for a project only when the project changed (todo 6):
+//! its digest hash differs from the last settled wake's, a record follow-up came due since then,
+//! or the slow recheck (60 minutes, 240 in quiet hours, by default) finds the digest text moved.
+//! A tick with nothing changed costs no model call. One wake runs at a time, at most
+//! `maxWakesPerDay` a day, never while the supervisor is paused or disabled, and a project
+//! whose last wake failed waits out its backoff. The wake converses in [`assistant_scope`]
+//! through [`AssistantWorkTools`], so its tool calls get the hub-event restrictions.
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::Arc;
 
+use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
+use serde_json::Value;
 use sqlx::{SqliteConnection, SqlitePool};
 
-use super::app_work::OwnerChannel;
-use super::project_digest::MAX_TEXT_CHARS as MAX_DIGEST_CHARS;
+use super::app_work::{AppTurnGuard, AppWorkTools, OwnerChannel};
+use super::pr_lane::PrLane;
+use super::project_digest::{self, ProjectDigest, MAX_TEXT_CHARS as MAX_DIGEST_CHARS};
 use super::project_record::{self, Kind};
 use super::system_work::system_scope;
-use super::{settings, ChannelProvider, SupervisorError};
+use super::{settings, ChannelProvider, SupervisorError, SupervisorRuntime};
 use crate::chat::reply::is_explicit_silence;
 use crate::lanes::kibitzer::NudgeClock;
 use crate::meta::mhc_profile::ConversationScope;
+use crate::meta::mhc_supervisor::{
+    FleetSource, MhcSupervisor, SessionTools, WorkToolHandler, WorkToolRejection, WorkToolRequest,
+};
 use crate::report_gate::state_hash;
 use crate::secretary::deliver::{self as secretary_deliver, Delivery};
 use crate::storage::WriteTx;
@@ -47,6 +63,14 @@ pub const FIRST_RETRY: TimeDelta = TimeDelta::minutes(5);
 pub const MAX_RETRY: TimeDelta = TimeDelta::hours(4);
 /// Longest stored digest or reply hash.
 pub const MAX_HASH_CHARS: usize = 128;
+/// The first word of every wake message (the "Project assistant" prompt section).
+pub const WAKE_TAG: &str = "[PROJECT_WAKE]";
+/// The usage cause of a wake's engine call.
+pub const WAKE_CAUSE: &str = "project_wake";
+/// Longest "Changed since last wake" section of a wake message.
+pub const MAX_CHANGE_CHARS: usize = 4_000;
+/// How often [`AssistantLoop::serve`] ticks without a [`AssistantLoop::nudge`].
+pub const FALLBACK_TICK: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The conversation scope of every project wake: no project, channel `"assistant"`.
 pub fn assistant_scope() -> ConversationScope {
@@ -627,6 +651,350 @@ async fn interrupt(
     }
 }
 
+/// The work tools of the assistant conversation: the hub-event tools
+/// ([`super::app_work::SUPERVISOR_TOOL_NOT_ALLOWED`] for anything that acts on a session, a submit
+/// held for the owner). A request of another scope goes to the fallback handler, and is refused
+/// without one.
+pub struct AssistantWorkTools {
+    tools: AppWorkTools,
+    fallback: Option<Arc<dyn WorkToolHandler>>,
+}
+
+impl AssistantWorkTools {
+    pub fn new(pool: SqlitePool, runtime: Arc<SupervisorRuntime>) -> Self {
+        Self {
+            tools: AppWorkTools::on(pool, runtime, ASSISTANT_TURNS),
+            fallback: None,
+        }
+    }
+
+    /// Serves the session tools too (of which an assistant turn may only list and read).
+    pub fn with_sessions(self, sessions: Arc<SessionTools>) -> Self {
+        Self {
+            tools: self.tools.with_sessions(sessions),
+            ..self
+        }
+    }
+
+    /// Hands every request of another scope to `fallback`.
+    pub fn with_fallback(self, fallback: Arc<dyn WorkToolHandler>) -> Self {
+        Self {
+            fallback: Some(fallback),
+            ..self
+        }
+    }
+}
+
+#[async_trait]
+impl WorkToolHandler for AssistantWorkTools {
+    async fn handle(&self, request: WorkToolRequest) -> Result<Value, WorkToolRejection> {
+        match &self.fallback {
+            Some(fallback) if request.scope != assistant_scope() => fallback.handle(request).await,
+            _ => self.tools.handle(request).await,
+        }
+    }
+}
+
+/// The PR lane the digest reads checks and reviews from, when the hub has one.
+pub type PrSource = Arc<dyn Fn() -> Option<PrLane> + Send + Sync>;
+
+/// The change-gated project wake loop. [`Self::tick`] wakes at most one project;
+/// [`Self::serve`] ticks on every [`Self::nudge`] and every [`FALLBACK_TICK`].
+pub struct AssistantLoop {
+    pool: SqlitePool,
+    supervisor: MhcSupervisor,
+    fleet: Arc<dyn FleetSource>,
+    prs: PrSource,
+    /// The owner home the supervisor's enablement is checked against
+    /// ([`settings::is_enabled`]).
+    owner_home: Option<String>,
+    /// The owner's home chat session, an interrupt's chat target ([`deliver`]).
+    home_session: Option<String>,
+    busy: tokio::sync::Mutex<()>,
+    nudged: tokio::sync::Notify,
+}
+
+impl AssistantLoop {
+    pub fn new(
+        pool: SqlitePool,
+        supervisor: MhcSupervisor,
+        fleet: Arc<dyn FleetSource>,
+        prs: PrSource,
+        owner_home: Option<String>,
+        home_session: Option<String>,
+    ) -> Self {
+        Self {
+            pool,
+            supervisor,
+            fleet,
+            prs,
+            owner_home,
+            home_session,
+            busy: tokio::sync::Mutex::new(()),
+            nudged: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Asks for a tick now: something a digest reads may have changed.
+    pub fn nudge(&self) {
+        self.nudged.notify_one();
+    }
+
+    /// Ticks on every nudge and every [`FALLBACK_TICK`], forever.
+    pub async fn serve(&self) {
+        let mut ticks = tokio::time::interval(FALLBACK_TICK);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = ticks.tick() => {}
+                () = self.nudged.notified() => {}
+            }
+            if let Err(error) = self.tick(Utc::now()).await {
+                tracing::warn!(%error, "the project assistant tick failed");
+            }
+        }
+    }
+
+    /// One look at every project at `now`; returns the id of the wake it ran, if any. Nothing
+    /// runs while a wake is in flight, the supervisor is paused or disabled, the assistant is
+    /// off or the day's wakes are spent. Otherwise the first project, in name order, that has a
+    /// cause to wake (`wake_cause`) is woken; the rest wait for a later tick.
+    pub async fn tick(&self, now: DateTime<Utc>) -> Result<Option<i64>, SupervisorError> {
+        let Ok(_busy) = self.busy.try_lock() else {
+            return Ok(None);
+        };
+        let storage = |error: crate::error::HubError| SupervisorError::Storage(error.to_string());
+        if crate::control::is_paused(&self.pool)
+            .await
+            .map_err(storage)?
+        {
+            return Ok(None);
+        }
+        if !settings::is_enabled(&self.pool, self.owner_home.as_deref())
+            .await
+            .map_err(storage)?
+        {
+            return Ok(None);
+        }
+        let assistant = settings::load(&self.pool).await.map_err(storage)?.assistant;
+        if !assistant.enabled
+            || wakes_today(&self.pool, now).await? >= i64::from(assistant.max_wakes_per_day)
+        {
+            return Ok(None);
+        }
+        let sessions = self.fleet.list().await.map_err(storage)?;
+        let prs = (self.prs)();
+        let digests = project_digest::build(&self.pool, &sessions, prs.as_ref(), now).await?;
+        let recheck = if NudgeClock::default().is_quiet(now) {
+            assistant.recheck_quiet_minutes
+        } else {
+            assistant.recheck_active_minutes
+        };
+        let recheck = TimeDelta::minutes(i64::from(recheck));
+        for digest in digests {
+            if let Some((cause, baseline)) = wake_cause(&self.pool, &digest, recheck, now).await? {
+                return self.wake(&digest, cause, baseline, now).await.map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Runs one wake of `digest`'s project in the assistant conversation and settles it:
+    /// applies the reply's record directives and delivers the rest, or, when the engine turn or
+    /// the delivery failed, backs the project off ([`fail_wake`]). A reply identical to the
+    /// last settled wake's ends silent, delivering and recording nothing.
+    async fn wake(
+        &self,
+        digest: &ProjectDigest,
+        cause: Cause,
+        baseline: Option<Wake>,
+        now: DateTime<Utc>,
+    ) -> Result<i64, SupervisorError> {
+        let project = digest.project_id.as_str();
+        let record = project_record::render_block(&self.pool, project).await?;
+        let changed = changed_lines(
+            baseline.as_ref().map(|wake| wake.digest_text.as_str()),
+            &digest.text,
+        );
+        let message = format!(
+            "{WAKE_TAG} {}\n## Live (read now)\n{}\n## Changed since last wake\n{changed}\n\
+             ## Record\n{record}",
+            digest.name, digest.text
+        );
+        let wake_id =
+            begin_wake(&self.pool, project, &digest.hash, &digest.text, cause, now).await?;
+        let turn = AppTurnGuard::begin_on(
+            &self.supervisor.turns(),
+            ASSISTANT_TURNS,
+            &format!("wake-{wake_id}"),
+            &message,
+        );
+        let reply = crate::usage::with_cause(
+            crate::usage::CallCause::new(WAKE_CAUSE),
+            self.supervisor
+                .converse_raw(&assistant_scope(), Some(turn.token()), &message),
+        )
+        .await;
+        drop(turn);
+        let raw = match reply {
+            Ok(raw) => raw,
+            Err(fault) => {
+                tracing::warn!(%fault, wake_id, project, "a project wake failed; it backs off");
+                fail_wake(&self.pool, wake_id, now).await?;
+                return Ok(wake_id);
+            }
+        };
+        let (text, directives) = project_record::take_directives(&raw);
+        let text = text.trim();
+        if !text.is_empty() {
+            let reply_hash = state_hash(text);
+            let repeated = baseline
+                .as_ref()
+                .and_then(|wake| wake.reply_hash.as_deref())
+                == Some(reply_hash.as_str());
+            if repeated {
+                finish_wake(&self.pool, wake_id, Outcome::Silent, Some(&reply_hash), now).await?;
+                return Ok(wake_id);
+            }
+        }
+        if let Some(directives) = directives {
+            if let Err(error) = project_record::apply(&self.pool, project, &directives, now).await {
+                tracing::warn!(%error, wake_id, project, "a wake's record directives were refused");
+            }
+        }
+        let delivered = deliver(
+            &self.pool,
+            wake_id,
+            project,
+            text,
+            now,
+            self.home_session.as_deref(),
+        )
+        .await;
+        if let Err(error) = delivered {
+            tracing::warn!(%error, wake_id, project, "a wake reply was not delivered; backing off");
+            fail_wake(&self.pool, wake_id, now).await?;
+        }
+        Ok(wake_id)
+    }
+}
+
+/// Why `digest`'s project should be woken at `now`, with its last settled wake (the baseline
+/// the change is measured from), or `None`. A project still backing off from a failed wake is
+/// not woken. Otherwise, in order: [`Cause::Change`] when it was never woken or its digest hash
+/// differs from the baseline's; [`Cause::FollowUp`] when an open record entry's follow-up came
+/// due since the baseline started; [`Cause::Recheck`] when `recheck` passed since then and the
+/// digest text moved (a session's time in its state, which the hash leaves out).
+async fn wake_cause(
+    pool: &SqlitePool,
+    digest: &ProjectDigest,
+    recheck: TimeDelta,
+    now: DateTime<Utc>,
+) -> Result<Option<(Cause, Option<Wake>)>, SupervisorError> {
+    let project = digest.project_id.as_str();
+    let newest = last_wake(pool, project).await?;
+    if newest
+        .and_then(|wake| wake.next_retry_at)
+        .is_some_and(|retry_at| retry_at > now)
+    {
+        return Ok(None);
+    }
+    let Some(baseline) = last_settled_wake(pool, project).await? else {
+        return Ok(Some((Cause::Change, None)));
+    };
+    let cause = if baseline.digest_hash != digest.hash {
+        Some(Cause::Change)
+    } else if follow_up_due(pool, project, baseline.started_at, now).await? {
+        Some(Cause::FollowUp)
+    } else if now - baseline.started_at >= recheck && baseline.digest_text != digest.text {
+        Some(Cause::Recheck)
+    } else {
+        None
+    };
+    Ok(cause.map(|cause| (cause, Some(baseline))))
+}
+
+/// The newest wake of `project_id` that ended without failing.
+async fn last_settled_wake(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> Result<Option<Wake>, SupervisorError> {
+    let row: Option<WakeRow> = sqlx::query_as(
+        "SELECT id, project_id, digest_hash, digest_text, cause, started_at, finished_at,
+                outcome, reply_hash, next_retry_at
+           FROM supervisor_assistant_wakes
+          WHERE project_id = ? AND finished_at IS NOT NULL AND outcome <> 'failed'
+          ORDER BY id DESC
+          LIMIT 1",
+    )
+    .bind(project_id)
+    .fetch_optional(pool)
+    .await?;
+    row.map(wake_from).transpose()
+}
+
+/// Whether an open record entry of `project_id` came due in `(since, now]`.
+async fn follow_up_due(
+    pool: &SqlitePool,
+    project_id: &str,
+    since: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<bool, SupervisorError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_project_record
+             WHERE project_id = ? AND closed_at IS NULL
+               AND follow_up_at > ? AND follow_up_at <= ?)",
+    )
+    .bind(project_id)
+    .bind(stamp(since))
+    .bind(stamp(now))
+    .fetch_one(pool)
+    .await?)
+}
+
+/// The lines of `now` not in `before` (`+ `), then those of `before` gone from `now` (`- `),
+/// at most [`MAX_CHANGE_CHARS`] characters, cut at a line with "(+N more lines)".
+fn changed_lines(before: Option<&str>, now: &str) -> String {
+    let Some(before) = before else {
+        return "(first wake)".to_owned();
+    };
+    let old: HashSet<&str> = before.lines().collect();
+    let new: HashSet<&str> = now.lines().collect();
+    let mut lines: Vec<String> = now
+        .lines()
+        .filter(|line| !old.contains(line))
+        .map(|line| format!("+ {line}"))
+        .collect();
+    lines.extend(
+        before
+            .lines()
+            .filter(|line| !new.contains(line))
+            .map(|line| format!("- {line}")),
+    );
+    if lines.is_empty() {
+        return "(no line changed)".to_owned();
+    }
+    let mut text = String::new();
+    let mut used = 0;
+    for (index, line) in lines.iter().enumerate() {
+        let more = format!("(+{} more lines)", lines.len() - index);
+        let add = line.chars().count() + usize::from(index > 0);
+        if used + add + 1 + more.chars().count() > MAX_CHANGE_CHARS {
+            if index > 0 {
+                text.push('\n');
+            }
+            text.push_str(&more);
+            return text;
+        }
+        if index > 0 {
+            text.push('\n');
+        }
+        text.push_str(line);
+        used += add;
+    }
+    text
+}
+
 /// The wait after a failed wake that follows `earlier_failures` failed wakes in a row:
 /// [`FIRST_RETRY`] doubled per earlier failure, at most [`MAX_RETRY`].
 pub fn retry_delay(earlier_failures: u32) -> TimeDelta {
@@ -1169,5 +1537,445 @@ mod tests {
         assert_eq!(last_wake(&pool, "no-such-project").await.unwrap(), None);
         assert_eq!(Cause::parse("follow_up").unwrap(), Cause::FollowUp);
         assert!(Outcome::parse("loud").is_err());
+    }
+}
+
+/// The change-gated wake loop (todo 6) on the scripted engine, with injected time.
+#[cfg(test)]
+mod loop_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use chrono::TimeZone;
+    use serde_json::json;
+
+    use super::*;
+    use crate::error::HubError;
+    use crate::locale::OwnerLocale;
+    use crate::meta::mhc_supervisor::tests::{all_capabilities, Harness};
+    use crate::meta::mhc_supervisor::WorkToolCall;
+    use crate::supervisor::app_work::SUPERVISOR_TOOL_NOT_ALLOWED;
+    use crate::supervisor::panel_contract::{FleetSession, SessionRef};
+    use crate::supervisor::system_work::tests::owner_pool;
+
+    const HOME: &str = "/home/owner/.omo";
+
+    #[derive(Default)]
+    struct Fleet(Mutex<Vec<FleetSession>>);
+
+    impl Fleet {
+        fn set(&self, sessions: Vec<FleetSession>) {
+            *self.0.lock().unwrap() = sessions;
+        }
+    }
+
+    #[async_trait]
+    impl FleetSource for Fleet {
+        async fn list(&self) -> Result<Vec<FleetSession>, HubError> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+
+    fn at(hour: u32, minute: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 15, hour, minute, 0).unwrap()
+    }
+
+    /// The one session in `owner_pool`'s ferryx checkout on host-a, in `state` since `since`.
+    fn session(state: &str, title: &str, since: Option<DateTime<Utc>>) -> FleetSession {
+        serde_json::from_value(json!({
+            "sessionRef": "host-a:s1",
+            "hostId": "host-a",
+            "hostLabel": "host-a",
+            "title": title,
+            "cwd": "/home/owner/code/ferryx",
+            "agent": "claude",
+            "state": state,
+            "stateSource": "provider",
+            "stateSinceMs": since.map(|at| at.timestamp_millis()),
+            "screenChangedAtMs": null,
+            "pendingPrompt": null,
+            "lastAssistantLine": null,
+            "updatedAtMs": 0,
+            "stale": false,
+            "branch": "main",
+        }))
+        .unwrap()
+    }
+
+    struct Rig {
+        pool: SqlitePool,
+        project: String,
+        harness: Harness,
+        fleet: Arc<Fleet>,
+        assistant: AssistantLoop,
+    }
+
+    /// An enabled supervisor with the ferryx project, one working session and a scripted engine
+    /// whose assistant-scope tool calls reach [`AssistantWorkTools`].
+    async fn rig(tag: &str) -> Rig {
+        let pool = owner_pool().await;
+        settings::set_enabled(&pool, true, HOME).await.unwrap();
+        let project: String = sqlx::query_scalar("SELECT project_id FROM supervisor_projects")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let harness = Harness::new(tag, all_capabilities());
+        let supervisor = harness.supervisor();
+        let runtime = SupervisorRuntime::of_test_thread();
+        supervisor.set_work_handler(
+            Arc::new(AssistantWorkTools::new(pool.clone(), Arc::clone(&runtime))),
+            runtime,
+        );
+        let fleet = Arc::new(Fleet::default());
+        fleet.set(vec![session("working", "task", None)]);
+        let assistant = AssistantLoop::new(
+            pool.clone(),
+            supervisor,
+            fleet.clone(),
+            Arc::new(|| None::<PrLane>),
+            Some(HOME.to_owned()),
+            None,
+        );
+        Rig {
+            pool,
+            project,
+            harness,
+            fleet,
+            assistant,
+        }
+    }
+
+    /// The prompts the engine received; every conversation it opened is the assistant's.
+    fn wake_prompts(harness: &Harness) -> Vec<String> {
+        let scope = json!(assistant_scope().key());
+        let opens = harness.peer.of_type("open_session");
+        assert!(
+            opens
+                .iter()
+                .all(|open| open["context"]["ferryx_scope"] == scope),
+            "{opens:?}"
+        );
+        harness
+            .peer
+            .of_type("prompt")
+            .into_iter()
+            .filter_map(|prompt| prompt["message"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_changed_project_wakes_the_supervisor_once() {
+        let rig = rig("assistant-change").await;
+        let first = rig.assistant.tick(at(1, 0)).await.unwrap();
+        assert!(first.is_some(), "a project never woken is woken once");
+        for minute in 1..=5 {
+            assert_eq!(rig.assistant.tick(at(1, minute)).await.unwrap(), None);
+        }
+        assert_eq!(wake_prompts(&rig.harness).len(), 1);
+
+        rig.fleet.set(vec![session("blocked", "task", None)]);
+        let woken = rig.assistant.tick(at(1, 10)).await.unwrap().expect("a wake");
+        for minute in 11..=20 {
+            assert_eq!(rig.assistant.tick(at(1, minute)).await.unwrap(), None);
+        }
+        let prompts = wake_prompts(&rig.harness);
+        assert_eq!(prompts.len(), 2, "{prompts:?}");
+        assert!(
+            !rig.harness.peer.of_type("open_session").is_empty(),
+            "the wake opened the assistant conversation"
+        );
+        let wake = &prompts[1];
+        eprintln!("QA wake prompt:\n{wake}");
+        assert!(
+            wake.starts_with("[PROJECT_WAKE] ferryx\n## Live (read now)\nProject ferryx ("),
+            "{wake}"
+        );
+        assert!(wake.contains("## Changed since last wake\n+ "), "{wake}");
+        assert!(wake.contains("| blocked |"), "{wake}");
+        assert!(
+            wake.contains(&format!("## Record\n{}", project_record::BLOCK_HEADER)),
+            "{wake}"
+        );
+        assert!(prompts[0].contains("## Changed since last wake\n(first wake)\n"));
+        let last = last_wake(&rig.pool, &rig.project).await.unwrap().unwrap();
+        assert_eq!((last.id, last.cause), (woken, Cause::Change));
+        assert!(last.finished_at.is_some());
+        assert_ne!(last.outcome, Some(Outcome::Failed));
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_fleet_costs_no_model_call() {
+        let rig = rig("assistant-unchanged").await;
+        rig.assistant
+            .tick(at(1, 0))
+            .await
+            .unwrap()
+            .expect("the first look wakes once");
+        for minute in 1..=50 {
+            assert_eq!(rig.assistant.tick(at(1, minute)).await.unwrap(), None);
+        }
+        assert_eq!(
+            wake_prompts(&rig.harness).len(),
+            1,
+            "50 unchanged ticks cost no prompt"
+        );
+        assert_eq!(wakes_today(&rig.pool, at(1, 50)).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_paused_supervisor_never_wakes_for_projects() {
+        let rig = rig("assistant-paused").await;
+        crate::control::set_paused(&rig.pool, true).await.unwrap();
+        for minute in 0..5 {
+            let state = if minute % 2 == 0 { "blocked" } else { "working" };
+            rig.fleet.set(vec![session(state, "task", None)]);
+            assert_eq!(rig.assistant.tick(at(1, minute)).await.unwrap(), None);
+        }
+        crate::control::set_paused(&rig.pool, false).await.unwrap();
+        // The assistant's own switch, and the supervisor's, stop it as well.
+        settings::set_assistant(
+            &rig.pool,
+            settings::AssistantSettings {
+                enabled: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rig.assistant.tick(at(1, 10)).await.unwrap(), None);
+        settings::set_assistant(&rig.pool, settings::AssistantSettings::default())
+            .await
+            .unwrap();
+        settings::set_enabled(&rig.pool, false, HOME).await.unwrap();
+        assert_eq!(rig.assistant.tick(at(1, 11)).await.unwrap(), None);
+        assert!(wake_prompts(&rig.harness).is_empty());
+        assert_eq!(wakes_today(&rig.pool, at(1, 11)).await.unwrap(), 0);
+
+        settings::set_enabled(&rig.pool, true, HOME).await.unwrap();
+        assert!(rig.assistant.tick(at(1, 12)).await.unwrap().is_some());
+        assert_eq!(wake_prompts(&rig.harness).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn twenty_five_changing_ticks_wake_twenty_four_times_a_day() {
+        let rig = rig("assistant-cap").await;
+        for tick in 0..25u32 {
+            let state = if tick % 2 == 0 { "blocked" } else { "working" };
+            rig.fleet.set(vec![session(state, "task", None)]);
+            rig.assistant.tick(at(1, tick)).await.unwrap();
+        }
+        assert_eq!(wake_prompts(&rig.harness).len(), 24);
+        assert_eq!(wakes_today(&rig.pool, at(1, 24)).await.unwrap(), 24);
+        // 15:30Z is the next owner-local (Seoul) day: the cap starts afresh.
+        crate::locale::scope(OwnerLocale::korean(), async {
+            rig.fleet.set(vec![session("idle", "task", None)]);
+            assert!(rig.assistant.tick(at(15, 30)).await.unwrap().is_some());
+        })
+        .await;
+        assert_eq!(wake_prompts(&rig.harness).len(), 25);
+    }
+
+    #[tokio::test]
+    async fn the_recheck_waits_four_hours_in_quiet_hours_and_one_hour_otherwise() {
+        crate::locale::scope(OwnerLocale::korean(), async {
+            // 16:00Z is 01:00 in Seoul, inside the quiet hours.
+            let quiet = rig("assistant-recheck-quiet").await;
+            quiet
+                .fleet
+                .set(vec![session("working", "task", Some(at(15, 0)))]);
+            quiet.assistant.tick(at(16, 0)).await.unwrap().expect("a first wake");
+            // The session's time in state moved (the text, not the hash), but not for long enough.
+            assert_eq!(quiet.assistant.tick(at(17, 0)).await.unwrap(), None);
+            assert_eq!(quiet.assistant.tick(at(19, 59)).await.unwrap(), None);
+            let rechecked = quiet.assistant.tick(at(20, 0)).await.unwrap();
+            assert!(rechecked.is_some());
+            let last = last_wake(&quiet.pool, &quiet.project).await.unwrap().unwrap();
+            assert_eq!(last.cause, Cause::Recheck);
+            assert_eq!(wake_prompts(&quiet.harness).len(), 2);
+
+            // 01:00Z is 10:00 in Seoul: the active recheck is an hour.
+            let active = rig("assistant-recheck-active").await;
+            active
+                .fleet
+                .set(vec![session("working", "task", Some(at(0, 0)))]);
+            active.assistant.tick(at(1, 0)).await.unwrap().expect("a first wake");
+            assert_eq!(active.assistant.tick(at(1, 59)).await.unwrap(), None);
+            assert!(active.assistant.tick(at(2, 0)).await.unwrap().is_some());
+            let last = last_wake(&active.pool, &active.project).await.unwrap().unwrap();
+            assert_eq!(last.cause, Cause::Recheck);
+            assert_eq!(wake_prompts(&active.harness).len(), 2);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_coming_due_wakes_the_project_once() {
+        let rig = rig("assistant-follow-up").await;
+        let refs: Vec<String> = Vec::new();
+        project_record::add(
+            &rig.pool,
+            &project_record::NewEntry {
+                project_id: &rig.project,
+                kind: "risk",
+                text: "check the release branch again",
+                source: "observed",
+                evidence: &refs,
+                follow_up_at: Some(at(1, 30)),
+            },
+            project_record::Origin::Hub,
+            at(0, 0),
+        )
+        .await
+        .unwrap();
+        rig.assistant.tick(at(1, 0)).await.unwrap().expect("a first wake");
+        assert_eq!(rig.assistant.tick(at(1, 29)).await.unwrap(), None);
+        let due = rig.assistant.tick(at(1, 30)).await.unwrap();
+        assert!(due.is_some());
+        // The follow-up is now a due line, so the hash moved too: either cause wakes it once.
+        assert_eq!(rig.assistant.tick(at(1, 31)).await.unwrap(), None);
+        assert_eq!(wake_prompts(&rig.harness).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failing_engine_backs_off() {
+        let rig = rig("assistant-backoff").await;
+        rig.harness.fail_launches(true);
+        let first = rig.assistant.tick(at(1, 0)).await.unwrap().expect("a wake");
+        let last = last_wake(&rig.pool, &rig.project).await.unwrap().unwrap();
+        assert_eq!((last.id, last.outcome), (first, Some(Outcome::Failed)));
+        assert_eq!(last.next_retry_at, Some(at(1, 5)));
+        assert_eq!(rig.assistant.tick(at(1, 4)).await.unwrap(), None);
+        let second = rig.assistant.tick(at(1, 5)).await.unwrap().expect("a retry");
+        let last = last_wake(&rig.pool, &rig.project).await.unwrap().unwrap();
+        assert_eq!((last.id, last.outcome), (second, Some(Outcome::Failed)));
+        assert_eq!(last.next_retry_at, Some(at(1, 15)), "then 10 minutes");
+        assert_eq!(rig.assistant.tick(at(1, 14)).await.unwrap(), None);
+        assert!(rig.assistant.tick(at(1, 15)).await.unwrap().is_some());
+        assert_eq!(wakes_today(&rig.pool, at(1, 15)).await.unwrap(), 3);
+        assert!(rig.harness.peer.of_type("prompt").is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_identical_reply_is_not_delivered_twice() {
+        let rig = rig("assistant-repeat").await;
+        // The scripted engine answers every RECORD_BLOCK message with the same reply: "seen"
+        // and a record block adding one note.
+        rig.fleet
+            .set(vec![session("working", "RECORD_BLOCK task", None)]);
+        rig.assistant.tick(at(1, 0)).await.unwrap().expect("a wake");
+        let first = last_wake(&rig.pool, &rig.project).await.unwrap().unwrap();
+        assert_eq!(first.outcome, Some(Outcome::Brief));
+        rig.fleet
+            .set(vec![session("blocked", "RECORD_BLOCK task", None)]);
+        rig.assistant.tick(at(1, 5)).await.unwrap().expect("a wake");
+        assert_eq!(wake_prompts(&rig.harness).len(), 2);
+        let second = last_wake(&rig.pool, &rig.project).await.unwrap().unwrap();
+        assert_eq!(second.outcome, Some(Outcome::Silent));
+        assert_eq!(second.reply_hash, first.reply_hash);
+        assert_eq!(first.reply_hash, Some(state_hash("seen")));
+        let items: Vec<(String, String)> =
+            sqlx::query_as("SELECT kind, text FROM supervisor_assistant_brief_items")
+                .fetch_all(&rig.pool)
+                .await
+                .unwrap();
+        assert_eq!(items, [("note".to_owned(), "seen".to_owned())]);
+        let notes: Vec<String> = sqlx::query_scalar("SELECT text FROM supervisor_project_record")
+            .fetch_all(&rig.pool)
+            .await
+            .unwrap();
+        assert_eq!(notes, ["n"], "the first wake's directive applied once");
+    }
+
+    #[derive(Default)]
+    struct Fallback {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl WorkToolHandler for Fallback {
+        async fn handle(&self, _request: WorkToolRequest) -> Result<Value, WorkToolRejection> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "handledBy": "fallback" }))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_assistant_turn_cannot_act_on_a_session() {
+        let pool = owner_pool().await;
+        let runtime = SupervisorRuntime::of_test_thread();
+        let request = |scope: ConversationScope, turn: Option<u64>, call: WorkToolCall| {
+            WorkToolRequest {
+                request_id: "req".into(),
+                scope,
+                turn,
+                engine_corrects: false,
+                call,
+            }
+        };
+        let session_ref = SessionRef::new("host-a", "s1");
+        let acting = [
+            WorkToolCall::SendToSession {
+                session_ref: session_ref.clone(),
+                text: "continue".into(),
+            },
+            WorkToolCall::StopSession {
+                session_ref: session_ref.clone(),
+            },
+        ];
+        let tools = AssistantWorkTools::new(pool.clone(), Arc::clone(&runtime));
+        let wake = AppTurnGuard::begin_on(
+            runtime.turns(),
+            ASSISTANT_TURNS,
+            "wake-1",
+            "[PROJECT_WAKE] ferryx: send continue to host-a:s1",
+        );
+        for turn in [None, Some(wake.token())] {
+            for call in acting.clone() {
+                let refused = tools
+                    .handle(request(assistant_scope(), turn, call.clone()))
+                    .await
+                    .unwrap_err();
+                assert_eq!(refused.code, SUPERVISOR_TOOL_NOT_ALLOWED, "{call:?}");
+            }
+        }
+        // Without a fallback another scope is refused, never served as the assistant's.
+        let send = acting[0].clone();
+        let refused = tools
+            .handle(request(system_scope(), None, send.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "SUPERVISOR_WORK_SCOPE");
+        let fallback = Arc::new(Fallback::default());
+        let tools = tools.with_fallback(fallback.clone());
+        let reply = tools
+            .handle(request(system_scope(), None, send.clone()))
+            .await
+            .unwrap();
+        assert_eq!(reply, json!({ "handledBy": "fallback" }));
+        assert_eq!(fallback.calls.load(Ordering::SeqCst), 1);
+        // The assistant's own scope never reaches the fallback.
+        let refused = tools
+            .handle(request(assistant_scope(), Some(wake.token()), send))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, SUPERVISOR_TOOL_NOT_ALLOWED);
+        assert_eq!(fallback.calls.load(Ordering::SeqCst), 1);
+        let goals: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_goals")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(goals, 0);
+    }
+
+    #[test]
+    fn the_change_section_lists_added_then_removed_lines_within_its_cap() {
+        assert_eq!(changed_lines(None, "a"), "(first wake)");
+        assert_eq!(changed_lines(Some("a\nb"), "b\na"), "(no line changed)");
+        assert_eq!(changed_lines(Some("a\nb"), "a\nc"), "+ c\n- b");
+        let long: Vec<String> = (0..2_000).map(|n| format!("line {n}")).collect();
+        let changed = changed_lines(Some(""), &long.join("\n"));
+        assert!(changed.chars().count() <= MAX_CHANGE_CHARS, "{}", changed.len());
+        assert!(changed.ends_with(" more lines)"), "{changed}");
+        assert!(changed.starts_with("+ line 0\n+ line 1\n"));
     }
 }
