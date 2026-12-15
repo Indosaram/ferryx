@@ -199,6 +199,13 @@ pub struct SetupStatus {
     /// The last on-demand install of the supervisor runtime failed ([`MHC_INSTALL_FAILED`]).
     #[serde(default)]
     pub mhc_install: Option<EngineFault>,
+    /// mhc's model configuration as the last hub setup probed it: the default model every turn
+    /// runs on and the fallback chain mhc walks for it. `None` before the first probe.
+    #[serde(default)]
+    pub mhc_models: Option<crate::model_policy::ModelProbe>,
+    /// Retired model keys the hub env file still sets; nothing reads them.
+    #[serde(default)]
+    pub retired_model_keys: Vec<String>,
 }
 
 impl SetupIntake {
@@ -518,6 +525,20 @@ pub async fn setup_status(
     if let Some(fault) = launch_fault {
         engine_fault.get_or_insert(fault);
     }
+    let mhc_models = crate::model_policy::recorded(pool).await?;
+    if let Some(error) = mhc_models.as_ref().and_then(|probe| probe.error.clone()) {
+        engine_fault.get_or_insert(EngineFault {
+            code: crate::model_policy::MHC_MODEL_UNRESOLVED.to_owned(),
+            message: error,
+        });
+    }
+    let retired_model_keys = match crate::hub_env::env_file_path() {
+        Some(path) => tokio::fs::read_to_string(path)
+            .await
+            .map(|text| crate::model_policy::retired_keys_in(&crate::hub_env::parse_env_file(&text)))
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     // A failed runtime install explains a missing or failing engine better than its own fault
     // (a missing executable), so it is named first.
     let mhc_install = mhc_install_fault(pool).await?;
@@ -600,6 +621,8 @@ pub async fn setup_status(
         adoptable,
         next_action,
         mhc_install,
+        mhc_models,
+        retired_model_keys,
     })
 }
 

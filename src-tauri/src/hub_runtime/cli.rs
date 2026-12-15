@@ -414,7 +414,8 @@ pub(super) fn omo_plist_path() -> std::path::PathBuf {
 ///
 /// `DISCORD_*` keys are skipped (their names go to stderr): Discord stays off unless
 /// `FERRYX_HUB_DISCORD=1` is set by hand. Telegram keys are skipped the same way: Telegram runs
-/// only after the owner stores a token with `ferryx hub telegram set-token`.
+/// only after the owner stores a token with `ferryx hub telegram set-token`. Retired model keys
+/// ([`ferryx_hub::model_policy::RETIRED_MODEL_KEYS`]) are skipped too: models come from mhc.
 pub(super) fn import_omo_env(plist: &std::path::Path) -> Result<Vec<String>, String> {
     let dest = ferryx_hub::hub_env::env_file_path().ok_or("HOME is not set")?;
     let mut incoming =
@@ -424,6 +425,10 @@ pub(super) fn import_omo_env(plist: &std::path::Path) -> Result<Vec<String>, Str
     }
     for key in ferryx_hub::hub_env::drop_telegram_keys(&mut incoming) {
         eprintln!("skipped {key} (Telegram is enabled only by ferryx hub telegram set-token and set-owner)");
+    }
+    for key in ferryx_hub::model_policy::retired_keys_in(&incoming) {
+        incoming.remove(&key);
+        eprintln!("skipped {key} (models come from mhc's own configuration)");
     }
     ferryx_hub::hub_env::write_merged(&dest, &incoming).map_err(|error| error.to_string())?;
     Ok(incoming.keys().cloned().collect())
