@@ -183,24 +183,22 @@ error and still counts against the day, so a failing model is asked at most that
 day. The digest state is in `hub_meta` under `supervisor_owner_memory_digest` and in hub status
 (`ownerMemory`).
 
-## Per-role models and the nudge threshold
+## Models and the nudge threshold
 
-The engine runs one model per role family. Each pair is read from the hub env file
-(`~/.ferryx/hub/env`) first, then from the owning process's environment:
+Every role (conversation, owner ingest, prompt decisions, convergence) opens its session on
+mhc's default model, and mhc's own retry fallback (`retry.modelFallback` and `fallbackChains` in
+`~/.omo/agent/settings.json`) is the only fallback: the engine is launched without
+`--no-model-fallback` and the hub names no model (owner decision 2026-12-15). The turn's
+`supervisor_model_calls` row records the model that actually answered. The old
+`FERRYX_HUB_MHC_[BACKGROUND_]PROVIDER`/`MODEL` and `OMON_*_MODEL` keys are ignored. The engine
+still reads these from the hub env file (`~/.ferryx/hub/env`) first, then from the owning
+process's environment:
 
-| Variable | Role | Fallback |
+| Variable | Meaning | When unset |
 | --- | --- | --- |
-| `FERRYX_HUB_MHC_PROVIDER` + `FERRYX_HUB_MHC_MODEL` | conversation: the owner's chat turns and the panel | `OMON_DEFAULT_MODEL` |
-| `FERRYX_HUB_MHC_BACKGROUND_PROVIDER` + `FERRYX_HUB_MHC_BACKGROUND_MODEL` | background: owner ingest, prompt decisions, convergence | the conversation model |
 | `FERRYX_HUB_MHC_THINKING` | thinking level of every role | the engine default |
 | `FERRYX_HUB_MHC_EFFECT_TOOLS` | extra comma-separated effect tool names, added to the defaults | none |
 
-Every supervisor role runs on the conversation model unless the background pair is set
-explicitly (owner decision 2026-12-10: the small `OMON_BACKGROUND_MODEL` failed every decision turn
-on 2026-12-09 while the conversation model worked). `OMON_BACKGROUND_MODEL` and `OMON_MODEL_SMALL`
-never choose a supervisor role's model; they keep governing cron and other hub-started turns.
-Each provider/model pair is both or neither: a half-set pair is ignored with a warning and the
-fallback applies. With no model at all, every role runs on the engine default.
 `FERRYX_HUB_MHC_BIN` names the engine binary, and `FERRYX_HUB_MHC_SUPERVISOR` turns the engine on
 from the shared env file only; a process value can switch it off but never on.
 

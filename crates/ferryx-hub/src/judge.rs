@@ -162,10 +162,7 @@ pub fn state_char_cap(purpose: Purpose) -> usize {
 
 /// Scrubs `state` and caps it at [`state_char_cap`] for `purpose`.
 pub fn scrub_state_for(purpose: Purpose, state: &str) -> String {
-    scrub_text(state)
-        .chars()
-        .take(state_char_cap(purpose))
-        .collect()
+    scrub_text(state).chars().take(state_char_cap(purpose)).collect()
 }
 
 /// [`scrub_for_external`] without its 4000-char cap, for callers that budget the result themselves.
@@ -270,10 +267,7 @@ impl Breaker {
             return None;
         }
         self.last_alert_day = Some(today);
-        let reason = scrub_for_external(reason)
-            .chars()
-            .take(200)
-            .collect::<String>();
+        let reason = scrub_for_external(reason).chars().take(200).collect::<String>();
         Some(if crate::locale::current().is_korean() {
             format!(
                 "판정기(typesafe-judge) 차단: {BREAKER_FAILURES}회 연속 인증/요청한도 실패로 30분간 사용 중지. 마지막 오류: {reason}"
@@ -344,10 +338,7 @@ fn log_purpose_breaker(purpose: Purpose, tripped: bool) {
             "judge purpose breaker opened: it answers conservatively without calling a model"
         );
     } else {
-        tracing::info!(
-            purpose = purpose.as_str(),
-            "judge purpose breaker closed: it asks the model again"
-        );
+        tracing::info!(purpose = purpose.as_str(), "judge purpose breaker closed: it asks the model again");
     }
 }
 
@@ -732,8 +723,7 @@ impl Judge {
         };
         // The mhc supervisor bounds its own turns and reports a typed timeout; the 30s omo
         // deadline would cut a longer decision short and hide why.
-        let turn =
-            crate::usage::with_purpose(purpose.as_str(), model.complete_typed(prompt, context));
+        let turn = crate::usage::with_purpose(purpose.as_str(), model.complete_typed(prompt, context));
         let answer = if model.owns_deadline() {
             Ok(turn.await)
         } else {
@@ -742,16 +732,7 @@ impl Judge {
         let (outcome, result) = match answer {
             Ok(Ok(text)) => (std::borrow::Cow::Borrowed("ok"), Ok(text)),
             Ok(Err(crate::meta::mhc_fault::TurnFault::Supervisor(fault))) => {
-                // The breaker logged the unavailable model once when its window opened; each
-                // skipped call is not worth another warning.
-                if matches!(
-                    fault,
-                    crate::meta::mhc_fault::SupervisorFault::ModelUnavailable { .. }
-                ) {
-                    tracing::debug!(%fault, purpose = purpose.as_str(), "structured judge turn skipped: model unavailable");
-                } else {
-                    tracing::warn!(%fault, purpose = purpose.as_str(), "structured judge turn hit a supervisor engine fault");
-                }
+                tracing::warn!(%fault, purpose = purpose.as_str(), "structured judge turn hit a supervisor engine fault");
                 (
                     std::borrow::Cow::Owned(format!("fault:{}", fault.code())),
                     Err(GoalError::SupervisorFault(fault)),
@@ -759,20 +740,14 @@ impl Judge {
             }
             Ok(Err(crate::meta::mhc_fault::TurnFault::Other(error))) => {
                 tracing::warn!(%error, purpose = purpose.as_str(), "structured judge turn failed");
-                (
-                    std::borrow::Cow::Borrowed("failed"),
-                    Err(GoalError::JudgeUnavailable),
-                )
+                (std::borrow::Cow::Borrowed("failed"), Err(GoalError::JudgeUnavailable))
             }
             Err(_) => {
                 tracing::warn!(
                     purpose = purpose.as_str(),
                     "structured judge turn timed out"
                 );
-                (
-                    std::borrow::Cow::Borrowed("timeout"),
-                    Err(GoalError::JudgeUnavailable),
-                )
+                (std::borrow::Cow::Borrowed("timeout"), Err(GoalError::JudgeUnavailable))
             }
         };
         self.record_kind(purpose, kind, elapsed_ms(start), &outcome, true)
@@ -864,9 +839,7 @@ impl Judge {
                 self.maybe_trip_purpose_breaker(purpose).await;
                 return Ok(Choice::capped(capped));
             }
-            let result = self
-                .run_typesafe_for(purpose, state, instructions, options)
-                .await;
+            let result = self.run_typesafe_for(purpose, state, instructions, options).await;
             self.record(&result).await;
             match result {
                 Ok(choice) => {
@@ -1070,7 +1043,10 @@ impl Judge {
             // A one-shot engine context: untrusted classification text (inbox, cron, channel
             // messages) never enters the retained decision history that judges goals. The fixed
             // classifier instruction is the stable prefix; the question is the delta.
-            let prompt = crate::usage::with_delta(CHOICE_PREFIX, &format!("{question}"));
+            let prompt = crate::usage::with_delta(
+                CHOICE_PREFIX,
+                &format!("{question}"),
+            );
             tokio::time::timeout(
                 FALLBACK_TIMEOUT,
                 crate::usage::with_purpose(
@@ -1086,13 +1062,9 @@ impl Judge {
                 })
             })
         } else {
-            // No configured background model: the fallback turn runs on the default model.
-            let small = crate::model_policy::background_model();
-            tokio::time::timeout(
-                FALLBACK_TIMEOUT,
-                model.complete_with(&prompt, small.as_deref(), &[]),
-            )
-            .await
+            // The fallback turn names no model: mhc's default model runs it.
+            tokio::time::timeout(FALLBACK_TIMEOUT, model.complete_with(&prompt, None, &[]))
+                .await
         };
         let selected = match answer {
             Ok(Ok(text)) => parse_json_loose(&text).and_then(|value| {
@@ -1367,14 +1339,11 @@ impl Judge {
                 return;
             }
         };
-        if total < PURPOSE_BREAKER_WINDOW || (broken as f64) < PURPOSE_BREAKER_RATE * (total as f64)
-        {
+        if total < PURPOSE_BREAKER_WINDOW || (broken as f64) < PURPOSE_BREAKER_RATE * (total as f64) {
             return;
         }
         let now = Utc::now();
-        let until = now
-            + chrono::Duration::from_std(PURPOSE_BREAKER_OPEN)
-                .unwrap_or_else(|_| chrono::Duration::hours(1));
+        let until = now + chrono::Duration::from_std(PURPOSE_BREAKER_OPEN).unwrap_or_else(|_| chrono::Duration::hours(1));
         let tripped = sqlx::query(
             "INSERT INTO judge_purpose_breakers(purpose, opened_at, open_until, trip_baseline, trip_notice_at)
              VALUES(?, ?, ?, ?, ?)
@@ -1430,8 +1399,7 @@ impl Judge {
         instructions: &str,
         options: &[&str],
     ) -> Result<Choice> {
-        self.run_typesafe_for(Purpose::InboxClass, state, instructions, options)
-            .await
+        self.run_typesafe_for(Purpose::InboxClass, state, instructions, options).await
     }
 
     async fn run_typesafe_for(
@@ -1498,25 +1466,12 @@ mod tests {
     #[test]
     fn directive_state_keeps_delivery_envelope_while_other_purposes_cap_at_4000() {
         let state = "a".repeat(10_000);
-        assert_eq!(
-            scrub_state_for(Purpose::ReportDirective, &state)
-                .chars()
-                .count(),
-            10_000
-        );
-        assert_eq!(
-            scrub_state_for(Purpose::InboxClass, &state).chars().count(),
-            4000
-        );
-        assert_eq!(
-            scrub_state_for(Purpose::InboxClass, &state),
-            scrub_for_external(&state)
-        );
+        assert_eq!(scrub_state_for(Purpose::ReportDirective, &state).chars().count(), 10_000);
+        assert_eq!(scrub_state_for(Purpose::InboxClass, &state).chars().count(), 4000);
+        assert_eq!(scrub_state_for(Purpose::InboxClass, &state), scrub_for_external(&state));
         let huge = "b".repeat(30_000);
         assert_eq!(
-            scrub_state_for(Purpose::ReportDirective, &huge)
-                .chars()
-                .count(),
+            scrub_state_for(Purpose::ReportDirective, &huge).chars().count(),
             crate::owner_directives::DELIVERY_PROMPT_ENVELOPE_CHARS
         );
     }
@@ -1570,9 +1525,7 @@ mod tests {
     #[test]
     fn daily_caps_reset_at_the_owner_midnight() {
         // 2026-10-31T16:30Z is already Nov 1 in Seoul but still Oct 31 in UTC.
-        let at = DateTime::parse_from_rfc3339("2026-10-31T16:30:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let at = DateTime::parse_from_rfc3339("2026-10-31T16:30:00Z").unwrap().with_timezone(&Utc);
         assert_eq!(
             owner_day_start_at(&crate::locale::OwnerLocale::korean(), at),
             "2026-10-31T15:00:00+00:00"
@@ -1640,8 +1593,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn configured_endpoint_and_model_reach_the_public_cli() {
-        let bin = script(
-            r#"
+        let bin = script(r#"
 mode=$1
 shift
 url=
@@ -1658,25 +1610,14 @@ done
 [ "$model" = "jev-test" ] || exit 5
 [ "$TYPESAFE_API_KEY" = "test-key" ] || exit 6
 if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
-"#,
-        );
+"#);
         let mut judge = Judge::bare().with_bin(bin.clone());
         judge.typesafe = BTreeMap::from([
-            (
-                "TYPESAFE_URL".into(),
-                "https://judge.example.test/v1/systemone".into(),
-            ),
+            ("TYPESAFE_URL".into(), "https://judge.example.test/v1/systemone".into()),
             ("TYPESAFE_MODEL".into(), "jev-test".into()),
             ("TYPESAFE_API_KEY".into(), "test-key".into()),
         ]);
-        assert_eq!(
-            judge
-                .run_typesafe("state", "instructions", &["wake", "hold"])
-                .await
-                .unwrap()
-                .as_str(),
-            "hold"
-        );
+        assert_eq!(judge.run_typesafe("state", "instructions", &["wake", "hold"]).await.unwrap().as_str(), "hold");
         assert_eq!(judge.run_noul("state", "instructions").await.unwrap(), 0.8);
         std::fs::remove_dir_all(bin.parent().unwrap()).unwrap();
     }
@@ -1744,7 +1685,7 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
     }
 
     #[tokio::test]
-    async fn a_failed_jev_call_falls_back_to_a_small_model_json_turn_then_its_cap() {
+    async fn a_failed_jev_call_falls_back_to_a_default_model_json_turn_then_its_cap() {
         let pool = crate::storage::memory().await.unwrap();
         let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let judge = Judge::bare()
@@ -1763,10 +1704,8 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         assert_eq!(choice, Choice::fallback("fyi"));
         let sent = prompts.lock().unwrap().clone();
         assert_eq!(sent.len(), 1);
-        assert!(sent[0].starts_with(&format!(
-            "{}|You are a strict JSON classifier",
-            crate::model_policy::background_model().unwrap_or_default()
-        )));
+        // No model named: mhc's default model answers.
+        assert!(sent[0].starts_with("|You are a strict JSON classifier"));
         assert!(sent[0].contains("\"options\":[\"owner_must_act\""));
         // The day's one fallback turn is used: the conservative answer, marked capped.
         let capped = judge
@@ -1858,12 +1797,10 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
     fn open_breaker() -> Arc<Mutex<Breaker>> {
         let breaker = Arc::new(Mutex::new(Breaker::default()));
         for _ in 0..BREAKER_FAILURES {
-            breaker.lock().unwrap().failure(
-                true,
-                "401 Unauthorized",
-                Instant::now(),
-                owner_today(),
-            );
+            breaker
+                .lock()
+                .unwrap()
+                .failure(true, "401 Unauthorized", Instant::now(), owner_today());
         }
         assert!(breaker.lock().unwrap().open_until(Instant::now()).is_some());
         breaker
@@ -1892,10 +1829,7 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         let omo = Judge::bare()
             .with_pool(pool.clone())
             .with_breaker(breaker.clone())
-            .with_fallback(std::sync::Arc::new(ScriptedTurn(
-                Ok("{}"),
-                Default::default(),
-            )));
+            .with_fallback(std::sync::Arc::new(ScriptedTurn(Ok("{}"), Default::default())));
         assert!(matches!(
             omo.structured(Purpose::GapAssess, "q").await,
             Err(crate::goals::GoalError::JudgeUnavailable)
@@ -1905,19 +1839,13 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         let judge = Judge::bare()
             .with_pool(pool.clone())
             .with_breaker(breaker)
-            .with_fallback(std::sync::Arc::new(EngineTurn(
-                "{\"ok\":true}",
-                contexts.clone(),
-            )));
+            .with_fallback(std::sync::Arc::new(EngineTurn("{\"ok\":true}", contexts.clone())));
         assert_eq!(
             judge.structured(Purpose::GapAssess, "q").await.unwrap(),
             "{\"ok\":true}"
         );
         assert_eq!(
-            judge
-                .structured(Purpose::ConvergenceCheck, "q")
-                .await
-                .unwrap(),
+            judge.structured(Purpose::ConvergenceCheck, "q").await.unwrap(),
             "{\"ok\":true}"
         );
         assert_eq!(
@@ -1959,19 +1887,12 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         };
         assert_eq!(fault.code(), "MHC_BUDGET");
         assert!(fault.to_string().starts_with("MHC_BUDGET:"), "{fault}");
-        assert_eq!(
-            contexts.lock().unwrap().len(),
-            1,
-            "a spent budget sends nothing"
-        );
+        assert_eq!(contexts.lock().unwrap().len(), 1, "a spent budget sends nothing");
         // Without a configured budget nothing holds the engine.
         let unbudgeted = Judge::bare()
             .with_pool(pool)
             .with_fallback(std::sync::Arc::new(EngineTurn("{}", contexts.clone())));
-        unbudgeted
-            .structured(Purpose::GapAssess, "q")
-            .await
-            .unwrap();
+        unbudgeted.structured(Purpose::GapAssess, "q").await.unwrap();
         assert_eq!(contexts.lock().unwrap().len(), 2);
     }
 
@@ -2035,7 +1956,8 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
 
     /// Seeds `judge_calls` rows for `purpose` in the order they were made: `failed`, then `ok`.
     async fn seed_calls(pool: &SqlitePool, purpose: &str, failed: usize, ok: usize) {
-        let outcomes = std::iter::repeat_n("failed", failed).chain(std::iter::repeat_n("ok", ok));
+        let outcomes = std::iter::repeat_n("failed", failed)
+            .chain(std::iter::repeat_n("ok", ok));
         for outcome in outcomes {
             sqlx::query(
                 "INSERT INTO judge_calls(id, purpose, kind, ms, outcome, used_fallback, created_at) VALUES(?, ?, 'choice', 1, ?, 0, ?)",
@@ -2079,10 +2001,7 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         seed_calls(&pool, "inbox_class", 26, 23).await;
         let options = ["owner_must_act", "hold"];
         assert_eq!(
-            judge
-                .choice(Purpose::InboxClass, "s", "i", &options)
-                .await
-                .unwrap(),
+            judge.choice(Purpose::InboxClass, "s", "i", &options).await.unwrap(),
             Choice::new("hold")
         );
         assert_eq!(std::fs::read_to_string(&ran).unwrap().lines().count(), 1);
@@ -2091,39 +2010,18 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         assert_eq!(states[0].purpose, "inbox_class");
         assert!(states[0].closed_at.is_none());
         assert!(states[0].trip_notice_at.is_some());
-        assert!(
-            states[0].trip_baseline.contains("broken="),
-            "{}",
-            states[0].trip_baseline
-        );
+        assert!(states[0].trip_baseline.contains("broken="), "{}", states[0].trip_baseline);
         // The trip is logged, never queued to the owner chat; `hub status` lists it instead.
-        assert!(
-            notices(&pool).await.is_empty(),
-            "a breaker trip queues no chat_outbox row"
-        );
-        let status =
-            crate::control::status_report(&pool, &crate::control::LiveHub::default()).await;
-        assert_eq!(
-            status["judgeBreakers"].as_array().map(Vec::len),
-            Some(1),
-            "{status}"
-        );
+        assert!(notices(&pool).await.is_empty(), "a breaker trip queues no chat_outbox row");
+        let status = crate::control::status_report(&pool, &crate::control::LiveHub::default()).await;
+        assert_eq!(status["judgeBreakers"].as_array().map(Vec::len), Some(1), "{status}");
         assert_eq!(status["judgeBreakers"][0]["purpose"], "inbox_class");
-        assert_eq!(
-            status["judgeBreakers"][0]["openedAt"].as_str(),
-            Some(states[0].opened_at.as_str())
-        );
-        assert_eq!(
-            status["judgeBreakers"][0]["openUntil"].as_str(),
-            Some(states[0].open_until.as_str())
-        );
+        assert_eq!(status["judgeBreakers"][0]["openedAt"].as_str(), Some(states[0].opened_at.as_str()));
+        assert_eq!(status["judgeBreakers"][0]["openUntil"].as_str(), Some(states[0].open_until.as_str()));
 
         // While open the purpose answers conservatively and never reaches the binary.
         assert_eq!(
-            judge
-                .choice(Purpose::InboxClass, "s", "i", &options)
-                .await
-                .unwrap(),
+            judge.choice(Purpose::InboxClass, "s", "i", &options).await.unwrap(),
             Choice::capped("owner_must_act")
         );
         assert_eq!(
@@ -2133,16 +2031,12 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         );
         let rows = calls(&pool).await;
         assert!(
-            rows.iter()
-                .any(|(_, outcome, _)| outcome == "breaker_open:owner_must_act"),
+            rows.iter().any(|(_, outcome, _)| outcome == "breaker_open:owner_must_act"),
             "{rows:?}"
         );
         // Another semantic purpose keeps calling its model.
         assert_eq!(
-            judge
-                .choice(Purpose::Commitment, "s", "i", &["none", "hold"])
-                .await
-                .unwrap(),
+            judge.choice(Purpose::Commitment, "s", "i", &["none", "hold"]).await.unwrap(),
             Choice::new("hold")
         );
     }
@@ -2168,10 +2062,7 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         let judge = counting_judge(&pool, &ran);
         seed_calls(&pool, "commitment", 26, 24).await;
         let options = ["none", "hold"];
-        judge
-            .choice(Purpose::Commitment, "s", "i", &options)
-            .await
-            .unwrap();
+        judge.choice(Purpose::Commitment, "s", "i", &options).await.unwrap();
         assert_eq!(purpose_breaker_states(&pool).await.unwrap().len(), 1);
         assert_eq!(open_purpose_breakers(&pool).await.unwrap().len(), 1);
 
@@ -2184,10 +2075,7 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         .await
         .unwrap();
         assert_eq!(
-            judge
-                .choice(Purpose::Commitment, "s", "i", &options)
-                .await
-                .unwrap(),
+            judge.choice(Purpose::Commitment, "s", "i", &options).await.unwrap(),
             Choice::new("hold")
         );
         let states = purpose_breaker_states(&pool).await.unwrap();
@@ -2196,17 +2084,9 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         assert!(open_purpose_breakers(&pool).await.unwrap().is_empty());
 
         // A second call after recovery neither re-trips on the old window nor reaches the owner.
-        judge
-            .choice(Purpose::Commitment, "s", "i", &options)
-            .await
-            .unwrap();
-        assert!(purpose_breaker_states(&pool).await.unwrap()[0]
-            .closed_at
-            .is_some());
-        assert!(
-            notices(&pool).await.is_empty(),
-            "neither trip nor recovery reaches the owner"
-        );
+        judge.choice(Purpose::Commitment, "s", "i", &options).await.unwrap();
+        assert!(purpose_breaker_states(&pool).await.unwrap()[0].closed_at.is_some());
+        assert!(notices(&pool).await.is_empty(), "neither trip nor recovery reaches the owner");
         assert_eq!(std::fs::read_to_string(&ran).unwrap().lines().count(), 3);
     }
 }

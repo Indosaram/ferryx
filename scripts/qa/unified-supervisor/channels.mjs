@@ -135,11 +135,12 @@ function realEngineEnv(ctx, real, data) {
   const models = { providers: { [real.provider]: { api: real.api, baseUrl: real.baseUrl, apiKey: `\${${real.apiKeyEnv}}`,
     models: [{ id: real.model, contextWindow: 200_000, maxTokens: 8192 }] } } };
   writeFileSync(join(agentDir, 'models.json'), `${JSON.stringify(models, null, 2)}\n`, { mode: 0o600 });
-  writeFileSync(join(agentDir, 'settings.json'), `${JSON.stringify({ retry: { modelFallback: false } }, null, 2)}\n`, { mode: 0o600 });
+  // The hub passes no model; mhc's own default (this settings file) picks it.
+  const settings = { defaultProvider: real.provider, defaultModel: real.model, retry: { modelFallback: false } };
+  writeFileSync(join(agentDir, 'settings.json'), `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600 });
   writeFileSync(join(agentDir, 'mcp.json'), `${JSON.stringify({ mcpServers: { context7: { enabled: false }, grep_app: { enabled: false } } }, null, 2)}\n`, { mode: 0o600 });
   const envFile = join(data, 'hub-channels.env');
-  writeFileSync(envFile, ['FERRYX_HUB_MHC_SUPERVISOR=1', `FERRYX_HUB_MHC_BIN=${ctx.config.mhcBin}`, `FERRYX_HUB_MHC_PROVIDER=${real.provider}`,
-    `FERRYX_HUB_MHC_MODEL=${real.model}`, ''].join('\n'), { mode: 0o600 });
+  writeFileSync(envFile, ['FERRYX_HUB_MHC_SUPERVISOR=1', `FERRYX_HUB_MHC_BIN=${ctx.config.mhcBin}`, ''].join('\n'), { mode: 0o600 });
   return { envFile, agentDir, models };
 }
 

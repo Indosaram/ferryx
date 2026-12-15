@@ -97,39 +97,16 @@ impl crate::lanes::kibitzer::ModelTurn for RpcModel {
             let request = super::omo_client::TurnRequest {
                 thread_id: None,
                 system_prompt: Some(prompt.to_owned()),
-                // Every turn through this client is a background turn: the caller's model,
-                // else the background model, else (unset) the engine's default model.
-                model: model
-                    .map(str::to_owned)
-                    .or_else(crate::model_policy::background_model),
+                // The caller's explicit model (a job's `model_override`), else mhc's default
+                // model; mhc's configured retry fallback covers a failing model.
+                model: model.map(str::to_owned),
                 toolsets: (!toolsets.is_empty()).then(|| toolsets.to_vec()),
                 text: prompt.to_owned(),
-                pin_model: true,
                 followups: None,
             };
-            let mut result = super::omo_client::run_turn(&config, &request, None).await;
-            let primary = request.model.as_deref().unwrap_or("");
-            for fallback in super::omo_client::fallback_models(primary) {
-                let Some(retry_kind) = super::omo_client::fallback_retry(&result) else {
-                    break;
-                };
-                tracing::warn!(
-                    model = %fallback,
-                    error = ?result.as_ref().err().map(ToString::to_string),
-                    "retrying background rpc turn failure with fallback model"
-                );
-                let retry = super::omo_client::TurnRequest {
-                    thread_id: match (&result, retry_kind) {
-                        (Ok(outcome), _) => Some(outcome.thread_id.clone()),
-                        (Err(_), super::omo_client::FallbackRetry::Resend) => None,
-                        (Err(_), super::omo_client::FallbackRetry::Continue) => None,
-                    },
-                    model: Some(fallback),
-                    ..request.clone()
-                };
-                result = super::omo_client::run_turn(&config, &retry, None).await;
-            }
-            result.map(|outcome| outcome.text)
+            super::omo_client::run_turn(&config, &request, None)
+                .await
+                .map(|outcome| outcome.text)
         }
         #[cfg(not(feature = "hub-slack"))]
         {
@@ -174,13 +151,10 @@ mod tests {
             .find(|f| f["type"] == "fixture_launch")
             .unwrap();
         let args = launch["args"].as_array().unwrap();
-        // No model named: the background model, and with none configured no --model flag at
-        // all (the engine's default model), never a built-in model.
-        let launched = args
-            .iter()
-            .position(|arg| arg == "--model")
-            .map(|flag| args[flag + 1].as_str().unwrap().to_owned());
-        assert_eq!(launched, crate::model_policy::background_model());
+        // No model named: no --model flag at all (mhc's default model), never a hub-chosen one,
+        // and mhc's retry fallback stays on.
+        assert!(!args.iter().any(|arg| arg == "--model"));
+        assert!(!args.iter().any(|arg| arg == "--no-model-fallback"));
         assert!(!frames.iter().any(|f| matches!(
             f["type"].as_str(),
             Some("set_model" | "set_thinking_level" | "set_auto_retry")

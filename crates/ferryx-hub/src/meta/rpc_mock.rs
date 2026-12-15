@@ -93,12 +93,12 @@ pub(crate) async fn serve(script: Script) -> (String, MockLog) {
         "#!/usr/bin/env python3\nimport json, socket, sys\ncfg = json.loads({:?})\n",
         settings.to_string()
     ) + r#"
-required = ['--mode', 'rpc', '--no-model-fallback']
+required = ['--mode', 'rpc']
 assert sys.argv[1:1 + len(required)] == required, sys.argv
+assert '--no-model-fallback' not in sys.argv, sys.argv
 log = socket.create_connection(('127.0.0.1', cfg['port'])).makefile('rwb', buffering=0)
 # Every turn is a fresh process: the model comes from this launch's --model flag.
 launch_model = sys.argv[sys.argv.index('--model') + 1] if '--model' in sys.argv else None
-model = launch_model.split('/', 1)[-1] if launch_model else None
 log.write((json.dumps({'type':'fixture_launch', 'args':sys.argv[1:], 'model':launch_model}) + '\n').encode())
 assert log.readline() == b'ok\n'
 def emit(value):
@@ -131,11 +131,7 @@ for line in sys.stdin:
     emit(response)
     if kind == 'prompt' and cfg['messages'] == ['__provider503__']:
         emit({'type':'agent_start'})
-        if model not in ['gpt-6-luna', 'gemini-4-argon-high']:
-            emit({'type':'message_end','message':{'role':'assistant','stopReason':'error','errorMessage':'503 no available accounts'}})
-        else:
-            emit({'type':'message_end','message':{'id':'fallback','role':'assistant','content':[{'type':'text','text':'recovered'}]}})
-            emit({'type':'agent_end','messages':[],'willRetry':False})
+        emit({'type':'message_end','message':{'role':'assistant','stopReason':'error','errorMessage':'503 no available accounts'}})
         continue
     if kind == 'prompt':
         emit({'type':'agent_start'})

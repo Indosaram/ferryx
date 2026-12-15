@@ -78,9 +78,8 @@ pub const SUPERVISOR_DISPATCH_STALLED: &str = "SUPERVISOR_DISPATCH_STALLED";
 pub const CRON_JOB_PAUSED: &str = "CRON_JOB_PAUSED";
 pub const CRON_JOB_FAILING: &str = "CRON_JOB_FAILING";
 pub const ACTION_LOOP_UNDELIVERED: &str = "ACTION_LOOP_UNDELIVERED";
-pub const MODEL_FALLBACK_SAME_AS_PRIMARY: &str = "MODEL_FALLBACK_SAME_AS_PRIMARY";
 
-/// One failing liveness check: a stable code, the number of rows (or models) behind it, and a
+/// One failing liveness check: a stable code, the number of rows behind it, and a
 /// one-line explanation for the owner.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct LivenessIssue {
@@ -89,15 +88,14 @@ pub struct LivenessIssue {
     pub detail: String,
 }
 
-/// Every liveness check: the database pipelines and the model fallback chain. An empty list
-/// means nothing is stuck; any entry makes hub status `degraded`.
+/// Every liveness check: the database pipelines. Model choice and fallback are mhc's own
+/// configuration, so nothing here judges them. An empty list means nothing is stuck; any entry
+/// makes hub status `degraded`.
 pub async fn liveness(
     pool: &sqlx::SqlitePool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<LivenessIssue> {
-    let mut issues = pipeline_issues(pool, now).await;
-    issues.extend(model_fallback_issue());
-    issues
+    pipeline_issues(pool, now).await
 }
 
 /// The database checks. A query that fails (a table missing on an old schema) skips its check
@@ -199,16 +197,6 @@ async fn action_loop_undelivered(
         count: stale,
         detail: format!("{stale} action-loop item(s) enqueued for more than 24h without delivery"),
     }))
-}
-
-/// `MODEL_FALLBACK_SAME_AS_PRIMARY` from the hub environment.
-fn model_fallback_issue() -> Option<LivenessIssue> {
-    crate::model_policy::fallback_is_degenerate().then(|| LivenessIssue {
-        code: MODEL_FALLBACK_SAME_AS_PRIMARY,
-        count: crate::model_policy::configured_fallback_models().len() as i64,
-        detail: "every OMON_OMO_FALLBACK_MODEL entry equals the primary or background model"
-            .to_owned(),
-    })
 }
 
 #[cfg(test)]

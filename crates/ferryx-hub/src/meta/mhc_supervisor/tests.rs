@@ -16,9 +16,7 @@ use tokio::sync::{mpsc, watch};
 use super::*;
 use crate::child_env::which_with_pathext;
 use crate::meta::mhc_fault::FAULT_DETAIL_MAX_CHARS;
-use crate::meta::mhc_profile::{
-    context_error, MhcProfileConfig, MhcTimeouts, REQUIRED_CAPABILITIES,
-};
+use crate::meta::mhc_profile::{context_error, MhcProfileConfig, MhcTimeouts, REQUIRED_CAPABILITIES};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -133,10 +131,7 @@ impl Peer {
         }
         self.active.fetch_sub(1, Ordering::SeqCst);
         let mut out = self.out.lock().unwrap();
-        if out
-            .as_ref()
-            .is_some_and(|(current, _)| *current == connection)
-        {
+        if out.as_ref().is_some_and(|(current, _)| *current == connection) {
             *out = None;
         }
         drop(out);
@@ -170,10 +165,8 @@ impl Peer {
         let Some(id) = self.late.lock().unwrap().remove(handle) else {
             return;
         };
-        self.emit(
-            json!({"type": "response", "id": id, "command": "prompt", "success": true,
-            "sessionId": handle, "data": {"disposition": "started"}}),
-        );
+        self.emit(json!({"type": "response", "id": id, "command": "prompt", "success": true,
+            "sessionId": handle, "data": {"disposition": "started"}}));
         self.emit(json!({"type": "agent_start", "sessionId": handle}));
         self.assistant(handle, "late text");
     }
@@ -192,13 +185,9 @@ impl Peer {
     fn handle(&self, frame: Value) {
         let kind = frame["type"].as_str().unwrap_or_default().to_owned();
         let id = frame.get("id").cloned().unwrap_or(Value::Null);
-        let session = frame
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let session = frame.get("sessionId").and_then(Value::as_str).map(str::to_owned);
         let ok = |data: Value| {
-            let mut response =
-                json!({"type": "response", "id": id, "command": kind, "success": true});
+            let mut response = json!({"type": "response", "id": id, "command": kind, "success": true});
             if let Some(session) = &session {
                 response["sessionId"] = json!(session);
             }
@@ -213,13 +202,7 @@ impl Peer {
                     "capabilities": self.capabilities, "mode": "multi"})));
                 if self.flags.garbage.load(Ordering::SeqCst) {
                     let oversized = "x".repeat(10_000);
-                    for line in [
-                        "not json",
-                        "[1,2,3]",
-                        "{}",
-                        r#"{"type":"response","id":"nobody","success":true}"#,
-                        oversized.as_str(),
-                    ] {
+                    for line in ["not json", "[1,2,3]", "{}", r#"{"type":"response","id":"nobody","success":true}"#, oversized.as_str()] {
                         self.emit_raw(line);
                     }
                 }
@@ -272,22 +255,11 @@ impl Peer {
                 let handle = session.clone().expect("a prompt is routed to a session");
                 let message = frame["message"].as_str().unwrap_or_default().to_owned();
                 self.release_late(&handle);
-                if self
-                    .flags
-                    .disconnect_before_prompt_ack
-                    .swap(false, Ordering::SeqCst)
-                {
+                if self.flags.disconnect_before_prompt_ack.swap(false, Ordering::SeqCst) {
                     self.disconnect();
                     return;
                 }
-                if self
-                    .flags
-                    .compaction_refusals
-                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                        left.checked_sub(1)
-                    })
-                    .is_ok()
-                {
+                if self.flags.compaction_refusals.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok() {
                     if self.flags.compaction_end_early.load(Ordering::SeqCst) {
                         self.emit(json!({"type": "compaction_end", "sessionId": handle}));
                     }
@@ -329,11 +301,7 @@ impl Peer {
                     return;
                 }
                 self.emit(json!({"type": "agent_start", "sessionId": handle}));
-                if self
-                    .flags
-                    .disconnect_during_turn
-                    .swap(false, Ordering::SeqCst)
-                {
+                if self.flags.disconnect_during_turn.swap(false, Ordering::SeqCst) {
                     self.disconnect();
                     return;
                 }
@@ -344,20 +312,16 @@ impl Peer {
                         "role": "assistant", "content": [], "stopReason": "error", "errorMessage": error}}));
                     self.emit(json!({"type": "agent_settled", "sessionId": handle}));
                 } else if message.contains("USAGE_ROUTED") {
-                    self.emit(
-                        json!({"type": "message_end", "sessionId": handle, "message": {
+                    self.emit(json!({"type": "message_end", "sessionId": handle, "message": {
                         "role": "assistant", "content": [{"type": "text", "text": "routed"}],
                         "stopReason": "stop", "provider": "other", "model": "other-model",
-                        "usage": {"input": 10, "output": 2, "cacheRead": 0, "cacheWrite": 0}}}),
-                    );
+                        "usage": {"input": 10, "output": 2, "cacheRead": 0, "cacheWrite": 0}}}));
                     self.emit(json!({"type": "agent_settled", "sessionId": handle}));
                 } else if message.contains("USAGE") {
-                    self.emit(
-                        json!({"type": "message_end", "sessionId": handle, "message": {
+                    self.emit(json!({"type": "message_end", "sessionId": handle, "message": {
                         "role": "assistant", "content": [{"type": "text", "text": "metered"}],
                         "stopReason": "stop", "provider": "anthropic", "model": "claude-test",
-                        "usage": {"input": 120, "output": 30, "cacheRead": 100, "cacheWrite": 0}}}),
-                    );
+                        "usage": {"input": 120, "output": 30, "cacheRead": 100, "cacheWrite": 0}}}));
                     self.emit(json!({"type": "agent_settled", "sessionId": handle}));
                 } else if message.contains("MODEL_SWAP") {
                     self.emit(json!({"type": "model_changed", "sessionId": handle,
@@ -403,11 +367,7 @@ impl Peer {
                     }
                 }
             }
-            "extension_request"
-                if frame["name"]
-                    .as_str()
-                    .is_some_and(|name| name.starts_with("memory_")) =>
-            {
+            "extension_request" if frame["name"].as_str().is_some_and(|name| name.starts_with("memory_")) => {
                 // mhc owner memory: refused with a typed code for an unknown receipt, else a
                 // receipt echoing the session it was served on.
                 if frame["data"]["receiptId"] == "missing" {
@@ -424,9 +384,7 @@ impl Peer {
                 if self.flags.quiet_work_replies.load(Ordering::SeqCst) {
                     return;
                 }
-                let handle = session
-                    .clone()
-                    .expect("a work reply is routed to a session");
+                let handle = session.clone().expect("a work reply is routed to a session");
                 self.assistant(&handle, &frame["data"].to_string());
             }
             "close_session" => {
@@ -491,10 +449,7 @@ impl Peer {
             }
         })
         .await;
-        assert!(
-            reached.is_ok(),
-            "the peer never saw {ended} closed connections"
-        );
+        assert!(reached.is_ok(), "the peer never saw {ended} closed connections");
     }
 }
 
@@ -502,12 +457,7 @@ fn count(frames: &[Value], kind: &str, containing: &str) -> usize {
     frames
         .iter()
         .filter(|frame| frame["type"] == kind)
-        .filter(|frame| {
-            frame["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains(containing)
-        })
+        .filter(|frame| frame["message"].as_str().unwrap_or_default().contains(containing))
         .count()
 }
 
@@ -577,11 +527,7 @@ impl Harness {
             launches: AtomicUsize::new(0),
             fail: AtomicBool::new(false),
         });
-        Self {
-            dir,
-            peer,
-            launcher,
-        }
+        Self { dir, peer, launcher }
     }
 
     fn data(&self) -> PathBuf {
@@ -658,10 +604,7 @@ async fn restart_from_another_parent_cwd_resumes_the_same_identity_and_session()
     let harness = Harness::new("restart", all_capabilities());
     let first_profile = harness.profile("/parent/one", config());
     let first = MhcSupervisor::new(first_profile.clone(), harness.launcher.clone());
-    assert_eq!(
-        first.decide("first question").await.unwrap(),
-        "answer:first question"
-    );
+    assert_eq!(first.decide("first question").await.unwrap(), "answer:first question");
     let opens = harness.peer.of_type("open_session");
     assert_eq!(opens.len(), 1);
     let durable = opens[0]["durableSessionId"].as_str().unwrap().to_owned();
@@ -676,10 +619,7 @@ async fn restart_from_another_parent_cwd_resumes_the_same_identity_and_session()
     let second_profile = harness.profile("/parent/two", config());
     assert_eq!(second_profile.cwd(), first_profile.cwd());
     let second = MhcSupervisor::new(second_profile, harness.launcher.clone());
-    assert_eq!(
-        second.decide("second question").await.unwrap(),
-        "answer:second question"
-    );
+    assert_eq!(second.decide("second question").await.unwrap(), "answer:second question");
     let opens = harness.peer.of_type("open_session");
     assert_eq!(opens.len(), 2);
     assert_eq!(opens[1]["durableSessionId"], json!(durable));
@@ -739,27 +679,17 @@ async fn the_engine_snapshot_reports_health_and_the_persisted_role_bindings() {
     assert_eq!(stopped["state"], json!("stopped"));
     assert_eq!(stopped["generation"], json!(0));
     assert_eq!(stopped["memoryAgent"], Value::Null, "no profile config yet");
-    assert!(
-        harness.peer.frames().is_empty(),
-        "a snapshot never launches the engine"
-    );
+    assert!(harness.peer.frames().is_empty(), "a snapshot never launches the engine");
     supervisor.profile().prepare().unwrap();
 
-    assert_eq!(
-        supervisor.decide("question").await.unwrap(),
-        "answer:question"
-    );
+    assert_eq!(supervisor.decide("question").await.unwrap(), "answer:question");
     let durable = harness.peer.of_type("open_session")[0]["durableSessionId"]
         .as_str()
         .unwrap()
         .to_owned();
     let frames = harness.peer.frames().len();
     let snapshot = supervisor.engine_snapshot().await;
-    assert_eq!(
-        harness.peer.frames().len(),
-        frames,
-        "a snapshot sends nothing"
-    );
+    assert_eq!(harness.peer.frames().len(), frames, "a snapshot sends nothing");
     assert_eq!(snapshot["state"], json!("ready"));
     assert_eq!(snapshot["generation"], json!(1));
     assert_eq!(snapshot["faultCode"], Value::Null);
@@ -770,10 +700,7 @@ async fn the_engine_snapshot_reports_health_and_the_persisted_role_bindings() {
         json!(harness.data().join("mhc-supervisor").to_string_lossy())
     );
     assert_eq!(snapshot["decisionContext"], decision_context());
-    assert_eq!(
-        snapshot["memoryAgent"],
-        json!(crate::supervisor::MEMORY_NAME)
-    );
+    assert_eq!(snapshot["memoryAgent"], json!(crate::supervisor::MEMORY_NAME));
     assert_eq!(
         snapshot["sessions"]["decision-0"],
         json!({
@@ -811,17 +738,12 @@ async fn a_provider_error_is_a_typed_fault_with_no_fallback() {
     // Through the judge the fault stays typed instead of collapsing into JudgeUnavailable.
     let judge = crate::judge::Judge::bare().with_fallback(Arc::new(supervisor.model()));
     let judged = judge
-        .structured(
-            crate::judge::Purpose::GapAssess,
-            "PROVIDER_ERROR:HTTP 500 upstream",
-        )
+        .structured(crate::judge::Purpose::GapAssess, "PROVIDER_ERROR:HTTP 500 upstream")
         .await;
     assert!(
         matches!(
             judged,
-            Err(crate::goals::GoalError::SupervisorFault(
-                SupervisorFault::Provider { .. }
-            ))
+            Err(crate::goals::GoalError::SupervisorFault(SupervisorFault::Provider { .. }))
         ),
         "{judged:?}"
     );
@@ -833,22 +755,9 @@ async fn a_provider_error_is_a_typed_fault_with_no_fallback() {
     assert_eq!(opens.len(), 1);
     assert!(opens[0].get("modelId").is_none() && opens[0].get("provider").is_none());
 
-    // An engine-side model fallback is refused and its turn aborted.
-    let swapped = supervisor.decide("MODEL_SWAP").await.unwrap_err();
-    assert!(
-        matches!(swapped, SupervisorFault::Provider { ref detail } if detail.contains("fell back")),
-        "{swapped:?}"
-    );
-    harness
-        .peer
-        .wait_for("the abort of the substituted turn", |frames| {
-            frames
-                .iter()
-                .filter(|frame| frame["type"] == "abort")
-                .count()
-                == 1
-        })
-        .await;
+    // mhc's own retry fallback (its configured chain) answers the turn; nothing is aborted.
+    assert_eq!(supervisor.decide("MODEL_SWAP").await.unwrap(), "answered by another model");
+    assert!(harness.peer.of_type("abort").is_empty());
 }
 
 #[tokio::test]
@@ -873,25 +782,16 @@ async fn decision_slots_have_no_effect_tools_and_ignore_injected_policy() {
         .iter()
         .map(|frame| frame["type"].as_str().unwrap_or_default().to_owned())
         .collect();
-    let allowed: HashSet<String> = [
-        "get_protocol_info",
-        "set_client_info",
-        "open_session",
-        "prompt",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
+    let allowed: HashSet<String> = ["get_protocol_info", "set_client_info", "open_session", "prompt"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     assert_eq!(kinds, allowed);
     let durable = opens[0]["durableSessionId"].as_str().unwrap().to_owned();
     let file = harness.peer.file_of(&durable);
 
     // Any close reason, including ones this client has never seen, resumes on next use.
-    for reason in [
-        "host_shutdown",
-        "idle_evicted",
-        "a_reason_from_a_newer_engine",
-    ] {
+    for reason in ["host_shutdown", "idle_evicted", "a_reason_from_a_newer_engine"] {
         let handle = harness.peer.of_type("prompt").last().unwrap()["sessionId"]
             .as_str()
             .unwrap()
@@ -928,9 +828,7 @@ async fn occupied_slots_do_not_stall_other_slots_or_owner_cancellation() {
     }
     harness
         .peer
-        .wait_for("three hung decisions", |frames| {
-            count(frames, "prompt", "HANG") == 3
-        })
+        .wait_for("three hung decisions", |frames| count(frames, "prompt", "HANG") == 3)
         .await;
     let free = tokio::time::timeout(WAIT, supervisor.decide("free slot"))
         .await
@@ -941,15 +839,11 @@ async fn occupied_slots_do_not_stall_other_slots_or_owner_cancellation() {
     waiting.push(tokio::spawn(async move { fourth.decide("HANG 3").await }));
     harness
         .peer
-        .wait_for("four hung decisions", |frames| {
-            count(frames, "prompt", "HANG") == 4
-        })
+        .wait_for("four hung decisions", |frames| count(frames, "prompt", "HANG") == 4)
         .await;
     let mut health = supervisor.subscribe_health();
     let queued = supervisor.clone();
-    waiting.push(tokio::spawn(async move {
-        queued.decide("queued behind full slots").await
-    }));
+    waiting.push(tokio::spawn(async move { queued.decide("queued behind full slots").await }));
     tokio::time::timeout(WAIT, health.wait_for(|health| health.queued_decisions == 1))
         .await
         .expect("the fifth decision queues")
@@ -966,11 +860,7 @@ async fn occupied_slots_do_not_stall_other_slots_or_owner_cancellation() {
     harness
         .peer
         .wait_for("an abort per hung turn", |frames| {
-            frames
-                .iter()
-                .filter(|frame| frame["type"] == "abort")
-                .count()
-                == 4
+            frames.iter().filter(|frame| frame["type"] == "abort").count() == 4
         })
         .await;
     assert_eq!(count(&harness.peer.frames(), "prompt", "queued"), 0);
@@ -986,10 +876,7 @@ async fn malformed_engine_lines_are_counted_and_skipped() {
     let harness = Harness::new("malformed", all_capabilities());
     harness.peer.flags.garbage.store(true, Ordering::SeqCst);
     let supervisor = harness.supervisor();
-    assert_eq!(
-        supervisor.decide("still works").await.unwrap(),
-        "answer:still works"
-    );
+    assert_eq!(supervisor.decide("still works").await.unwrap(), "answer:still works");
     assert_eq!(supervisor.malformed_lines().await, 4);
 }
 
@@ -1003,11 +890,7 @@ async fn a_resumed_session_with_another_identity_is_refused() {
         .unwrap()
         .to_owned();
     drop(first);
-    harness
-        .peer
-        .flags
-        .mismatch_on_resume
-        .store(true, Ordering::SeqCst);
+    harness.peer.flags.mismatch_on_resume.store(true, Ordering::SeqCst);
     let second = harness.supervisor();
     let fault = second.decide("two").await.unwrap_err();
     assert!(
@@ -1021,11 +904,7 @@ async fn a_resumed_session_with_another_identity_is_refused() {
     harness
         .peer
         .wait_for("the refused handle to be closed", |frames| {
-            frames
-                .iter()
-                .filter(|frame| frame["type"] == "close_session")
-                .count()
-                == 1
+            frames.iter().filter(|frame| frame["type"] == "close_session").count() == 1
         })
         .await;
     assert_eq!(harness.peer.of_type("prompt").len(), 1);
@@ -1037,8 +916,7 @@ async fn a_hung_command_is_bounded_by_its_deadline() {
     harness.peer.flags.ignore_open.store(true, Ordering::SeqCst);
     let mut config = config();
     config.timeouts.request = Duration::from_millis(300);
-    let supervisor =
-        MhcSupervisor::new(harness.profile("/parent", config), harness.launcher.clone());
+    let supervisor = MhcSupervisor::new(harness.profile("/parent", config), harness.launcher.clone());
     let fault = tokio::time::timeout(WAIT, supervisor.decide("question"))
         .await
         .expect("bounded")
@@ -1055,9 +933,7 @@ async fn an_engine_exit_mid_turn_is_never_retransmitted_and_an_early_exit_backs_
     let turn = tokio::spawn(async move { running.decide("HANG once").await });
     harness
         .peer
-        .wait_for("the long turn", |frames| {
-            count(frames, "prompt", "HANG") == 1
-        })
+        .wait_for("the long turn", |frames| count(frames, "prompt", "HANG") == 1)
         .await;
     harness.peer.disconnect();
     let fault = tokio::time::timeout(WAIT, turn)
@@ -1103,11 +979,7 @@ async fn a_conversation_turn_inside_the_exit_backoff_waits_for_the_relaunch() {
         .expect("the turn waits for the relaunch");
     assert!(!reply.is_empty());
     assert_eq!(harness.launcher.launches.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        count(&harness.peer.frames(), "prompt", "hello"),
-        1,
-        "sent once, to the relaunched engine"
-    );
+    assert_eq!(count(&harness.peer.frames(), "prompt", "hello"), 1, "sent once, to the relaunched engine");
 }
 
 /// A conversation turn whose prompt bytes were never written to the engine before it exited
@@ -1130,11 +1002,7 @@ async fn a_never_written_owner_turn_is_resent_after_engine_relaunch() {
         .expect("bounded")
         .expect("turn succeeds on relaunch");
     assert_eq!(reply, "answer:hello");
-    assert_eq!(
-        harness.launcher.launches.load(Ordering::SeqCst),
-        2,
-        "relaunched once"
-    );
+    assert_eq!(harness.launcher.launches.load(Ordering::SeqCst), 2, "relaunched once");
     assert_eq!(
         count(&harness.peer.frames(), "prompt", "hello"),
         1,
@@ -1171,11 +1039,7 @@ async fn a_written_unacked_turn_is_reported_not_resent() {
         }
         other => panic!("expected EngineExited, got {other:?}"),
     }
-    assert_eq!(
-        harness.launcher.launches.load(Ordering::SeqCst),
-        1,
-        "never resent"
-    );
+    assert_eq!(harness.launcher.launches.load(Ordering::SeqCst), 1, "never resent");
     assert_eq!(count(&harness.peer.frames(), "prompt", "hello"), 1);
 }
 
@@ -1208,11 +1072,7 @@ async fn an_acked_unfinished_turn_is_reported_not_resent() {
         }
         other => panic!("expected EngineExited, got {other:?}"),
     }
-    assert_eq!(
-        harness.launcher.launches.load(Ordering::SeqCst),
-        1,
-        "never resent"
-    );
+    assert_eq!(harness.launcher.launches.load(Ordering::SeqCst), 1, "never resent");
     assert_eq!(count(&harness.peer.frames(), "prompt", "hello"), 1);
 }
 
@@ -1271,10 +1131,7 @@ async fn fresh_supervisor_over_persisted_state_dir_reconciles_pending_turns() {
     }
 
     // 4. Attempting to resend the interrupted turn fails without calling the engine.
-    let err = supervisor
-        .resend_recovered(&interrupted[0])
-        .await
-        .unwrap_err();
+    let err = supervisor.resend_recovered(&interrupted[0]).await.unwrap_err();
     assert_eq!(err.code(), "MHC_ENGINE_EXITED");
     match err {
         SupervisorFault::EngineExited { detail } => {
@@ -1291,7 +1148,10 @@ async fn fresh_supervisor_over_persisted_state_dir_reconciles_pending_turns() {
     );
 
     // 5. Resending the recoverable turn succeeds on the fresh supervisor.
-    let reply = supervisor.resend_recovered(&recoverable[0]).await.unwrap();
+    let reply = supervisor
+        .resend_recovered(&recoverable[0])
+        .await
+        .unwrap();
     assert_eq!(reply, "answer:do unwritten work");
     // Recoverable turn receipt is cleared:
     assert!(!recoverable[0].path().exists());
@@ -1315,22 +1175,13 @@ async fn an_early_exit_keeps_slack_turns_off_the_engine_until_the_backoff_relaun
     assert_eq!(supervisor.decide("first").await.unwrap(), "answer:first");
 
     harness.peer.disconnect();
-    let early = tokio::time::timeout(
-        WAIT,
-        health.wait_for(|health| health.state == HealthState::Exited),
-    )
-    .await
-    .expect("the early exit is observed")
-    .unwrap()
-    .clone();
-    assert_eq!(
-        early.fault.as_ref().map(SupervisorFault::code),
-        Some("MHC_ENGINE_EXITED")
-    );
-    assert!(
-        retry_in(&supervisor).await > Duration::ZERO,
-        "the exit is inside its backoff"
-    );
+    let early = tokio::time::timeout(WAIT, health.wait_for(|health| health.state == HealthState::Exited))
+        .await
+        .expect("the early exit is observed")
+        .unwrap()
+        .clone();
+    assert_eq!(early.fault.as_ref().map(SupervisorFault::code), Some("MHC_ENGINE_EXITED"));
+    assert!(retry_in(&supervisor).await > Duration::ZERO, "the exit is inside its backoff");
 
     let relaunched = tokio::time::timeout(
         WAIT,
@@ -1345,18 +1196,12 @@ async fn an_early_exit_keeps_slack_turns_off_the_engine_until_the_backoff_relaun
 
     tokio::time::advance(STABLE_UPTIME).await;
     harness.peer.disconnect();
-    let stable = tokio::time::timeout(
-        WAIT,
-        health.wait_for(|health| health.state == HealthState::Exited),
-    )
-    .await
-    .expect("the stable exit is observed")
-    .unwrap()
-    .clone();
-    assert_eq!(
-        stable.fault, None,
-        "the next use relaunches a stable engine"
-    );
+    let stable = tokio::time::timeout(WAIT, health.wait_for(|health| health.state == HealthState::Exited))
+        .await
+        .expect("the stable exit is observed")
+        .unwrap()
+        .clone();
+    assert_eq!(stable.fault, None, "the next use relaunches a stable engine");
     generation.abort();
 }
 
@@ -1378,10 +1223,7 @@ async fn work_tool_requests_reach_the_typed_handler_with_the_hub_scope() {
     let harness = Harness::new("work", all_capabilities());
     let supervisor = harness.supervisor();
     let handler = Arc::new(RecordingWork::default());
-    supervisor.set_work_handler(
-        handler.clone(),
-        crate::supervisor::SupervisorRuntime::of_test_thread(),
-    );
+    supervisor.set_work_handler(handler.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
     let scope = ConversationScope {
         project_id: Some("p-1".to_owned()),
         channel_key: "slack:T1:B1:C1:1700.1".to_owned(),
@@ -1429,10 +1271,7 @@ async fn a_work_request_carries_its_turn_and_one_from_an_ended_turn_is_refused()
     let harness = Harness::new("work-turns", all_capabilities());
     let supervisor = harness.supervisor();
     let handler = Arc::new(RecordingWork::default());
-    supervisor.set_work_handler(
-        handler.clone(),
-        crate::supervisor::SupervisorRuntime::of_test_thread(),
-    );
+    supervisor.set_work_handler(handler.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
     let scope = ConversationScope {
         project_id: None,
         channel_key: "slack:T1:B1:D9:".to_owned(),
@@ -1460,9 +1299,7 @@ async fn a_work_request_carries_its_turn_and_one_from_an_ended_turn_is_refused()
         .to_owned();
     let durable = harness.peer.handles.lock().unwrap()[&handle].clone();
     let cursor = harness.peer.frames().len();
-    harness
-        .peer
-        .emit(json!({"type": "extension_event", "sessionId": handle,
+    harness.peer.emit(json!({"type": "extension_event", "sessionId": handle,
         "name": "supervisor.work_request", "data": {
             "requestId": "stale-1", "sessionId": durable, "action": "submit",
             "payload": {"title": "late", "requirements": ["x"]}}}));
@@ -1516,10 +1353,7 @@ async fn an_earlier_turns_request_handled_while_the_next_turn_is_live_is_stale()
         release: tokio::sync::Semaphore::new(0),
         calls: Mutex::new(Vec::new()),
     });
-    supervisor.set_work_handler(
-        handler.clone(),
-        crate::supervisor::SupervisorRuntime::of_test_thread(),
-    );
+    supervisor.set_work_handler(handler.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
     let scope = ConversationScope {
         project_id: None,
         channel_key: "slack:T1:B1:D10:".to_owned(),
@@ -1534,12 +1368,12 @@ async fn an_earlier_turns_request_handled_while_the_next_turn_is_live_is_stale()
     // Turn N is live: its requests fill every in-flight work slot and stay there.
     let first = supervisor.clone();
     let first_scope = scope.clone();
-    let turn_n = tokio::spawn(async move { turn_in(&first, &first_scope, 7, "HANG turn n").await });
+    let turn_n = tokio::spawn(async move {
+        turn_in(&first, &first_scope, 7, "HANG turn n").await
+    });
     harness
         .peer
-        .wait_for("turn n", |frames| {
-            count(frames, "prompt", "HANG turn n") == 1
-        })
+        .wait_for("turn n", |frames| count(frames, "prompt", "HANG turn n") == 1)
         .await;
     let handle = harness.peer.of_type("prompt")[0]["sessionId"]
         .as_str()
@@ -1547,9 +1381,7 @@ async fn an_earlier_turns_request_handled_while_the_next_turn_is_live_is_stale()
         .to_owned();
     let durable = harness.peer.handles.lock().unwrap()[&handle].clone();
     for n in 0..MAX_WORK_IN_FLIGHT {
-        harness
-            .peer
-            .emit(work(&handle, &durable, &format!("busy-{n}")));
+        harness.peer.emit(work(&handle, &durable, &format!("busy-{n}")));
     }
     let mut entered = handler.entered.subscribe();
     tokio::time::timeout(WAIT, entered.wait_for(|n| *n == MAX_WORK_IN_FLIGHT))
@@ -1565,13 +1397,12 @@ async fn an_earlier_turns_request_handled_while_the_next_turn_is_live_is_stale()
     // Turn N+1 is held live while turn N's request is finally handled.
     let second = supervisor.clone();
     let second_scope = scope.clone();
-    let turn_next =
-        tokio::spawn(async move { turn_in(&second, &second_scope, 8, "HANG turn n+1").await });
+    let turn_next = tokio::spawn(async move {
+        turn_in(&second, &second_scope, 8, "HANG turn n+1").await
+    });
     harness
         .peer
-        .wait_for("turn n+1", |frames| {
-            count(frames, "prompt", "HANG turn n+1") == 1
-        })
+        .wait_for("turn n+1", |frames| count(frames, "prompt", "HANG turn n+1") == 1)
         .await;
     handler.release.add_permits(MAX_WORK_IN_FLIGHT);
     harness
@@ -1592,11 +1423,7 @@ async fn an_earlier_turns_request_handled_while_the_next_turn_is_live_is_stale()
     assert_eq!(late["data"]["error"]["code"], "SUPERVISOR_WORK_STALE");
     {
         let calls = handler.calls.lock().unwrap();
-        assert_eq!(
-            calls.len(),
-            MAX_WORK_IN_FLIGHT,
-            "the late request never reached it"
-        );
+        assert_eq!(calls.len(), MAX_WORK_IN_FLIGHT, "the late request never reached it");
         assert!(calls.iter().all(|call| call.turn == Some(7)));
     }
     harness.peer.settle_hung("turn n+1 done");
@@ -1609,9 +1436,7 @@ async fn turn_in(
     turn: u64,
     message: &str,
 ) -> TurnResult {
-    supervisor
-        .converse_in_turn(scope, Some(turn), message)
-        .await
+    supervisor.converse_in_turn(scope, Some(turn), message).await
 }
 
 #[tokio::test]
@@ -1619,16 +1444,10 @@ async fn owner_ingest_is_serialized_and_idempotent_across_restarts() {
     let harness = Harness::new("ingest", ingest_capabilities());
     let supervisor = harness.supervisor();
     let text = "Use the QA host for remote tests";
-    let first = supervisor
-        .ingest_owner("slack:C1:1700.1", text)
-        .await
-        .unwrap();
+    let first = supervisor.ingest_owner("slack:C1:1700.1", text).await.unwrap();
     assert!(matches!(first, IngestOutcome::Learned { .. }), "{first:?}");
     assert_eq!(
-        supervisor
-            .ingest_owner("slack:C1:1700.1", text)
-            .await
-            .unwrap(),
+        supervisor.ingest_owner("slack:C1:1700.1", text).await.unwrap(),
         IngestOutcome::Duplicate
     );
     let prompts = harness.peer.of_type("prompt");
@@ -1644,10 +1463,7 @@ async fn owner_ingest_is_serialized_and_idempotent_across_restarts() {
     drop(supervisor);
     let restarted = harness.supervisor();
     assert_eq!(
-        restarted
-            .ingest_owner("slack:C1:1700.1", text)
-            .await
-            .unwrap(),
+        restarted.ingest_owner("slack:C1:1700.1", text).await.unwrap(),
         IngestOutcome::Duplicate
     );
     assert_eq!(harness.launcher.launches.load(Ordering::SeqCst), 1);
@@ -1658,34 +1474,18 @@ async fn owner_ingest_is_serialized_and_idempotent_across_restarts() {
 async fn a_compaction_refusal_waits_for_compaction_end() {
     // Given: the import's ingest session refuses admission during compaction.
     let harness = Harness::new("import-compaction", ingest_capabilities());
-    harness
-        .peer
-        .flags
-        .compaction_refusals
-        .store(1, Ordering::SeqCst);
+    harness.peer.flags.compaction_refusals.store(1, Ordering::SeqCst);
     let supervisor = harness.supervisor();
     let task = tokio::spawn(async move {
-        crate::usage::with_cause(
-            crate::usage::CallCause::new("omo_memory_import"),
-            supervisor.ingest_owner("import:one", "Prefer focused commits"),
-        )
-        .await
+        crate::usage::with_cause(crate::usage::CallCause::new("omo_memory_import"),
+            supervisor.ingest_owner("import:one", "Prefer focused commits")).await
     });
-    harness
-        .peer
-        .wait_for("compaction state read", |frames| {
-            frames.iter().any(|f| f["type"] == "get_state")
-        })
-        .await;
+    harness.peer.wait_for("compaction state read", |frames| frames.iter().any(|f| f["type"] == "get_state")).await;
     assert!(!task.is_finished());
     // When: only the matching session ends compaction.
     let handle = harness.peer.of_type("prompt")[0]["sessionId"].clone();
-    harness
-        .peer
-        .emit(json!({"type": "compaction_end", "sessionId": "unrelated"}));
-    harness
-        .peer
-        .emit(json!({"type": "compaction_end", "sessionId": handle}));
+    harness.peer.emit(json!({"type": "compaction_end", "sessionId": "unrelated"}));
+    harness.peer.emit(json!({"type": "compaction_end", "sessionId": handle}));
     // Then: the refusal resolves without recording this item as learned.
     let result = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
     assert!(matches!(result, Err(SupervisorFault::Protocol { .. })));
@@ -1696,41 +1496,24 @@ async fn a_compaction_refusal_waits_for_compaction_end() {
 async fn compaction_end_before_refusal_handling_is_not_missed() {
     // Given: compaction_end is already queued before the refusal response.
     let harness = Harness::new("import-compaction-early", ingest_capabilities());
-    harness
-        .peer
-        .flags
-        .compaction_refusals
-        .store(1, Ordering::SeqCst);
-    harness
-        .peer
-        .flags
-        .compaction_end_early
-        .store(true, Ordering::SeqCst);
+    harness.peer.flags.compaction_refusals.store(1, Ordering::SeqCst);
+    harness.peer.flags.compaction_end_early.store(true, Ordering::SeqCst);
     let supervisor = harness.supervisor();
     // When: an import attempts admission.
-    let result = tokio::time::timeout(
-        WAIT,
-        crate::usage::with_cause(
-            crate::usage::CallCause::new("omo_memory_import"),
-            supervisor.ingest_owner("import:early", "Prefer focused commits"),
-        ),
-    )
-    .await
-    .unwrap();
+    let result = tokio::time::timeout(WAIT, crate::usage::with_cause(
+        crate::usage::CallCause::new("omo_memory_import"),
+        supervisor.ingest_owner("import:early", "Prefer focused commits"))).await.unwrap();
     // Then: the queued end resolves the refusal immediately, without waiting again.
     assert!(matches!(result, Err(SupervisorFault::Protocol { .. })));
     assert!(harness.peer.of_type("get_state").is_empty());
 }
 
+
 #[tokio::test(start_paused = true)]
 async fn a_compaction_wait_timeout_ends_the_pass() {
     // Given: owner ingest receives a compaction refusal and the engine remains compacting.
     let harness = Harness::new("import-compaction-timeout", ingest_capabilities());
-    harness
-        .peer
-        .flags
-        .compaction_refusals
-        .store(1, Ordering::SeqCst);
+    harness.peer.flags.compaction_refusals.store(1, Ordering::SeqCst);
     let supervisor = harness.supervisor();
     let task = tokio::spawn({
         let supervisor = supervisor.clone();
@@ -1738,25 +1521,17 @@ async fn a_compaction_wait_timeout_ends_the_pass() {
             crate::usage::with_cause(
                 crate::usage::CallCause::new("omo_memory_import"),
                 supervisor.ingest_owner("import:timeout", "Prefer focused commits"),
-            )
-            .await
+            ).await
         }
     });
-    harness
-        .peer
-        .wait_for("compaction state read", |frames| {
-            frames.iter().any(|frame| frame["type"] == "get_state")
-        })
-        .await;
+    harness.peer.wait_for("compaction state read", |frames| frames.iter().any(|frame| frame["type"] == "get_state")).await;
 
     // When: the bounded compaction wait reaches its deadline.
     tokio::time::advance(Duration::from_secs(10 * 60)).await;
     let result = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
 
     // Then: the pass receives the typed timeout and the item is not submitted again.
-    assert!(
-        matches!(result, Err(SupervisorFault::Timeout { operation }) if operation == "owner memory compaction")
-    );
+    assert!(matches!(result, Err(SupervisorFault::Timeout { operation }) if operation == "owner memory compaction"));
     assert_eq!(harness.peer.of_type("prompt").len(), 1);
 }
 
@@ -1764,10 +1539,7 @@ async fn a_compaction_wait_timeout_ends_the_pass() {
 async fn convergence_gets_a_fresh_context_every_time() {
     let harness = Harness::new("converge", all_capabilities());
     let supervisor = harness.supervisor();
-    assert_eq!(
-        supervisor.converge("contract A").await.unwrap(),
-        "answer:contract A"
-    );
+    assert_eq!(supervisor.converge("contract A").await.unwrap(), "answer:contract A");
     let model = supervisor.model();
     assert_eq!(
         model
@@ -1789,11 +1561,7 @@ async fn convergence_gets_a_fresh_context_every_time() {
     harness
         .peer
         .wait_for("both fresh contexts to be closed", |frames| {
-            frames
-                .iter()
-                .filter(|frame| frame["type"] == "close_session")
-                .count()
-                == 2
+            frames.iter().filter(|frame| frame["type"] == "close_session").count() == 2
         })
         .await;
     // The engine acknowledges each close; the one-shot routes are not kept afterwards.
@@ -1809,21 +1577,15 @@ async fn dropping_the_supervising_generation_stops_the_engine_until_the_next_one
     let supervisor = harness.supervisor();
     let mut health = supervisor.subscribe_health();
     let generation = tokio::spawn(supervisor.clone().supervise());
-    assert_eq!(
-        supervisor.decide("before stop").await.unwrap(),
-        "answer:before stop"
-    );
+    assert_eq!(supervisor.decide("before stop").await.unwrap(), "answer:before stop");
     assert_eq!(supervisor.health().state, HealthState::Ready);
 
     // Hub stop / handover aborts the generation's tasks.
     generation.abort();
-    tokio::time::timeout(
-        WAIT,
-        health.wait_for(|health| health.state == HealthState::Stopped),
-    )
-    .await
-    .expect("the aborted generation stops the engine")
-    .unwrap();
+    tokio::time::timeout(WAIT, health.wait_for(|health| health.state == HealthState::Stopped))
+        .await
+        .expect("the aborted generation stops the engine")
+        .unwrap();
     harness.peer.wait_ended(1).await;
     let prompts = harness.peer.of_type("prompt").len();
     let fault = supervisor.decide("after stop").await.unwrap_err();
@@ -1849,20 +1611,14 @@ async fn dropping_the_supervising_generation_stops_the_engine_until_the_next_one
     let newest = tokio::spawn(supervisor.clone().supervise());
     stale.abort();
     let _ = stale.await;
-    assert_eq!(
-        supervisor.decide("still up").await.unwrap(),
-        "answer:still up"
-    );
+    assert_eq!(supervisor.decide("still up").await.unwrap(), "answer:still up");
     assert_eq!(harness.launcher.launches.load(Ordering::SeqCst), 2);
     newest.abort();
     next.abort();
-    tokio::time::timeout(
-        WAIT,
-        health.wait_for(|health| health.state == HealthState::Stopped),
-    )
-    .await
-    .expect("the newest generation's end stops the engine")
-    .unwrap();
+    tokio::time::timeout(WAIT, health.wait_for(|health| health.state == HealthState::Stopped))
+        .await
+        .expect("the newest generation's end stops the engine")
+        .unwrap();
     harness.peer.wait_ended(2).await;
 }
 
@@ -1877,11 +1633,7 @@ async fn an_explicit_shutdown_refuses_turns_without_relaunching() {
     assert_eq!(health.state, HealthState::Stopped);
     assert_eq!(health.pid, None);
     assert_eq!(
-        supervisor
-            .decide("after shutdown")
-            .await
-            .unwrap_err()
-            .code(),
+        supervisor.decide("after shutdown").await.unwrap_err().code(),
         "MHC_NOT_RUNNING"
     );
     assert!(harness.peer.of_type("prompt").is_empty());
@@ -1893,8 +1645,7 @@ async fn the_judge_keeps_a_supervisor_turn_timeout_typed() {
     let harness = Harness::new("judge-timeout", all_capabilities());
     let mut config = config();
     config.timeouts.turn = Duration::from_millis(300);
-    let supervisor =
-        MhcSupervisor::new(harness.profile("/parent", config), harness.launcher.clone());
+    let supervisor = MhcSupervisor::new(harness.profile("/parent", config), harness.launcher.clone());
     let model = supervisor.model();
     // The judge leaves the deadline to the engine client instead of its 30s omo deadline.
     assert!(model.owns_deadline());
@@ -1910,20 +1661,14 @@ async fn the_judge_keeps_a_supervisor_turn_timeout_typed() {
     assert!(
         matches!(
             judged,
-            Err(crate::goals::GoalError::SupervisorFault(
-                SupervisorFault::Timeout { .. }
-            ))
+            Err(crate::goals::GoalError::SupervisorFault(SupervisorFault::Timeout { .. }))
         ),
         "{judged:?}"
     );
     harness
         .peer
         .wait_for("the abort of the timed-out turn", |frames| {
-            frames
-                .iter()
-                .filter(|frame| frame["type"] == "abort")
-                .count()
-                == 1
+            frames.iter().filter(|frame| frame["type"] == "abort").count() == 1
         })
         .await;
 }
@@ -1939,10 +1684,7 @@ async fn a_process_without_the_engine_reports_not_running_instead_of_another_mod
         .await
         .unwrap_err();
     assert!(
-        matches!(
-            fault,
-            TurnFault::Supervisor(SupervisorFault::NotRunning { .. })
-        ),
+        matches!(fault, TurnFault::Supervisor(SupervisorFault::NotRunning { .. })),
         "{fault}"
     );
     let judge = crate::judge::Judge::bare().with_fallback(Arc::new(InstalledModel));
@@ -1952,9 +1694,7 @@ async fn a_process_without_the_engine_reports_not_running_instead_of_another_mod
     assert!(
         matches!(
             judged,
-            Err(crate::goals::GoalError::SupervisorFault(
-                SupervisorFault::NotRunning { .. }
-            ))
+            Err(crate::goals::GoalError::SupervisorFault(SupervisorFault::NotRunning { .. }))
         ),
         "{judged:?}"
     );
@@ -1967,22 +1707,14 @@ async fn a_process_without_the_engine_reports_not_running_instead_of_another_mod
 async fn the_configured_model_reads_the_shared_sources_off_the_runtime() {
     let runtime_thread = std::thread::current().id();
     let model = configured_model_with(move || {
-        assert_ne!(
-            std::thread::current().id(),
-            runtime_thread,
-            "read on the runtime thread"
-        );
+        assert_ne!(std::thread::current().id(), runtime_thread, "read on the runtime thread");
         true
     })
     .await
     .expect("a configured hub has the engine model");
     assert!(model.is_supervisor_engine());
     assert!(configured_model_with(|| false).await.is_none());
-    assert!(
-        configured_model_with(|| panic!("the hub env file read failed"))
-            .await
-            .is_none()
-    );
+    assert!(configured_model_with(|| panic!("the hub env file read failed")).await.is_none());
 }
 
 #[tokio::test]
@@ -1997,10 +1729,7 @@ async fn whether_the_supervisor_is_mhc_comes_from_shared_sources_only() {
     assert!(!configured_in(&off, None));
     // A live engine owner holding the profile lock counts even when the file no longer says so.
     let profile = MhcProfile::resolve(dir.path(), Path::new("/p"), config());
-    let held = profile
-        .try_lock()
-        .unwrap()
-        .expect("the profile lock is free");
+    let held = profile.try_lock().unwrap().expect("the profile lock is free");
     assert!(configured_in(&none, Some(dir.path())));
     drop(held);
     assert!(!configured_in(&none, Some(dir.path())));
@@ -2018,9 +1747,7 @@ async fn whether_the_supervisor_is_mhc_comes_from_shared_sources_only() {
     assert!(
         matches!(
             judged,
-            Err(crate::goals::GoalError::SupervisorFault(
-                SupervisorFault::NotRunning { .. }
-            ))
+            Err(crate::goals::GoalError::SupervisorFault(SupervisorFault::NotRunning { .. }))
         ),
         "{judged:?}"
     );
@@ -2046,10 +1773,7 @@ async fn ingest_holds_no_effect_tools_and_denied_roles_need_the_effect_capabilit
     assert!(harness.peer.of_type("open_session").is_empty());
     assert!(harness.peer.of_type("prompt").is_empty());
     assert!(!supervisor.inner.store().was_ingested("slack:C1:1700.9"));
-    assert_eq!(
-        supervisor.decide("question").await.unwrap(),
-        "answer:question"
-    );
+    assert_eq!(supervisor.decide("question").await.unwrap(), "answer:question");
     let opens = harness.peer.of_type("open_session");
     assert_eq!(opens.len(), 1);
     assert_eq!(opens[0]["context"], decision_context());
@@ -2058,10 +1782,7 @@ async fn ingest_holds_no_effect_tools_and_denied_roles_need_the_effect_capabilit
     // An engine that enforces the effect deny gets the role key and only the configured names.
     let enforced = Harness::new("ingest-enforced", ingest_capabilities());
     let supervisor = enforced.supervisor();
-    supervisor
-        .ingest_owner("slack:C1:1701.0", "Keep PRs small")
-        .await
-        .unwrap();
+    supervisor.ingest_owner("slack:C1:1701.0", "Keep PRs small").await.unwrap();
     supervisor.decide("question").await.unwrap();
     let opens = enforced.peer.of_type("open_session");
     assert_eq!(opens[0]["context"], ingest_context());
@@ -2082,22 +1803,16 @@ async fn a_successor_supervisor_launches_only_after_the_first_engine_ended() {
     let first = harness.supervisor();
     // Loaded before the first supervisor wrote any session identity.
     let second = harness.supervisor();
-    assert_eq!(
-        first.decide("before handover").await.unwrap(),
-        "answer:before handover"
-    );
+    assert_eq!(first.decide("before handover").await.unwrap(), "answer:before handover");
     let durable = harness.peer.of_type("open_session")[0]["durableSessionId"].clone();
 
     let mut health = second.subscribe_health();
     let successor = second.clone();
     let started = tokio::spawn(async move { successor.start().await });
-    tokio::time::timeout(
-        WAIT,
-        health.wait_for(|health| health.state == HealthState::Waiting),
-    )
-    .await
-    .expect("the successor waits for the profile")
-    .unwrap();
+    tokio::time::timeout(WAIT, health.wait_for(|health| health.state == HealthState::Waiting))
+        .await
+        .expect("the successor waits for the profile")
+        .unwrap();
     assert_eq!(harness.launcher.launches.load(Ordering::SeqCst), 1);
 
     first.shutdown().await;
@@ -2107,15 +1822,8 @@ async fn a_successor_supervisor_launches_only_after_the_first_engine_ended() {
         .unwrap()
         .unwrap();
     assert_eq!(harness.launcher.launches.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        harness.peer.max_active.load(Ordering::SeqCst),
-        1,
-        "two engines ran at once"
-    );
-    assert_eq!(
-        second.decide("after handover").await.unwrap(),
-        "answer:after handover"
-    );
+    assert_eq!(harness.peer.max_active.load(Ordering::SeqCst), 1, "two engines ran at once");
+    assert_eq!(second.decide("after handover").await.unwrap(), "answer:after handover");
     let opens = harness.peer.of_type("open_session");
     assert_eq!(opens.len(), 2);
     assert_eq!(opens[1]["durableSessionId"], durable);
@@ -2135,20 +1843,14 @@ async fn a_profile_another_supervisor_keeps_degrades_as_busy_with_zero_sends() {
     let fault = supervisor.start().await.unwrap_err();
     assert_eq!(fault.code(), "MHC_PROFILE_BUSY");
     let waited = started.elapsed();
-    assert!(
-        waited >= SHUTDOWN_GRACE + config().timeouts.drain,
-        "{waited:?}"
-    );
+    assert!(waited >= SHUTDOWN_GRACE + config().timeouts.drain, "{waited:?}");
     assert_eq!(harness.launcher.launches.load(Ordering::SeqCst), 0);
     assert!(harness.peer.frames().is_empty());
     let health = supervisor.health();
     assert_eq!(health.state, HealthState::Degraded);
     assert_eq!(health.fault, Some(fault.clone()));
     drop(held);
-    assert_eq!(
-        supervisor.decide("inside the backoff").await.unwrap_err(),
-        fault
-    );
+    assert_eq!(supervisor.decide("inside the backoff").await.unwrap_err(), fault);
     assert_eq!(harness.launcher.launches.load(Ordering::SeqCst), 0);
 }
 
@@ -2162,17 +1864,14 @@ async fn a_prompt_accepted_late_cannot_answer_the_next_decision() {
     // The outcome is unknown: the turn is aborted and its session closed before reuse.
     harness
         .peer
-        .wait_for(
-            "the abort and close of the unacknowledged prompt",
-            |frames| {
-                let on_old = |kind: &str| {
-                    frames
-                        .iter()
-                        .any(|frame| frame["type"] == kind && frame["sessionId"] == old)
-                };
-                on_old("abort") && on_old("close_session")
-            },
-        )
+        .wait_for("the abort and close of the unacknowledged prompt", |frames| {
+            let on_old = |kind: &str| {
+                frames
+                    .iter()
+                    .any(|frame| frame["type"] == kind && frame["sessionId"] == old)
+            };
+            on_old("abort") && on_old("close_session")
+        })
         .await;
     assert_eq!(supervisor.decide("next").await.unwrap(), "answer:next");
     let prompts = harness.peer.of_type("prompt");
@@ -2262,8 +1961,7 @@ async fn the_judge_waits_for_a_supervisor_turn_longer_than_the_omo_deadline() {
     let harness = Harness::new("judge-long", all_capabilities());
     let mut config = config();
     config.timeouts.turn = Duration::from_secs(120);
-    let supervisor =
-        MhcSupervisor::new(harness.profile("/parent", config), harness.launcher.clone());
+    let supervisor = MhcSupervisor::new(harness.profile("/parent", config), harness.launcher.clone());
     let judge = crate::judge::Judge::bare().with_fallback(Arc::new(supervisor.model()));
     let started = tokio::time::Instant::now();
     let judging = tokio::spawn(async move {
@@ -2273,9 +1971,7 @@ async fn the_judge_waits_for_a_supervisor_turn_longer_than_the_omo_deadline() {
     });
     harness
         .peer
-        .wait_for("the long decision", |frames| {
-            count(frames, "prompt", "HANG") == 1
-        })
+        .wait_for("the long decision", |frames| count(frames, "prompt", "HANG") == 1)
         .await;
     // Past the omo judge's 30s deadline, still inside the supervisor turn deadline.
     tokio::time::advance(Duration::from_secs(45)).await;
@@ -2293,25 +1989,16 @@ async fn failed_launches_back_off_5s_doubling_to_300s_and_reset_after_a_stable_e
     let harness = Harness::new("backoff", all_capabilities());
     harness.launcher.fail.store(true, Ordering::SeqCst);
     let supervisor = harness.supervisor();
-    for (attempt, secs) in [5u64, 10, 20, 40, 80, 160, 300, 300]
-        .into_iter()
-        .enumerate()
-    {
+    for (attempt, secs) in [5u64, 10, 20, 40, 80, 160, 300, 300].into_iter().enumerate() {
         let fault = supervisor.start().await.unwrap_err();
         assert_eq!(fault.code(), "MHC_LAUNCH_FAILED");
-        assert_eq!(
-            harness.launcher.launches.load(Ordering::SeqCst),
-            attempt + 1
-        );
+        assert_eq!(harness.launcher.launches.load(Ordering::SeqCst), attempt + 1);
         let delay = Duration::from_secs(secs);
         assert_eq!(retry_in(&supervisor).await, delay, "attempt {attempt}");
         // Nothing relaunches inside the window.
         tokio::time::advance(delay - Duration::from_millis(1)).await;
         assert_eq!(supervisor.start().await.unwrap_err(), fault);
-        assert_eq!(
-            harness.launcher.launches.load(Ordering::SeqCst),
-            attempt + 1
-        );
+        assert_eq!(harness.launcher.launches.load(Ordering::SeqCst), attempt + 1);
         tokio::time::advance(Duration::from_millis(1)).await;
     }
     harness.launcher.fail.store(false, Ordering::SeqCst);
@@ -2327,10 +2014,7 @@ async fn failed_launches_back_off_5s_doubling_to_300s_and_reset_after_a_stable_e
         .expect("the engine exit is observed");
     drop(engine);
     harness.launcher.fail.store(true, Ordering::SeqCst);
-    assert_eq!(
-        supervisor.start().await.unwrap_err().code(),
-        "MHC_LAUNCH_FAILED"
-    );
+    assert_eq!(supervisor.start().await.unwrap_err().code(), "MHC_LAUNCH_FAILED");
     assert_eq!(harness.launcher.launches.load(Ordering::SeqCst), 10);
     assert_eq!(retry_in(&supervisor).await, MIN_BACKOFF);
 }
@@ -2340,10 +2024,7 @@ async fn a_tool_call_of_the_prompts_own_turn_read_before_started_is_executed() {
     let harness = Harness::new("work-early", all_capabilities());
     let supervisor = harness.supervisor();
     let handler = Arc::new(RecordingWork::default());
-    supervisor.set_work_handler(
-        handler.clone(),
-        crate::supervisor::SupervisorRuntime::of_test_thread(),
-    );
+    supervisor.set_work_handler(handler.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
     let scope = ConversationScope {
         project_id: None,
         channel_key: "slack:T1:B1:C9".to_owned(),
@@ -2372,16 +2053,10 @@ async fn a_turn_the_engine_ran_before_the_prompt_started_never_answers_it() {
         project_id: None,
         channel_key: "slack:T1:B1:C9".to_owned(),
     };
-    let reply = supervisor
-        .converse(&scope, "BEHIND owner work")
-        .await
-        .unwrap();
+    let reply = supervisor.converse(&scope, "BEHIND owner work").await.unwrap();
     assert_eq!(reply, "answer:BEHIND owner work");
     // The conversation stays in step: the next turn gets its own answer.
-    assert_eq!(
-        supervisor.converse(&scope, "next").await.unwrap(),
-        "answer:next"
-    );
+    assert_eq!(supervisor.converse(&scope, "next").await.unwrap(), "answer:next");
 }
 
 #[tokio::test]
@@ -2413,10 +2088,7 @@ async fn a_bare_dot_is_never_the_engine_manual_continue_shortcut() {
     };
     // The session has history, which is when mhc would treat "." as manual continue.
     supervisor.converse(&scope, "first").await.unwrap();
-    assert_eq!(
-        supervisor.converse(&scope, ".").await.unwrap(),
-        "answer:\".\""
-    );
+    assert_eq!(supervisor.converse(&scope, ".").await.unwrap(), "answer:\".\"");
     supervisor.converse(&scope, " .\n").await.unwrap();
     supervisor.converse(&scope, "done.").await.unwrap();
     let messages: Vec<Value> = harness
@@ -2427,12 +2099,7 @@ async fn a_bare_dot_is_never_the_engine_manual_continue_shortcut() {
         .collect();
     assert_eq!(
         messages,
-        [
-            json!("first"),
-            json!("\".\""),
-            json!("\".\""),
-            json!("done.")
-        ]
+        [json!("first"), json!("\".\""), json!("\".\""), json!("done.")]
     );
 }
 
@@ -2486,13 +2153,10 @@ async fn a_runtime_stopped_while_waiting_for_the_profile_launches_nothing() {
     let mut health = supervisor.subscribe_health();
     let waiting = supervisor.clone();
     let started = tokio::spawn(async move { waiting.start().await });
-    tokio::time::timeout(
-        WAIT,
-        health.wait_for(|health| health.state == HealthState::Waiting),
-    )
-    .await
-    .expect("the launch waits for the profile")
-    .unwrap();
+    tokio::time::timeout(WAIT, health.wait_for(|health| health.state == HealthState::Waiting))
+        .await
+        .expect("the launch waits for the profile")
+        .unwrap();
     // The hub stops while the launch waits; then the profile frees up.
     supervisor.inner.run_state.store(STOPPED, Ordering::SeqCst);
     drop(held);
@@ -2519,10 +2183,7 @@ fn a_process_disable_wins_over_the_shared_enable_and_a_process_enable_is_ignored
     assert!(MhcProfileConfig::from_env_in(&on, Some("1")).is_some());
     assert!(MhcProfileConfig::from_env_in(&on, Some("")).is_some());
     for off in ["0", "false", " OFF ", "no"] {
-        assert!(
-            MhcProfileConfig::from_env_in(&on, Some(off)).is_none(),
-            "{off}"
-        );
+        assert!(MhcProfileConfig::from_env_in(&on, Some(off)).is_none(), "{off}");
     }
     assert!(MhcProfileConfig::from_env_in(&none, Some("1")).is_none());
     assert!(MhcProfileConfig::from_env_in(&none, None).is_none());
@@ -2545,10 +2206,7 @@ fn the_engine_binary_defaults_to_the_bundled_mhc_and_the_shared_file_overrides_i
         );
         let named = BTreeMap::from([
             ("FERRYX_HUB_MHC_SUPERVISOR".to_owned(), "1".to_owned()),
-            (
-                "FERRYX_HUB_MHC_BIN".to_owned(),
-                " /opt/mhc/bin/mhc ".to_owned(),
-            ),
+            ("FERRYX_HUB_MHC_BIN".to_owned(), " /opt/mhc/bin/mhc ".to_owned()),
             ("FERRYX_HUB_MHC_THINKING".to_owned(), "high".to_owned()),
         ]);
         let config = MhcProfileConfig::from_env_in(&named, None).unwrap();
@@ -2623,15 +2281,10 @@ fn the_owned_launch_is_stdio_rpc_in_the_profile_directory() {
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(bin.join("mhc.EXE"), "").unwrap();
-    let launcher =
-        ProcessLauncher::with_search_path(bin.clone().into_os_string(), Some(".EXE".into()));
+    let launcher = ProcessLauncher::with_search_path(bin.clone().into_os_string(), Some(".EXE".into()));
     let data = dir.path().join("data");
     let spec = launcher
-        .spec(&MhcProfile::resolve(
-            &data,
-            Path::new("/elsewhere"),
-            config(),
-        ))
+        .spec(&MhcProfile::resolve(&data, Path::new("/elsewhere"), config()))
         .unwrap();
     assert_eq!(spec.program, bin.join("mhc.EXE"));
     assert_eq!(
@@ -2640,7 +2293,6 @@ fn the_owned_launch_is_stdio_rpc_in_the_profile_directory() {
             "--mode",
             "rpc",
             "--multi-session",
-            "--no-model-fallback",
             "--ttsr-rules-disabled=repetitive-turns",
             "--omo-senpi-onboarding-disabled"
         ]
@@ -2691,10 +2343,7 @@ fn the_profile_pins_the_memory_identity_locally_within_context_limits() {
     let path = profile.memory_config_path();
     assert!(path.starts_with(profile.cwd()));
     let written: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(
-        written,
-        json!({"memory": {"agent": crate::supervisor::MEMORY_NAME}})
-    );
+    assert_eq!(written, json!({"memory": {"agent": crate::supervisor::MEMORY_NAME}}));
     let scope = ConversationScope {
         project_id: None,
         channel_key: "x".repeat(10_000),
@@ -2715,12 +2364,10 @@ fn the_profile_pins_the_memory_identity_locally_within_context_limits() {
 
 #[test]
 fn faults_are_typed_and_secret_redacted() {
-    let auth =
-        SupervisorFault::from_turn_error("Authorization: Bearer abcdefghijklmnop failed with 401");
+    let auth = SupervisorFault::from_turn_error("Authorization: Bearer abcdefghijklmnop failed with 401");
     assert_eq!(auth.code(), "MHC_AUTH");
     assert!(!auth.to_string().contains("abcdefghijklmnop"), "{auth}");
-    let quota =
-        SupervisorFault::from_turn_error("429 Too Many Requests api_key=sk-live-1234567890");
+    let quota = SupervisorFault::from_turn_error("429 Too Many Requests api_key=sk-live-1234567890");
     assert_eq!(quota.code(), "MHC_QUOTA");
     assert!(!quota.to_string().contains("1234567890"), "{quota}");
     assert_eq!(
@@ -2748,11 +2395,7 @@ fn faults_are_typed_and_secret_redacted() {
         json!({"protocolVersion": 1, "mode": "multi"}),
         json!({"protocolVersion": 1, "capabilities": [7], "mode": "multi"}),
     ] {
-        assert_eq!(
-            parse_protocol_info(&bad).unwrap_err().code(),
-            "MHC_PROTOCOL",
-            "{bad}"
-        );
+        assert_eq!(parse_protocol_info(&bad).unwrap_err().code(), "MHC_PROTOCOL", "{bad}");
     }
 }
 
@@ -2900,10 +2543,7 @@ async fn every_engine_turn_is_metered_with_its_cause_and_unknown_usage_stays_unk
     assert_eq!(metered.provider.as_deref(), Some("anthropic"));
     assert_eq!(metered.usage.input, Some(120));
     assert_eq!(metered.usage.cache_read, Some(100));
-    assert_eq!(
-        metered.usage.cache_write, None,
-        "an unreported zero is unknown"
-    );
+    assert_eq!(metered.usage.cache_write, None, "an unreported zero is unknown");
     assert!(metered.prefix_sha256.is_some());
     // A turn that reported no usage and that nobody attributed: unknown, unattributed.
     let plain = &calls[1];
@@ -2913,12 +2553,7 @@ async fn every_engine_turn_is_metered_with_its_cause_and_unknown_usage_stays_unk
 
     // Setting the sink flushes what was kept into supervisor_model_calls.
     let pool = crate::storage::memory().await.unwrap();
-    supervisor
-        .set_usage_sink(
-            pool.clone(),
-            crate::supervisor::SupervisorRuntime::of_test_thread(),
-        )
-        .await;
+    supervisor.set_usage_sink(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread()).await;
     assert!(supervisor.unrecorded_calls().is_empty());
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_model_calls")
         .fetch_one(&pool)
@@ -2927,80 +2562,27 @@ async fn every_engine_turn_is_metered_with_its_cause_and_unknown_usage_stays_unk
     assert_eq!(rows, 2);
 }
 
+/// Every role opens on mhc's default model, and an answer from whatever model mhc's own retry
+/// fallback reached is accepted and recorded with the model it actually came from.
 #[tokio::test]
-async fn an_answer_from_another_model_than_the_configured_one_is_discarded() {
-    let harness = Harness::new("routing", all_capabilities());
-    let mut configured = config();
-    configured.background_model = Some(("anthropic".into(), "claude-test".into()));
-    let supervisor = MhcSupervisor::new(
-        harness.profile("/parent", configured),
-        harness.launcher.clone(),
-    );
-    assert_eq!(supervisor.decide("USAGE").await.unwrap(), "metered");
-    let routed = supervisor.decide("USAGE_ROUTED").await.unwrap_err();
-    assert!(
-        matches!(routed, SupervisorFault::Provider { ref detail } if detail.contains("other/other-model")),
-        "{routed:?}"
-    );
-    let calls = supervisor.unrecorded_calls();
-    assert_eq!(calls[1].outcome, routed.code());
-    assert_eq!(calls[1].model.as_deref(), Some("other-model"));
-}
-
-/// Background roles run on the background model and conversations on the conversation model:
-/// each session opens on its role's model, an answer from the other role's model is refused,
-/// and the model each call actually used is recorded.
-#[tokio::test]
-async fn each_role_opens_on_its_own_model_and_refuses_the_other_roles_model() {
+async fn every_role_runs_on_the_mhc_model_and_records_the_model_that_answered() {
     let harness = Harness::new("role-routing", all_capabilities());
-    // The harness engine answers USAGE as anthropic/claude-test and USAGE_ROUTED as
-    // other/other-model.
-    let mut configured = config();
-    configured.background_model = Some(("anthropic".into(), "claude-test".into()));
-    configured.conversation_model = Some(("other".into(), "other-model".into()));
-    let supervisor = MhcSupervisor::new(
-        harness.profile("/parent", configured),
-        harness.launcher.clone(),
-    );
+    let supervisor = MhcSupervisor::new(harness.profile("/parent", config()), harness.launcher.clone());
     let scope = ConversationScope {
         project_id: None,
         channel_key: "slack:T1:B1:D1:routing".to_owned(),
     };
-    let refused_code = SupervisorFault::provider("").code();
-
-    // A decision answered by the background model is accepted; by the conversation model,
-    // refused.
+    // The harness engine answers USAGE as anthropic/claude-test and USAGE_ROUTED as
+    // other/other-model, as a fallback model would.
     assert_eq!(supervisor.decide("USAGE").await.unwrap(), "metered");
-    let refused = supervisor.decide("USAGE_ROUTED").await.unwrap_err();
-    assert!(
-        matches!(refused, SupervisorFault::Provider { ref detail } if detail.contains("not the configured anthropic/claude-test")),
-        "{refused:?}"
-    );
-    // Convergence is a background role too.
+    assert_eq!(supervisor.decide("USAGE_ROUTED").await.unwrap(), "routed");
     assert_eq!(supervisor.converge("USAGE").await.unwrap(), "metered");
-    // A conversation answered by the conversation model is accepted; by the background model,
-    // refused.
-    assert_eq!(
-        supervisor.converse(&scope, "USAGE_ROUTED").await.unwrap(),
-        "routed"
-    );
-    let refused = supervisor.converse(&scope, "USAGE").await.unwrap_err();
-    assert!(
-        matches!(refused, SupervisorFault::Provider { ref detail } if detail.contains("not the configured other/other-model")),
-        "{refused:?}"
-    );
+    assert_eq!(supervisor.converse(&scope, "USAGE_ROUTED").await.unwrap(), "routed");
 
     let opens = harness.peer.of_type("open_session");
     assert!(!opens.is_empty());
     for open in opens {
-        let role = open["context"]["ferryx_role"].as_str().unwrap().to_owned();
-        let (provider, model) = if role == "conversation" {
-            ("other", "other-model")
-        } else {
-            ("anthropic", "claude-test")
-        };
-        assert_eq!(open["provider"], json!(provider), "{role}");
-        assert_eq!(open["modelId"], json!(model), "{role}");
+        assert!(open.get("provider").is_none() && open.get("modelId").is_none(), "{open}");
     }
     let calls = supervisor.unrecorded_calls();
     let used: Vec<_> = calls
@@ -3018,15 +2600,9 @@ async fn each_role_opens_on_its_own_model_and_refuses_the_other_roles_model() {
         used,
         [
             ("decision", Some("anthropic"), Some("claude-test"), "ok"),
-            ("decision", Some("other"), Some("other-model"), refused_code),
+            ("decision", Some("other"), Some("other-model"), "ok"),
             ("convergence", Some("anthropic"), Some("claude-test"), "ok"),
             ("conversation", Some("other"), Some("other-model"), "ok"),
-            (
-                "conversation",
-                Some("anthropic"),
-                Some("claude-test"),
-                refused_code
-            ),
         ]
     );
 }
@@ -3052,10 +2628,7 @@ async fn owner_memory_requests_go_to_the_owner_ingest_session_with_typed_refusal
         .role_spec(&SessionRole::OwnerIngest)
         .key;
     let engine = current_engine(&supervisor).await;
-    let handle = engine
-        .handles()
-        .get(&ingest_key)
-        .map(|open| open.handle.clone());
+    let handle = engine.handles().get(&ingest_key).map(|open| open.handle.clone());
     assert_eq!(taught["receipt"]["servedOn"].as_str(), handle.as_deref());
     let missing = supervisor
         .owner_memory(
@@ -3068,10 +2641,7 @@ async fn owner_memory_requests_go_to_the_owner_ingest_session_with_typed_refusal
         matches!(missing, MemoryRequestError::Refused { ref code, .. } if code == "receipt_not_found"),
         "{missing:?}"
     );
-    let unknown = supervisor
-        .owner_memory("memory_dump", json!({}))
-        .await
-        .unwrap_err();
+    let unknown = supervisor.owner_memory("memory_dump", json!({})).await.unwrap_err();
     assert!(matches!(unknown, MemoryRequestError::Fault(_)));
     assert_eq!(harness.peer.of_type("extension_request").len(), 2);
 }
@@ -3089,10 +2659,7 @@ impl SessionControl for FakeControl {
     }
 
     async fn send(&self, session: &SessionRef, text: &str) -> crate::error::Result<()> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("send {session} {text}"));
+        self.calls.lock().unwrap().push(format!("send {session} {text}"));
         Ok(())
     }
 
@@ -3110,10 +2677,7 @@ impl SessionControl for FakeControl {
     }
 
     async fn read_tail(&self, session: &SessionRef, lines: usize) -> crate::error::Result<String> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("read {session} {lines}"));
+        self.calls.lock().unwrap().push(format!("read {session} {lines}"));
         Ok("tail".to_owned())
     }
 }
@@ -3199,10 +2763,7 @@ fn session_call(action: &str, payload: Value) -> WorkToolCall {
 #[tokio::test]
 async fn list_sessions_returns_the_fleet() {
     let (_, tools, fleet) = session_tools();
-    let reply = tools
-        .execute(session_call("list_sessions", json!({})))
-        .await
-        .unwrap();
+    let reply = tools.execute(session_call("list_sessions", json!({}))).await.unwrap();
     assert_eq!(reply, json!({ "sessions": fleet }));
 }
 
@@ -3210,10 +2771,7 @@ async fn list_sessions_returns_the_fleet() {
 async fn stop_and_send_reach_session_control_with_the_parsed_ref() {
     let (control, tools, _) = session_tools();
     tools
-        .execute(session_call(
-            "stop_session",
-            json!({"sessionRef": "mac:s1"}),
-        ))
+        .execute(session_call("stop_session", json!({"sessionRef": "mac:s1"})))
         .await
         .unwrap();
     tools
@@ -3224,10 +2782,7 @@ async fn stop_and_send_reach_session_control_with_the_parsed_ref() {
         .await
         .unwrap();
     tools
-        .execute(session_call(
-            "read_session",
-            json!({"sessionRef": "mac:s1", "lines": 9999}),
-        ))
+        .execute(session_call("read_session", json!({"sessionRef": "mac:s1", "lines": 9999})))
         .await
         .unwrap();
     assert_eq!(
@@ -3274,8 +2829,7 @@ async fn a_supervisor_answer_passes_the_installed_gate_and_is_refused_by_default
     assert_eq!(refused.code, "SUPERVISOR_ANSWER_REFUSED");
     assert!(control.calls.lock().unwrap().is_empty());
 
-    let tools = SessionTools::new(control.clone(), Arc::new(FakeFleet(fleet)))
-        .with_gate(Arc::new(RoutineOnly));
+    let tools = SessionTools::new(control.clone(), Arc::new(FakeFleet(fleet))).with_gate(Arc::new(RoutineOnly));
     tools.execute(answer("s1")).await.unwrap();
     assert_eq!(
         *control.calls.lock().unwrap(),
@@ -3338,8 +2892,8 @@ fn a_recommend_option_call_is_parsed_and_validated() {
         json!({"optionIndex": 1, "reason": "x"}),
         json!({"questionId": "q-1", "optionIndex": 1, "reason": "x", "extra": true}),
     ] {
-        let rejection = parse_work_call(&json!({"action": "recommend_option", "payload": payload}))
-            .unwrap_err();
+        let rejection =
+            parse_work_call(&json!({"action": "recommend_option", "payload": payload})).unwrap_err();
         assert_eq!(rejection.code, "SUPERVISOR_WORK_INVALID", "{payload}");
     }
 }
@@ -3359,17 +2913,11 @@ async fn the_handshake_writes_the_contract_the_engine_can_follow() {
             .filter(|capability| corrects || **capability != WORK_CORRECT_CAPABILITY)
             .map(|capability| (*capability).to_owned())
             .collect();
-        assert_eq!(
-            crate::meta::mhc_profile::engine_corrects(&capabilities),
-            corrects
-        );
+        assert_eq!(crate::meta::mhc_profile::engine_corrects(&capabilities), corrects);
         let harness = Harness::new(&format!("contract-{corrects}"), capabilities.clone());
         let supervisor = harness.supervisor();
         supervisor.profile().prepare().unwrap();
-        assert_eq!(
-            supervisor.decide("question").await.unwrap(),
-            "answer:question"
-        );
+        assert_eq!(supervisor.decide("question").await.unwrap(), "answer:question");
         let written = std::fs::read_to_string(supervisor.profile().instructions_path()).unwrap();
         assert_eq!(written, engine_contract(&capabilities));
         assert_eq!(written.contains("### Follow-ups to running work"), corrects);
@@ -3391,30 +2939,18 @@ async fn an_app_turn_reaches_submit_and_the_session_tools_through_the_engine() {
     use crate::supervisor::{bind_project_host, create_project, ensure_identity};
     let pool = crate::storage::memory().await.unwrap();
     let identity = ensure_identity(&pool, "desktop:owner").await.unwrap();
-    let project = create_project(
-        &pool,
-        &identity.supervisor_id,
-        "ferryx",
-        "github.com/example/ferryx",
-    )
-    .await
-    .unwrap();
-    bind_project_host(
-        &pool,
-        &project.project_id,
-        "host-a",
-        "/home/owner/code/ferryx/.git",
-    )
-    .await
-    .unwrap();
+    let project = create_project(&pool, &identity.supervisor_id, "ferryx", "github.com/example/ferryx")
+        .await
+        .unwrap();
+    bind_project_host(&pool, &project.project_id, "host-a", "/home/owner/code/ferryx/.git")
+        .await
+        .unwrap();
     let (_, sessions, fleet) = session_tools();
     let harness = Harness::new("app-work", all_capabilities());
     let supervisor = harness.supervisor();
     let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
     supervisor.set_work_handler(
-        Arc::new(
-            AppWorkTools::new(pool.clone(), Arc::clone(&runtime)).with_sessions(Arc::new(sessions)),
-        ),
+        Arc::new(AppWorkTools::new(pool.clone(), Arc::clone(&runtime)).with_sessions(Arc::new(sessions))),
         Arc::clone(&runtime),
     );
 
@@ -3464,12 +3000,11 @@ async fn an_app_turn_reaches_submit_and_the_session_tools_through_the_engine() {
     assert_eq!(corrected["ok"], true, "{corrected}");
     assert_eq!(corrected["result"]["action"], "correct", "{corrected}");
     assert_eq!(corrected["result"]["revision"], 2, "{corrected}");
-    let revision: i64 =
-        sqlx::query_scalar("SELECT revision FROM supervisor_goals WHERE goal_id = ?")
-            .bind(&goal_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM supervisor_goals WHERE goal_id = ?")
+        .bind(&goal_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(revision, 2);
 
     // The same engine call outside a registered app turn (an untracked converse) cannot submit.
@@ -3496,43 +3031,25 @@ async fn a_pinned_model_mismatch_aborts_the_turn() {
     let harness = Harness::new("pin-mismatch", all_capabilities());
     let supervisor = harness.supervisor();
     let pool = crate::storage::memory().await.unwrap();
-    supervisor
-        .set_usage_sink(
-            pool.clone(),
-            crate::supervisor::SupervisorRuntime::of_test_thread(),
-        )
-        .await;
+    supervisor.set_usage_sink(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread()).await;
     let lane = "pinned-lane";
     crate::lanes::state::insert_lane(&pool, lane, "pinned", "lead", "/tmp", "done")
-        .await
-        .unwrap();
+        .await.unwrap();
     crate::spend_guard::set_pinned_model(&pool, lane, Some("mahoquot/gpt-6-astra"))
-        .await
-        .unwrap();
+        .await.unwrap();
     // The pinned model is read from the lane attributed to the cause; a decision turn with a
     // cause whose goal maps to this lane must refuse a report from another model.
     let goal = "11111111-1111-4111-8111-111111111111";
     let supervisor_id = "22222222-2222-4222-8222-222222222222";
     let project_id = "33333333-3333-4333-8333-333333333333";
     let now = "2026-01-01T00:00:00Z";
-    sqlx::query(
-        "INSERT INTO supervisor_identity(supervisor_id, owner_principal, created_at) VALUES(?,?,?)",
-    )
-    .bind(supervisor_id)
-    .bind("owner:u1")
-    .bind(now)
-    .execute(&pool)
-    .await
-    .unwrap();
+    sqlx::query("INSERT INTO supervisor_identity(supervisor_id, owner_principal, created_at) VALUES(?,?,?)")
+        .bind(supervisor_id).bind("owner:u1").bind(now).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO supervisor_projects(project_id, supervisor_id, name, repo_identity, created_at) VALUES(?,?,?,?,?)")
         .bind(project_id).bind(supervisor_id).bind("p").bind("repo").bind(now)
         .execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO lane_goal(lane_key, updated_at) VALUES(?, ?)")
-        .bind(lane)
-        .bind(now)
-        .execute(&pool)
-        .await
-        .unwrap();
+        .bind(lane).bind(now).execute(&pool).await.unwrap();
     sqlx::query(
         "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal, run_state, created_at, updated_at) \
          VALUES(?, ?, ?, ?, 'owner:u1', 'running', ?, ?)",
@@ -3542,20 +3059,12 @@ async fn a_pinned_model_mismatch_aborts_the_turn() {
 
     let cause = crate::usage::CallCause::new("goal:wake").goal(goal, Some(1));
     let fault = crate::usage::with_cause(cause, supervisor.decide("USAGE_ROUTED"))
-        .await
-        .unwrap_err();
+        .await.unwrap_err();
     assert_eq!(fault.code(), "MHC_PROVIDER");
     assert!(fault.to_string().contains("other/other-model"), "{fault}");
-    harness
-        .peer
-        .wait_for("the abort of the mismatched turn", |frames| {
-            frames
-                .iter()
-                .filter(|frame| frame["type"] == "abort")
-                .count()
-                == 1
-        })
-        .await;
+    harness.peer.wait_for("the abort of the mismatched turn", |frames| {
+        frames.iter().filter(|frame| frame["type"] == "abort").count() == 1
+    }).await;
 }
 
 #[test]
@@ -3736,9 +3245,7 @@ mod lead_sleep {
         let wanted = HUB_OWNED_EXIT_MS.to_string();
         for name in HOST_LIFECYCLE_ENV {
             assert!(
-                spec.env
-                    .iter()
-                    .any(|(key, value)| key == name && value == &wanted),
+                spec.env.iter().any(|(key, value)| key == name && value == &wanted),
                 "{name}={wanted} is not in {:?}",
                 spec.env
             );
@@ -3762,20 +3269,14 @@ mod lead_sleep {
     #[tokio::test(start_paused = true)]
     async fn the_lead_sleeps_after_five_idle_minutes_and_wakes_into_the_same_session() {
         let harness = Harness::new("sleep-idle", all_capabilities());
-        let (supervisor, generation) = lead(
-            &harness,
-            Some(ScriptedActivity::new(None)),
-            sleeping_config(),
-        );
+        let (supervisor, generation) =
+            lead(&harness, Some(ScriptedActivity::new(None)), sleeping_config());
         assert_eq!(supervisor.decide("first").await.unwrap(), "answer:first");
         assert_eq!(supervisor.health().state, HealthState::Ready);
 
         wait_sleeping(&supervisor).await;
         let slept = supervisor.health();
-        assert_eq!(
-            slept.fault, None,
-            "a hub-chosen sleep is not an engine fault"
-        );
+        assert_eq!(slept.fault, None, "a hub-chosen sleep is not an engine fault");
         assert_eq!(slept.pid, None);
         assert!(slept.detail.is_some(), "the sleep is named in health");
         assert!(slept.state.takes_new_work());
@@ -3877,19 +3378,13 @@ mod lead_sleep {
     #[tokio::test(start_paused = true)]
     async fn a_hub_chosen_sleep_is_not_recorded_as_an_engine_fault() {
         let harness = Harness::new("sleep-not-fault", all_capabilities());
-        let (supervisor, generation) = lead(
-            &harness,
-            Some(ScriptedActivity::new(None)),
-            sleeping_config(),
-        );
+        let (supervisor, generation) =
+            lead(&harness, Some(ScriptedActivity::new(None)), sleeping_config());
         assert_eq!(supervisor.decide("first").await.unwrap(), "answer:first");
 
         wait_sleeping(&supervisor).await;
         let slept = supervisor.health();
-        assert_eq!(
-            slept.fault, None,
-            "the hub's sleep is not the engine's fault"
-        );
+        assert_eq!(slept.fault, None, "the hub's sleep is not the engine's fault");
         assert_eq!(slept.state, HealthState::Sleeping);
         assert!(retry_in_opt(&supervisor).await.is_none());
 
@@ -3913,15 +3408,9 @@ mod lead_sleep {
             .await
             .unwrap();
         assert_eq!(source.outstanding().await.unwrap(), Some("open lane"));
-        transition(&pool, "nightly", LaneStatus::Working, None)
-            .await
-            .unwrap();
-        transition(&pool, "nightly", LaneStatus::DoneClaimed, None)
-            .await
-            .unwrap();
-        transition(&pool, "nightly", LaneStatus::VerifiedDone, None)
-            .await
-            .unwrap();
+        transition(&pool, "nightly", LaneStatus::Working, None).await.unwrap();
+        transition(&pool, "nightly", LaneStatus::DoneClaimed, None).await.unwrap();
+        transition(&pool, "nightly", LaneStatus::VerifiedDone, None).await.unwrap();
         assert_eq!(
             source.outstanding().await.unwrap(),
             None,
@@ -3967,10 +3456,7 @@ mod lead_sleep {
         .execute(&pool)
         .await
         .unwrap();
-        assert_eq!(
-            source.outstanding().await.unwrap(),
-            Some("pending approval")
-        );
+        assert_eq!(source.outstanding().await.unwrap(), Some("pending approval"));
         sqlx::query("UPDATE action_proposals SET state = 'approved', decided_at = ?")
             .bind(crate::storage::now_rfc3339())
             .execute(&pool)
@@ -3996,23 +3482,15 @@ mod lead_sleep {
         .unwrap();
         assert_eq!(source.outstanding().await.unwrap(), Some("open lane"));
 
-        transition(&pool, &admission.lane_key, LaneStatus::Working, None)
-            .await
-            .unwrap();
-        transition(&pool, &admission.lane_key, LaneStatus::DoneClaimed, None)
-            .await
-            .unwrap();
-        transition(&pool, &admission.lane_key, LaneStatus::VerifiedDone, None)
-            .await
-            .unwrap();
+        transition(&pool, &admission.lane_key, LaneStatus::Working, None).await.unwrap();
+        transition(&pool, &admission.lane_key, LaneStatus::DoneClaimed, None).await.unwrap();
+        transition(&pool, &admission.lane_key, LaneStatus::VerifiedDone, None).await.unwrap();
         assert_eq!(
             source.outstanding().await.unwrap(),
             Some("pending waking message")
         );
 
-        assert!(crate::supervisor::consume_wake(&pool, wake.id)
-            .await
-            .unwrap());
+        assert!(crate::supervisor::consume_wake(&pool, wake.id).await.unwrap());
         assert_eq!(
             source.outstanding().await.unwrap(),
             None,
@@ -4067,14 +3545,7 @@ mod lead_sleep {
             turn_limit: DEFAULT_TURN_LIMIT,
             operation_grant: Vec::new(),
         };
-        admit_request(
-            pool,
-            &crate::supervisor::SupervisorRuntime::of_test_thread(),
-            &request,
-        )
-        .await
-        .unwrap()
-        .receipt
+        admit_request(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request).await.unwrap().receipt
     }
 
     #[tokio::test(start_paused = true)]
@@ -4089,59 +3560,21 @@ mod lead_sleep {
     }
 }
 
-/// A background role whose model's pool reported exhaustion is skipped with a typed
-/// `MODEL_UNAVAILABLE` fault and no prompt until the window ends; the owner's conversation, on
-/// its own model, is not affected.
+/// An exhausted model pool never makes the hub skip a role: the next turn still goes to mhc,
+/// whose configured retry fallback decides which model answers.
 #[tokio::test]
-async fn an_exhausted_background_model_is_skipped_without_a_prompt_until_its_window_ends() {
-    let (registry, clock) = crate::model_health::testing::ManualClock::registry(0);
-    crate::model_health::TEST_REGISTRY
-        .scope(registry.clone(), async {
-            let harness = Harness::new("model-breaker", all_capabilities());
-            let mut configured = config();
-            configured.background_model = Some(("anthropic".into(), "claude-test".into()));
-            configured.conversation_model = Some(("other".into(), "other-model".into()));
-            let supervisor = MhcSupervisor::new(
-                harness.profile("/parent", configured),
-                harness.launcher.clone(),
-            );
-            let exhausted = supervisor
-                .decide(r#"PROVIDER_ERROR:503: {"message":"no available accounts for this model"}"#)
-                .await
-                .unwrap_err();
-            assert_eq!(exhausted.code(), "MHC_PROVIDER", "{exhausted:?}");
-            assert!(!registry.is_available("anthropic/claude-test"));
-            let prompts = harness.peer.of_type("prompt").len();
-
-            let skipped = supervisor.decide("USAGE").await.unwrap_err();
-            assert_eq!(skipped.code(), "MODEL_UNAVAILABLE", "{skipped:?}");
-            assert!(
-                skipped.to_string().contains("anthropic/claude-test"),
-                "{skipped}"
-            );
-            assert_eq!(
-                supervisor.converge("USAGE").await.unwrap_err().code(),
-                "MODEL_UNAVAILABLE"
-            );
-            assert_eq!(
-                harness.peer.of_type("prompt").len(),
-                prompts,
-                "a skipped role sends nothing"
-            );
-
-            let scope = ConversationScope {
-                project_id: None,
-                channel_key: "slack:T1:B1:D1:breaker".to_owned(),
-            };
-            assert_eq!(
-                supervisor.converse(&scope, "USAGE_ROUTED").await.unwrap(),
-                "routed"
-            );
-
-            clock.advance(std::time::Duration::from_secs(30 * 60));
-            assert_eq!(supervisor.decide("USAGE").await.unwrap(), "metered");
-        })
-        .await;
+async fn an_exhausted_model_never_holds_back_the_next_turn() {
+    let harness = Harness::new("model-exhausted", all_capabilities());
+    let supervisor = harness.supervisor();
+    let exhausted = supervisor
+        .decide(r#"PROVIDER_ERROR:503: {"message":"no available accounts for this model"}"#)
+        .await
+        .unwrap_err();
+    assert_eq!(exhausted.code(), "MHC_PROVIDER", "{exhausted:?}");
+    let prompts = harness.peer.of_type("prompt").len();
+    assert_eq!(supervisor.decide("USAGE").await.unwrap(), "metered");
+    assert_eq!(supervisor.converge("USAGE").await.unwrap(), "metered");
+    assert_eq!(harness.peer.of_type("prompt").len(), prompts + 2);
 }
 
 /// A turn's task that dies without answering (a panic) is a lost call its caller backs off
@@ -4155,9 +3588,6 @@ async fn a_turn_task_that_dies_without_answering_is_lost_not_cancelled() {
     });
     assert!(task.await.unwrap_err().is_panic());
     let outcome = turn_outcome(receiver.await);
-    assert!(
-        matches!(&outcome, Err(SupervisorFault::TaskLost { .. })),
-        "{outcome:?}"
-    );
+    assert!(matches!(&outcome, Err(SupervisorFault::TaskLost { .. })), "{outcome:?}");
     assert_eq!(outcome.unwrap_err().code(), "MHC_TASK_LOST");
 }

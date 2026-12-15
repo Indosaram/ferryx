@@ -244,7 +244,7 @@ impl Hub {
         let message_count = observation.message_count;
         tokio::spawn(async move {
             // The switch is read fresh from the hub env file, so it is read off the runtime.
-            let config = match tokio::task::spawn_blocking(SummaryConfig::from_env).await {
+            let config = match tokio::task::spawn_blocking(|| SummaryConfig::from_env(None)).await {
                 Ok(config) => config,
                 Err(error) => {
                     tracing::warn!(%error, "session summary settings were not read");
@@ -254,6 +254,8 @@ impl Hub {
             if !config.enabled {
                 return;
             }
+            // Only an enabled pass asks mhc for its default model.
+            let config = SummaryConfig { model: crate::model_policy::default_model().await, ..config };
             let now_ms = Utc::now().timestamp_millis();
             match hub
                 .summaries
