@@ -16,6 +16,11 @@ const rustContract = readFileSync(
   resolve(process.cwd(), "../src-tauri/src/ipc/file_preview_contract.rs"),
   "utf8",
 );
+// The encodings and text bounds live in the headless half of the contract.
+const rustTextContract = readFileSync(
+  resolve(process.cwd(), "../src-tauri/src/ipc/file_preview_text.rs"),
+  "utf8",
+);
 
 describe("file preview shared discriminants", () => {
   it("freezes the previewable kinds", () => {
@@ -88,9 +93,9 @@ describe("cross-language parity with the Rust contract", () => {
     }
   });
 
-  it("declares the same encodings as file_preview_contract.rs", () => {
+  it("declares the same encodings as file_preview_text.rs", () => {
     for (const encoding of FILE_PREVIEW_ENCODINGS) {
-      expect(rustContract).toContain(`#[serde(rename = "${encoding}")]`);
+      expect(rustTextContract).toContain(`#[serde(rename = "${encoding}")]`);
     }
   });
 

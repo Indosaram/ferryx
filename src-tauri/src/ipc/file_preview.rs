@@ -29,6 +29,7 @@ use crate::ipc::file_preview_contract::{
     limits, preview_error, FilePreviewChildAsset, FilePreviewEncoding, FilePreviewErrorReason,
     FilePreviewKind, FilePreviewPayload, FilePreviewResolved,
 };
+pub use crate::ipc::file_preview_text::{count_lines, decode_text, is_binary_plist};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -396,95 +397,6 @@ fn jpeg_signature(bytes: &[u8]) -> Option<ImageSignature> {
         at += 2 + length;
     }
     None
-}
-
-/// True when the first 8 bytes match the Apple binary property list header `bplist00`.
-pub fn is_binary_plist(prefix: &[u8]) -> bool {
-    prefix.starts_with(b"bplist00")
-}
-
-/// Strict text decoding: UTF-8 (with or without BOM) and BOM-tagged UTF-16
-/// LE/BE. Anything else - other encodings, malformed sequences, NUL bytes or
-/// control-heavy binary - is refused rather than lossily decoded.
-pub fn decode_text(bytes: &[u8]) -> Option<(String, FilePreviewEncoding)> {
-    if is_binary_plist(bytes) {
-        return None;
-    }
-    let (text, encoding) = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        (
-            decode_utf16(rest, u16::from_le_bytes)?,
-            FilePreviewEncoding::Utf16Le,
-        )
-    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        (
-            decode_utf16(rest, u16::from_be_bytes)?,
-            FilePreviewEncoding::Utf16Be,
-        )
-    } else {
-        let rest = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-        (
-            std::str::from_utf8(rest).ok()?.to_string(),
-            FilePreviewEncoding::Utf8,
-        )
-    };
-    if is_binary_like(&text) {
-        return None;
-    }
-    Some((text, encoding))
-}
-
-fn decode_utf16(bytes: &[u8], convert: fn([u8; 2]) -> u16) -> Option<String> {
-    if !bytes.len().is_multiple_of(2) {
-        return None;
-    }
-    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| convert(*pair)).collect();
-    String::from_utf16(&units).ok()
-}
-
-/// A NUL byte, or more than 1% control characters, marks binary content.
-fn is_binary_like(text: &str) -> bool {
-    if text.contains('\0') {
-        return true;
-    }
-    let mut total = 0usize;
-    let mut control = 0usize;
-    for scalar in text.chars() {
-        total += 1;
-        if scalar.is_control() && !matches!(scalar, '\n' | '\r' | '\t' | '\u{b}' | '\u{c}') {
-            control += 1;
-        }
-    }
-    total > 0 && control * 100 > total
-}
-
-/// Counts lines with the same universal-newline rule the renderer uses:
-/// \r\n, lone \r and lone \n each end exactly one line, so CR-only files
-/// cannot exceed the rendered-line budget.
-pub fn count_lines(text: &str) -> usize {
-    if text.is_empty() {
-        return 0;
-    }
-    let bytes = text.as_bytes();
-    let mut lines = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\r' => {
-                lines += 1;
-                if bytes.get(i + 1) == Some(&b'\n') {
-                    i += 1;
-                }
-            }
-            b'\n' => lines += 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    if bytes.ends_with(b"\n") || bytes.ends_with(b"\r") {
-        lines
-    } else {
-        lines + 1
-    }
 }
 
 /// Clamps a 1-based line/column request to the decoded document. Columns count

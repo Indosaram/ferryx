@@ -3680,6 +3680,7 @@ pub const E2E_ONLY_ROUTES: &[(&str, &[&str])] = &[
     ("POST", &["supervisor", "peer", "read"]),
     ("POST", &["supervisor", "peer", "converse"]),
     ("POST", &["supervisor", "peer", "control"]),
+    ("POST", &["workspace", "worktree-file-read"]),
 ];
 
 /// Mail routes exclusive to authenticated Noise IK transports (never plaintext relay).
@@ -6657,7 +6658,7 @@ mod tests {
 
     #[test]
     fn test_e2e_only_routes_denied_on_plaintext_relay() {
-        assert_eq!(E2E_ONLY_ROUTES.len(), 27);
+        assert_eq!(E2E_ONLY_ROUTES.len(), 28);
         test_agent_history_search_denied_on_plaintext_relay();
         for &(method, parts) in E2E_ONLY_ROUTES {
             let method = Method::from_bytes(method.as_bytes()).unwrap();
@@ -6768,6 +6769,9 @@ mod tests {
         assert!(!allowed_http_route(&Method::DELETE, "workspace/paste-upload"));
         assert!(!allowed_http_route(&Method::POST, "workspace/file-read/extra"));
         assert!(!allowed_http_route(&Method::POST, "workspace/../file-read"));
+        // A phone's worktree file read returns file contents, so it never rides the plaintext
+        // proxy; it is reachable only inside the paired E2E channel.
+        assert!(!allowed_http_route(&Method::POST, "workspace/worktree-file-read"));
     }
 
     #[test]

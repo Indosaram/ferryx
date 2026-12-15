@@ -16,6 +16,8 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub use crate::ipc::file_preview_text::{limits, FilePreviewEncoding};
+
 /// Content classes the preview can render. Editing is not one of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,18 +33,6 @@ pub enum FilePreviewKind {
     Video,
     Audio,
     Pdf,
-}
-
-/// Text encodings that decode successfully; anything else is
-/// [`FilePreviewErrorReason::UnsupportedEncoding`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FilePreviewEncoding {
-    #[serde(rename = "utf-8")]
-    Utf8,
-    #[serde(rename = "utf-16le")]
-    Utf16Le,
-    #[serde(rename = "utf-16be")]
-    Utf16Be,
 }
 
 /// Machine-readable failure reasons carried in `IpcError.details.reason`.
@@ -108,28 +98,6 @@ pub fn preview_error(
         }
     }
     IpcError::new(reason.code(), message).with_details(details)
-}
-
-/// Frozen resource bounds. The backend enforces every one of these.
-pub mod limits {
-    /// Text/Markdown hard ceiling: 2 MiB, reported as `TooLarge` with no truncation.
-    pub const TEXT_MAX_BYTES: u64 = 2 * 1024 * 1024;
-    /// Rendered line ceiling before `TooLarge`.
-    pub const MAX_RENDERED_LINES: usize = 50_000;
-    /// Compressed image ceiling: 100 MiB.
-    pub const IMAGE_MAX_BYTES: u64 = 32 * 1024 * 1024;
-    /// Decoded image ceiling: 40 megapixels per frame.
-    pub const IMAGE_MAX_PIXELS: u64 = 40_000_000;
-    /// Per-axis image ceiling: 16,384 pixels on width or height.
-    pub const IMAGE_MAX_AXIS: u32 = 16_384;
-    /// Bytes inspected for image signature/dimension headers (covers EXIF-heavy JPEGs).
-    pub const IMAGE_HEADER_PROBE: usize = 64 * 1024;
-    /// Markdown child image handles per main handle.
-    pub const MAX_CHILD_HANDLES: usize = 32;
-    /// Concurrent capability media requests before HTTP 429.
-    pub const MAX_CONCURRENT_MEDIA_REQUESTS: usize = 8;
-    /// HTTP streaming chunk size; no whole-file allocation.
-    pub const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 }
 
 /// 1-based Unicode scalar caret target, clamped to the document by task 1.

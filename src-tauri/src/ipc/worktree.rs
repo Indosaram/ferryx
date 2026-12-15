@@ -561,7 +561,7 @@ fn with_write_budget<T>(work: impl FnOnce() -> T) -> T {
 
 /// Resolves `<workspace_id>/<slug>` the way the remote API addresses worktrees (the worktree's
 /// `ws_id` is the workspace id) to its jailed canonical path.
-fn remote_worktree_path(
+pub(crate) fn remote_worktree_path(
     registry: &WorkspaceRegistry,
     workspace_id: &str,
     slug: &str,
