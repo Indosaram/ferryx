@@ -1252,9 +1252,10 @@ mod tests {
         let frame = crate::report_gate::stack_trace();
         let lines: Vec<&str> = text.lines().skip(1).collect();
         let (items, overflow) = lines.split_at(lines.len() - 1);
-        assert!(items.iter().all(|line| line.starts_with("- [메일] alert ")
-            && !frame.is_match(line)
-            && !line.contains(" at ")));
+        for line in items {
+            assert!(line.starts_with("- [메일] alert "), "{text}");
+            assert!(!frame.is_match(line) && !line.contains(" at "), "{text}");
+        }
         assert!(
             items
                 .iter()
@@ -1363,8 +1364,13 @@ mod tests {
             )
             .await;
         }
-        sqlx::query("UPDATE inbox_decisions SET proposed_action = '세금계산서 발행 승인', due_at = ? WHERE item_id = 'o0'")
-            .bind((now + TimeDelta::hours(30)).to_rfc3339()).execute(&pool).await.unwrap();
+        sqlx::query(
+            "UPDATE inbox_decisions SET proposed_action = '세금계산서 발행 승인', due_at = ? WHERE item_id = 'o0'",
+        )
+        .bind((now + TimeDelta::hours(30)).to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::query("UPDATE inbox_items SET link = 'https://mail.example/o0' WHERE id = 'o0'")
             .execute(&pool)
             .await
@@ -1394,7 +1400,10 @@ mod tests {
         }
         let before: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
             "SELECT item_id, class, proposed_action, due_at FROM inbox_decisions WHERE item_id IN ('o0', 'b5') ORDER BY item_id",
-        ).fetch_all(&pool).await.unwrap();
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
         eprintln!("rows: {before:?}");
         let digest = build_scheduled_digest(&pool, now).await.unwrap().unwrap();
         eprintln!(
