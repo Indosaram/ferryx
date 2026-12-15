@@ -122,7 +122,7 @@ async fn adopt(pool: &SqlitePool, request: &Request, found: OwnMessage) -> Resul
     }
     let id = sqlx::query("INSERT INTO chat_outbox(session_key, platform, text, created_at, delivered_at,
             posted_channel, posted_ts, blocks_json) VALUES(?, 'slack', ?, ?, ?, ?, ?, ?)")
-        .bind(&session).bind(&message.text).bind(&now).bind(&now)
+        .bind(&session).bind(crate::outbound_redact::redact(&message.text)).bind(&now).bind(&now)
         .bind(&message.channel).bind(&message.ts).bind(blocks)
         .execute(&mut *tx).await?.last_insert_rowid();
     sqlx::query("INSERT INTO report_delivery_parts(outbox_id, report_id, report_json) VALUES(?, ?, ?)")

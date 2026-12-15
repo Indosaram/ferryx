@@ -16,12 +16,24 @@
 //! ([`ALERT_KEY_PREFIX`]), so a restart while a role fails, or after it recovered, does not
 //! ring again. A flapping role is one episode: the recovery line waits until the role kept
 //! answering for [`RECOVERY_SETTLE`], and a new failing line waits [`REALERT_COOLDOWN`] after it.
+//!
+//! Owner requests the supervisor took on (`owner_answer_obligations`) are watched the same way
+//! as the pseudo-role [`OWNER_TURN`]: it fails while a request is still unanswered past its SLA
+//! (the 30-minute holding window), and the owner is told once each way like for a model role.
+//! Every line is an `action` report (its recovery a `result`) under the topic
+//! `supervisor-role:<role>` ([`TOPIC_PREFIX`]). A role entering failure wakes the owner alert
+//! loop at once ([`alert_wake`]), so the line goes out when the third failure is recorded, not
+//! only at the loop's next minute: on 2026-12-14 the `decision` role failed a third time at
+//! 02:29 UTC and the owner heard it at 11:50.
 use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use serde::Serialize;
 use sqlx::SqlitePool;
+
+use crate::report_gate::Salience;
+use crate::supervisor::obligations::{REMINDER_WINDOW_SECS, STOPPED};
 
 /// Roles reported, in this order.
 pub const ROLES: [&str; 4] = ["conversation", "decision", "convergence", "owner_ingest"];
@@ -47,6 +59,22 @@ const ALERTED_OK: &str = "ok:";
 pub const RECOVERY_SETTLE: Duration = Duration::from_secs(5 * 60);
 /// How long after a recovery line a new failure of the same role waits before it is told.
 pub const REALERT_COOLDOWN: Duration = Duration::from_secs(60 * 60);
+/// Pseudo-role of the owner requests nothing answered within their SLA.
+pub const OWNER_TURN: &str = "owner_turn";
+/// Status code of an owner request past its SLA.
+pub const OWNER_REPLY_OVERDUE: &str = "OWNER_REPLY_OVERDUE";
+/// Topic key prefix of the owner alerts about a role: one topic per role.
+pub const TOPIC_PREFIX: &str = "supervisor-role:";
+/// Requests admitted longer ago than this no longer count as overdue: they belong to an
+/// episode the owner was already told about, or to a hub that was not running.
+const OVERDUE_LOOKBACK_SECS: i64 = 24 * 60 * 60;
+
+/// Woken when a role enters failure, so the owner alert loop
+/// ([`crate::owner_alert::serve_delivery`]) tells him now rather than at its next minute.
+pub fn alert_wake() -> &'static tokio::sync::Notify {
+    static WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    WAKE.get_or_init(tokio::sync::Notify::new)
+}
 
 /// One role's model health.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -133,6 +161,39 @@ pub async fn roles(pool: &SqlitePool) -> Result<Vec<RoleHealth>, sqlx::Error> {
     Ok(out)
 }
 
+/// The owner requests the supervisor owes an answer, as the pseudo-role [`OWNER_TURN`] at
+/// `now`: `failing` while any request admitted in the last day is still unanswered past its SLA
+/// (the holding window), with how many and since when. A request the owner stopped, or whose
+/// answer may have reached him (`uncertain`), is not overdue.
+pub async fn owner_turns(
+    pool: &SqlitePool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<RoleHealth, sqlx::Error> {
+    let due = now - chrono::Duration::seconds(REMINDER_WINDOW_SECS);
+    let floor = now - chrono::Duration::seconds(OVERDUE_LOOKBACK_SECS);
+    let (overdue, since, newest): (i64, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT COUNT(*), MIN(admitted_at), MAX(admitted_at) FROM owner_answer_obligations
+          WHERE answered_at IS NULL AND turn_status <> ? AND delivery_state <> 'uncertain'
+            AND julianday(admitted_at) <= julianday(?) AND julianday(admitted_at) > julianday(?)",
+    )
+    .bind(STOPPED)
+    .bind(due.to_rfc3339())
+    .bind(floor.to_rfc3339())
+    .fetch_one(pool)
+    .await?;
+    let failing = overdue > 0;
+    Ok(RoleHealth {
+        role: OWNER_TURN.to_owned(),
+        state: if failing { "failing" } else { "ok" },
+        code: failing.then_some(OWNER_REPLY_OVERDUE),
+        consecutive_failures: overdue,
+        last_error: failing.then(|| OWNER_REPLY_OVERDUE.to_owned()),
+        failing_since: since,
+        last_ok_at: None,
+        last_call_at: newest,
+    })
+}
+
 /// A change of a role between failing and not failing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transition {
@@ -164,38 +225,48 @@ impl RoleObservations {
 
 /// Re-reads `role` after one of its calls was recorded and logs a transition once against
 /// `observations`: `warn` on entering failure, `info` on recovery. The owner hears about it
-/// from [`alert_owner`].
-pub async fn observe(pool: &SqlitePool, observations: &RoleObservations, name: &str) {
+/// from [`alert_owner`], which entering failure wakes ([`alert_wake`]). Returns the transition.
+pub async fn observe(
+    pool: &SqlitePool,
+    observations: &RoleObservations,
+    name: &str,
+) -> Option<Transition> {
     if !ROLES.contains(&name) {
-        return;
+        return None;
     }
     let health = match role(pool, name).await {
         Ok(health) => health,
         Err(error) => {
             tracing::debug!(%error, role = %name, "supervisor role health was not read");
-            return;
+            return None;
         }
     };
-    match observations.note(&health) {
-        Some(Transition::EnteredFailure) => tracing::warn!(
-            role = %health.role,
-            code = ROLE_FAILING,
-            last_error = ?health.last_error,
-            failing_since = ?health.failing_since,
-            failures = health.consecutive_failures,
-            "a supervisor role's model calls are failing"
-        ),
+    let transition = observations.note(&health);
+    match transition {
+        Some(Transition::EnteredFailure) => {
+            tracing::warn!(
+                role = %health.role,
+                code = ROLE_FAILING,
+                last_error = ?health.last_error,
+                failing_since = ?health.failing_since,
+                failures = health.consecutive_failures,
+                "a supervisor role's model calls are failing"
+            );
+            alert_wake().notify_one();
+        }
         Some(Transition::Recovered) => tracing::info!(
             role = %health.role,
             "a supervisor role's model calls recovered"
         ),
         None => {}
     }
+    transition
 }
 
-/// Tells the owner, through the owner alert path ([`crate::owner_alert::notify_owner`]), once
-/// when a role enters `failing` and once when it has answered again for [`RECOVERY_SETTLE`]. A
-/// role that keeps flapping (failing, one answer, failing again) is one episode: no new failing
+/// Tells the owner, through the owner alert path ([`crate::owner_alert::notify_report`]), once
+/// when a role (or [`OWNER_TURN`]) enters `failing` and once when it has answered again for
+/// [`RECOVERY_SETTLE`]. A role that keeps flapping (failing, one answer, failing again) is one
+/// episode: no new failing
 /// line while the owner still knows it as failing, and no recovery line until it stays healthy
 /// for the settle window. After a recovery line, a new failing line waits out
 /// [`REALERT_COOLDOWN`]. What he was last told, and since when the role is healthy again, is
@@ -215,7 +286,9 @@ pub async fn alert_owner_at(
 ) -> crate::error::Result<usize> {
     let now_ms = now.timestamp_millis();
     let mut told = 0;
-    for health in roles(pool).await? {
+    let mut subjects = roles(pool).await?;
+    subjects.push(owner_turns(pool, now).await?);
+    for health in subjects {
         let key = format!("{ALERT_KEY_PREFIX}{}", health.role);
         let last: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
             .bind(&key)
@@ -229,17 +302,18 @@ pub async fn alert_owner_at(
                 (Told::Failing { since, healthy_at: Some(now_ms) }, None)
             }
             (Told::Failing { since, healthy_at: Some(at) }, "ok") => {
-                if failed_since(pool, &health.role, at).await? {
+                // An owner request that went overdue again inside the window is seen failing by
+                // the pass that follows: only model calls can flap between two passes.
+                if health.role != OWNER_TURN && failed_since(pool, &health.role, at).await? {
                     (Told::Failing { since, healthy_at: Some(now_ms) }, None)
                 } else if now_ms.saturating_sub(at) < millis(RECOVERY_SETTLE) {
                     continue;
                 } else {
-                    let role = &health.role;
-                    let text = crate::locale::text(
-                        &format!("수퍼바이저 모델 역할 `{role}`이 다시 응답합니다 (`{since}`부터 실패했었음)."),
-                        &format!("Supervisor model role `{role}` answers again (it was failing since `{since}`)."),
-                    );
-                    (Told::Recovered { at: Some(now_ms) }, Some(text))
+                    let text = recovered_text(&health.role, &since);
+                    (
+                        Told::Recovered { at: Some(now_ms) },
+                        Some((Salience::Result, text)),
+                    )
                 }
             }
             (Told::Recovered { at: Some(at) }, "failing")
@@ -249,18 +323,26 @@ pub async fn alert_owner_at(
             }
             (Told::Nothing | Told::Recovered { .. }, "failing") => {
                 let since = health.failing_since.as_deref().unwrap_or("?");
-                let (role, failures) = (&health.role, health.consecutive_failures);
-                let error = health.last_error.as_deref().unwrap_or("?");
-                let text = crate::locale::text(
-                    &format!("수퍼바이저 모델 역할 `{role}`의 호출이 `{since}` 이후 {failures}번 연속 실패했습니다 (마지막 오류 `{error}`). 이 역할이 필요한 작업은 멈춘 채 자동으로 다시 시도됩니다. 역할의 모델이나 계정을 확인해 주세요."),
-                    &format!("Supervisor model role `{role}` has failed {failures} calls in a row since `{since}` (last error `{error}`). Work that needs it waits and is retried automatically; check the role's model or its account."),
-                );
-                (Told::Failing { since: since.to_owned(), healthy_at: None }, Some(text))
+                let text = failing_text(&health, since);
+                (
+                    Told::Failing {
+                        since: since.to_owned(),
+                        healthy_at: None,
+                    },
+                    Some((Salience::Action, text)),
+                )
             }
             _ => continue,
         };
-        if let Some(text) = &text {
-            crate::owner_alert::notify_owner(pool, owner_session, text).await?;
+        if let Some((salience, text)) = &text {
+            let report = crate::report_gate::Report::new(
+                uuid::Uuid::new_v4().to_string(),
+                "hub",
+                format!("{TOPIC_PREFIX}{}", health.role),
+                *salience,
+                text.as_str(),
+            );
+            crate::owner_alert::notify_report(pool, owner_session, &report).await?;
         }
         sqlx::query(
             "INSERT INTO hub_meta(key, value) VALUES(?, ?)
@@ -274,13 +356,45 @@ pub async fn alert_owner_at(
             continue;
         }
         if health.failing() {
-            tracing::warn!(role = %health.role, code = ROLE_FAILING, "the owner was told a supervisor role is failing");
+            tracing::warn!(role = %health.role, code = ?health.code, "the owner was told a supervisor role is failing");
         } else {
             tracing::info!(role = %health.role, "the owner was told a supervisor role recovered");
         }
         told += 1;
     }
     Ok(told)
+}
+
+/// The line telling the owner `health`'s role fails since `since`: its typed code and what the
+/// hub does about it.
+fn failing_text(health: &RoleHealth, since: &str) -> String {
+    let (role, failures) = (&health.role, health.consecutive_failures);
+    let error = health.last_error.as_deref().unwrap_or("?");
+    if role == OWNER_TURN {
+        let minutes = REMINDER_WINDOW_SECS / 60;
+        return crate::locale::text(
+            &format!("오너 요청 {failures}건이 {minutes}분 넘게 답을 받지 못했습니다 (가장 오래된 요청 `{since}`, `{error}`). 수퍼바이저가 해당 대화를 이어서 답하도록 다시 시도합니다. 계속 답이 없으면 수퍼바이저 엔진 상태를 확인해 주세요."),
+            &format!("{failures} owner request(s) got no answer for over {minutes} minutes (oldest `{since}`, `{error}`). The supervisor continues those conversations to answer them; if no answer comes, check the supervisor engine."),
+        );
+    }
+    crate::locale::text(
+        &format!("수퍼바이저 모델 역할 `{role}`의 호출이 `{since}` 이후 {failures}번 연속 실패했습니다 (마지막 오류 `{error}`). 이 역할이 필요한 작업은 멈춘 채 자동으로 다시 시도됩니다. 역할의 모델이나 계정을 확인해 주세요."),
+        &format!("Supervisor model role `{role}` has failed {failures} calls in a row since `{since}` (last error `{error}`). Work that needs it waits and is retried automatically; check the role's model or its account."),
+    )
+}
+
+/// The line telling the owner `role`, failing since `since`, works again.
+fn recovered_text(role: &str, since: &str) -> String {
+    if role == OWNER_TURN {
+        return crate::locale::text(
+            &format!("답이 밀린 오너 요청이 더 이상 없습니다 (`{since}`부터 밀려 있었음)."),
+            &format!("No owner request is overdue anymore (they were overdue since `{since}`)."),
+        );
+    }
+    crate::locale::text(
+        &format!("수퍼바이저 모델 역할 `{role}`이 다시 응답합니다 (`{since}`부터 실패했었음)."),
+        &format!("Supervisor model role `{role}` answers again (it was failing since `{since}`)."),
+    )
 }
 
 /// What the owner was last told about one role, as kept in `hub_meta`.
@@ -546,5 +660,127 @@ mod tests {
         assert_eq!(pass(90).await.unwrap(), 1, "the role still fails after the cooldown");
         assert_eq!(pass(91).await.unwrap(), 0, "a restart repeats nothing");
         assert_eq!(owner_lines(&pool).await.len(), 3);
+    }
+
+    /// The gate decisions recorded for a role's topic: (salience, decision), oldest first.
+    async fn topic_reports(pool: &SqlitePool, role: &str) -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT salience, decision FROM report_suppressions WHERE topic_key = ? ORDER BY rowid",
+        )
+        .bind(format!("{TOPIC_PREFIX}{role}"))
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    fn sent(salience: &str) -> (String, String) {
+        (salience.to_owned(), "sent".to_owned())
+    }
+
+    /// `minutes` after 2026-12-14T01:00 UTC.
+    fn t(minutes: i64) -> chrono::DateTime<chrono::Utc> {
+        at("2026-12-14T01:00:00+00:00") + chrono::Duration::minutes(minutes)
+    }
+
+    async fn call_at(pool: &SqlitePool, role: &str, outcome: &str, when: i64) {
+        call(pool, role, outcome, &t(when).to_rfc3339()).await;
+    }
+
+    /// One or two faults say nothing; the third raises exactly one `action` alert under the
+    /// role's own topic, with the role and its typed code, at the first pass after it (one
+    /// minute, well inside five); the recovery is one `result` line.
+    #[tokio::test]
+    async fn supervisor_role_alert_three_faults_raise_one_action_alert_and_one_recovery() {
+        const OWNER_DM: &str = "owner-dm";
+        let pool = crate::storage::memory().await.unwrap();
+        let pass = |minutes: i64| alert_owner_at(&pool, OWNER_DM, t(minutes));
+        call_at(&pool, "decision", "ok", 0).await;
+        call_at(&pool, "decision", "MHC_PROVIDER", 28).await;
+        assert_eq!(pass(29).await.unwrap(), 0, "one fault");
+        call_at(&pool, "decision", "MHC_PROVIDER", 58).await;
+        assert_eq!(pass(59).await.unwrap(), 0, "two faults");
+        assert!(owner_lines(&pool).await.is_empty());
+        assert!(topic_reports(&pool, "decision").await.is_empty());
+
+        call_at(&pool, "decision", "MHC_PROVIDER", 89).await;
+        assert_eq!(pass(90).await.unwrap(), 1, "the third fault");
+        let lines = owner_lines(&pool).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("`decision`") && lines[0].contains("`MHC_PROVIDER`"),
+            "{lines:?}"
+        );
+        let reports = topic_reports(&pool, "decision").await;
+        assert_eq!(reports, [sent("action")]);
+        for minutes in [91, 95] {
+            assert_eq!(pass(minutes).await.unwrap(), 0, "one alert per episode");
+        }
+
+        call_at(&pool, "decision", "ok", 100).await;
+        assert_eq!(pass(101).await.unwrap(), 0, "the settle window runs");
+        assert_eq!(pass(107).await.unwrap(), 1, "the recovery");
+        let reports = topic_reports(&pool, "decision").await;
+        assert_eq!(reports, [sent("action"), sent("result")]);
+        assert_eq!(owner_lines(&pool).await.len(), 2);
+    }
+
+    /// The third fault in a row is the transition that wakes the owner alert loop; the first two
+    /// are not.
+    #[tokio::test]
+    async fn supervisor_role_alert_the_third_fault_wakes_the_alert_loop() {
+        let pool = crate::storage::memory().await.unwrap();
+        let observations = RoleObservations::default();
+        call_at(&pool, "owner_ingest", "ok", 0).await;
+        assert_eq!(observe(&pool, &observations, "owner_ingest").await, None);
+        for (fault, when) in [(1, 61), (2, 85)] {
+            call_at(&pool, "owner_ingest", "MHC_PROVIDER", when).await;
+            let seen = observe(&pool, &observations, "owner_ingest").await;
+            assert_eq!(seen, None, "fault {fault}");
+        }
+        call_at(&pool, "owner_ingest", "MHC_PROVIDER", 100).await;
+        assert_eq!(
+            observe(&pool, &observations, "owner_ingest").await,
+            Some(Transition::EnteredFailure)
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), alert_wake().notified())
+            .await
+            .expect("entering failure leaves a wake for the alert loop");
+    }
+
+    /// An owner request nothing answered within its SLA is one `action` alert under
+    /// `supervisor-role:owner_turn`; a stopped one does not count; once it is answered and stays
+    /// so for the settle window, one `result` line.
+    #[tokio::test]
+    async fn supervisor_role_alert_an_owner_request_past_its_sla_is_told_once() {
+        use crate::supervisor::obligations::{mark_answered, open_obligation, update_status};
+        const OWNER_DM: &str = "owner-dm";
+        let pool = crate::storage::memory().await.unwrap();
+        let open = |id: &'static str| open_obligation(&pool, "slack", "c", id, None, None);
+        open("m-1").await.unwrap();
+        open("m-2").await.unwrap();
+        sqlx::query("UPDATE owner_answer_obligations SET admitted_at = ?")
+            .bind(t(60).to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        update_status(&pool, "slack", "m-2", STOPPED).await.unwrap();
+        let pass = |minutes: i64| alert_owner_at(&pool, OWNER_DM, t(minutes));
+
+        assert_eq!(pass(80).await.unwrap(), 0, "inside its SLA");
+        let health = owner_turns(&pool, t(91)).await.unwrap();
+        assert_eq!(health.state, "failing", "{health:?}");
+        assert_eq!(health.consecutive_failures, 1, "stopped ones do not count");
+        assert_eq!(pass(91).await.unwrap(), 1, "past its SLA");
+        let lines = owner_lines(&pool).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains(OWNER_REPLY_OVERDUE), "{lines:?}");
+        assert_eq!(topic_reports(&pool, OWNER_TURN).await, [sent("action")]);
+        assert_eq!(pass(93).await.unwrap(), 0, "told once");
+
+        mark_answered(&pool, "slack", "m-1").await.unwrap();
+        assert_eq!(pass(100).await.unwrap(), 0, "the settle window runs");
+        assert_eq!(pass(106).await.unwrap(), 1, "answered");
+        let reports = topic_reports(&pool, OWNER_TURN).await;
+        assert_eq!(reports, [sent("action"), sent("result")]);
     }
 }
