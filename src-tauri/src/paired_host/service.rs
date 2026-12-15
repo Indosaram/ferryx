@@ -1233,7 +1233,7 @@ impl PairedHostService {
         Ok(receipt)
     }
     pub async fn redeem_grant(&self, request: RedeemGrantRequest) -> Result<HostView> {
-        let mut host = tokio::time::timeout(Duration::from_secs(45), self.redeem_inner(request))
+        let host = tokio::time::timeout(Duration::from_secs(45), self.redeem_inner(request))
             .await
             .map_err(|_| ServiceError {
                 code: "TIMEOUT".into(),
@@ -1241,7 +1241,11 @@ impl PairedHostService {
                 details: None,
                 retryable: Some(true),
             })??;
-        // The capabilities round-trip inside the tunnel just reached the host.
+        Ok(self.announce_paired(host).await)
+    }
+    /// Publishes a pairing whose capabilities round-trip inside the attach tunnel just reached
+    /// the host: marks it online, drops the previous generation's direct route and announces it.
+    async fn announce_paired(&self, mut host: HostView) -> HostView {
         if self
             .record_reachability(
                 host.host_id.clone(),
@@ -1267,18 +1271,72 @@ impl PairedHostService {
                 generation: Some(host.generation.0.to_string()),
             });
         }
-        Ok(host)
+        host
+    }
+    /// Every saved row for `machine_id`, whatever relay origin it was paired through.
+    pub(crate) async fn rows_for_machine(&self, machine_id: String) -> Result<Vec<HostView>> {
+        self.run(move |store| {
+            Ok(store
+                .list()
+                .into_iter()
+                .filter(|row| row.machine_id == machine_id)
+                .collect())
+        })
+        .await
+    }
+    /// The generation the row `relay_origin` + `machine_id` holds now (also after a forget), so
+    /// a pairing that started from it can refuse to overwrite a concurrent re-pair.
+    pub(crate) async fn generation_for(
+        &self,
+        relay_origin: &str,
+        machine_id: &str,
+    ) -> Result<Option<Epoch>> {
+        let host_id = inventory::host_key(&self.origin(relay_origin)?, machine_id)?;
+        self.run(move |store| Ok(store.generation_snapshot()?.get(&host_id).copied()))
+            .await
+    }
+    /// Pairs a machine reached over an SSH forward and links the SSH host to it in the same
+    /// inventory record. `pairing` must come from an exchange and capabilities round-trip that
+    /// ran inside a Noise IK attach bound to `pairing.machine_id` and `attach`.
+    pub(crate) async fn pair_ssh_linked(
+        &self,
+        mut pairing: Pairing,
+        device_id: String,
+        attach: inventory::HostAttach,
+        ssh_host_id: String,
+        expected_generation: Option<Epoch>,
+        advertised_origins: Vec<crate::paired_host::inventory::PublishedOrigin>,
+    ) -> Result<HostView> {
+        pairing.relay_origin = self.origin(&pairing.relay_origin)?;
+        let host_id = inventory::host_key(&pairing.relay_origin, &pairing.machine_id)?;
+        let host = self
+            .run(move |store| {
+                if store.generation_snapshot()?.get(&host_id).copied() != expected_generation {
+                    return Err(InventoryError::StaleGeneration);
+                }
+                let paired = store.pair_attached(&pairing, Some(device_id), attach)?;
+                store.set_ssh_host_id(&paired.host_id, paired.generation, Some(ssh_host_id))?;
+                store.read_verified(&paired.host_id, paired.generation)
+            })
+            .await?;
+        self.adopt_advertised_origins(host.host_id.clone(), host.generation, advertised_origins)
+            .await;
+        Ok(self.announce_paired(host).await)
+    }
+    #[cfg(test)]
+    pub(crate) async fn test_pair_attached(
+        &self,
+        pairing: Pairing,
+        attach: inventory::HostAttach,
+    ) -> Result<HostView> {
+        self.run(move |store| store.pair_attached(&pairing, None, attach))
+            .await
     }
     async fn redeem_inner(&self, request: RedeemGrantRequest) -> Result<HostView> {
         use super::secure_http::SecureHttpSession;
         let origin = self.origin(&request.relay_origin)?;
         let host_id = inventory::host_key(&origin, &request.machine_id)?;
         let label = &request.display_label;
-        let token_ok = |value: &str| {
-            !value.is_empty()
-                && value.len() <= 8192
-                && value.bytes().all(|b| (33..=126).contains(&b))
-        };
         if label.is_empty()
             || label.len() > 256
             || label.chars().any(char::is_control)
@@ -1334,28 +1392,7 @@ impl PairedHostService {
             )
             .await
             .map_err(|(error, _)| client_error(error))?;
-        if !(200..300).contains(&exchange.status) {
-            let status = reqwest::StatusCode::from_u16(exchange.status)
-                .unwrap_or(reqwest::StatusCode::BAD_GATEWAY);
-            return Err(map_http_error(status, &exchange.body));
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Exchange {
-            token: Secret,
-            machine_id: String,
-            device: crate::remote::auth::DeviceInfo,
-        }
-        let exchanged: Exchange =
-            serde_json::from_slice(&exchange.body).map_err(|_| ServiceError {
-                code: "MALFORMED_RESPONSE".into(),
-                message: "Failed to parse pairing exchange".into(),
-                details: None,
-                retryable: Some(false),
-            })?;
-        if exchanged.machine_id != request.machine_id || !token_ok(&exchanged.token.0) {
-            return Err(InventoryError::Unauthorized.into());
-        }
+        let exchanged = read_exchange(&exchange, &request.machine_id)?;
         // Verify the issued credential inside the same tunnel, or a fresh one if the
         // gateway closed the connection after the exchange.
         if !reusable {
@@ -1385,28 +1422,7 @@ impl PairedHostService {
             .await
             .map_err(|(error, _)| client_error(error))?;
         drop(session);
-        if !(200..300).contains(&caps.status) {
-            let status = reqwest::StatusCode::from_u16(caps.status)
-                .unwrap_or(reqwest::StatusCode::BAD_GATEWAY);
-            return Err(map_http_error(status, &caps.body));
-        }
-        let caps: crate::remote::machine_protocol::Capabilities =
-            serde_json::from_slice(&caps.body).map_err(|_| ServiceError {
-                code: "MALFORMED_RESPONSE".into(),
-                message: "Failed to parse capabilities".into(),
-                details: None,
-                retryable: Some(false),
-            })?;
-        if caps.machine_id != request.machine_id
-            || (caps.access_scope == crate::remote::machine_protocol::AccessScope::Machine
-                && caps.permission != crate::remote::machine_protocol::Permission::Control)
-        {
-            return Err(InventoryError::Unauthorized.into());
-        }
-        let grant_scope = match caps.access_scope {
-            crate::remote::machine_protocol::AccessScope::Machine => GrantScope::Machine,
-            crate::remote::machine_protocol::AccessScope::Mirror => GrantScope::Mirror,
-        };
+        let (caps, grant_scope) = read_capabilities(&caps, &request.machine_id)?;
         let device_id = Some(exchanged.device.id);
         let pairing = Pairing {
             relay_origin: origin,
@@ -1473,6 +1489,74 @@ impl PairedHostService {
         .await;
         Ok((receipt, view))
     }
+}
+
+fn token_ok(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 8192 && value.bytes().all(|b| (33..=126).contains(&b))
+}
+
+fn ensure_success(response: &super::secure_http::HttpResponse) -> Result<()> {
+    if (200..300).contains(&response.status) {
+        return Ok(());
+    }
+    let status =
+        reqwest::StatusCode::from_u16(response.status).unwrap_or(reqwest::StatusCode::BAD_GATEWAY);
+    Err(map_http_error(status, &response.body))
+}
+
+fn malformed(message: &str) -> ServiceError {
+    ServiceError {
+        code: "MALFORMED_RESPONSE".into(),
+        message: message.into(),
+        details: None,
+        retryable: Some(false),
+    }
+}
+
+/// What `/api/v1/pair/exchange` issues for a redeemed pairing code.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Exchange {
+    pub(crate) token: Secret,
+    pub(crate) machine_id: String,
+    pub(crate) device: crate::remote::auth::DeviceInfo,
+}
+
+/// The exchange answered inside an attach bound to `machine_id`, refused unless it names that
+/// machine and carries a well-formed token.
+pub(crate) fn read_exchange(
+    response: &super::secure_http::HttpResponse,
+    machine_id: &str,
+) -> Result<Exchange> {
+    ensure_success(response)?;
+    let exchanged: Exchange = serde_json::from_slice(&response.body)
+        .map_err(|_| malformed("Failed to parse pairing exchange"))?;
+    if exchanged.machine_id != machine_id || !token_ok(&exchanged.token.0) {
+        return Err(InventoryError::Unauthorized.into());
+    }
+    Ok(exchanged)
+}
+
+/// The capabilities answered inside an attach bound to `machine_id`, with the grant scope they
+/// prove. A machine-scope credential without control permission is refused.
+pub(crate) fn read_capabilities(
+    response: &super::secure_http::HttpResponse,
+    machine_id: &str,
+) -> Result<(crate::remote::machine_protocol::Capabilities, GrantScope)> {
+    use crate::remote::machine_protocol::{AccessScope, Capabilities, Permission};
+    ensure_success(response)?;
+    let caps: Capabilities = serde_json::from_slice(&response.body)
+        .map_err(|_| malformed("Failed to parse capabilities"))?;
+    if caps.machine_id != machine_id
+        || (caps.access_scope == AccessScope::Machine && caps.permission != Permission::Control)
+    {
+        return Err(InventoryError::Unauthorized.into());
+    }
+    let scope = match caps.access_scope {
+        AccessScope::Machine => GrantScope::Machine,
+        AccessScope::Mirror => GrantScope::Mirror,
+    };
+    Ok((caps, scope))
 }
 
 fn map_http_error(status: reqwest::StatusCode, bytes: &[u8]) -> ServiceError {

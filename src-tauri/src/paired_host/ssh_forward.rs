@@ -6,9 +6,15 @@
 //! `paired_host::attach` cryptographically binds `machine_id` and `machine_attach_public_key`,
 //! and only a verified win records the `ssh_host_id <-> machine_id` link.
 
-use super::inventory::PublishedOrigin;
+use super::client::ClientError;
+use super::inventory::{AuthStatus, HostAttach, HostView, InventoryError, Pairing, PublishedOrigin};
 use super::path_select::{AttachPath, CandidatePath};
+use super::secure_http::{HttpResponse, SecureHttpSession};
+use super::service::{read_capabilities, read_exchange, PairedHostService, Secret, ServiceError};
+use crate::ipc::IpcError;
+use crate::ssh::runtime::RemoteExecutor;
 use crate::ssh::SshHost;
+use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -464,6 +470,363 @@ pub async fn candidates_for_paired(
         }
     }
     out
+}
+
+/// The daemon identity an SSH probe read from an unpaired host: the values the Noise IK handshake
+/// over the forwarded gateway must prove before anything is recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshDaemonIdentity {
+    pub machine_id: String,
+    pub attach_public_key: String,
+    pub gateway_port: u16,
+}
+
+/// What `ferryx-cli remote ssh-grant` prints on the target: a single-use machine-scope pairing
+/// capability addressed to the attach key it read on stdin, plus who issued it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SshGrant {
+    pairing_token: Secret,
+    machine_id: String,
+    machine_attach_public_key: String,
+    enrollment_epoch: String,
+    gateway_port: u16,
+}
+
+const SSH_GRANT_DEVICE_NAME: &str = "Ferryx Desktop";
+const TUNNEL_RESPONSE_LIMIT: usize = 64 * 1024;
+
+/// One HTTP conversation with a machine's gateway through an attach that is bound to the machine
+/// id and static key it was opened with. Implementations attach lazily on the first request.
+pub(crate) trait AttachTunnel {
+    async fn request(
+        &mut self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, String)],
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, ClientError>;
+}
+
+/// [`AttachTunnel`] over an SSH forward origin; reattaches when the gateway closed the previous
+/// connection, so every request is still answered by the proven machine.
+struct ForwardTunnel {
+    origin: String,
+    machine_id: String,
+    attach: HostAttach,
+    session: Option<SecureHttpSession>,
+}
+
+impl AttachTunnel for ForwardTunnel {
+    async fn request(
+        &mut self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, String)],
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, ClientError> {
+        let mut session = match self.session.take() {
+            Some(session) => session,
+            None => {
+                SecureHttpSession::establish_forward(&self.origin, &self.machine_id, &self.attach)
+                    .await?
+            }
+        };
+        let (response, reusable) = session
+            .request(method, path, headers, body, TUNNEL_RESPONSE_LIMIT)
+            .await
+            .map_err(|(error, _)| error)?;
+        if reusable {
+            self.session = Some(session);
+        }
+        Ok(response)
+    }
+}
+
+/// Finds `ferryx-cli` where the daemon probe looks for it and runs `remote ssh-grant` with this
+/// client's attach key on stdin; the key never appears in the command line.
+fn ssh_grant_command(executor: RemoteExecutor) -> String {
+    let script = match executor {
+        RemoteExecutor::Sh => "c=; for p in \"$HOME/.ferryx/bin/ferryx-cli\" \"$(command -v ferryx-cli 2>/dev/null)\" \
+             \"$HOME/.local/bin/ferryx-cli\" /usr/local/bin/ferryx-cli \
+             /Applications/Ferryx.app/Contents/MacOS/ferryx-cli; do \
+             if [ -n \"$p\" ] && [ -f \"$p\" ] && [ -x \"$p\" ]; then c=$p; break; fi; done; \
+             if [ -z \"$c\" ]; then echo 'ferryx-cli not found' >&2; exit 127; fi; \
+             exec \"$c\" remote ssh-grant"
+            .to_owned(),
+        RemoteExecutor::Powershell | RemoteExecutor::Pwsh => "$cands=@(); \
+             if ($env:USERPROFILE) { $cands += (Join-Path $env:USERPROFILE '.ferryx\\bin\\ferryx-cli.exe') }; \
+             $g=Get-Command ferryx-cli.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; \
+             if ($g) { $cands += $g.Source }; \
+             if ($env:LOCALAPPDATA) { $cands += (Join-Path $env:LOCALAPPDATA 'Ferryx\\bin\\ferryx-cli.exe'); \
+             $cands += (Join-Path $env:LOCALAPPDATA 'Ferryx\\ferryx-cli.exe') }; \
+             if ($env:USERPROFILE) { $cands += (Join-Path $env:USERPROFILE '.local\\bin\\ferryx-cli.exe') }; \
+             $c=$null; foreach ($p in $cands) { if (Test-Path -LiteralPath $p -PathType Leaf) { $c=$p; break } }; \
+             if (-not $c) { throw 'ferryx-cli not found' }; \
+             [Console]::In.ReadToEnd() | & $c remote ssh-grant; exit $LASTEXITCODE"
+            .to_owned(),
+    };
+    executor.command(&script)
+}
+
+/// The connect timeout alone is up to 10 s through a jump host and a Windows shell start was
+/// measured at 6.7-12.0 s, before `ferryx-cli` runs once.
+fn ssh_grant_budget(executor: RemoteExecutor, jump_host: bool) -> Duration {
+    let base = match executor {
+        RemoteExecutor::Sh => 15,
+        RemoteExecutor::Powershell | RemoteExecutor::Pwsh => 30,
+    };
+    Duration::from_secs(base + if jump_host { 10 } else { 0 })
+}
+
+fn parse_ssh_grant(output: &[u8]) -> Result<SshGrant, ServiceError> {
+    let malformed = || {
+        ServiceError::new("MALFORMED_RESPONSE", "Failed to parse the SSH pairing grant")
+            .with_retryable(false)
+    };
+    let text = std::str::from_utf8(output).map_err(|_| malformed())?;
+    let line = text
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .ok_or_else(malformed)?;
+    serde_json::from_str(line.trim()).map_err(|_| malformed())
+}
+
+fn identity_mismatch() -> ServiceError {
+    ServiceError::new(
+        "SSH_IDENTITY_MISMATCH",
+        "The SSH host answered as a different machine than its probe reported",
+    )
+    .with_retryable(false)
+}
+
+fn tunnel_error(error: ClientError) -> ServiceError {
+    ServiceError::new(error.code, "SSH forwarded attach failed")
+}
+
+fn build_header() -> (&'static str, String) {
+    (
+        "X-Ferryx-Client-Build",
+        super::secure_http::CLIENT_BUILD.to_owned(),
+    )
+}
+
+/// Pairs the daemon behind an SSH host the desktop has not paired yet, and links the two.
+///
+/// The SSH login is the credential: `ferryx-cli remote ssh-grant` on the target issues a
+/// single-use machine-scope pairing capability for this client's attach key. The capability is
+/// redeemed only inside a Noise IK attach over the SSH forward that proves `identity`, with no
+/// relay candidate, and the paired row carries the SSH link in the same inventory record.
+pub async fn link_unpaired_ssh_host(
+    service: &PairedHostService,
+    host: &SshHost,
+    identity: &SshDaemonIdentity,
+) -> Result<HostView, ServiceError> {
+    let executor = crate::ssh::runtime::detect(host)
+        .await
+        .map_err(|error| ServiceError::new("SSH_GRANT_FAILED", error.message))?
+        .executor;
+    link_unpaired_ssh_host_with(
+        service,
+        host,
+        identity,
+        executor,
+        |command, input, deadline| async move {
+            let plan = crate::ssh::direct::ssh_plan(host, command, false)?;
+            crate::ssh::direct::bounded_output_with_stdin(&plan, deadline, input).await
+        },
+        |port| ensure_forward_origin(host, port),
+        |origin, machine_id, attach| ForwardTunnel {
+            origin: origin.to_owned(),
+            machine_id: machine_id.to_owned(),
+            attach: attach.clone(),
+            session: None,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn link_unpaired_ssh_host_with<E, EFut, F, FFut, O, T>(
+    service: &PairedHostService,
+    host: &SshHost,
+    identity: &SshDaemonIdentity,
+    executor: RemoteExecutor,
+    exec: E,
+    forward: F,
+    open: O,
+) -> Result<HostView, ServiceError>
+where
+    E: FnOnce(String, Vec<u8>, Duration) -> EFut,
+    EFut: std::future::Future<Output = Result<Vec<u8>, IpcError>>,
+    F: Fn(u16) -> FFut,
+    FFut: std::future::Future<Output = Option<String>>,
+    O: Fn(&str, &str, &HostAttach) -> T,
+    T: AttachTunnel,
+{
+    let rows = service.rows_for_machine(identity.machine_id.clone()).await?;
+    if let Some(view) =
+        link_with_existing_lease(service, host, identity, &rows, &forward, &open).await
+    {
+        return Ok(view);
+    }
+
+    let client_key = tokio::task::spawn_blocking(super::secure_http::client_attach_public_key)
+        .await
+        .map_err(|_| ServiceError::unavailable())?
+        .map_err(|error| ServiceError::new(error.code, "client attach identity unavailable"))?;
+    let mut input = client_key.into_bytes();
+    input.push(b'\n');
+    let output = exec(
+        ssh_grant_command(executor),
+        input,
+        ssh_grant_budget(executor, host.jump_host.is_some()),
+    )
+    .await
+    .map_err(|error| ServiceError::new("SSH_GRANT_FAILED", error.message))?;
+    let grant = parse_ssh_grant(&output)?;
+    if grant.machine_id != identity.machine_id
+        || grant.machine_attach_public_key != identity.attach_public_key
+        || grant.gateway_port != identity.gateway_port
+    {
+        return Err(identity_mismatch());
+    }
+    let attach = HostAttach {
+        machine_attach_public_key: grant.machine_attach_public_key,
+        enrollment_epoch: grant.enrollment_epoch,
+    };
+    if !attach.is_valid() {
+        return Err(InventoryError::InvalidInput.into());
+    }
+    // A row already saved for this machine keeps its relay origin, so this pairing and any later
+    // relay pairing land on that one row instead of a second one.
+    let relay_origin = rows
+        .first()
+        .map(|row| row.relay_origin.clone())
+        .unwrap_or_else(|| crate::remote::state::DEFAULT_RELAY_URL.to_owned());
+    let expected_generation = service
+        .generation_for(&relay_origin, &identity.machine_id)
+        .await?;
+
+    let origin = forward(identity.gateway_port).await.ok_or_else(|| {
+        ServiceError::new("HOST_UNAVAILABLE", "SSH forward could not be opened")
+            .with_retryable(true)
+    })?;
+    let mut tunnel = open(&origin, &identity.machine_id, &attach);
+    let exchange_body = serde_json::to_vec(&serde_json::json!({
+        "code": grant.pairing_token.0,
+        "deviceName": SSH_GRANT_DEVICE_NAME,
+    }))
+    .map_err(|_| ServiceError::from(InventoryError::InvalidInput))?;
+    let exchange = tunnel
+        .request(
+            "POST",
+            "/api/v1/pair/exchange",
+            &[("Content-Type", "application/json".to_owned()), build_header()],
+            Some(exchange_body.as_slice()),
+        )
+        .await
+        .map_err(tunnel_error)?;
+    let exchanged = read_exchange(&exchange, &identity.machine_id)?;
+    let caps = tunnel
+        .request(
+            "GET",
+            "/api/v1/capabilities",
+            &[
+                ("Authorization", format!("Bearer {}", exchanged.token.0)),
+                build_header(),
+            ],
+            None,
+        )
+        .await
+        .map_err(tunnel_error)?;
+    drop(tunnel);
+    let (caps, grant_scope) = read_capabilities(&caps, &identity.machine_id)?;
+    let pairing = Pairing {
+        relay_origin,
+        machine_id: identity.machine_id.clone(),
+        display_label: display_label(host),
+        grant_scope,
+        device_token: exchanged.token.0,
+    };
+    let view = service
+        .pair_ssh_linked(
+            pairing,
+            exchanged.device.id,
+            attach,
+            host.id.clone(),
+            expected_generation,
+            caps.published_origins,
+        )
+        .await?;
+    record_verified_link(&host.id, &identity.machine_id);
+    Ok(view)
+}
+
+/// Proves a paired row's stored credential over the SSH forward and links the SSH host to it.
+/// `None` when there is no such row or the proof failed; the caller then asks for a fresh grant.
+async fn link_with_existing_lease<F, FFut, O, T>(
+    service: &PairedHostService,
+    host: &SshHost,
+    identity: &SshDaemonIdentity,
+    rows: &[HostView],
+    forward: &F,
+    open: &O,
+) -> Option<HostView>
+where
+    F: Fn(u16) -> FFut,
+    FFut: std::future::Future<Output = Option<String>>,
+    O: Fn(&str, &str, &HostAttach) -> T,
+    T: AttachTunnel,
+{
+    let row = rows.iter().find(|row| row.auth_status == AuthStatus::Paired)?;
+    let (mut view, lease) = service
+        .capture_operation(row.host_id.clone(), row.generation)
+        .await
+        .ok()?;
+    let attach = lease
+        .attach()
+        .filter(|attach| attach.machine_attach_public_key == identity.attach_public_key)?
+        .clone();
+    let bearer = lease.token().ok()?.to_owned();
+    let origin = forward(identity.gateway_port).await?;
+    let mut tunnel = open(&origin, &identity.machine_id, &attach);
+    let caps = tunnel
+        .request(
+            "GET",
+            "/api/v1/capabilities",
+            &[("Authorization", format!("Bearer {bearer}")), build_header()],
+            None,
+        )
+        .await;
+    drop(tunnel);
+    if let Err(error) = caps
+        .map_err(tunnel_error)
+        .and_then(|caps| read_capabilities(&caps, &identity.machine_id))
+    {
+        tracing::debug!(
+            host_id = %view.host_id,
+            code = %error.code,
+            "stored credential not accepted over the SSH forward; requesting a grant"
+        );
+        return None;
+    }
+    service
+        .adopt_verified_ssh_link(view.host_id.clone(), view.generation, host.id.clone())
+        .await
+        .ok()?;
+    record_verified_link(&host.id, &identity.machine_id);
+    view.ssh_host_id = Some(host.id.clone());
+    Some(view)
+}
+
+fn display_label(host: &SshHost) -> String {
+    let label = host.label.trim();
+    if label.is_empty() {
+        host.hostname.trim().to_owned()
+    } else {
+        label.to_owned()
+    }
 }
 
 #[cfg(test)]
