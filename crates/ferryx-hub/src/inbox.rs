@@ -1827,14 +1827,23 @@ mod urgent {
         }
         assert_eq!(gate_decision(&pool, "pay").await.as_deref(), Some("sent"));
         assert_eq!(gate_decision(&pool, "group").await.as_deref(), Some("sent"));
-        assert_eq!(gate_decision(&pool, "later").await.as_deref(), Some("digest"));
+        assert_eq!(
+            gate_decision(&pool, "later").await.as_deref(),
+            Some("digest")
+        );
         let queued: Vec<String> = sqlx::query_scalar("SELECT text FROM chat_outbox ORDER BY id")
             .fetch_all(&pool)
             .await
             .unwrap();
         assert_eq!(queued.len(), 2, "{queued:?}");
-        assert!(queued.iter().any(|text| text.contains("돈 나가")), "{queued:?}");
-        assert!(queued.iter().all(|text| !text.contains("회의 자료")), "{queued:?}");
+        assert!(
+            queued.iter().any(|text| text.contains("돈 나가")),
+            "{queued:?}"
+        );
+        assert!(
+            queued.iter().all(|text| !text.contains("회의 자료")),
+            "{queued:?}"
+        );
     }
 
     #[tokio::test]
@@ -1843,11 +1852,21 @@ mod urgent {
         let now = Utc::now();
         item(&pool, "news", "mail", None, "오늘 결제 마감 할인 안내", now).await;
         let fyi = crate::judge::Judge::forced("fyi");
-        classify_pending(&pool, &fyi, now, "owner-dm", |_id, _class| async move { Ok(None) })
-            .await
-            .unwrap();
+        classify_pending(&pool, &fyi, now, "owner-dm", |_id, _class| async move {
+            Ok(None)
+        })
+        .await
+        .unwrap();
         let day_old = now - TimeDelta::hours(30);
-        item(&pool, "old", "imessage", None, "오늘 송금 부탁해요", day_old).await;
+        item(
+            &pool,
+            "old",
+            "imessage",
+            None,
+            "오늘 송금 부탁해요",
+            day_old,
+        )
+        .await;
         let owner = crate::judge::Judge::forced("owner_must_act");
         classify_pending(&pool, &owner, now, "owner-dm", |_id, _class| async move {
             Ok(None)
