@@ -933,6 +933,7 @@ pub mod admission;
 pub mod answer_history;
 pub mod answers;
 pub mod app_work;
+pub mod assistant;
 pub mod autonomy;
 pub mod changes;
 pub mod completion;
