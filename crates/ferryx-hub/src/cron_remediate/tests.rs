@@ -2334,7 +2334,7 @@ async fn an_uncommitted_cron_fix_completes_without_a_remote() {
 #[test]
 fn every_collector_error_code_maps_to_its_owner_action() {
     use FailureClass::*;
-    let cases: [(&str, FailureClass, &str, &str); 9] = [
+    let cases: [(&str, FailureClass, &str, &str); 11] = [
         ("kmong-messages: AMBIGUOUS_IDENTITY: 크몽 카카오 로그인이 회원가입 화면으로 이어져 중단했습니다", AmbiguousIdentity, "AMBIGUOUS_IDENTITY",
          "collect: it can run again once you choose which Kmong account the job should use in Aside (u0)"),
         ("freemoa: LOGIN_REQUIRED", LoginRequired, "LOGIN_REQUIRED", "collect: it can run again once you log in to Freemoa in Aside (u0)"),
@@ -2345,6 +2345,9 @@ fn every_collector_error_code_maps_to_its_owner_action() {
         ("Error: CDP command timeout: Page.navigate", BrowserTimeout, "CDP timeout", "collect: the rerun failed too: browser did not respond"),
         // An explicit login failure decides even when a browser timeout is reported with it.
         ("freemoa: LOGIN_FAILED Error: CDP command timeout", LoginRequired, "LOGIN_FAILED", "collect: it can run again once you log in to Freemoa in Aside (u0)"),
+        // Wishket and Freelancer report a missing login form when the session is gone.
+        ("wishket: LOGIN_FORM_MISSING https://auth.wishket.com/login", LoginRequired, "LOGIN_FORM_MISSING", "collect: it can run again once you log in to Wishket in Aside (u0)"),
+        ("freelancer: LOGIN_FORM_MISSING", LoginRequired, "LOGIN_FORM_MISSING", "collect: it can run again once you log in to Freelancer in Aside (u0)"),
         // No site named: the action still says what to do.
         ("LOGIN_REQUIRED", LoginRequired, "LOGIN_REQUIRED", "collect: it can run again once you log in to the site in Aside (u0)"),
     ];

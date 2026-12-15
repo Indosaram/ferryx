@@ -306,7 +306,7 @@ pub fn failure_marker(output: &str) -> Option<String> {
 
 /// What a collector's error code means for the owner. The codes are the ones
 /// outsourcing-autopilot prints (`src/auth-notice.ts`, `src/login-method.ts`, `src/fiverr.ts`,
-/// `src/freemoa.ts`); a recognized code decides the cause without asking the judge.
+/// `src/freemoa.ts`, `src/wishket.ts`, `src/freelancer.ts`); a recognized code decides the cause without asking the judge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureClass {
     /// The sign-in led to a sign-up page or another account: only the owner knows which account.
@@ -333,7 +333,7 @@ enum Signal {
 /// Checked in order; the first signal found decides. An explicit identity, passkey or login
 /// failure decides even when a browser timeout is reported with it (2026-10-29: the same
 /// freemoa login failure arrived plain and wrapped in a CDP timeout).
-const FAILURE_TABLE: [(Signal, FailureClass); 7] = [
+const FAILURE_TABLE: [(Signal, FailureClass); 8] = [
     (
         Signal::Code("AMBIGUOUS_IDENTITY"),
         FailureClass::AmbiguousIdentity,
@@ -352,15 +352,20 @@ const FAILURE_TABLE: [(Signal, FailureClass); 7] = [
     ),
     (Signal::Code("LOGIN_REQUIRED"), FailureClass::LoginRequired),
     (Signal::Code("LOGIN_FAILED"), FailureClass::LoginRequired),
+    (
+        Signal::Code("LOGIN_FORM_MISSING"),
+        FailureClass::LoginRequired,
+    ),
     (Signal::CdpTimeout, FailureClass::BrowserTimeout),
 ];
 
 /// Sites a collector names in its errors (`<step>: <CODE>`): (needle, Korean, English).
-const FAILURE_SITES: [(&str, &str, &str); 4] = [
+const FAILURE_SITES: [(&str, &str, &str); 5] = [
     ("kmong", "크몽", "Kmong"),
     ("freemoa", "프리모아", "Freemoa"),
     ("fiverr", "Fiverr", "Fiverr"),
     ("wishket", "위시켓", "Wishket"),
+    ("freelancer", "프리랜서", "Freelancer"),
 ];
 
 /// A failure recognized by [`classify_failure`].
