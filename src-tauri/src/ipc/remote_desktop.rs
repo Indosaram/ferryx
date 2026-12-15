@@ -5269,7 +5269,7 @@ mod transport {
                     Some(Ok(_)) => {}
                 },
                 PumpEvent::Tcp(Ok(0)) => {
-                    tracing::warn!(
+                    tracing::info!(
                         host_id,
                         mode,
                         "remote desktop bridge: viewer closed loopback TCP"

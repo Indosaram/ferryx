@@ -35,9 +35,7 @@ impl UdpRecoveryRoutes {
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error)
-                    if error.kind() == io::ErrorKind::ConnectionReset
-                        || error.raw_os_error() == Some(10054)
-                        || error.raw_os_error() == Some(10040) =>
+                    if is_icmp_feedback(&error) || error.raw_os_error() == Some(10040) =>
                 {
                     continue
                 }
@@ -107,9 +105,45 @@ impl UdpRecoveryRoutes {
     }
 }
 
+/// ICMP feedback for an earlier datagram on the shared socket: a direct-path punch or STUN
+/// request to an address this host cannot reach (a client LAN address across a VPN), or a peer
+/// that went away. The kernel reports it once, on whichever read of the socket comes next (macOS
+/// answered `EHOSTUNREACH` there and ended the session, so the viewer reconnected forever). It
+/// says nothing about the socket itself.
+fn is_icmp_feedback(error: &io::Error) -> bool {
+    use rustix::io::Errno;
+    Errno::from_io_error(error).is_some_and(|errno| {
+        [
+            Errno::CONNRESET,
+            Errno::CONNREFUSED,
+            Errno::HOSTUNREACH,
+            Errno::NETUNREACH,
+        ]
+        .contains(&errno)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn icmp_feedback_for_an_earlier_datagram_does_not_fail_the_socket() {
+        use rustix::io::Errno;
+        for errno in [
+            Errno::HOSTUNREACH,
+            Errno::NETUNREACH,
+            Errno::CONNREFUSED,
+            Errno::CONNRESET,
+        ] {
+            let error = io::Error::from_raw_os_error(errno.raw_os_error());
+            assert!(is_icmp_feedback(&error), "{error}");
+        }
+        assert!(!is_icmp_feedback(&io::Error::from_raw_os_error(
+            Errno::BADF.raw_os_error()
+        )));
+        assert!(!is_icmp_feedback(&io::Error::from(io::ErrorKind::WouldBlock)));
+    }
+
     #[test]
     fn routes_preserve_foreign_admission_and_authenticate_nacks() {
         let directory = tempfile::tempdir().unwrap();
