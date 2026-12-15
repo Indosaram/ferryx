@@ -16,7 +16,7 @@
 use serde_json::Value;
 
 use super::history_parse::{
-    reference_bounded_tool_input, reference_native_model, reference_native_patch_body,
+    reference_bounded_tool_input, reference_native_model,
     reference_timestamp, reference_tool_input, reference_tool_summary, reference_usage_from_object,
     ReferenceTurnLog,
 };
@@ -140,9 +140,6 @@ pub fn parse_cline_messages(text: &str) -> Vec<ReferenceTurn> {
                             );
                             if let Some(raw) = block.get("status").and_then(Value::as_str) {
                                 log.tool_status(key, raw);
-                            }
-                            if let Some(body) = reference_native_patch_body(name, &payload) {
-                                log.push_diff(at, &body);
                             }
                         }
                         _ => {}
@@ -284,6 +281,6 @@ mod tests {
         assert_eq!(turns[1].meta.as_ref().unwrap().usage.as_ref().unwrap().output_tokens, Some(5));
         let ReferencePart::Tool { status, .. } = turns[1].parts.iter().find(|part| matches!(part, ReferencePart::Tool { .. })).unwrap() else { unreachable!() };
         assert_eq!(*status, Some(crate::remote::reference_chat::types::ReferenceToolStatus::Failed));
-        assert!(turns[1].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })));
+        assert!(!turns[1].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })), "diff parts are retired");
     }
 }

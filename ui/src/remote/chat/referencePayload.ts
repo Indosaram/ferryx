@@ -7,7 +7,8 @@
 import { remoteFetch } from "../relayE2E";
 import { referenceChatRoute, type ReferencePayloadRef, type ReferenceTargetRef } from "./referenceTypes";
 
-export type ReferencePayloadKind = "output" | "diff";
+/** Payloads this client reads. Diff payloads are retired; a host answering one is unavailable. */
+export type ReferencePayloadKind = "output";
 
 export type ReferencePayloadResult =
   | {
@@ -94,7 +95,7 @@ function loadedResult(body: unknown): ReferencePayloadResult | null {
   if (!isRecord(body)) return null;
   const status = body.status;
   const kind = body.kind;
-  if ((status !== "loaded" && status !== "truncated") || (kind !== "output" && kind !== "diff")) {
+  if ((status !== "loaded" && status !== "truncated") || kind !== "output") {
     return null;
   }
   if (typeof body.body !== "string" || typeof body.byteLength !== "number" || typeof body.digest !== "string") {

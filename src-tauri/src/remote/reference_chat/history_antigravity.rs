@@ -20,7 +20,7 @@
 use serde_json::Value;
 
 use super::history_parse::{
-    reference_bounded_tool_input, reference_field_u64, reference_native_patch_body, reference_tool_input,
+    reference_bounded_tool_input, reference_field_u64, reference_tool_input,
     reference_tool_summary, reference_usage_counts, ReferenceTurnLog,
 };
 use super::types::{
@@ -101,9 +101,6 @@ pub fn parse_antigravity_transcript(text: &str) -> Vec<ReferenceTurn> {
                         reference_tool_summary(args),
                         reference_bounded_tool_input(name, &payload, reference_tool_input(args)),
                     );
-                    if let Some(body) = reference_native_patch_body(name, &payload) {
-                        log.push_diff(at, &body);
-                    }
                 }
                 log.annotate(
                     ReferenceNativeHistoryKind::Antigravity,

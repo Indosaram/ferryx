@@ -498,8 +498,6 @@ function canonicalPart(part: ReferencePart): Record<string, unknown> | null {
       };
     case "taskResult":
       return { kind: "taskResult", tasks: part.tasks.map(canonicalTask), ...id };
-    case "diff":
-      return { kind: "diff", patch: canonicalPayload(part.patch), ...id };
     default:
       return null;
   }

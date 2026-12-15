@@ -3,7 +3,6 @@ import {
   ArrowLeft,
   Check,
   GitBranch,
-  GitCompare,
   Globe,
   Keyboard,
   Mail,
@@ -53,7 +52,6 @@ export type CommandPaletteProps = {
   tabs: WorkspaceTab[];
   onSelectWorktree: (worktree: Worktree) => void;
   onSelectTab: (tabId: string) => void;
-  onShowChanges?: () => void;
   onNewWindow?: () => void;
   /** Splits the focused terminal pane and puts a fresh browser surface in the new pane. */
   onSplitWithBrowser?: () => void;
@@ -105,7 +103,6 @@ export function CommandPalette({
   tabs,
   onSelectWorktree,
   onSelectTab,
-  onShowChanges,
   onNewWindow,
   onSplitWithBrowser,
   onSplitWithRemoteDesktop,
@@ -151,7 +148,6 @@ export function CommandPalette({
 
   const filteredCommands = useMemo(() => {
     const commands: PaletteCommand[] = [];
-    if (onShowChanges) commands.push({ id: "show-changes", title: "Show changes", run: onShowChanges, icon: GitCompare });
     if (onNewWindow) commands.push({ id: "window.new", title: "New Window", run: onNewWindow, icon: AppWindow });
     if (onOpenMail) commands.push({ id: "mail.open", title: "Open Mail", run: onOpenMail, icon: Mail });
     if (onSplitWithBrowser) {
@@ -215,7 +211,6 @@ export function CommandPalette({
     normalizedQuery,
     onNewWindow,
     onOpenMail,
-    onShowChanges,
     onSplitWithBrowser,
     onSplitWithRemoteDesktop,
     onSplitWithMail,

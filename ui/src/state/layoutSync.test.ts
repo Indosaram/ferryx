@@ -4,7 +4,7 @@ import { serializeWorkspaceState } from "../lib/sessionPersistence";
 
 import {
   createBrowserPaneContent,
-  createChangesPaneContent,
+  createDagPaneContent,
   createFilePaneContent,
   createRemoteDesktopPaneContent,
   isTerminalTab,
@@ -662,29 +662,40 @@ describe("non-terminal pane leaves", () => {
     expect(firstTerminalTab(layout).sessionId).toBe("s1");
   });
 
-  it("restores changes, dag and remoteDesktop leaves from their metadata", () => {
-    const doc: SharedLayout = {
+  it("restores dag and remoteDesktop leaves and drops retired changes leaves and tabs", () => {
+    // A document an older window published may still name the retired Changes pane.
+    const doc = decodeSharedLayout({
       workspaceId: "ws",
       revision: 1,
-      tabs: [{
-        id: "tab", kind: "terminal", label: "tab", pinned: false,
-        paneTree: {
-          type: "split", direction: "horizontal", ratio: 0.5,
-          first: { type: "leaf", leafId: "l-changes", backendSessionId: "", paneKind: "changes" },
-          second: {
-            type: "split", direction: "vertical", ratio: 0.5,
-            first: { type: "leaf", leafId: "l-dag", backendSessionId: "", paneKind: "dag", dagRunId: "run-1" },
-            second: { type: "leaf", leafId: "l-rd", backendSessionId: "", paneKind: "remoteDesktop", hostId: "host-1" },
+      tabs: [
+        {
+          id: "tab", kind: "terminal", label: "tab", pinned: false,
+          paneTree: {
+            type: "split", direction: "horizontal", ratio: 0.5,
+            first: { type: "leaf", leafId: "l-changes", backendSessionId: "", paneKind: "changes" },
+            second: {
+              type: "split", direction: "vertical", ratio: 0.5,
+              first: { type: "leaf", leafId: "l-dag", backendSessionId: "", paneKind: "dag", dagRunId: "run-1" },
+              second: { type: "leaf", leafId: "l-rd", backendSessionId: "", paneKind: "remoteDesktop", hostId: "host-1" },
+            },
           },
         },
-      }],
-    };
+        { id: "changes-tab", kind: "changes", label: "Changes", pinned: false, paneTree: null },
+        {
+          id: "only-changes", kind: "terminal", label: "only", pinned: false,
+          paneTree: { type: "leaf", leafId: "l-only", backendSessionId: "", paneKind: "changes" },
+        },
+      ],
+    });
+    expect(doc.tabs.map((tab) => tab.id)).toEqual(["tab"]);
+    expect(doc.tabs[0].paneTree).toMatchObject({ type: "split", direction: "vertical" });
     const { layout } = applySharedLayout(createLayoutState(), doc, () => null);
     const contents = layout.layoutsByTabId.tab.contentsByLeafId ?? {};
-    expect(contents["l-changes"]).toMatchObject({ kind: "changes" });
+    expect(contents["l-changes"]).toBeUndefined();
     expect(contents["l-dag"]).toMatchObject({ kind: "dag", dag: { runId: "run-1" } });
     expect(contents["l-rd"]).toEqual(createRemoteDesktopPaneContent("host-1"));
-    expect(Object.values(layout.layoutsByTabId.tab.sessionIdsByLeafId)).toEqual(["", "", ""]);
+    expect(Object.values(layout.layoutsByTabId.tab.sessionIdsByLeafId)).toEqual(["", ""]);
+    expect(JSON.stringify(toSharedLayout(layout, {}))).not.toContain('"changes"');
   });
 
   it("keeps a browser tab as a bare entry with no pane tree", () => {
@@ -693,7 +704,7 @@ describe("non-terminal pane leaves", () => {
     };
     const layout = layoutReducer(createLayoutState([browser], "browser"), {
       type: "SPLIT_PANE", tabId: "browser", direction: "horizontal", newLeafId: "leaf-extra",
-      content: createChangesPaneContent({ workspaceId: "ws", worktreePath: "/repo/main", worktree: null }),
+      content: createDagPaneContent({ runId: null }),
     });
     // A single-pane non-terminal tab has no leaf metadata to publish at all.
     expect(toSharedLayout(layout, {}, undefined, "/repo")).toEqual([

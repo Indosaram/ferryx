@@ -151,7 +151,6 @@ type SidebarProps = {
   onCreateWorktree: (project?: RegisteredProject) => void;
   onDeleteWorktree?: (worktree: Worktree) => void;
   onResetAgentState?: (worktree: Worktree) => void;
-  onShowChanges?: (worktree: Worktree) => void;
   onManageDisk?: (project: RegisteredProject) => void;
   onOpenHistory?: (project: RegisteredProject) => void;
   onOpenCommandPalette?: () => void;
@@ -238,7 +237,6 @@ export function Sidebar({
   onCreateWorktree,
   onDeleteWorktree = noop,
   onResetAgentState,
-  onShowChanges,
   onManageDisk,
   onOpenHistory,
   onOpenSettings,
@@ -672,7 +670,6 @@ export function Sidebar({
           ...(onResetAgentState
             ? { onResetAgentState: (target: Worktree) => void handleRowResetAgentState(target, node.groupId) }
             : {}),
-          onShowChanges,
           sortableWorkspaceId: node.groupId,
           agentsByPath,
           laneState: row.lifecycle,

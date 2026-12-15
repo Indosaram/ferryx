@@ -421,15 +421,9 @@ async fn handle_session_update(
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_owned();
-                            let new_text = item
-                                .get("newText")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
                             diffs.push(FileChangeEntry {
                                 path,
                                 kind: "edit".into(),
-                                diff: new_text,
                             });
                         }
                         _ => {

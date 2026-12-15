@@ -680,6 +680,9 @@ const MAX_SHARED_WORKTREE_KEY_BYTES: usize = 4 + 128;
 const MAX_SHARED_FILE_REL_PATH_BYTES: usize = 512;
 /// Leaf kinds the shared document may name.
 const SHARED_PANE_KINDS: [&str; 6] = ["terminal", "browser", "file", "changes", "dag", "remoteDesktop"];
+/// The retired desktop Changes pane. An older publisher still names it as a leaf `paneKind` or a
+/// tab `kind`, so it stays readable, but [`drop_retired_shared_panes`] removes it before storing.
+const RETIRED_CHANGES_KIND: &str = "changes";
 
 /// Whether `key` names a worktree bucket the shared layout may be scoped to.
 ///
@@ -750,6 +753,43 @@ pub fn validate_shared_provider_session(session: &SharedProviderSession) -> bool
 /// Whether a leaf's declared `pane_kind` is one this contract knows.
 pub fn validate_shared_pane_kind(kind: &str) -> bool {
     SHARED_PANE_KINDS.contains(&kind)
+}
+
+/// The tabs with every retired Changes pane removed: a Changes tab is dropped, a Changes leaf is
+/// cut from its split (the sibling takes the split's place), and a tab left with no leaf is
+/// dropped. Every other tab and leaf is kept as published.
+pub fn drop_retired_shared_panes(tabs: Vec<SharedTab>) -> Vec<SharedTab> {
+    fn without_retired(pane: SharedPane) -> Option<SharedPane> {
+        match pane {
+            SharedPane::Leaf { pane_kind: Some(kind), .. } if kind == RETIRED_CHANGES_KIND => None,
+            SharedPane::Split {
+                direction,
+                ratio,
+                first,
+                second,
+            } => match (without_retired(*first), without_retired(*second)) {
+                (Some(first), Some(second)) => Some(SharedPane::Split {
+                    direction,
+                    ratio,
+                    first: Box::new(first),
+                    second: Box::new(second),
+                }),
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            },
+            leaf => Some(leaf),
+        }
+    }
+    tabs.into_iter()
+        .filter(|tab| tab.kind != RETIRED_CHANGES_KIND)
+        .filter_map(|mut tab| match tab.pane_tree.take() {
+            None => Some(tab),
+            Some(tree) => {
+                tab.pane_tree = Some(without_retired(tree)?);
+                Some(tab)
+            }
+        })
+        .collect()
 }
 
 /// One workspace's layout document: tabs and pane structure only, never view state

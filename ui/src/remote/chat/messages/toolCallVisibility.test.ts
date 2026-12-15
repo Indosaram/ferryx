@@ -32,11 +32,6 @@ const tasks = (overrides: Partial<Extract<ReferencePart, { kind: "taskResult" }>
   id: "tasks",
   ...overrides,
 });
-const diff: ReferencePart = {
-  kind: "diff",
-  patch: { ref: "p", byteLength: 4, digest: "d", truncated: false },
-  id: "diff",
-};
 
 describe("toolCallVisibility", () => {
   it("validates the four reference modes", () => {
@@ -49,7 +44,7 @@ describe("toolCallVisibility", () => {
   });
 
   it("shows everything on all", () => {
-    const parts = [text("a"), tool(), thinking("b"), diff];
+    const parts = [text("a"), tool(), thinking("b"), tasks()];
     expect(filterPartsForVisibility(parts, "all")).toEqual(parts);
   });
 
@@ -66,7 +61,7 @@ describe("toolCallVisibility", () => {
   });
 
   it("hide-all drops every call but keeps thinking", () => {
-    const parts = [tool({ status: "running" }), thinking("t"), tasks(), diff, text("a")];
+    const parts = [tool({ status: "running" }), thinking("t"), tasks(), text("a")];
     expect(filterPartsForVisibility(parts, "hide-all")).toEqual([thinking("t"), text("a")]);
   });
 

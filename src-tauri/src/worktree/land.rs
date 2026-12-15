@@ -32,8 +32,6 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// Tauri event carrying [`LandProgress`].
-pub const WORKTREE_LAND_PROGRESS_EVENT: &str = "worktree_land_progress";
 /// Fresh re-fetch + replay cycles after a clean non-fast-forward rejection.
 pub const LAND_MAX_PUSH_RACE_RETRIES: u32 = 2;
 /// Directory under the managed worktree root that holds temporary Land clones.

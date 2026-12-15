@@ -554,8 +554,8 @@ writes the primary checkout's working tree or index. The push is
 `git push --atomic origin HEAD:refs/heads/<base>`: never `--force`, never a `+` refspec,
 never notes or checkpoint refs. A clean non-fast-forward is re-fetched and replayed at most twice.
 
-The desktop registers the PR, Land, checkpoint and custody commands (`cmd_github_pr_create`,
-`cmd_github_pr_merge`, `cmd_worktree_land`, `cmd_worktree_checkpoint_*`,
+PR creation, squash merge and Land are served only by the phone API routes; the desktop has no
+commands for them. The desktop registers the checkpoint and custody commands (`cmd_worktree_checkpoint_*`,
 `cmd_worktree_restore_retired`, `cmd_worktree_preview_purge_retired`,
 `cmd_worktree_purge_retired`). Panes take managed-worktree custody when they spawn and release
 it when they exit; at start the daemon releases custody that panes of an earlier run recorded

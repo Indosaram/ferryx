@@ -44,7 +44,7 @@ use serde_json::Value;
 
 use super::history_parse::{
     reference_apply_native_tool_status, reference_assign_result_status, reference_bounded_tool_input,
-    reference_diff_part, reference_native_model, reference_native_patch_body, reference_native_tool_status,
+    reference_native_model, reference_native_tool_status,
     reference_note_turn_meta, reference_push_orphan_result, reference_stamp_tool_call,
     reference_usage_from_object,
 };
@@ -241,13 +241,7 @@ pub fn parse_reference_gjc_history(text: &str) -> Vec<ReferenceTurn> {
                                 reference_apply_native_tool_status(&mut part, raw);
                             }
                         }
-                        let patch_body = block.get("name").and_then(Value::as_str).and_then(|name| {
-                            reference_native_patch_body(name, block.get("arguments").unwrap_or(&Value::Null))
-                        });
                         turns[at].parts.push(part);
-                        if let Some(body) = patch_body {
-                            turns[at].parts.push(reference_diff_part(&body));
-                        }
                     }
                 }
                 // a provider can place a result beside its call in the same assistant record
@@ -1226,6 +1220,6 @@ mod tests {
         assert_eq!(turns[1].meta.as_ref().unwrap().usage.as_ref().unwrap().input_tokens, Some(6));
         let ReferencePart::Tool { status, .. } = turns[1].parts.iter().find(|part| matches!(part, ReferencePart::Tool { .. })).unwrap() else { unreachable!() };
         assert_eq!(*status, Some(ReferenceToolStatus::Failed));
-        assert!(turns[1].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })));
+        assert!(!turns[1].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })), "diff parts are retired");
     }
 }

@@ -26,6 +26,31 @@ use tokio::net::TcpStream as LegacyStream;
 use tokio::net::UnixStream as LegacyStream;
 use tokio::sync::broadcast;
 
+/// The predecessors a daemon routes sessions to. [`TerminalService`] owns the list and the
+/// [`SessionRouter`] built over it shares it, so a pane ending in the terminal layer can drop its
+/// stale route without a handle on the router.
+pub(crate) type LegacyRoutes = Arc<RwLock<Vec<Arc<LegacyPeer>>>>;
+
+/// Drops an ended pane's id from every predecessor confirmed dead that still routes it.
+///
+/// A pane inherited from a predecessor stays on that predecessor's route after it exits here, so
+/// [`SessionRouter::find_legacy_peer_for_session`] would send the id to a dead socket and the
+/// listing could never drop the dead peer, whose ids must all be served here first. A live
+/// predecessor is left alone: its own listing is the authority on what it routes.
+#[cfg(unix)]
+pub(crate) async fn forget_ended_session_route(routes: &LegacyRoutes, session_id: &str) {
+    let peers = routes.read().clone();
+    for peer in peers {
+        if !peer.contains_session(session_id) || !peer.confirmed_dead().await {
+            continue;
+        }
+        peer.remove_session(session_id);
+        if let Err(error) = peer.persist_sessions().await {
+            tracing::warn!(session_id, %error, "An exited pane left a dead predecessor's route but the route could not be persisted");
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LegacyPeer {
     socket_path: PathBuf,
@@ -896,7 +921,7 @@ impl LegacyPeer {
 
 pub struct SessionRouter {
     terminal_service: Arc<TerminalService>,
-    legacy_peers: Arc<RwLock<Vec<Arc<LegacyPeer>>>>,
+    legacy_peers: LegacyRoutes,
     pub(crate) recovery_lock: tokio::sync::Mutex<()>,
     workspace_ids: RwLock<std::collections::HashMap<String, (String, Option<PathBuf>)>>,
 }
@@ -904,8 +929,8 @@ pub struct SessionRouter {
 impl SessionRouter {
     pub fn new(terminal_service: Arc<TerminalService>) -> Self {
         Self {
+            legacy_peers: Arc::clone(terminal_service.legacy_routes()),
             terminal_service,
-            legacy_peers: Arc::new(RwLock::new(Vec::new())),
             recovery_lock: tokio::sync::Mutex::new(()),
             workspace_ids: RwLock::new(std::collections::HashMap::new()),
         }
@@ -1061,15 +1086,7 @@ impl SessionRouter {
     /// a peer: a predecessor's session list can outlive the predecessor, and routing a session
     /// this daemon owns to a dead peer socket fails every request for it.
     pub fn find_legacy_peer_for_session(&self, session_id: &str) -> Option<Arc<LegacyPeer>> {
-        if self.terminal_service.get_session(session_id).is_some()
-            || self.terminal_service.keeper_serves(session_id)
-            || self.terminal_service.remote().contains(session_id)
-        {
-            return None;
-        }
-        if crate::terminal::paired_runtime::Runtime::owns(session_id)
-            && self.terminal_service.paired().contains(session_id)
-        {
+        if self.serves_locally(session_id) {
             return None;
         }
         let peers = self.legacy_peers.read();
@@ -1077,6 +1094,16 @@ impl SessionRouter {
             .iter()
             .find(|p| p.contains_session(session_id))
             .cloned()
+    }
+
+    /// Whether this daemon runs `session_id` itself: a local PTY, a keeper pane, an SSH controller
+    /// or a paired actor. Such a session is never routed to a predecessor.
+    fn serves_locally(&self, session_id: &str) -> bool {
+        self.terminal_service.get_session(session_id).is_some()
+            || self.terminal_service.keeper_serves(session_id)
+            || self.terminal_service.remote().contains(session_id)
+            || (crate::terminal::paired_runtime::Runtime::owns(session_id)
+                && self.terminal_service.paired().contains(session_id))
     }
 
     pub async fn list_sessions(&self) -> Vec<String> {
@@ -1761,6 +1788,48 @@ mod attach_snapshot_tests {
                 .await
                 .is_err(),
             "a second legacy connection was opened"
+        );
+    }
+}
+
+/// Live fleet QA 2026.1215.90 (O2): after a handover the successor kept the retired predecessor
+/// in its routes and polled its gone socket on every session listing, logging each failure.
+#[cfg(all(test, unix))]
+mod dead_predecessor_listing_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A predecessor socket named for a pid that has exited, left on disk as a refused endpoint.
+    fn dead_predecessor_socket(dir: &Path) -> PathBuf {
+        let mut process = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = process.id();
+        process.wait().unwrap();
+        let path = dir.join(format!("legacy-{pid}-1.sock"));
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        path
+    }
+
+    fn fixture() -> (tempfile::TempDir, crate::daemon::server::DaemonServer) {
+        let dir = tempfile::Builder::new().prefix("fxdp").tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let daemon = crate::daemon::server::DaemonServer::new_with_paths(
+            Some(dir.path().join("config")),
+            Some(dir.path().join("auth")),
+        );
+        (dir, daemon)
+    }
+
+    #[tokio::test]
+    async fn a_dead_predecessor_that_routes_nothing_is_dropped_by_the_first_listing() {
+        let (dir, daemon) = fixture();
+        let peer = Arc::new(LegacyPeer::new(dead_predecessor_socket(dir.path()), Vec::new()));
+        daemon.session_router.add_legacy_peer(Arc::clone(&peer));
+
+        daemon.session_router.list_sessions().await;
+
+        assert!(
+            daemon.session_router.legacy_peers().is_empty(),
+            "a predecessor confirmed gone with nothing left to route is still polled"
         );
     }
 }

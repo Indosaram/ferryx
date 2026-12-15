@@ -2,7 +2,6 @@ import {
   type AgentProviderSession,
   type AgentProviderSessionKey,
   createBrowserPaneContent,
-  createChangesPaneContent,
   createDagPaneContent,
   createFilePaneContent,
   createRemoteDesktopPaneContent,
@@ -23,7 +22,13 @@ import { normalizeLayout } from "./layout";
 import { clampRatio, collectLeafIds, type PaneDirection } from "./paneTree";
 
 /** Leaf kinds the shared document may name; mirrors the Rust `SHARED_PANE_KINDS` contract. */
-export const SHARED_PANE_KINDS = ["terminal", "browser", "file", "changes", "dag", "remoteDesktop"] as const;
+export const SHARED_PANE_KINDS = ["terminal", "browser", "file", "dag", "remoteDesktop"] as const;
+
+/**
+ * Compat: the retired Changes pane. A document an older window published may still name it as a
+ * leaf `paneKind` or a tab `kind`; the decoder accepts it and drops that leaf or tab. Never written.
+ */
+const RETIRED_CHANGES_KIND = "changes";
 
 export type SharedPaneKind = (typeof SHARED_PANE_KINDS)[number];
 
@@ -392,7 +397,6 @@ function sharedLeafMetadata(
     const fileRelPath = sharedFileRelPath(content.path, workspaceRoot);
     return { paneKind: "file", ...(fileRelPath ? { fileRelPath } : {}) };
   }
-  if (content.kind === "changes") return { paneKind: "changes" };
   if (content.kind === "remoteDesktop") {
     const hostId = nonEmpty(content.hostId);
     return { paneKind: "remoteDesktop", ...(hostId ? { hostId } : {}) };
@@ -518,7 +522,7 @@ export function applySharedLayout(
       continue;
     }
     const tabLayout = rebuildPaneLayout(sharedTab.paneTree, reuse, resolveSession, unattached,
-      currentLayout.layoutsByTabId?.[sharedTab.id], doc.workspaceId, options.workspaceRoot);
+      currentLayout.layoutsByTabId?.[sharedTab.id], options.workspaceRoot);
     layoutsByTabId[sharedTab.id] = tabLayout;
     tabs.push(rebuildTab(existing, sharedTab, tabLayout));
   }
@@ -651,7 +655,6 @@ function rebuildPaneLayout(
   resolveSession: ResolveLayoutSession,
   unattached: Set<string>,
   previous: TabPaneLayout | undefined,
-  workspaceId: string,
   workspaceRoot: string | null | undefined,
 ): TabPaneLayout {
   const sessionIdsByLeafId: Record<string, string> = {};
@@ -659,7 +662,7 @@ function rebuildPaneLayout(
 
   const visit = (node: SharedPane): TabPaneLayout["root"] => {
     if (node.type === "leaf") {
-      const restored = restoreLeafContent(node, workspaceId, workspaceRoot);
+      const restored = restoreLeafContent(node, workspaceRoot);
       if (restored) {
         // A non-terminal leaf owns no backend session: an empty frontend id is the "no PTY"
         // marker, so no `shared-session:` ghost terminal is minted for it.
@@ -724,7 +727,6 @@ function rebuildPaneLayout(
  */
 function restoreLeafContent(
   node: Extract<SharedPane, { type: "leaf" }>,
-  workspaceId: string,
   workspaceRoot: string | null | undefined,
 ): PaneContent | null {
   const kind = node.paneKind;
@@ -745,11 +747,6 @@ function restoreLeafContent(
       previewId: "",
     });
   }
-  if (kind === "changes") {
-    // The checkout is local: the document only says "a changes pane lives here", so it is
-    // restored against the workspace it came from and the main checkout until a local path wins.
-    return createChangesPaneContent({ workspaceId, worktreePath: ".", worktree: null });
-  }
   if (kind === "remoteDesktop") return createRemoteDesktopPaneContent(node.hostId ?? "");
   if (kind === "dag") return createDagPaneContent({ runId: node.dagRunId ?? null });
   return null;
@@ -765,18 +762,23 @@ export function decodeSharedLayout(value: unknown): SharedLayout {
   if (revision === null) invalid("layout.revision");
   const worktreeKey = decodeWorktreeKey(record.worktreeKey);
   if (!Array.isArray(record.tabs)) invalid("layout.tabs");
-  const tabs = record.tabs.map((raw, index): SharedTab => {
+  const tabs = record.tabs.flatMap((raw, index): SharedTab[] => {
     const tab = asRecord(raw, `layout.tabs[${index}]`);
     if (typeof tab.id !== "string" || !tab.id) invalid("layout.tab.id");
     if (typeof tab.label !== "string") invalid("layout.tab.label");
     if (typeof tab.pinned !== "boolean") invalid("layout.tab.pinned");
-    return {
+    // Compat: a retired Changes tab is dropped, as is a tab whose every leaf was one.
+    if (tab.kind === RETIRED_CHANGES_KIND) return [];
+    const hasPaneTree = tab.paneTree !== null && tab.paneTree !== undefined;
+    const paneTree = hasPaneTree ? decodeSharedPane(tab.paneTree) : null;
+    if (hasPaneTree && !paneTree) return [];
+    return [{
       id: tab.id,
       kind: typeof tab.kind === "string" ? tab.kind : "terminal",
       label: tab.label,
       pinned: tab.pinned,
-      paneTree: tab.paneTree === null || tab.paneTree === undefined ? null : decodeSharedPane(tab.paneTree),
-    };
+      paneTree,
+    }];
   });
   return {
     workspaceId,
@@ -799,11 +801,13 @@ function decodeOptionalText(value: unknown, what: string): string | undefined {
   return value;
 }
 
-function decodeSharedPane(value: unknown): SharedPane {
+/** `null` when the subtree held only retired Changes leaves (compat: those are dropped). */
+function decodeSharedPane(value: unknown): SharedPane | null {
   const node = asRecord(value, "pane");
   if (node.type === "leaf") {
     if (typeof node.leafId !== "string" || !node.leafId) invalid("pane.leafId");
     if (typeof node.backendSessionId !== "string") invalid("pane.backendSessionId");
+    if (node.paneKind === RETIRED_CHANGES_KIND) return null;
     const metadata: SharedPaneLeafMetadata = {};
     if (node.paneKind !== undefined && node.paneKind !== null) {
       if (!isSharedPaneKind(node.paneKind)) invalid("pane.paneKind");
@@ -839,13 +843,11 @@ function decodeSharedPane(value: unknown): SharedPane {
   if (node.type === "split") {
     if (node.direction !== "horizontal" && node.direction !== "vertical") invalid("pane.direction");
     const ratio = typeof node.ratio === "number" && Number.isFinite(node.ratio) ? node.ratio : invalid("pane.ratio");
-    return {
-      type: "split",
-      direction: node.direction,
-      ratio,
-      first: decodeSharedPane(node.first),
-      second: decodeSharedPane(node.second),
-    };
+    const first = decodeSharedPane(node.first);
+    const second = decodeSharedPane(node.second);
+    // A split that lost one side to a retired leaf collapses to the side that is left.
+    if (!first || !second) return first ?? second;
+    return { type: "split", direction: node.direction, ratio, first, second };
   }
   return invalid("pane.type");
 }

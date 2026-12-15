@@ -95,10 +95,10 @@ function rowSelector(workspaceId: string, slug: string | null): string {
   return `[data-testid="remote-sidebar-row"][data-workspace-id="${CSS.escape(workspaceId)}"][data-worktree-slug="${CSS.escape(slug ?? "")}"]`;
 }
 
-/** The select button of one sidebar row, or null when it is not rendered. */
+/** The select button of one sidebar row (its first button; a phone row may add Delete), or null when it is not rendered. */
 export function querySidebarRow(workspaceId: string, slug: string | null, root: ParentNode = document): HTMLElement | null {
   const row = root.querySelector<HTMLElement>(rowSelector(workspaceId, slug));
-  return row ? within(row).getByRole("button") : null;
+  return row ? within(row).getAllByRole("button")[0] : null;
 }
 
 /** Waits for one sidebar row and returns its select button. */

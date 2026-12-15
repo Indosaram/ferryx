@@ -1,6 +1,7 @@
 use super::workspace_service::DaemonWorkspaceService;
 use crate::remote::machine_protocol::{
-    validate_shared_agent_type, validate_shared_file_rel_path, validate_shared_pane_kind,
+    drop_retired_shared_panes, validate_shared_agent_type, validate_shared_file_rel_path,
+    validate_shared_pane_kind,
     validate_shared_provider_session, SharedLayout, SharedPane, SharedTab,
 };
 #[path = "retained_recovery.rs"]
@@ -1246,7 +1247,7 @@ impl DaemonSessionService {
                 workspace_id: workspace_id.to_owned(),
                 worktree_key: worktree_key.map(str::to_owned),
                 revision: current.revision.saturating_add(1),
-                tabs,
+                tabs: drop_retired_shared_panes(tabs),
             };
             if !layouts.contains_key(&key) && layouts.len() >= MAX_LAYOUT_BUCKETS {
                 let oldest = layouts

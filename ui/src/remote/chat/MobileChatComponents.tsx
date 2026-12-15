@@ -46,7 +46,6 @@ import {
   type ReferenceTaskResult,
 } from "./referenceTypes";
 import {
-  ReferenceDiffPart,
   ReferenceStatusBadge,
   ReferenceWorkGroup,
   groupReferenceWorkParts,
@@ -616,8 +615,6 @@ export interface ReferencePartRenderContext {
   onLoadPayload?: (payload: ReferencePayloadRef) => void;
   /** The payload ref a load is in flight for, so its button reads as busy. */
   loadingPayloadRef?: string | null;
-  /** Open a recorded file change as a reviewable diff (activity-log.md "Open diff"). */
-  onOpenDiff?: (part: Extract<ReferencePart, { kind: "diff" }>) => void;
 }
 
 /** A turn's own timestamp, as the chat prints it: ISO string, epoch millis, or as given. */
@@ -1648,8 +1645,6 @@ export const ReferencePartView: React.FC<{
       );
     case "taskResult":
       return <ReferenceTaskResultsBlock part={part} className={className} />;
-    case "diff":
-      return <ReferenceDiffPart part={part} context={context} className={className} />;
     default: {
       // Kinds the frozen union may grow into: a proposed plan and a visual reply.
       // Anything else renders nothing new, exactly as before.
@@ -1677,7 +1672,7 @@ export const ReferencePartView: React.FC<{
 };
 
 function referenceMemberHidden(part: ReferencePart, hideWork: boolean): boolean {
-  return hideWork && (part.kind === "tool" || part.kind === "thinking" || part.kind === "diff");
+  return hideWork && (part.kind === "tool" || part.kind === "thinking");
 }
 
 function renderReferenceWorkMember(
@@ -1702,9 +1697,6 @@ function renderReferenceWorkMember(
       </div>
     );
   }
-  if (part.kind === "diff") {
-    return <ReferenceDiffPart key={key} part={part} context={context} partKey={key} />;
-  }
   if (part.kind === "taskResult") {
     const local = nesting.localTasks.get(index) ?? part.tasks;
     if (local.length === 0) return null;
@@ -1722,7 +1714,7 @@ function renderReferenceWorkMember(
 /** Every part of one turn, in the order the transcript recorded them. */
 export const ReferencePartList: React.FC<{
   parts: readonly ReferencePart[];
-  /** Skip tool, thinking, and diff parts; keys stay on the original index so the rest never remount. */
+  /** Skip tool and thinking parts; keys stay on the original index so the rest never remount. */
   hideWork?: boolean;
   context?: ReferencePartRenderContext;
   timestamp?: string | number | null;
@@ -1769,22 +1761,12 @@ export const ReferencePartList: React.FC<{
           );
         }
         const visible = segment.members.filter((member) => !referenceMemberHidden(member.part, hideWork));
-        const diffs = visible.filter((member) => member.part.kind === "diff");
-        const rows = visible.filter((member) => member.part.kind !== "diff");
-        const diffNodes = diffs
+        const rowNodes = visible
           .map((member) => renderReferenceWorkMember(member, nesting, context))
           .filter((node) => node !== null);
-        const rowNodes = rows
-          .map((member) => renderReferenceWorkMember(member, nesting, context))
-          .filter((node) => node !== null);
-        if (diffNodes.length + rowNodes.length === 0) return null;
-        if (!referenceWorkGroupNeedsChrome(segment.members) || rowNodes.length === 0) {
-          return (
-            <React.Fragment key={segment.key}>
-              {diffNodes}
-              {rowNodes}
-            </React.Fragment>
-          );
+        if (rowNodes.length === 0) return null;
+        if (!referenceWorkGroupNeedsChrome(segment.members)) {
+          return <React.Fragment key={segment.key}>{rowNodes}</React.Fragment>;
         }
         return (
           <ReferenceWorkGroup
@@ -1795,7 +1777,6 @@ export const ReferencePartList: React.FC<{
             running={referenceWorkGroupRunning(segment.members)}
             completed={referenceWorkGroupCompleted(segment.members)}
             status={referenceWorkGroupSharedStatus(segment.members)}
-            pinned={diffNodes}
           >
             {rowNodes}
           </ReferenceWorkGroup>

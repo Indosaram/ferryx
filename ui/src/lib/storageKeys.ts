@@ -79,14 +79,6 @@ export function sidebarWidthStorageKey(mode: string): string {
   return `${SIDEBAR_WIDTH_STORAGE_KEY}.${mode}`;
 }
 
-/**
- * The Changes panel's line notes for one worktree: `ferryx.diffNotes.<worktreePath>`, kept in
- * `sessionStorage` only (notes are per session). New key, so it has no legacy counterpart.
- */
-export function diffNotesStorageKey(worktreePath: string): string {
-  return `ferryx.diffNotes.${worktreePath}`;
-}
-
 /** The canonical per-host direct-route key: `ferryx.remote.directCandidates.<hostId>`. */
 export function remoteDirectCandidatesStorageKey(hostId: string): string {
   return `${REMOTE_DIRECT_CANDIDATES_PREFIX}${hostId}`;
@@ -195,6 +187,29 @@ export const RETIRED_STORAGE_KEYS: readonly string[] = [
   "rorca.notifications.history:v1",
   "orca.notifications.history:v1",
 ];
+
+/**
+ * Prefixes of retired per-session stores. Compat: `ferryx.diffNotes.<worktreePath>` held the
+ * removed Changes panel's line notes.
+ */
+export const RETIRED_SESSION_STORAGE_PREFIXES: readonly string[] = ["ferryx.diffNotes."];
+
+/** Deletes every `sessionStorage` key under a retired prefix. Safe to run on every start. */
+export function removeRetiredSessionStorageKeys(
+  storage: Pick<Storage, "length" | "key" | "removeItem"> | null = typeof window !== "undefined" && window.sessionStorage ? window.sessionStorage : null,
+): void {
+  if (!storage) return;
+  try {
+    const doomed: string[] = [];
+    for (let index = 0; index < storage.length; index += 1) {
+      const key = storage.key(index);
+      if (key && RETIRED_SESSION_STORAGE_PREFIXES.some((prefix) => key.startsWith(prefix))) doomed.push(key);
+    }
+    for (const key of doomed) storage.removeItem(key);
+  } catch {
+    // ignore disabled storage
+  }
+}
 
 /** Deletes every retired key, window-scoped copies included. Safe to run on every start. */
 export function removeRetiredStorageKeys(

@@ -282,27 +282,6 @@ describe("WorktreeList actions", () => {
     expect(deleteButtons[0]).toBeEnabled();
   });
 
-  it("offers a visible Show changes button on the main checkout and managed rows", () => {
-    const onShowChanges = vi.fn();
-    render(
-      <WorktreeList
-        worktrees={[rootWorktree, worktree]}
-        repoRoot="/repo"
-        activePath={rootWorktree.path}
-        agents={[]}
-        statuses={{}}
-        onSelect={vi.fn()}
-        onDelete={vi.fn()}
-        onShowChanges={onShowChanges}
-      />,
-    );
-
-    const buttons = screen.getAllByRole("button", { name: "Show changes" });
-    expect(buttons).toHaveLength(2);
-    fireEvent.click(buttons[0]);
-    expect(onShowChanges).toHaveBeenCalledExactlyOnceWith(rootWorktree);
-  });
-
   it("triggers worktree creation from the worktree row action when provided", () => {
     const onCreateWorktree = vi.fn();
     render(
@@ -584,6 +563,30 @@ describe("WorktreeList actions", () => {
 
     onAction("reset-agent-state");
     expect(onResetAgentState).toHaveBeenCalledWith(worktree);
+  });
+
+  it("offers no git write or changes item in the row context menu", () => {
+    nativeMenu.openNativePopupMenu.mockResolvedValue(() => undefined);
+    render(
+      <WorktreeList
+        worktrees={[worktree]}
+        activePath=""
+        agents={[]}
+        statuses={{}}
+        onSelect={vi.fn()}
+        onDelete={vi.fn()}
+        onResetAgentState={vi.fn()}
+      />,
+    );
+
+    fireEvent.contextMenu(screen.getByText("feature").closest(".group\\/worktree-row")!, { clientX: 100, clientY: 100 });
+
+    const labels = lastMenuCall().items.map((item) => item.label ?? "");
+    expect(labels.length).toBeGreaterThan(0);
+    for (const label of labels) {
+      expect(label).not.toMatch(/commit|push|land|pull request|merge|changes/i);
+    }
+    expect(screen.queryByRole("button", { name: /show changes|commit|push/i })).toBeNull();
   });
 
   it("displays managed slug for remote worktree with orca identity and renders + button", () => {

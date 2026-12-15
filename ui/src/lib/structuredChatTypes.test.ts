@@ -41,7 +41,7 @@ const EVERY_KIND: readonly unknown[] = [
     type: "fileChange",
     id: "f1",
     status: "failed",
-    changes: [{ path: "a.ts", kind: "update", diff: "@@" }],
+    changes: [{ path: "a.ts", kind: "update" }],
   },
   {
     seq: 7,
@@ -85,6 +85,22 @@ describe("structured part decoding", () => {
       "newSession",
     ]);
     expect(decoded.every((part) => part.type !== "raw")).toBe(true);
+  });
+
+  it("reads an older fileChange row that still carries a diff body and drops the body", () => {
+    const [change] = decodeStructuredParts({
+      parts: [
+        { seq: 1, tsMs: 1, type: "fileChange", id: "f", status: "completed", changes: [{ path: "a.ts", kind: "update", diff: "@@ -1 +1 @@" }] },
+      ],
+    });
+    expect(change).toEqual({
+      seq: 1,
+      tsMs: 1,
+      type: "fileChange",
+      id: "f",
+      status: "completed",
+      changes: [{ path: "a.ts", kind: "update" }],
+    });
   });
 
   it("keeps every optional toolCall field and omits the ones the wire omitted", () => {

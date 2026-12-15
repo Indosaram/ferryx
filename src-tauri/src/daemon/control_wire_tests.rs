@@ -65,6 +65,19 @@ fn prepared_v5_predecessor(root: &std::path::Path) -> (Arc<DaemonServer>, std::p
     (server, legacy)
 }
 
+/// A GUI from before mobile-standalone-diff-removal still asks for terminal turn sources; the
+/// daemon answers an empty list instead of an unknown-request error.
+#[tokio::test]
+async fn turn_sources_is_answered_with_an_empty_compat_list() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Arc::new(DaemonServer::new_with_paths(Some(root.path().join("config")), Some(root.path().join("auth"))));
+    let request = DaemonRequest::TurnSources { worktree_path: "/repo/wt".into(), session_id: Some("pty-1".into()) };
+    match data_exchange(&server, request).await {
+        DaemonResponse::TurnSourcesOk { sources } => assert!(sources.is_empty(), "{sources:?}"),
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
 /// CommitHandoverOk dropped after the predecessor recorded Retired: the candidate reads the
 /// decision, is the owner, and serves; the predecessor accepts nothing more.
 #[cfg(unix)]

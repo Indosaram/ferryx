@@ -4,10 +4,8 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { ReferencePartList } from "./MobileChatComponents";
 import { MobileChatMessage } from "./MobileChatMessage";
 import {
-  REFERENCE_DIFF_INLINE_LIMIT,
   referencePartKey,
   referenceWorkGroupKey,
-  summarizeReferenceDiff,
   type ReferenceWorkMember,
 } from "./referenceWorkGroup";
 import type { ReferencePart, ReferencePayloadRef, ReferenceTaskResult } from "./referenceTypes";
@@ -38,26 +36,6 @@ function task(overrides: Partial<ReferenceTaskResult> = {}): ReferenceTaskResult
 function payload(overrides: Partial<ReferencePayloadRef> = {}): ReferencePayloadRef {
   return { ref: "payload-1", byteLength: 12, digest: "abc", truncated: false, ...overrides };
 }
-
-function diff(overrides: Partial<Extract<ReferencePart, { kind: "diff" }>> & { body?: string } = {}): ReferencePart {
-  const { body, ...rest } = overrides;
-  return {
-    kind: "diff",
-    patch: payload(),
-    ...(body !== undefined ? { body } : {}),
-    ...rest,
-  } as ReferencePart;
-}
-
-const SMALL_PATCH = [
-  "*** Begin Patch",
-  "*** Update File: src/a.ts",
-  "@@",
-  "-old",
-  "+new",
-  "+newer",
-  "*** End Patch",
-].join("\n");
 
 describe("work group keys", () => {
   it("keys a group by the first part id and falls back to index only when that id is absent", () => {
@@ -248,61 +226,7 @@ describe("turn usage", () => {
   });
 });
 
-describe("diff summary", () => {
-  it("counts files and hunks in a codex patch and a unified diff", () => {
-    expect(summarizeReferenceDiff(SMALL_PATCH)).toEqual({
-      files: [{ path: "src/a.ts", additions: 2, deletions: 1 }],
-      additions: 2,
-      deletions: 1,
-    });
-    const unified = [
-      "diff --git a/src/a.ts b/src/a.ts",
-      "--- a/src/a.ts",
-      "+++ b/src/a.ts",
-      "@@ -1 +1 @@",
-      "-old",
-      "+new",
-      "diff --git a/src/b.ts b/src/b.ts",
-      "--- a/src/b.ts",
-      "+++ b/src/b.ts",
-      "@@ -1 +1 @@",
-      "+only",
-    ].join("\n");
-    expect(summarizeReferenceDiff(unified).files).toEqual([
-      { path: "src/a.ts", additions: 1, deletions: 1 },
-      { path: "src/b.ts", additions: 1, deletions: 0 },
-    ]);
-  });
-
-  it("shows file counts and a small inline body, and withholds a large body", () => {
-    const { rerender } = render(<ReferencePartList parts={[diff({ id: "d1", body: SMALL_PATCH })]} />);
-    expect(screen.getByTestId("reference-diff-summary")).toHaveTextContent("src/a.ts");
-    // The counts are their own labelled group (t3code DiffStatLabel), not part of the file name.
-    expect(screen.getByTestId("diff-stat-label")).toHaveTextContent("+2");
-    expect(screen.getByTestId("diff-stat-label")).toHaveTextContent("-1");
-    expect(screen.getByTestId("reference-diff-body")).toHaveTextContent("+newer");
-
-    const large = `${SMALL_PATCH}\n${"x".repeat(REFERENCE_DIFF_INLINE_LIMIT)}`;
-    rerender(<ReferencePartList parts={[diff({ id: "d1", body: large })]} />);
-    expect(screen.getByTestId("reference-diff-summary")).toHaveTextContent("src/a.ts");
-    expect(screen.queryByTestId("reference-diff-body")).not.toBeInTheDocument();
-    expect(screen.queryByText("+newer")).not.toBeInTheDocument();
-  });
-
-  it("renders a payload ref as load details and does not invent file counts", () => {
-    const onLoadPayload = vi.fn();
-    const part = diff({ id: "d2", patch: payload({ ref: "patch-9", byteLength: 12, truncated: true }) });
-    render(<ReferencePartList parts={[part]} context={{ onLoadPayload }} />);
-
-    expect(screen.getByTestId("reference-diff-summary")).toHaveTextContent("Diff · 12 B · truncated");
-    expect(screen.getByTestId("reference-diff-summary")).not.toHaveTextContent("+");
-    expect(screen.queryByTestId("reference-diff-files")).not.toBeInTheDocument();
-    expect(onLoadPayload).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByTestId("reference-load-payload"));
-    expect(onLoadPayload).toHaveBeenCalledTimes(1);
-    expect(onLoadPayload).toHaveBeenCalledWith(payload({ ref: "patch-9", byteLength: 12, truncated: true }));
-  });
-
+describe("payload details", () => {
   it("offers load details for a tool output payload and leaves the rev2 whole-output control alone", () => {
     const onLoadPayload = vi.fn();
     const onRequestWholeOutput = vi.fn();

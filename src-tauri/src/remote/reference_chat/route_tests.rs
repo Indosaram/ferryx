@@ -1177,6 +1177,8 @@ async fn a_view_device_is_forbidden_from_mutating_a_mirror_visible_pane() {
     let path = fixture._root.path().join(format!("{provider}.jsonl"));
     let path_text = path.display().to_string();
     let patch = "*** Begin Patch\n*** Update File: notes.txt\n@@\n-old\n+new\n*** End Patch";
+    // Large enough that the tool part carries a fetchable output payload ref.
+    let output = "l".repeat(4_100);
     let transcript = format!(
         "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         serde_json::json!({"timestamp":"2026-10-06T09:00:00.000Z","type":"session_meta","payload":{"id":provider,"cwd":"project","cli_version":"0.1.0"}}),
@@ -1184,7 +1186,7 @@ async fn a_view_device_is_forbidden_from_mutating_a_mirror_visible_pane() {
         serde_json::json!({"timestamp":"2026-10-06T09:00:01.000Z","type":"event_msg","payload":{"type":"user_message","kind":"plain","message":"show the log"}}),
         serde_json::json!({"timestamp":"2026-10-06T09:00:01.100Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"show the log"}]}}),
         serde_json::json!({"timestamp":"2026-10-06T09:00:02.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"cat log\"}","call_id":"c-out"}}),
-        serde_json::json!({"timestamp":"2026-10-06T09:00:03.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c-out","output":"log line"}}),
+        serde_json::json!({"timestamp":"2026-10-06T09:00:03.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c-out","output":output}}),
         serde_json::json!({"timestamp":"2026-10-06T09:00:04.000Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"c-diff","input":patch}}),
     );
     std::fs::write(&path, transcript).expect("transcript");
@@ -1220,17 +1222,17 @@ async fn a_view_device_is_forbidden_from_mutating_a_mirror_visible_pane() {
     assert_eq!(status, 200, "a view device may read a mirror-visible pane: {body}");
     assert!(!body.contains(&path_text), "history leaked a path");
     let page: serde_json::Value = serde_json::from_str(&body).expect("history page");
-    let diff_ref = page["turns"]
+    let output_ref = page["turns"]
         .as_array()
         .into_iter()
         .flatten()
         .flat_map(|turn| turn["parts"].as_array().into_iter().flatten())
-        .find_map(|part| part["patch"]["ref"].as_str().map(str::to_string))
-        .expect("diff payload ref");
+        .find_map(|part| part["outputPayload"]["ref"].as_str().map(str::to_string))
+        .expect("output payload ref");
     let payload = format!(
         "{}?{query}&ref={}",
         fixture.route_for(&desktop, "payload"),
-        query_escape(&diff_ref)
+        query_escape(&output_ref)
     );
     let (status, body) = fixture
         .server
@@ -4267,38 +4269,30 @@ async fn a_payload_route_returns_the_body_and_types_stale_missing_and_oversize()
     assert!(!body.contains(&path_text), "history leaked a path");
     let page: serde_json::Value = serde_json::from_str(&body).expect("history page");
     let mut output_ref = None;
-    let mut diff_ref = None;
     let turns = page["turns"].as_array().expect("turns");
     for turn in turns {
         for part in turn["parts"].as_array().unwrap_or(&Vec::new()) {
+            assert_ne!(part["kind"], "diff", "diff parts are retired");
             if part["kind"] == "tool" {
                 if let Some(refer) = part["outputPayload"]["ref"].as_str() {
                     output_ref = Some(refer.to_string());
                 }
             }
-            if part["kind"] == "diff" {
-                if let Some(refer) = part["patch"]["ref"].as_str() {
-                    diff_ref = Some(refer.to_string());
-                }
-            }
         }
     }
     let output_ref = output_ref.expect("oversized output ref");
-    let diff_ref = diff_ref.expect("diff ref");
     assert!(output_ref.starts_with("fp1."), "{output_ref}");
-    assert!(!diff_ref.contains(&path_text));
 
     let payload = |refer: &str| format!("{}?{query}&ref={}", fixture.route("payload"), query_escape(refer));
+    // A diff ref an older page issued is retired: 404 PAYLOAD_RETIRED, not a transcript read.
+    let retired = super::payload::reference_payload_ref_as_retired_diff(&output_ref);
     let (status, body) = fixture
         .server
-        .request("GET", &payload(&diff_ref), Some(&fixture.control), None)
+        .request("GET", &payload(&retired), Some(&fixture.control), None)
         .await;
-    assert_eq!(status, 200, "{body}");
-    let loaded: serde_json::Value = serde_json::from_str(&body).expect("loaded");
-    assert_eq!(loaded["status"], "loaded");
-    assert_eq!(loaded["kind"], "diff");
-    assert_eq!(loaded["truncated"], false);
-    assert!(loaded["body"].as_str().is_some_and(|text| text.contains("*** Begin Patch")));
+    assert_eq!(status, 404, "a diff payload is retired: {body}");
+    let refused: serde_json::Value = serde_json::from_str(&body).expect("refusal");
+    assert_eq!(refused["error"]["code"], super::payload::REFERENCE_PAYLOAD_RETIRED_CODE, "{body}");
     assert!(!body.contains(&path_text), "payload leaked a path");
 
     let (status, body) = fixture
@@ -4317,7 +4311,7 @@ async fn a_payload_route_returns_the_body_and_types_stale_missing_and_oversize()
     );
     assert!(!body.contains(&path_text));
 
-    let forged = super::payload::reference_payload_ref_for_missing_part(&diff_ref);
+    let forged = super::payload::reference_payload_ref_for_missing_part(&output_ref);
     let (status, body) = fixture
         .server
         .request("GET", &payload(&forged), Some(&fixture.control), None)
@@ -4330,7 +4324,7 @@ async fn a_payload_route_returns_the_body_and_types_stale_missing_and_oversize()
     std::fs::write(&path, rewritten).expect("rewrite");
     let (status, body) = fixture
         .server
-        .request("GET", &payload(&diff_ref), Some(&fixture.control), None)
+        .request("GET", &payload(&output_ref), Some(&fixture.control), None)
         .await;
     assert_eq!(status, 410, "a stale generation is expired: {body}");
     assert!(body.contains("TARGET_EXPIRED"), "{body}");
@@ -4351,7 +4345,7 @@ async fn a_payload_route_returns_the_body_and_types_stale_missing_and_oversize()
     assert!(body.contains("INVALID_REQUEST"), "{body}");
     assert!(!body.contains("root:"));
 
-    let (status, body) = fixture.server.request("GET", &payload(&diff_ref), None, None).await;
+    let (status, body) = fixture.server.request("GET", &payload(&output_ref), None, None).await;
     assert_eq!(status, 401, "{body}");
     assert!(body.contains("UNAUTHORIZED"), "{body}");
 
@@ -4359,7 +4353,7 @@ async fn a_payload_route_returns_the_body_and_types_stale_missing_and_oversize()
         "codex",
         &fixture.daemon_epoch,
         "not-this-host",
-        &[("providerSessionId", provider.to_string()), ("ref", diff_ref.clone())],
+        &[("providerSessionId", provider.to_string()), ("ref", output_ref.clone())],
     );
     let (status, body) = fixture
         .server

@@ -16,7 +16,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use super::history_parse::{
-    reference_bounded_tool_input, reference_native_model, reference_native_patch_body,
+    reference_bounded_tool_input, reference_native_model,
     reference_timestamp, reference_tool_input, reference_tool_summary, reference_usage_from_object,
     ReferenceTurnLog,
 };
@@ -164,15 +164,6 @@ pub fn parse_opencode_projection(text: &str) -> Vec<ReferenceTurn> {
                             }
                             if let Some(status) = part.pointer("/state/status").and_then(Value::as_str) {
                                 log.tool_status(key, status);
-                            }
-                            if let Some(body) = reference_native_patch_body(name, &payload) {
-                                log.push_diff(at, &body);
-                            }
-                        }
-                        Some("patch") => {
-                            let body = part.get("diff").or_else(|| part.get("patch")).and_then(Value::as_str);
-                            if let Some(body) = body.filter(|body| !body.is_empty()) {
-                                log.push_diff(at, body);
                             }
                         }
                         _ => {}
@@ -335,7 +326,7 @@ mod tests {
         let turns = parse_reference_opencode_history(ReferenceNativeHistoryKind::Opencode, inline).unwrap();
         let ReferencePart::Tool { status, .. } = &turns[0].parts[0] else { panic!("{:?}", turns[0].parts) };
         assert_eq!(*status, Some(crate::remote::reference_chat::types::ReferenceToolStatus::Failed));
-        assert!(turns[0].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })));
+        assert!(!turns[0].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })), "diff parts are retired");
         let prose = r#"{"time_created":1,"info":{"role":"user"},"parts":[{"type":"text","text":"usage input 9 status failed"}]}"#;
         let turns = parse_reference_opencode_history(ReferenceNativeHistoryKind::Opencode, prose).unwrap();
         assert!(turns[0].meta.is_none());

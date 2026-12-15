@@ -13,6 +13,7 @@ import {
   REMOTE_DIRECT_CANDIDATES_PREFIX,
   remoteDirectCandidatesStorageKey,
   removeRemoteDirectCandidatesItem,
+  removeRetiredSessionStorageKeys,
   removeRetiredStorageKeys,
   RETIRED_STORAGE_KEYS,
   SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY,
@@ -133,6 +134,17 @@ describe("storageKeys unification and migration", () => {
     removeRetiredStorageKeys(localStorage);
 
     expect(Object.keys(localStorage).sort()).toEqual([NOTIFICATION_SETTINGS_STORAGE_KEY, PROJECTS_STORAGE_KEY].sort());
+  });
+
+  it("sweeps retired per-session prefixes and keeps every other session key", () => {
+    sessionStorage.setItem("ferryx.diffNotes./repo/wt/a", "[]");
+    sessionStorage.setItem("ferryx.diffNotes./repo", "[]");
+    sessionStorage.setItem("ferryx.other", "1");
+
+    removeRetiredSessionStorageKeys(sessionStorage);
+
+    expect(Object.keys(sessionStorage)).toEqual(["ferryx.other"]);
+    sessionStorage.clear();
   });
 
   it("never migrates a retired key forward", () => {

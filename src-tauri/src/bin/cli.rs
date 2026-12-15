@@ -318,6 +318,9 @@ fn main() -> std::process::ExitCode {
     }
     match parse_launch_mode(&args) {
         LaunchMode::Daemon => {
+            if let Some(code) = ferryx_lib::daemon::pid1_init::run_if_pid1() {
+                std::process::exit(code);
+            }
             let handover_from = match parse_handover_from(&args) {
                 Ok(value) => value,
                 Err(e) => {

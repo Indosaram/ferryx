@@ -76,7 +76,6 @@ import type {
   StructuredIpcError,
   TerminalLifecycle,
   TerminalLifecyclePayload,
-  ChangesTab,
   FileTab,
   RemoteDesktopTab,
   MailTab,
@@ -3566,41 +3565,6 @@ function useWorkspaceStoreCore({
     [dispatch],
   );
 
-  /**
-   * Opens (or focuses) the Changes tab of a checkout in that worktree's layout. The main
-   * checkout and unmanaged worktrees have no identity; the backend resolves them by path.
-   */
-  const openChangesTab = useCallback(
-    (worktree: Worktree, ownerWorkspaceId: string): string | null => {
-      const identity = worktreeIdentity(worktree);
-      const snapshot = stateRef.current;
-      const isChangesFor = (tab: WorkspaceTab) =>
-        tab.kind === "changes" && tab.worktreePath === worktree.path && tab.workspaceId === ownerWorkspaceId;
-      if (snapshot.activeWorktreePath !== worktree.path && snapshot.worktrees.some((candidate) => candidate.path === worktree.path)) {
-        dispatch({ type: "SELECT_WORKTREE", path: worktree.path });
-      }
-      const current = stateRef.current;
-      const existing = (current.activeWorktreePath === worktree.path ? current.layout.tabs : current.worktreeLayouts?.[worktree.path]?.tabs ?? [])
-        .find(isChangesFor);
-      if (existing) {
-        dispatch({ type: "ACTIVATE_TAB", tabId: existing.id });
-        return existing.id;
-      }
-      const tabId = createId("tab");
-      const tab: ChangesTab = {
-        kind: "changes",
-        id: tabId,
-        label: "Changes",
-        workspaceId: ownerWorkspaceId,
-        worktreePath: worktree.path,
-        worktree: identity,
-      };
-      dispatch({ type: "ADD_TAB_WITH_SESSION", tab, targetWorktreePath: worktree.path });
-      return tabId;
-    },
-    [dispatch],
-  );
-
   /** Opens (or focuses) the mail client. One mail tab per window: every account lives in it. */
   const openMailTab = useCallback((): string => {
     const existing = stateRef.current.layout.tabs.find((tab) => tab.kind === "mail");
@@ -3889,7 +3853,6 @@ function useWorkspaceStoreCore({
     openTab,
     createBrowserTab,
     openFilePreviewTab,
-    openChangesTab,
     openRemoteDesktopTab,
     openMailTab,
     openBrowserPane,

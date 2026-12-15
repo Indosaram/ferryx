@@ -634,6 +634,8 @@ type RemoteWorkspaceMirrorProps = {
   onSelect: (option: RemoteContextOption) => void;
   onCreateTerminal?: () => void;
   onCreateWorktree?: () => void;
+  /** Phone home rows: Delete on managed worktrees; absent hides it. */
+  onDeleteWorktree?: (target: RemoteSidebarTarget) => void;
   /** Phone: the no-terminal state offers a way back to the chat view. */
   onBackToChat?: () => void;
   creationError?: string | null;
@@ -801,6 +803,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
   onSelect,
   onCreateTerminal,
   onCreateWorktree,
+  onDeleteWorktree,
   onBackToChat,
   creationError,
   activeMachineId = null,
@@ -982,6 +985,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
           {...(inline || phoneDrawer ? {} : { onViewChange: changeView })}
           {...(supervisor && !inline && !phoneDrawer ? { supervisor } : {})}
           {...(onRetrySection ? { onRetrySection } : {})}
+          {...(inline && onDeleteWorktree ? { onDeleteWorktree } : {})}
           {...(onViewConnectionDetails ? { onViewConnectionDetails } : {})}
           {...(onSelectedMachineChange ? { onSelectedMachineChange } : {})}
           status={pickerStatus}

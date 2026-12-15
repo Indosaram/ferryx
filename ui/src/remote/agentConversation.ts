@@ -972,7 +972,6 @@ const REFERENCE_PART_KINDS: readonly ReferencePartKind[] = [
   "compact",
   "notice",
   "taskResult",
-  "diff",
 ];
 const REFERENCE_TEXT_PHASES: readonly ReferenceTextPhase[] = ["commentary", "finalAnswer"];
 const REFERENCE_SKILL_EVIDENCES = ["invocation", "instructions"] as const;
@@ -1100,6 +1099,8 @@ function optionalPartId(entry: Record<string, unknown>, detail: string) {
 function toReferencePart(raw: unknown, detail: string): ReferencePart | null {
   const entry = requireRecord(raw, detail);
   if (typeof entry.kind !== "string") malformed(`${detail}.kind is not a string`);
+  // An unknown kind is dropped. This includes the retired `diff` kind that older hosts still
+  // send: it is ignored on parse, never validated, so a malformed one cannot fail the page.
   if (!(REFERENCE_PART_KINDS as readonly string[]).includes(entry.kind)) return null;
   const kind = entry.kind as ReferencePartKind;
   switch (kind) {
@@ -1192,15 +1193,6 @@ function toReferencePart(raw: unknown, detail: string): ReferencePart | null {
           toReferenceTaskResult(task, `${detail}.tasks[${index}]`),
         ),
         ...optionalPartId(entry, detail),
-      };
-    }
-    case "diff": {
-      const body = optionalString(entry, "body", detail);
-      return {
-        kind: "diff",
-        patch: toReferencePayloadRef(entry.patch, `${detail}.patch`),
-        ...optionalPartId(entry, detail),
-        ...(body !== undefined ? { body } : {}),
       };
     }
   }
