@@ -154,8 +154,9 @@ pub async fn is_cron_lane(pool: &SqlitePool, lane_key: &str) -> Result<bool, sql
 }
 
 /// The supervisor project and host whose checkout contains a cron job's working directory
-/// `cwd`: the deepest checkout wins, and of one checkout mapped on several hosts this machine's
-/// (`local`) is taken, else the first by host id. `None` when no project contains it.
+/// `cwd`, by [`project_of`] on this machine (`local`): checkouts on this machine first, then any
+/// host's; within that set the deepest checkout wins, then host id order. `None` when no project
+/// contains it.
 pub async fn cron_project(
     pool: &SqlitePool,
     cwd: &str,
@@ -166,16 +167,40 @@ pub async fn cron_project(
     )
     .fetch_all(pool)
     .await?;
-    let local = crate::agent_control::LOCAL_HOST_ID;
-    Ok(hosts
-        .into_iter()
+    Ok(project_of(&hosts, crate::agent_control::LOCAL_HOST_ID, cwd)
+        .map(|(project, host)| (project.to_owned(), host.to_owned())))
+}
+
+/// The `(project_id, host_id)` whose checkout holds `cwd` on `host_id`, from
+/// `(project_id, host_id, git_common_dir)` rows. Rows on `host_id` itself come first; only when
+/// none holds `cwd` does any other host's checkout count. Within that set the deepest checkout
+/// wins, then host id order. Paths compare by [`comparable_path`].
+pub(crate) fn project_of<'a>(
+    hosts: &'a [(String, String, String)],
+    host_id: &str,
+    cwd: &str,
+) -> Option<(&'a str, &'a str)> {
+    let cwd = comparable_path(cwd);
+    hosts
+        .iter()
         .filter_map(|(project, host, git_common_dir)| {
-            let root = admission::checkout_root(&git_common_dir);
-            admission::within(&root, cwd).then(|| (root.len(), host != local, project, host))
+            let root = comparable_path(&admission::checkout_root(git_common_dir));
+            admission::within(&root, &cwd).then_some((host != host_id, root.len(), project, host))
         })
-        // Deepest checkout first, then this machine, then host id order.
-        .min_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.3.cmp(&b.3)))
-        .map(|(_, _, project, host)| (project, host)))
+        // This host first, then the deepest checkout, then host id order.
+        .min_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.3.cmp(b.3)))
+        .map(|(_, _, project, host)| (project.as_str(), host.as_str()))
+}
+
+/// `path` with `/` separators, lowercased when it is a Windows-style (drive letter) path.
+pub(crate) fn comparable_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        path.to_lowercase()
+    } else {
+        path
+    }
 }
 
 /// The engine's lane-event dispatcher: one system turn at a time, replies through the report
@@ -482,6 +507,24 @@ pub(crate) mod tests {
             .into_iter()
             .filter_map(|prompt| prompt["message"].as_str().map(str::to_owned))
             .collect()
+    }
+
+    #[test]
+    fn project_of_prefers_the_sessions_own_host_then_the_deepest_checkout() {
+        let hosts = vec![
+            ("p1".to_owned(), "local".to_owned(), "/a/.git".to_owned()),
+            ("p2".to_owned(), "host-b".to_owned(), "/a/b/.git".to_owned()),
+        ];
+        assert_eq!(project_of(&hosts, "local", "/a/b/c"), Some(("p1", "local")));
+        assert_eq!(
+            project_of(&hosts, "host-b", "/a/b/c"),
+            Some(("p2", "host-b"))
+        );
+        assert_eq!(
+            project_of(&hosts, "host-c", "/a/b/c"),
+            Some(("p2", "host-b"))
+        );
+        assert_eq!(project_of(&hosts, "local", "/ab"), None);
     }
 
     async fn count(pool: &SqlitePool, sql: &str) -> i64 {

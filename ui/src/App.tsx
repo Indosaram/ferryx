@@ -31,6 +31,7 @@ import { remoteHostStore, selectActiveHost, selectHostList } from "./state/remot
 import { pairedHostInventory } from "./lib/pairedHostInventory";
 import { WorktreeDeleteDialog } from "./components/WorktreeDeleteDialog";
 import { isSameWorktreePath } from "./components/sidebar/sidebarSupervisor";
+import { WorkspaceContextChip } from "./components/sidebar/WorkspaceContextChip";
 import { WorktreeDiskDialog } from "./components/WorktreeDiskDialog";
 import { AgentHistoryDialog } from "./components/AgentHistoryDialog";
 import { agentHistoryProviderLabel, type AgentHistoryEntry } from "./lib/agentHistory";
@@ -7190,6 +7191,7 @@ function WorkspaceApp({
   // PTY attachments and native surfaces, which is exactly the reload this Activity Bar exists to
   // avoid. Browser and Remote Desktop only hide it and draw their own canvas beside it.
   const worktreeDrawerMode = activityMode === "worktrees" ? activityMode : null;
+  const workspaceContextChip = activeWorktree ? <WorkspaceContextChip project={activeProject} worktree={activeWorktree} /> : null;
   const workspaceSurfaceVisible = worktreeDrawerMode !== null;
   // Browser mode's whole surface lives in one hook: the Maho drawer, the canvas, the Command Bar
   // and the Ctrl+Tab switcher. Splitting it this way keeps the always-mounted worktree surface
@@ -7441,7 +7443,7 @@ function WorkspaceApp({
               onManageDisk={setDiskManageProject}
               onOpenHistory={setHistoryProject}
               onOpenSettings={handleOpenSettings}
-
+              contextChip={workspaceContextChip}
               onFocusSupervisorSession={handleFocusSupervisorSession}
               inboxCount={unifiedCounts.inboxCount}
               inboxItems={unifiedInboxItems}
@@ -7668,6 +7670,7 @@ function WorkspaceApp({
             onRestartPane={handleRestartPane}
             onBackendSessionUnavailable={handleBackendSessionUnavailable}
             leadingSpacer={isMacPlatform && !isSidebarOpen ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
+            tabStripLeading={isSidebarOpen ? null : workspaceContextChip}
           />
         ) : (
           <div className="flex h-full flex-1 items-center justify-center bg-background text-xs text-muted-foreground">

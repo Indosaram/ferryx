@@ -390,6 +390,7 @@ pub(crate) async fn run_setup_on(
     let projects = map_projects(pool, &identity.supervisor_id, request.projects).await;
     if env.installs_runtime() {
         ensure_runtime(pool).await?;
+        record_mhc_models(pool).await;
     }
     // An engine this process turns off never installs: a restart would change nothing.
     let may_restart = restart && engine.is_none() && engine_view(env).await?.enabled;
@@ -409,6 +410,25 @@ pub(crate) async fn run_setup_on(
     }
     tracing::info!(restarted, "supervisor setup ran");
     Ok(answer)
+}
+
+/// Asks mhc which default model and fallback chain every hub turn runs on and records the
+/// answer, so the setup status shows it (`mhcModels`) or names why mhc could not say
+/// (`MHC_MODEL_UNRESOLVED`). The hub chooses no model of its own.
+async fn record_mhc_models(pool: &ferryx_hub::goals::SqlitePool) {
+    let outcome = ferryx_hub::model_policy::probe().await;
+    match &outcome {
+        Ok(models) => tracing::info!(
+            default_model = %models.default_model,
+            fallback = models.model_fallback,
+            chain = ?models.fallback_chain,
+            "mhc models resolved"
+        ),
+        Err(error) => tracing::warn!(%error, "mhc resolved no default model"),
+    }
+    if let Err(error) = ferryx_hub::model_policy::record(pool, &outcome).await {
+        tracing::warn!(%error, "the mhc model probe was not recorded");
+    }
 }
 
 /// Installs the pinned supervisor runtime when neither `FERRYX_HUB_MHC_BIN`, a bundled mhc nor an
@@ -436,7 +456,8 @@ async fn ensure_runtime(pool: &ferryx_hub::goals::SqlitePool) -> Result<(), Setu
 /// children resolve mhc at each launch, so it takes effect without a restart. A PATH mhc is
 /// looked up the way the hub launches it (`PATHEXT` on Windows, so `mhc.exe` counts). An attempt
 /// cancelled with its generation (hub stop, handover) does not count as the one try: the
-/// install removes its staging dir and the next generation tries again.
+/// install removes its staging dir and the next generation tries again. Either way it then
+/// records mhc's models ([`record_mhc_models`]).
 pub(super) async fn ensure_runtime_on_start(pool: ferryx_hub::goals::SqlitePool) {
     static TRIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     /// Clears [`TRIED`] unless the attempt ran to the end.
@@ -455,12 +476,14 @@ pub(super) async fn ensure_runtime_on_start(pool: ferryx_hub::goals::SqlitePool)
     .await
     .unwrap_or(true);
     if resolves || TRIED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        record_mhc_models(&pool).await;
         return;
     }
     let mut attempt = Attempt(false);
     // The error is recorded for `hub status`; the hub keeps running without an engine.
     let _ = ensure_runtime(&pool).await;
     attempt.0 = true;
+    record_mhc_models(&pool).await;
 }
 
 /// The generation's automatic setup task: on an engine transition to Ready it seeds owner memory
@@ -961,6 +984,47 @@ fn print_human(value: &Value) {
             fault["code"].as_str().unwrap_or(""),
             fault["message"].as_str().unwrap_or("")
         );
+    }
+    match value["mhcModels"]["models"].as_object() {
+        Some(models) => {
+            let chain: Vec<&str> = models["fallbackChain"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            println!(
+                "mhc model        {} (from mhc's configuration)",
+                models["defaultModel"].as_str().unwrap_or("-")
+            );
+            println!(
+                "mhc fallback     {} {}",
+                if models["modelFallback"] == true {
+                    "on"
+                } else {
+                    "off"
+                },
+                if chain.is_empty() {
+                    "(mhc's built-in chain)".to_owned()
+                } else {
+                    chain.join(" -> ")
+                }
+            );
+        }
+        None => println!(
+            "mhc model        {}",
+            value["mhcModels"]["error"]
+                .as_str()
+                .unwrap_or("not probed yet")
+        ),
+    }
+    for key in value["retiredModelKeys"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        println!("retired env key  {key}: ignored, models come from mhc; delete it from the hub env file");
     }
     println!(
         "owner            {}",

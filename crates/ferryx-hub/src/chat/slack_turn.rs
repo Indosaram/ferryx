@@ -27,7 +27,6 @@ pub struct SlackTurnConfig {
     pub omo: OmoClientConfig,
     pub allowed_users: Vec<String>,
     pub free_channels: Vec<String>,
-    pub default_model: Option<String>,
     /// omo's channel scoping: a non-empty allowlist restricts channels (not DMs); ignored
     /// channels always reject.
     pub allowed_channels: Vec<String>,
@@ -100,10 +99,6 @@ impl SlackTurnConfig {
             omo,
             allowed_users,
             free_channels,
-            default_model: var("OMON_DEFAULT_MODEL")
-                .or_else(|| var("DEFAULT_MODEL"))
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty()),
             allowed_channels: split_list(var("SLACK_ALLOWED_CHANNELS")),
             ignored_channels: split_list(var("SLACK_IGNORED_CHANNELS")),
             thread_require_mention: parse_flag(var("SLACK_THREAD_REQUIRE_MENTION"), false),
@@ -627,9 +622,6 @@ pub struct SessionTurn {
     /// Slack message that gets the 👀/✅/❌ status reactions.
     pub status_ts: Option<String>,
     pub text: String,
-    /// A turn the hub started itself (a lane event outside the owner DM). It runs on the
-    /// background model whatever the session's model is.
-    pub background: bool,
 }
 
 /// What the commitment ledger did with a reply before it is gated.
@@ -1250,22 +1242,14 @@ pub async fn run_session_turn(
             with_turn_rules(state.system_prompt.as_deref()),
             owner_clock_line(chrono::Utc::now())
         )),
-        model: if turn.background {
-            crate::model_policy::background_model()
-                .or_else(|| state.active_model.clone())
-                .or_else(|| config.default_model.clone())
-        } else {
-            state
-                .active_model
-                .clone()
-                .or_else(|| config.default_model.clone())
-        },
+        // Only a channel route's explicit model pins one; otherwise mhc's default model and
+        // its configured retry fallback apply.
+        model: state.active_model.clone(),
         toolsets: state.enabled_toolsets.clone(),
         text: match recap {
             Some(recap) => format!("{recap}\n{}", turn.text),
             None => turn.text.clone(),
         },
-        pin_model: turn.background,
         followups: Some(follow_ups(pool, &turn)),
     };
     // omo: cron deliveries mirrored into this session ride on the next turn as context,
@@ -1357,48 +1341,21 @@ pub async fn run_session_turn(
     let run = Box::pin(async {
         // Owned here so the relay ends when the turn's last sender drops.
         let progress = progress;
-        let mut result =
-            omo_client::run_turn_recovering(&omo, &request, Some(progress.clone())).await;
-        // omo-gateway retries a quota/overload failure on the fallback models, in order.
-        let primary = request.model.as_deref().unwrap_or("");
-        for fallback in omo_client::fallback_models(primary) {
-            let Some(retry_kind) = omo_client::fallback_retry(&result) else {
-                break;
-            };
-            tracing::warn!(session = %storage_key, model = %fallback, error = ?result.as_ref().err().map(ToString::to_string), "retrying turn failure with fallback model");
-            // A resend runs the request again where it started; a continue resumes the
-            // session the failed run worked in.
-            let thread_id = match (&result, retry_kind) {
-                (Ok(outcome), _) => Some(outcome.thread_id.clone()),
-                (Err(_), omo_client::FallbackRetry::Resend) => request.thread_id.clone(),
-                (Err(_), omo_client::FallbackRetry::Continue) => super::turns::ids(&storage_key)
-                    .map(|(thread, _)| thread)
-                    .or_else(|| request.thread_id.clone()),
-            };
-            let retry = omo_client::TurnRequest {
-                thread_id,
-                model: Some(fallback),
-                text: match retry_kind {
-                    omo_client::FallbackRetry::Resend => request.text.clone(),
-                    omo_client::FallbackRetry::Continue => omo_client::CONTINUE_PROMPT.to_owned(),
-                },
-                ..request.clone()
-            };
-            result = omo_client::run_turn(&omo, &retry, Some(progress.clone())).await;
-        }
-        // Any other failed attempt (or one the fallback chain did not recover) is retried once
-        // by the hub itself, resuming the attempt on a distinct fallback/background model (or the
-        // turn's own model), so the owner never has to resend.
+        let result = omo_client::run_turn_recovering(&omo, &request, Some(progress.clone())).await;
+        // mhc already retried the provider and walked its own configured model fallback. A
+        // failed attempt is retried once more by the hub itself, so the owner never has to
+        // resend; a failure after side effects resumes the session the failed run worked in.
         let Some(error) =
             omo_client::attempt_failure(&result).filter(|_| omo_client::retry_eligible(&result))
         else {
             return result;
         };
-        let retry = omo_client::retry_request(
-            &request,
-            &result,
-            omo_client::fallback_model_for(request.model.as_deref()),
-        );
+        let mut retry = omo_client::retry_request(&request, &result);
+        if result.is_err() && !omo_client::replays_unchanged(&result) {
+            if let Some((thread, _)) = super::turns::ids(&storage_key) {
+                retry.thread_id = Some(thread);
+            }
+        }
         tracing::warn!(session = %storage_key, model = ?retry.model, %error, "retrying the failed turn once");
         omo_client::run_turn(&omo, &retry, Some(progress)).await
     });
@@ -2335,7 +2292,6 @@ async fn run_admitted_turn(config: &SlackTurnConfig, pool: &SqlitePool, admitted
             reply_thread: admitted.reply_thread,
             status_ts: Some(admitted.message_ts),
             text,
-            background: false,
         },
     ))
     .await;
@@ -2776,7 +2732,6 @@ mod tests {
             reply_thread: None,
             status_ts: Some("1.0".into()),
             text: "Deploy the release".into(),
-            background: false,
         };
         let resumed = schedule_resume_for(
             &pool,
@@ -2829,7 +2784,6 @@ mod tests {
             reply_thread: None,
             status_ts: Some("supervised.1".into()),
             text: "Deploy the release".into(),
-            background: false,
         };
         let resumed = schedule_resume_for(
             &pool,
@@ -2879,7 +2833,6 @@ mod tests {
             reply_thread: None,
             status_ts: Some("1.0".into()),
             text: "Why did the build fail?".into(),
-            background: false,
         };
         let text = "The build failed because the runner was offline.";
         let mut interim = delivery_report(
@@ -2944,7 +2897,6 @@ mod tests {
             reply_thread: None,
             status_ts: Some("1.0".into()),
             text: "배포가 왜 실패했는지 알려줘".into(),
-            background: false,
         }
     }
 
@@ -3027,7 +2979,6 @@ mod tests {
             reply_thread: Some("9.0".into()),
             status_ts: Some("9.1".into()),
             text: "근본 원인이 뭐지".into(),
-            background: false,
         };
         let tracked = track_reply_commitments(
             &pool,
@@ -3081,7 +3032,6 @@ mod tests {
             reply_thread: None,
             status_ts: None,
             text: "[LANE_EVENT]\n- inbox_urgent: inbox:mail:1 due 2026-10-30".into(),
-            background: true,
         };
         let first = delivery_report(
             &pool,
@@ -3277,7 +3227,6 @@ mod tests {
             reply_thread: None,
             status_ts: None,
             text: "[LANE_EVENT]\n- inbox_urgent: inbox:mail:1 due 2026-10-30".into(),
-            background: true,
         };
         let report = turn_report(&turn, "인증을 갱신해 주세요.");
         assert_eq!(report.topic_key, "inbox:mail:1");
@@ -3363,7 +3312,6 @@ mod tests {
             reply_thread: None,
             status_ts: None,
             text: "[LANE_EVENT]\n- inbox_urgent: inbox:mail:1 due 2026-10-30".into(),
-            background: true,
         };
         let scope =
             crate::report_rules::scope_from_alert("mail", Some("billing@example.test"), None, None);
@@ -3392,7 +3340,6 @@ mod tests {
             omo: OmoClientConfig::new("mhc"),
             allowed_users: vec!["UOWNER".into()],
             free_channels: vec!["CHOME".into()],
-            default_model: None,
             allowed_channels: Vec::new(),
             ignored_channels: Vec::new(),
             thread_require_mention: false,
@@ -3797,7 +3744,6 @@ mod tests {
             reply_thread: None,
             status_ts: Some(ts.into()),
             text: "deploy it".into(),
-            background: false,
         }
     }
 

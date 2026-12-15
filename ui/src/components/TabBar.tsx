@@ -88,6 +88,8 @@ type TabBarProps = {
   actions?: ReactNode;
   showAdd?: boolean;
   leadingSpacer?: number;
+  /** Non-tab content before the tabs, after `leadingSpacer`; kept out of window dragging. */
+  leading?: ReactNode;
   unreadTabIds?: Record<string, boolean>;
   activityByTabId?: Record<string, ActivitySummary | undefined>;
   /** Tabs the supervisor typed into moments ago; they carry the eye. */
@@ -188,6 +190,7 @@ export function TabBar({
   actions,
   showAdd = true,
   leadingSpacer = 0,
+  leading,
   unreadTabIds,
   activityByTabId,
   supervisorActingTabIds,
@@ -717,6 +720,7 @@ export function TabBar({
           className="shrink-0 border-r border-border"
         />
       ) : null}
+      {leading ? <div className="no-drag flex min-w-0 max-w-[40%] shrink items-center pl-2 pr-1.5">{leading}</div> : null}
       <SortableContext items={sortableItems} strategy={horizontalListSortingStrategy}>
         <div ref={tablistRef} className="flex min-w-0 items-stretch overflow-x-auto scrollbar-none" role="tablist">
           {tabs.map((tab, index) => {

@@ -89,6 +89,8 @@ export type SidebarViewProps = {
   /** Leading titlebar content (desktop traffic-light pad). */
   readonly titlebarLeading?: ReactNode;
   readonly titlebarProps?: Readonly<Record<string, string | boolean | undefined>>;
+  /** The project and worktree on screen, shown on its own row under the titlebar. */
+  readonly contextChip?: ReactNode;
   readonly shortcuts?: { readonly hideSidebar?: string; readonly addProject?: string; readonly settings?: string };
   /** True while the Inbox popup is open, so the button reads as expanded. */
   readonly inboxOpen?: boolean;
@@ -114,6 +116,7 @@ export function SidebarView({
   supervisor,
   titlebarLeading,
   titlebarProps,
+  contextChip,
   shortcuts = {},
   inboxOpen = false,
   projectChrome,
@@ -247,6 +250,8 @@ export function SidebarView({
           ) : null}
         </div>
       ) : null}
+
+      {contextChip ? <div className="flex h-7 shrink-0 items-center px-2.5">{contextChip}</div> : null}
 
       {supervisor && actions.onViewChange ? <SidebarViewTabs view={activeView} onViewChange={actions.onViewChange} padTop={!showTitlebar} /> : null}
 

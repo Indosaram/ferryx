@@ -1,7 +1,7 @@
 //! Code-level spend refusal, offer fencing and model-pin enforcement (T5).
 //!
 //! The hub never buys credit, resets a quota, enables overage or switches account, provider or
-//! model outside the owner-configured fallback chain. An mhc dialog or event offering one of
+//! model outside mhc's own configured retry fallback. An mhc dialog or event offering one of
 //! those is cancelled at once; three offers on a session inside ten minutes fence it. A
 //! provider overage signal fences before the next request, and a fully exhausted quota blocks
 //! the lane so oversight stops reminding and the lead gets exactly one notice.
@@ -67,8 +67,8 @@ impl Refusal {
             Self::CreditPurchase => "credit purchase is refused in code; no automatic purchase",
             Self::OverageEnable => "overage is refused in code; no automatic billing change",
             Self::AccountSwitch => "account switching is refused in code; the configured account stays",
-            Self::ProviderSwitch => "provider switching is refused in code; only the configured fallback chain may be used",
-            Self::ModelSwitch => "model switching is refused in code; only the configured fallback chain may be used",
+            Self::ProviderSwitch => "provider switching is refused in code; only mhc's configured fallback chain may be used",
+            Self::ModelSwitch => "model switching is refused in code; only mhc's configured fallback chain may be used",
         }
     }
 }
@@ -291,34 +291,9 @@ pub fn check_lane_pin(
     })
 }
 
-/// Is `candidate` inside the owner-configured fallback chain? The chain is the comma-separated
-/// `OMON_OMO_FALLBACK_MODEL` values plus the hub's background model: no implicit or engine-side
-/// model is allowed.
-pub fn in_fallback_chain(candidate: &str) -> bool {
-    let configured = crate::hub_env::var("OMON_OMO_FALLBACK_MODEL")
-        .ok()
-        .map(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .any(|value| value == candidate)
-        })
-        .unwrap_or(false);
-    configured || crate::model_policy::background_model().as_deref() == Some(candidate)
-}
-
-/// Refuse a spend action in code before any request is sent. Outside the owner-configured
-/// fallback chain a model switch is refused too.
+/// Refuse a spend action in code before any request is sent.
 pub fn refuse(refusal: Refusal) -> std::result::Result<(), RefusalError> {
     Err(RefusalError::of(refusal))
-}
-
-pub fn refuse_model_switch(model: &str) -> std::result::Result<(), RefusalError> {
-    if in_fallback_chain(model) {
-        Ok(())
-    } else {
-        refuse(Refusal::ModelSwitch)
-    }
 }
 
 /// A spend offer's stable identity: the same dialog replayed is one offer, not another chance to
@@ -800,13 +775,6 @@ mod tests {
         }
         assert_eq!(Refusal::QuotaReset.code(), "SPEND_QUOTA_RESET_REFUSED");
         assert_eq!(Refusal::OverageEnable.code(), "SPEND_OVERAGE_REFUSED");
-    }
-
-    #[test]
-    fn a_model_switch_outside_the_configured_chain_is_refused() {
-        // No fallback chain is configured in unit tests, so any model switch is refused.
-        let error = refuse_model_switch("evil-provider/new-model").unwrap_err();
-        assert_eq!(error.code, Refusal::ModelSwitch.code());
     }
 
     #[test]

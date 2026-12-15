@@ -283,8 +283,6 @@ struct TurnCollector {
     /// Provider and model the engine reported answering with (the last assistant message).
     provider: Option<String>,
     model: Option<String>,
-    /// The configured policy the answer must come from; `None` is the engine default.
-    expected: Option<(String, String)>,
     /// Owner-pinned `provider/model` of the lane, checked against the engine's report.
     pinned: Option<String>,
 }

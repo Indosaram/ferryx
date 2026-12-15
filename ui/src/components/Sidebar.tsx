@@ -198,6 +198,8 @@ type SidebarProps = {
    * falls back to `isMac ? 72 : 0`.
    */
   trafficLightClearancePx?: number;
+  /** The project and worktree on screen, shown under the titlebar. */
+  contextChip?: React.ReactNode;
   /** Decisions waiting on the owner, shown on the titlebar's Inbox button. */
   inboxCount?: number;
   inboxItems?: readonly UnifiedInboxItem[];
@@ -252,6 +254,7 @@ export function Sidebar({
   hideViewTabs = false,
   hideRailControls = false,
   trafficLightClearancePx,
+  contextChip,
   inboxCount = 0,
   inboxItems,
   onFocusInboxItem,
@@ -937,6 +940,7 @@ export function Sidebar({
             );
           })()}
           titlebarProps={{ "data-testid": "sidebar-drag-region", "data-tauri-drag-region": true }}
+          contextChip={contextChip}
           inboxOpen={inboxOpen}
           shortcuts={{
             hideSidebar: showRailControls && hide ? "sidebar.left.toggle" : undefined,

@@ -462,7 +462,7 @@ The hub is a product anyone can run, not one owner's bot. Every setting is liste
 - **No personal defaults.** There is no built-in Slack owner id, background model, requester
   name or personal URL. With no owner configured, the hub logs a config error and runs without
   one: there is no owner DM lead and nobody may press buttons. It never guesses a person.
-  `OMON_BACKGROUND_MODEL` unset means background turns use the default model. Remaining
+  Every turn runs on mhc's configured default model; the hub names none. Remaining
   hardcoded values outside this lane are listed as known gaps in CONFIGURATION.md
   (`OMON_PIRATETALK_URL` fallback, quota URL).
 - **Incident ids.** A cron job script receives `FERRYX_CRON_RUN_ID`. When it reports a failure

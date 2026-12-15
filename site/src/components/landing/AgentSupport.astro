@@ -8,7 +8,7 @@ import agents from '../../data/agents.json';
 <section id="agents" class="py-20 sm:py-24 border-t border-line bg-page">
   <div class="mx-auto max-w-6xl px-4 sm:px-6">
     <div class="text-center max-w-2xl mx-auto mb-10">
-      <p class="text-[11px] font-medium uppercase tracking-[0.14em] text-ink-faint mb-3">Agents</p>
+      <p class="text-[13px] font-medium text-ink-faint mb-3">Agents</p>
       <h2 class="text-[clamp(2rem,4vw,3rem)] font-medium tracking-[-0.035em] leading-[1.05] text-ink">
         Works with the agents you already use
       </h2>
@@ -21,14 +21,14 @@ import agents from '../../data/agents.json';
     <ul class="flex flex-wrap justify-center gap-2">
       {
         agents.map((agent) => (
-          <li class="rounded-full border border-line bg-surface px-3 py-1 text-[13px] text-ink-soft">
-            <a href={agent.homepage} rel="noopener" class="hover:text-ink">
+          <li class="rounded-full border border-line bg-surface text-[13px] text-ink-soft transition-colors hover:border-line-strong">
+            <a href={agent.homepage} rel="noopener" class="inline-flex min-h-9 items-center rounded-full px-3.5 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30">
               {agent.displayName}
             </a>
           </li>
         ))
       }
-      <li class="rounded-full border border-line bg-surface px-3 py-1 text-[13px] text-ink-soft">
+      <li class="inline-flex min-h-9 items-center rounded-full border border-dashed border-line bg-surface px-3.5 text-[13px] text-ink-soft">
         + any CLI
       </li>
     </ul>

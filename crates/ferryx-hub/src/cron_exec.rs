@@ -22,11 +22,12 @@ use crate::lanes::kibitzer::ModelTurn;
 use crate::schedule::script_from_payload;
 
 /// Payload key holding the model the owner picked for one job. It is separate from the
-/// imported omo `model` key, which stays ignored so stored data cannot move a job off the
-/// background model by accident.
+/// imported omo `model` key, which stays ignored so stored data cannot move a job off mhc's
+/// default model by accident.
 pub const MODEL_OVERRIDE_KEY: &str = "model_override";
 
-/// Environment variable carrying the job's model to its script and monitor script.
+/// Environment variable carrying the job's `model_override` to its script and monitor script.
+/// Unset when the job has none, so the script calls mhc without `--model`.
 pub const CRON_MODEL_ENV: &str = "FERRYX_CRON_MODEL";
 
 /// Environment variable carrying the run id to the job's scripts. A script that reports to the
@@ -244,80 +245,9 @@ pub fn model_override(payload: &Value) -> Option<String> {
         .and_then(|model| validate_model_id(model).ok())
 }
 
-/// The model a job runs on: its `model_override`, else the background model. `None` means the
-/// default model.
+/// The model a job runs on: its `model_override`. `None` means mhc's default model.
 pub fn job_model(payload: &Value) -> Option<String> {
-    model_override(payload).or_else(crate::model_policy::background_model)
-}
-
-/// Default cross-pool quota fallback when no other healthy fallback is configured.
-const DEFAULT_CRON_FALLBACK_MODEL: &str = "mahoquot/gemini-4-neon-xhigh";
-
-fn same_model(a: &str, b: &str) -> bool {
-    a.trim().eq_ignore_ascii_case(b.trim())
-}
-
-/// Healthy fallback candidates for `primary`, independent of Slack/Discord feature flags:
-/// `background_model`, `configured_fallback_models`, `DEFAULT_CRON_FALLBACK_MODEL`, and
-/// `default_model`, deduplicated, excluding `primary`, and filtered by [`crate::model_health`].
-fn healthy_fallback_models(primary: &str) -> Vec<String> {
-    let mut chain = Vec::new();
-    let mut push_unique = |candidate: String| {
-        let candidate = candidate.trim().to_owned();
-        if !candidate.is_empty()
-            && !same_model(&candidate, primary)
-            && !chain
-                .iter()
-                .any(|existing: &String| same_model(existing, &candidate))
-            && crate::model_health::is_available(&candidate)
-        {
-            chain.push(candidate);
-        }
-    };
-    if let Some(bg) = crate::model_policy::background_model() {
-        push_unique(bg);
-    }
-    for model in crate::model_policy::configured_fallback_models() {
-        push_unique(model);
-    }
-    push_unique(DEFAULT_CRON_FALLBACK_MODEL.to_owned());
-    if let Some(default) = crate::model_policy::default_model() {
-        push_unique(default);
-    }
-    chain
-}
-
-/// The model a cron run should actually execute with: [`job_model`], or the first available
-/// fallback when [`job_model`] is marked unavailable by [`crate::model_health`].
-pub fn resolve_available_job_model(payload: &Value) -> Option<String> {
-    let primary = job_model(payload)?;
-    if crate::model_health::is_available(&primary) {
-        return Some(primary);
-    }
-    if let Some(fallback) = healthy_fallback_models(&primary).into_iter().next() {
-        tracing::warn!(
-            primary = %primary,
-            fallback = %fallback,
-            "cron primary model is marked unavailable; switching to healthy fallback model"
-        );
-        return Some(fallback);
-    }
-    Some(primary)
-}
-
-/// Records a model availability error in [`crate::model_health`] and returns the next healthy
-/// fallback model if the failure was caused by an exhausted, unavailable, or missing model.
-fn fallback_after_model_failure(failed_model: Option<&str>, error: &str) -> Option<String> {
-    let marked = crate::model_health::record_failure(failed_model, error);
-    let model_unavailable = error.contains(crate::model_health::MODEL_UNAVAILABLE);
-    if marked.is_none() && !model_unavailable {
-        return None;
-    }
-    let primary = failed_model
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-        .or_else(|| marked.as_ref().map(|entry| entry.model.as_str()))?;
-    healthy_fallback_models(primary).into_iter().next()
+    model_override(payload)
 }
 
 /// How `ferryx hub cron list` and `set_model_override` name the default model.
@@ -536,29 +466,10 @@ pub async fn run_payload(
         )));
     }
     let cwd = script_working_directory(pool).await;
-    let mut model_id = resolve_available_job_model(payload);
-    let is_publishing = crate::schedule::publishing(job_id, payload);
+    let model_id = job_model(payload);
     let script = script_from_payload(payload);
     let script_output = if let Some(script) = script.as_deref() {
-        match job_script(payload, script, cwd.as_deref(), model_id.as_deref()).await {
-            Ok(output) => Some(output),
-            Err(error) => {
-                let err_text = error.to_string();
-                let fallback = fallback_after_model_failure(model_id.as_deref(), &err_text);
-                if let Some(fallback_model) = fallback.filter(|_| !is_publishing) {
-                    tracing::warn!(
-                        job_id,
-                        failed_model = model_id.as_deref().unwrap_or("default"),
-                        fallback = %fallback_model,
-                        "cron script hit model availability error; retrying once on healthy fallback model"
-                    );
-                    model_id = Some(fallback_model);
-                    Some(job_script(payload, script, cwd.as_deref(), model_id.as_deref()).await?)
-                } else {
-                    return Err(error);
-                }
-            }
-        }
+        Some(job_script(payload, script, cwd.as_deref(), model_id.as_deref()).await?)
     } else {
         None
     };
@@ -651,7 +562,7 @@ pub async fn run_payload(
         task.push('\n');
         task.push_str(&context);
     }
-    // An agent cron turn runs on the job's `model_override` or the background model; the
+    // An agent cron turn runs on the job's `model_override` or mhc's default model; the
     // imported payload `model` does not change it.
     let toolsets = payload
         .get("enabled_toolsets")
@@ -666,29 +577,9 @@ pub async fn run_payload(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let output = match model
+    let output = model
         .complete_with(&task, model_id.as_deref(), &toolsets)
-        .await
-    {
-        Ok(output) => output,
-        Err(error) => {
-            let err_text = error.to_string();
-            let fallback = fallback_after_model_failure(model_id.as_deref(), &err_text);
-            if let Some(fallback_model) = fallback.filter(|_| !is_publishing) {
-                tracing::warn!(
-                    job_id,
-                    failed_model = model_id.as_deref().unwrap_or("default"),
-                    fallback = %fallback_model,
-                    "cron agent turn hit model availability error; retrying once on healthy fallback model"
-                );
-                model
-                    .complete_with(&task, Some(&fallback_model), &toolsets)
-                    .await?
-            } else {
-                return Err(error);
-            }
-        }
-    };
+        .await?;
     Ok(Executed {
         deliver: should_post(&output),
         output,
@@ -964,9 +855,10 @@ async fn run_script(
 ) -> Result<String> {
     let mut command = crate::child_env::command("sh");
     command.arg("-c").arg(script);
-    if let Some(model) = model {
-        command.env(CRON_MODEL_ENV, model);
-    }
+    match model {
+        Some(model) => command.env(CRON_MODEL_ENV, model),
+        None => command.env_remove(CRON_MODEL_ENV),
+    };
     if let Some(run) = exported_run() {
         command.env(CRON_RUN_ENV, run);
     }
@@ -1122,12 +1014,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_job_model_is_its_valid_override_else_the_background_model() {
-        let background = crate::model_policy::background_model();
-        assert_eq!(job_model(&serde_json::json!({"script": "x"})), background);
+    fn a_job_model_is_its_valid_override_else_the_mhc_default() {
+        assert_eq!(job_model(&serde_json::json!({"script": "x"})), None);
         assert_eq!(
             job_model(&serde_json::json!({"model": "mahoquot/gemini-3.8-flash-high"})),
-            background
+            None
         );
         assert_eq!(
             job_model(&serde_json::json!({"model_override": " mahoquot/claude-sonnet-5-5 "})),
@@ -1135,7 +1026,7 @@ mod tests {
         );
         assert_eq!(
             job_model(&serde_json::json!({"model_override": "sonnet"})),
-            background
+            None
         );
         assert!(validate_model_id("a b/c").is_err());
         assert!(validate_model_id("/c").is_err());
@@ -1164,7 +1055,6 @@ mod tests {
     #[tokio::test]
     async fn a_script_and_its_monitor_see_the_job_model() {
         let pool = crate::storage::memory().await.unwrap();
-        let background = crate::model_policy::background_model();
         let plain = run_payload(
             &pool,
             "plain",
@@ -1174,8 +1064,8 @@ mod tests {
         )
         .await
         .unwrap();
-        // The default model (no background model configured) exports no model.
-        assert_eq!(plain.output, background.unwrap_or_default());
+        // No override exports no model, so the script runs on mhc's default model.
+        assert_eq!(plain.output, "");
         let chosen = run_payload(
             &pool,
             "chosen",
@@ -1224,10 +1114,7 @@ mod tests {
             .is_err());
         assert_eq!(
             set_model_override(&pool, "j", None).await.unwrap(),
-            Some(
-                crate::model_policy::background_model()
-                    .unwrap_or_else(|| DEFAULT_MODEL_LABEL.into())
-            )
+            Some(DEFAULT_MODEL_LABEL.to_owned())
         );
         assert!(stored(pool.clone()).await.get("model_override").is_none());
         assert_eq!(
@@ -1633,8 +1520,8 @@ mod tests {
         assert_eq!(agent.output, "report");
         let (model_id, toolsets) = routed.0.lock().unwrap().clone();
         assert_eq!(
-            model_id,
-            crate::model_policy::background_model().unwrap_or_default()
+            model_id, "",
+            "no override passes no model, so mhc's default applies"
         );
         assert_ne!(model_id, "mahoquot/gemini-3.8-flash-high");
         assert_eq!(toolsets, vec!["terminal", "browser", "file"]);
@@ -1899,84 +1786,5 @@ mod tests {
         .unwrap();
         assert!(!executed.deliver);
         assert_eq!(executed.output, "SILENT");
-    }
-
-    #[tokio::test]
-    async fn resolve_available_job_model_skips_marked_unavailable_model() {
-        let (registry, _clock) = crate::model_health::testing::ManualClock::registry(0);
-        registry.mark(
-            "dead/model-x",
-            std::time::Duration::from_secs(3600),
-            "no available accounts for this model",
-        );
-        crate::model_health::TEST_REGISTRY
-            .scope(registry, async {
-                let payload = serde_json::json!({ "model_override": "dead/model-x" });
-                let resolved = resolve_available_job_model(&payload).unwrap();
-                assert_ne!(resolved, "dead/model-x");
-            })
-            .await;
-    }
-
-    #[tokio::test]
-    async fn script_model_503_marks_model_unavailable_and_retries_once_on_fallback() {
-        let pool = crate::storage::memory().await.unwrap();
-        let (registry, _clock) = crate::model_health::testing::ManualClock::registry(0);
-        let reg_check = std::sync::Arc::clone(&registry);
-        crate::model_health::TEST_REGISTRY
-            .scope(registry, async {
-                let payload = serde_json::json!({
-                    "no_agent": true,
-                    "model_override": "dead/model-503",
-                    "script": r#"if [ "$FERRYX_CRON_MODEL" = "dead/model-503" ]; then echo '503: {"message":"no available accounts for this model"}' >&2; exit 1; fi; printf "ok:%s" "$FERRYX_CRON_MODEL""#,
-                    "timeout_secs": 30
-                });
-                let executed = run_payload(
-                    &pool,
-                    "collector-job",
-                    &payload,
-                    &StaticModel(String::new()),
-                    None,
-                )
-                .await
-                .unwrap();
-                assert!(executed.output.starts_with("ok:"));
-                assert_ne!(executed.output, "ok:dead/model-503");
-                assert!(!reg_check.is_available("dead/model-503"));
-            })
-            .await;
-    }
-
-    #[tokio::test]
-    async fn publishing_script_model_error_marks_breaker_without_in_place_retry() {
-        let pool = crate::storage::memory().await.unwrap();
-        let (registry, _clock) = crate::model_health::testing::ManualClock::registry(0);
-        let reg_check = std::sync::Arc::clone(&registry);
-        crate::model_health::TEST_REGISTRY
-            .scope(registry, async {
-                let payload = serde_json::json!({
-                    "no_agent": true,
-                    "external_effect": true,
-                    "model_override": "kimi/k2.5-free",
-                    "script": r#"echo 'Error: Model "kimi/k2.5-free" not found.' >&2; exit 1"#,
-                    "timeout_secs": 30
-                });
-                let err = run_payload(
-                    &pool,
-                    "publisher-job",
-                    &payload,
-                    &StaticModel(String::new()),
-                    None,
-                )
-                .await
-                .unwrap_err()
-                .to_string();
-                assert!(err.contains("not found"));
-                assert!(!reg_check.is_available("kimi/k2.5-free"));
-                // Next run resolves to a healthy fallback automatically.
-                let next_model = resolve_available_job_model(&payload).unwrap();
-                assert_ne!(next_model, "kimi/k2.5-free");
-            })
-            .await;
     }
 }

@@ -52,9 +52,6 @@ pub enum SupervisorFault {
     /// Another supervisor process still owns the engine profile (`<data>/mhc-supervisor.lock`)
     /// after the bounded wait. Nothing was launched or sent.
     ProfileBusy { detail: String },
-    /// The role's model is marked unavailable by the availability breaker
-    /// ([`crate::model_health`]): its account pool reported exhaustion. Nothing was sent.
-    ModelUnavailable { detail: String },
     /// The turn's own task ended without delivering an outcome (it panicked or was dropped).
     /// A failure of the call, unlike [`Self::Cancelled`].
     TaskLost { detail: String },
@@ -81,7 +78,6 @@ impl SupervisorFault {
             Self::NotRunning { .. } => "MHC_NOT_RUNNING",
             Self::Budget { .. } => "MHC_BUDGET",
             Self::ProfileBusy { .. } => "MHC_PROFILE_BUSY",
-            Self::ModelUnavailable { .. } => crate::model_health::MODEL_UNAVAILABLE,
             Self::TaskLost { .. } => "MHC_TASK_LOST",
             Self::Cancelled => "MHC_CANCELLED",
         }
@@ -153,18 +149,6 @@ impl SupervisorFault {
         }
     }
 
-    /// The fault of a role turn skipped because its model is marked unavailable.
-    pub fn model_unavailable(unavailable: &crate::model_health::Unavailable) -> Self {
-        let message = unavailable.message();
-        let detail = message
-            .strip_prefix(crate::model_health::MODEL_UNAVAILABLE)
-            .and_then(|rest| rest.strip_prefix(": "))
-            .unwrap_or(&message);
-        Self::ModelUnavailable {
-            detail: redact(detail),
-        }
-    }
-
     pub fn task_lost(detail: &str) -> Self {
         Self::TaskLost {
             detail: redact(detail),
@@ -213,7 +197,6 @@ impl SupervisorFault {
             | Self::NotRunning { detail }
             | Self::Budget { detail }
             | Self::ProfileBusy { detail }
-            | Self::ModelUnavailable { detail }
             | Self::TaskLost { detail } => detail.clone(),
             Self::SessionClosed { reason } => format!("session closed: {reason}"),
             Self::SessionMismatch {
