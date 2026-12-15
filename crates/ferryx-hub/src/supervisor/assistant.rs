@@ -399,7 +399,7 @@ impl Finding {
     }
 
     /// The record kind a closed entry must have to silence this finding by its text, or by a
-    /// ref when it was closed as done or superseded.
+    /// ref when it was closed as done (a declined ref silences any kind; a superseded entry none).
     fn record_kind(&self) -> Kind {
         match self.tag {
             "blocker" => Kind::Blocker,
@@ -1036,8 +1036,9 @@ impl ProjectBrief for AssistantBrief {
 /// The owner's look at a project's record (`ferryx-cli supervisor assistant record`): the
 /// project whose id is `project` or, failing that, whose name is `project` ignoring ASCII case,
 /// with its open entries (newest first) and, with `include_closed`, the entries closed in the
-/// [`project_record::CLOSED_LIKE_DAYS`] before `now`, the ones that still keep a matching finding
-/// from being raised again. `None` when no project matches; a name two projects share is refused.
+/// [`project_record::CLOSED_LIKE_DAYS`] before `now`; those closed as done or declined still keep a
+/// matching finding from being raised again. `None` when no project matches; a name two projects
+/// share is refused.
 pub async fn record_view(
     pool: &SqlitePool,
     project: &str,

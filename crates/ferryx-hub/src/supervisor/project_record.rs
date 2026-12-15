@@ -282,9 +282,10 @@ pub async fn render_block(pool: &SqlitePool, project_id: &str) -> Result<String,
     Ok(block)
 }
 
-/// Whether a finding was already closed in the [`CLOSED_LIKE_DAYS`] before `now`: a closed entry
-/// of the same kind has the same evidence key (from [`evidence_key`]), however reworded, or the
-/// same text after [`normalize_text`].
+/// Whether a finding was already closed in the [`CLOSED_LIKE_DAYS`] before `now`: an entry of the
+/// same kind closed as done or declined has the same evidence key (from [`evidence_key`]), however
+/// reworded, or the same text after [`normalize_text`]. An entry closed as superseded was replaced,
+/// not finished, so it never counts: its replacement carries the item on.
 pub async fn is_closed_like(
     pool: &SqlitePool,
     project_id: &str,
@@ -300,8 +301,9 @@ pub async fn is_closed_like(
 /// Whether a finding of `kind` with `text`, citing the evidence keys `keys` (each from
 /// [`evidence_key`]), is closed for `project_id` in the [`CLOSED_LIKE_DAYS`] before `now`, so it
 /// is neither said nor recorded again: an entry of any kind the owner declined has one of `keys`
-/// as its evidence key, or a closed entry of `kind` has one of `keys` or the same text after
-/// [`normalize_text`] ([`is_closed_like`]). Wake delivery and [`apply`] both judge by it.
+/// as its evidence key, or an entry of `kind` closed as done or declined has one of `keys` or the
+/// same text after [`normalize_text`] ([`is_closed_like`]). Wake delivery and [`apply`] both
+/// judge by it.
 pub async fn is_closed_finding(
     conn: &mut SqliteConnection,
     project_id: &str,
@@ -340,7 +342,8 @@ async fn closed_like(
 ) -> Result<bool, SupervisorError> {
     let closed: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT text, evidence_key FROM supervisor_project_record
-          WHERE project_id = ? AND kind = ? AND closed_at >= ?",
+          WHERE project_id = ? AND kind = ? AND closed_at >= ?
+            AND close_reason IS NOT 'superseded'",
     )
     .bind(project_id)
     .bind(kind.as_str())
@@ -1773,14 +1776,63 @@ mod tests {
         open.sort_unstable();
         assert_eq!(open, applied.added);
 
-        // The entry it superseded is now closed-like: its reworded text is not added again.
+        // The entry it superseded was replaced, not finished: its old wording comes back as a
+        // later update instead of being held back.
         let again = r#"{"add":[{"kind":"note","text":"release on FRIDAY!","source":"observed"}]}"#;
         let (_, directives) = take_directives(&wake_reply(again));
         let applied = apply(&f.pool, &f.x, &directives.unwrap(), now)
             .await
             .unwrap();
+        assert_eq!(applied.added.len(), 1);
+        assert_eq!(rows(&f.pool).await, 6);
+    }
+
+    #[tokio::test]
+    async fn a_supersede_chain_on_one_evidence_key_keeps_its_newest_link() {
+        let f = fixture().await;
+        let s2 = vec!["session:host-a/s2".to_string()];
+        let r1 = f
+            .add(entry(&f.x, "note", "Release on Friday", &s2), day(1))
+            .await;
+        let supersede = |id: i64, text: &str| {
+            format!(
+                r#"{{"close":[{{"id":"R{id}","reason":"superseded"}}],"add":[{{"kind":"note","text":"{text}","source":"observed","evidence":["session:host-a/s2"]}}]}}"#
+            )
+        };
+
+        // Wake A replaces R1 with R2 on s2.
+        let (_, directives) = take_directives(&wake_reply(&supersede(r1, "Release on Monday")));
+        let a = apply(&f.pool, &f.x, &directives.unwrap(), day(2))
+            .await
+            .unwrap();
+        assert_eq!(a.closed, [r1]);
+        assert_eq!(a.added.len(), 1);
+        let r2 = a.added[0];
+
+        // Wake B replaces R2 with R3 on the same key, well within CLOSED_LIKE_DAYS of R1's close:
+        // the superseded R1 does not hold R3 back, so the update is not lost.
+        let (_, directives) = take_directives(&wake_reply(&supersede(r2, "Release on Tuesday")));
+        let b = apply(&f.pool, &f.x, &directives.unwrap(), day(3))
+            .await
+            .unwrap();
+        assert_eq!(b.closed, [r2]);
+        assert_eq!(b.added.len(), 1);
+        let r3 = b.added[0];
+        assert_eq!(open_ids(&f, &f.x).await, [r3]);
+        assert_eq!(rows(&f.pool).await, 3);
+
+        // Finishing the newest link still closes the item on s2: a reworded note is not raised.
+        close(&f.pool, &f.x, r3, CloseReason::Done, day(4))
+            .await
+            .unwrap();
+        let again = r#"{"add":[{"kind":"note","text":"Release slips again","source":"observed","evidence":["session:host-a/s2"]}]}"#;
+        let (_, directives) = take_directives(&wake_reply(again));
+        let applied = apply(&f.pool, &f.x, &directives.unwrap(), day(5))
+            .await
+            .unwrap();
         assert!(applied.added.is_empty());
-        assert_eq!(rows(&f.pool).await, 5);
+        assert!(open_ids(&f, &f.x).await.is_empty());
+        assert_eq!(rows(&f.pool).await, 3);
     }
 
     #[tokio::test]
