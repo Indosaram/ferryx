@@ -13,6 +13,9 @@ use super::{ConversationScope, WorkToolHandler, WorkToolRejection, WorkToolReque
 pub enum WorkScopeKind {
     App,
     System,
+    /// The project assistant's wakes and briefs
+    /// ([`crate::supervisor::assistant::assistant_scope`]).
+    Assistant,
     Telegram,
     Discord,
     Slack,
@@ -25,6 +28,8 @@ impl WorkScopeKind {
             Some(Self::App)
         } else if *scope == crate::supervisor::system_work::system_scope() {
             Some(Self::System)
+        } else if *scope == crate::supervisor::assistant::assistant_scope() {
+            Some(Self::Assistant)
         } else if crate::chat::telegram::channel_of_scope(scope).is_some() {
             Some(Self::Telegram)
         } else if crate::chat::discord_supervisor::channel_of_scope(scope).is_some() {
@@ -102,6 +107,10 @@ mod tests {
                 WorkScopeKind::System,
                 crate::supervisor::system_work::system_scope(),
             ),
+            (
+                WorkScopeKind::Assistant,
+                crate::supervisor::assistant::assistant_scope(),
+            ),
             (WorkScopeKind::Telegram, crate::chat::telegram::scope("123")),
             (
                 WorkScopeKind::Discord,
@@ -148,6 +157,7 @@ mod tests {
         router.register(WorkScopeKind::App, app.clone());
         for scope in [
             crate::supervisor::system_work::system_scope(),
+            crate::supervisor::assistant::assistant_scope(),
             crate::chat::telegram::scope("123"),
             crate::chat::discord_supervisor::scope("456"),
             ConversationScope {

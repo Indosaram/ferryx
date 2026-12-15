@@ -161,7 +161,12 @@ pub async fn record(pool: &SqlitePool, pr: &LanePullRequest) -> Result<bool> {
     .bind(&observed_at)
     .execute(pool)
     .await?;
-    Ok(updated.rows_affected() > 0)
+    let changed = updated.rows_affected() > 0;
+    if changed {
+        // A lane's PR is part of its project's digest.
+        crate::supervisor::assistant::nudge();
+    }
+    Ok(changed)
 }
 
 /// The eight columns [`LanePullRequest`] is built from, in select order.

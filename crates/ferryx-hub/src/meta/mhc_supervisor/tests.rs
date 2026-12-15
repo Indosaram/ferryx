@@ -84,7 +84,19 @@ pub(crate) struct Peer {
     late: Mutex<HashMap<String, Value>>,
     /// Prompt disposition to report instead of `started`.
     disposition: Mutex<Option<String>>,
+    /// Turns a test scripted: a prompt containing a marker is answered by its script.
+    scripts: Mutex<Vec<(String, Script)>>,
     flags: PeerFlags,
+}
+
+/// How the scripted engine answers a prompt containing a test's marker ([`Peer::script`]).
+#[derive(Debug, Clone)]
+pub(crate) enum Script {
+    /// The turn ends with this text.
+    Reply(String),
+    /// The turn calls the supervisor work tool `action` with `payload`; it ends with the hub's
+    /// reply to the call.
+    Work { action: String, payload: Value },
 }
 
 impl Peer {
@@ -105,8 +117,19 @@ impl Peer {
             max_active: AtomicUsize::new(0),
             late: Mutex::new(HashMap::new()),
             disposition: Mutex::new(None),
+            scripts: Mutex::new(Vec::new()),
             flags: PeerFlags::default(),
         })
+    }
+
+    /// Answers every later prompt containing `marker` with `script`, replacing the marker's
+    /// earlier script; the first marker a prompt contains wins.
+    pub(crate) fn script(&self, marker: &str, script: Script) {
+        let mut scripts = self.scripts.lock().unwrap();
+        match scripts.iter_mut().find(|(known, _)| *known == marker) {
+            Some((_, known)) => *known = script,
+            None => scripts.push((marker.to_owned(), script)),
+        }
     }
 
     async fn serve(self: Arc<Self>, stream: tokio::io::DuplexStream) {
@@ -337,7 +360,25 @@ impl Peer {
                     self.disconnect();
                     return;
                 }
-                if message.contains("HANG") {
+                let scripted = self
+                    .scripts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(marker, _)| message.contains(marker.as_str()))
+                    .map(|(_, script)| script.clone());
+                if let Some(script) = scripted {
+                    match script {
+                        Script::Reply(text) => self.assistant(&handle, &text),
+                        Script::Work { action, payload } => {
+                            let durable = self.handles.lock().unwrap()[&handle].clone();
+                            self.emit(json!({"type": "extension_event", "sessionId": handle,
+                                "name": "supervisor.work_request", "data": {
+                                    "requestId": "scripted-1", "sessionId": durable,
+                                    "action": action, "payload": payload}}));
+                        }
+                    }
+                } else if message.contains("HANG") {
                     self.hung.lock().unwrap().insert(handle);
                 } else if let Some(error) = message.strip_prefix("PROVIDER_ERROR:") {
                     self.emit(json!({"type": "message_end", "sessionId": handle, "message": {
