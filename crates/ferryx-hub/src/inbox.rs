@@ -763,6 +763,138 @@ const DIGEST_OWNER_MAX_GROUPS: usize = 10;
 const DIGEST_OWNER_STALE_HOURS: i64 = 72;
 /// Open bot items newer than this are counted on the digest's bot line.
 const DIGEST_BOT_HOURS: i64 = 72;
+/// An open or proposed bot decision older than this is dismissed when the digest is built:
+/// nobody acted on it, and the bot backlog only grows otherwise.
+const BOT_DECISION_EXPIRY_DAYS: i64 = 7;
+/// Appended to the reason of a bot decision [`settle_digest_items`] dismissed for its age.
+const BOT_EXPIRED_SUFFIX: &str = " [expired after 7d]";
+/// Delivered digests in a row that may list an unchanged owner item; it is left out after that.
+const DIGEST_MAX_LISTINGS: i64 = 2;
+
+/// The SQL expression of an owner item's digest key over decision `d` and item `i`: what the
+/// owner line says. An item whose key changed counts as new and is listed again.
+macro_rules! digest_item_key {
+    () => {
+        "(COALESCE(d.proposed_action, '') || char(31) || COALESCE(d.due_at, '') || char(31) || d.reason || char(31) || i.snippet)"
+    };
+}
+
+/// Settles inbox decisions before a digest is built. Returns (expired, answered):
+/// - open or proposed bot decisions older than [`BOT_DECISION_EXPIRY_DAYS`] (both the item and
+///   its decision) are dismissed with [`BOT_EXPIRED_SUFFIX`] on their reason;
+/// - open owner items the owner already answered are done: a Slack or Discord item whose thread
+///   got an owner reply after it, or an item whose owner alert got an owner reply in its thread
+///   after the alert, the item and the item's joining the alert (its obligation's updated_at;
+///   unknown keeps it open), so an item coalesced into a posted alert is not closed by a reply
+///   written before it joined. Only the owner's replies count: his Slack transcript
+///   messages and the turns admitted for the installation's supervisor owner.
+///   Rows are never deleted.
+pub async fn settle_digest_items(pool: &SqlitePool, now: DateTime<Utc>) -> Result<(u64, u64)> {
+    let cutoff = (now - TimeDelta::days(BOT_DECISION_EXPIRY_DAYS)).to_rfc3339();
+    // The owner's Slack user id: the user of the supervisor owner `slack:<team>:<user>`.
+    let owner_slack_user = crate::supervisor::admission::installation_owner(pool)
+        .await
+        .ok()
+        .and_then(|owner| {
+            let (_, user) = owner.strip_prefix("slack:")?.rsplit_once(':')?;
+            Some(user.to_owned())
+        });
+    let mut tx = pool.begin_write().await?;
+    let expired = sqlx::query(
+        "UPDATE inbox_decisions SET status = 'dismissed', reason = reason || ?1
+          WHERE class = 'bot' AND status IN ('open', 'proposed')
+            AND julianday(decided_at) < julianday(?2)
+            AND item_id IN (SELECT id FROM inbox_items WHERE julianday(received_at) < julianday(?2))",
+    )
+    .bind(BOT_EXPIRED_SUFFIX)
+    .bind(&cutoff)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    // Each owner item's threads, with the time a reply has to follow. A Slack transcript key
+    // holds the thread and then the user as "|<len>:<thread>|<len>:<user>"
+    // (`chat::session::SessionKey::storage_key`); a turn counts when the supervisor admitted it
+    // for its owner (`supervisor_requests`), since only the owner's messages are admitted.
+    let answered = sqlx::query(
+        "WITH threads(item_id, platform, thread, since) AS (
+             SELECT i.id, i.source, i.thread_ref, julianday(i.received_at) FROM inbox_items i
+              WHERE i.source IN ('slack', 'discord') AND COALESCE(i.thread_ref, '') != ''
+             UNION ALL
+             SELECT i.id, o.platform, o.posted_ts,
+                    MAX(julianday(o.created_at), julianday(i.received_at), julianday(b.updated_at))
+               FROM delivery_obligations b
+               JOIN inbox_items i ON i.id = substr(b.id, length(?1) + 1)
+               JOIN report_delivery_parts p ON p.report_id = b.report_id
+               JOIN chat_outbox o ON o.id = p.outbox_id
+              WHERE substr(b.id, 1, length(?1)) = ?1 AND COALESCE(o.posted_ts, '') != '')
+         UPDATE inbox_decisions SET status = 'done'
+          WHERE class = 'owner' AND status IN ('open', 'proposed')
+            AND item_id IN (
+                SELECT t.item_id FROM threads t
+                 WHERE EXISTS (
+                           SELECT 1 FROM messages m
+                            WHERE ?2 IS NOT NULL AND t.platform = 'slack' AND m.role = 'user'
+                              AND substr(m.session_key, 1, 8) = '5:slack|'
+                              AND instr(m.session_key, '|' || length(t.thread) || ':' || t.thread
+                                        || '|' || length(?2) || ':' || ?2) > 0
+                              AND julianday(m.created_at) > t.since)
+                    OR EXISTS (
+                           SELECT 1 FROM owner_answer_obligations a
+                             JOIN supervisor_requests r
+                               ON r.source_adapter = a.adapter
+                              AND r.source_message_id = a.source_message_id
+                            WHERE a.adapter = t.platform AND a.thread_id = t.thread
+                              AND r.owner_principal IN (SELECT owner_principal FROM supervisor_identity)
+                              AND julianday(a.admitted_at) > t.since))",
+    )
+    .bind(crate::owner_alert::OBLIGATION_PREFIX)
+    .bind(owner_slack_user)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok((expired, answered))
+}
+
+/// Remembers the owner items the digest about to be delivered lists (`(item id, digest key)`);
+/// an earlier undelivered digest's list is forgotten. [`acknowledge_digest_items`] counts them
+/// once the digest reached the owner.
+async fn mark_digest_pending(pool: &SqlitePool, listed: &[(String, String)]) -> Result<()> {
+    let mut tx = pool.begin_write().await?;
+    sqlx::query(
+        "UPDATE inbox_decisions SET digest_pending_key = NULL WHERE digest_pending_key IS NOT NULL",
+    )
+    .execute(&mut *tx)
+    .await?;
+    for (id, key) in listed {
+        sqlx::query("UPDATE inbox_decisions SET digest_pending_key = ? WHERE item_id = ?")
+            .bind(key)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Called once the digest reached the owner (with `cron_remediate::acknowledge_digest`): every
+/// owner item it listed records `digest_seen_at` and one more listing of its key; a changed key
+/// starts the count again.
+pub async fn acknowledge_digest_items(pool: &SqlitePool) -> Result<()> {
+    sqlx::query(
+        "UPDATE inbox_decisions
+            SET digest_seen_at = ?,
+                digest_listed = CASE WHEN digest_listed_key IS digest_pending_key
+                                     THEN digest_listed + 1 ELSE 1 END,
+                digest_listed_key = digest_pending_key,
+                digest_pending_key = NULL
+          WHERE digest_pending_key IS NOT NULL",
+    )
+    .bind(now_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
 /// Bot conversations named on the bot line.
 const DIGEST_BOT_NAMES: usize = 3;
 /// The whole digest, in bytes of Slack text ([`slack_len`]), so it stays one Slack message
@@ -775,6 +907,10 @@ const DIGEST_WHAT_CHARS: usize = 80;
 
 #[derive(sqlx::FromRow)]
 struct DigestRow {
+    /// `inbox_decisions.item_id`.
+    id: String,
+    /// The item's [`digest_item_key`].
+    item_key: String,
     source: String,
     author: Option<String>,
     title: Option<String>,
@@ -795,6 +931,8 @@ struct DigestGroup {
     /// The earliest due date of the conversation's items.
     due: Option<DateTime<Utc>>,
     link: Option<String>,
+    /// `(item id, digest key)` of every item the entry stands for.
+    items: Vec<(String, String)>,
 }
 
 /// Which conversation an item belongs to: a kakao room, a cron job, or a mail/GitHub thread.
@@ -904,6 +1042,7 @@ fn group_digest_rows(rows: Vec<DigestRow>) -> Vec<DigestGroup> {
                     what: None,
                     due: None,
                     link: None,
+                    items: Vec::new(),
                 });
                 actions.push(None);
                 groups.len() - 1
@@ -911,6 +1050,7 @@ fn group_digest_rows(rows: Vec<DigestRow>) -> Vec<DigestGroup> {
         };
         let group = &mut groups[index];
         group.count += 1;
+        group.items.push((row.id, row.item_key));
         if group.link.is_none() {
             group.link = row.link.filter(|l| !l.trim().is_empty());
         }
@@ -967,15 +1107,24 @@ struct DigestBlock {
     heading: String,
     lines: Vec<(String, usize)>,
     hidden: usize,
+    /// `(item id, digest key)` of the inbox items each line stands for, aligned with `lines`;
+    /// empty for a section not built from inbox items.
+    items: Vec<Vec<(String, String)>>,
 }
 
 impl DigestBlock {
     /// The section within `budget` bytes of Slack text ([`slack_len`]). Entries that do not
     /// fit join the left-out items, which are said once on an [`overflow_line`].
     fn render(&self, budget: usize) -> String {
+        self.render_listed(budget).0
+    }
+
+    /// [`Self::render`] and how many of its entries it shows.
+    fn render_listed(&self, budget: usize) -> (String, usize) {
         let mut out = self.heading.clone();
         let mut used = slack_len(&out);
         let mut hidden = self.hidden;
+        let mut shown = 0;
         for (index, (line, _)) in self.lines.iter().enumerate() {
             let after: usize = self.lines[index + 1..].iter().map(|(_, count)| count).sum();
             let rest = hidden + after;
@@ -992,12 +1141,13 @@ impl DigestBlock {
             used += len;
             out.push('\n');
             out.push_str(line);
+            shown += 1;
         }
         if hidden > 0 {
             out.push('\n');
             out.push_str(&overflow_line(hidden));
         }
-        out
+        (out, shown)
     }
 }
 
@@ -1013,6 +1163,7 @@ fn owner_digest_section(heading: &str, rows: Vec<DigestRow>, max_groups: usize) 
             heading: format!("## {heading}\n{}", locale.pick("없음", "None")),
             lines: Vec::new(),
             hidden: 0,
+            items: Vec::new(),
         };
     }
     let places = groups.len();
@@ -1052,10 +1203,16 @@ fn owner_digest_section(heading: &str, rows: Vec<DigestRow>, max_groups: usize) 
         .skip(max_groups)
         .map(|group| group.count)
         .sum();
+    let items = groups
+        .into_iter()
+        .take(max_groups)
+        .map(|group| group.items)
+        .collect();
     DigestBlock {
         heading,
         lines,
         hidden,
+        items,
     }
 }
 
@@ -1088,14 +1245,17 @@ fn bot_digest_line(rows: Vec<DigestRow>) -> Option<String> {
 /// - it is a GitHub item whose pull request later recovered, merged or closed;
 /// - it is a cron job item (`cron:job:<job>`) whose job has no open problem any more, or whose
 ///   problem the digest's own `## Cron` section already lists (changed in the last day), so it
-///   is said once.
+///   is said once;
+/// - [`DIGEST_MAX_LISTINGS`] delivered digests in a row already listed it unchanged.
 async fn digest_owner_rows(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<DigestRow>> {
     let fresh = (now - TimeDelta::hours(DIGEST_OWNER_STALE_HOURS)).to_rfc3339();
     let cron_since = (now - TimeDelta::hours(24)).to_rfc3339();
-    let rows = sqlx::query_as::<_, DigestRow>(
-        "SELECT i.source, i.author, i.title, i.snippet, i.link, d.proposed_action AS action, d.due_at
+    let rows = sqlx::query_as::<_, DigestRow>(concat!(
+        "SELECT d.item_id AS id, ", digest_item_key!(), " AS item_key,
+                i.source, i.author, i.title, i.snippet, i.link, d.proposed_action AS action, d.due_at
            FROM inbox_decisions d JOIN inbox_items i ON i.id = d.item_id
           WHERE d.class = 'owner' AND d.status = 'open'
+            AND NOT (d.digest_listed >= ?4 AND d.digest_listed_key IS ", digest_item_key!(), ")
             AND (julianday(i.received_at) >= julianday(?1)
                  OR (d.due_at IS NOT NULL AND julianday(d.due_at) >= julianday(?2)))
             AND NOT EXISTS (
@@ -1117,17 +1277,19 @@ async fn digest_owner_rows(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<
                           AND julianday(p.updated_at) >= julianday(?3)
                           AND julianday(p.updated_at) <= julianday(?2))))
           ORDER BY julianday(i.received_at) DESC, i.id",
-    )
+    ))
     .bind(fresh)
     .bind(now.to_rfc3339())
     .bind(cron_since)
+    .bind(DIGEST_MAX_LISTINGS)
     .fetch_all(pool)
     .await?;
     Ok(rows)
 }
 
 /// One digest per owner-local day. A succeeded run already stored today suppresses a second
-/// copy. Open owner items still worth his attention ([`digest_owner_rows`]) one line each, a
+/// copy. Inbox decisions are settled first ([`settle_digest_items`]). Open owner items still
+/// worth his attention ([`digest_owner_rows`]) one line each, a
 /// one-line count of the last [`DIGEST_BOT_HOURS`] hours' open bot decisions, the cron
 /// problems, auth-expired cursors and a closing usage line are the body: one message of at most
 /// [`DIGEST_MAX_BYTES`] bytes, the owner items that do not fit counted with the dashboard link.
@@ -1149,14 +1311,23 @@ pub async fn build_scheduled_digest(
     if delivered > 0 {
         return Ok(None);
     }
+    let (expired, answered) = settle_digest_items(pool, now).await?;
+    if expired + answered > 0 {
+        tracing::info!(
+            expired,
+            answered,
+            "digest settled stale bot and answered owner items"
+        );
+    }
     let owner = digest_owner_rows(pool, now).await?;
-    let bot = sqlx::query_as::<_, DigestRow>(
-        "SELECT i.source, i.author, i.title, i.snippet, i.link, d.proposed_action AS action, d.due_at
+    let bot = sqlx::query_as::<_, DigestRow>(concat!(
+        "SELECT d.item_id AS id, ", digest_item_key!(), " AS item_key,
+                i.source, i.author, i.title, i.snippet, i.link, d.proposed_action AS action, d.due_at
            FROM inbox_decisions d JOIN inbox_items i ON i.id = d.item_id
           WHERE d.class = 'bot' AND d.status = 'open'
             AND julianday(i.received_at) >= julianday(?)
           ORDER BY julianday(i.received_at) DESC, i.id",
-    )
+    ))
     .bind((now - TimeDelta::hours(DIGEST_BOT_HOURS)).to_rfc3339())
     .fetch_all(pool)
     .await?;
@@ -1218,6 +1389,7 @@ pub async fn build_scheduled_digest(
             })
             .collect(),
         hidden: 0,
+        items: Vec::new(),
     });
     let bot_line = bot_digest_line(bot);
     let remediation = crate::cron_remediate::digest_section(pool, now).await?;
@@ -1244,6 +1416,7 @@ pub async fn build_scheduled_digest(
             heading: locale.pick("## 크론", "## Cron").to_owned(),
             lines,
             hidden: 0,
+            items: Vec::new(),
         }
     });
     // The cron and sign-in sections share what the bot and usage lines leave of the tail.
@@ -1257,8 +1430,11 @@ pub async fn build_scheduled_digest(
         tail.push(text);
     }
     let tail_room = tail.iter().map(|part| slack_len(part) + 2).sum::<usize>();
-    let owner = owner.render(DIGEST_MAX_BYTES.saturating_sub(tail_room + usage_room));
-    let mut body = std::iter::once(owner)
+    let (owner_text, shown) =
+        owner.render_listed(DIGEST_MAX_BYTES.saturating_sub(tail_room + usage_room));
+    let listed: Vec<(String, String)> = owner.items.into_iter().take(shown).flatten().collect();
+    mark_digest_pending(pool, &listed).await?;
+    let mut body = std::iter::once(owner_text)
         .chain(tail)
         .collect::<Vec<_>>()
         .join("\n\n");
@@ -1308,6 +1484,8 @@ mod tests {
 
     fn digest_row(source: &str, author: &str, title: &str, snippet: &str) -> DigestRow {
         DigestRow {
+            id: snippet.into(),
+            item_key: snippet.into(),
             source: source.into(),
             author: Some(author.into()),
             title: Some(title.into()),
@@ -2317,6 +2495,302 @@ mod tests {
             !capped.contains("- 0x"),
             "the oldest earlier line is dropped"
         );
+    }
+
+    /// 2026-12-14: 1161 open bot decisions piled up and nothing ever closed them. A bot item
+    /// left alone for 8 days is dismissed (never deleted) with the expired suffix when the
+    /// digest is built; a 6-day-old one and every owner item stay open.
+    #[tokio::test]
+    async fn a_stale_bot_decision_expires_at_digest_build_and_a_fresh_one_stays() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-14T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let days_ago = |d: i64| (now - TimeDelta::days(d)).to_rfc3339();
+        for (id, age, status) in [
+            ("old", 8, "open"),
+            ("old-proposed", 9, "proposed"),
+            ("fresh", 6, "open"),
+        ] {
+            owner_row(&pool, id, "mail", id, ("Ann", id), &days_ago(age), status).await;
+            sqlx::query("UPDATE inbox_decisions SET class = 'bot', reason = 'bot can reply' WHERE item_id = ?")
+                .bind(id).execute(&pool).await.unwrap();
+        }
+        owner_row(
+            &pool,
+            "owner-old",
+            "mail",
+            "owner-old",
+            ("Bob", "sign"),
+            &days_ago(30),
+            "open",
+        )
+        .await;
+        assert_eq!(settle_digest_items(&pool, now).await.unwrap(), (2, 0));
+        let rows: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT item_id, status, reason FROM inbox_decisions ORDER BY item_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let rows: Vec<(&str, &str, &str)> = rows
+            .iter()
+            .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("fresh", "open", "bot can reply"),
+                ("old", "dismissed", "bot can reply [expired after 7d]"),
+                (
+                    "old-proposed",
+                    "dismissed",
+                    "bot can reply [expired after 7d]"
+                ),
+                ("owner-old", "open", "owner_must_act"),
+            ]
+        );
+        // Idempotent: the suffix is added once.
+        assert_eq!(settle_digest_items(&pool, now).await.unwrap(), (0, 0));
+        let items: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inbox_items")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(items, 4, "no row is deleted");
+    }
+
+    /// An owner item the owner already answered in Slack is done at digest build: a Slack item
+    /// whose thread got his message after it, and a mail item whose owner alert got his reply
+    /// (or an admitted owner turn) in the alert's thread. An unanswered item, a reply in another
+    /// thread, a message older than the item, another user's reply, a turn the supervisor did
+    /// not admit, and an item coalesced into the alert after the owner replied stay open.
+    #[tokio::test]
+    async fn an_owner_item_answered_in_its_thread_or_alert_thread_is_done() {
+        use crate::chat::session::SessionKey;
+        let pool = crate::storage::memory().await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-14T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let hours_ago = |h: i64| (now - TimeDelta::hours(h)).to_rfc3339();
+        let supervisor = "00000000-0000-0000-0000-000000000001";
+        sqlx::query(
+            "INSERT INTO supervisor_identity(supervisor_id, owner_principal, created_at)
+             VALUES(?, 'slack:T1:UOWNER', ?)",
+        )
+        .bind(supervisor)
+        .bind(hours_ago(100))
+        .execute(&pool)
+        .await
+        .unwrap();
+        owner_row(
+            &pool,
+            "slack-asked",
+            "slack",
+            "1700.1",
+            ("Kim", "review this?"),
+            &hours_ago(5),
+            "open",
+        )
+        .await;
+        owner_row(
+            &pool,
+            "slack-early",
+            "slack",
+            "1700.9",
+            ("Kim", "and this?"),
+            &hours_ago(2),
+            "open",
+        )
+        .await;
+        owner_row(
+            &pool,
+            "mail-alerted",
+            "mail",
+            "t-mail",
+            ("Ann", "sign by friday"),
+            &hours_ago(6),
+            "open",
+        )
+        .await;
+        owner_row(
+            &pool,
+            "mail-quiet",
+            "mail",
+            "t-quiet",
+            ("Bob", "call me"),
+            &hours_ago(6),
+            "open",
+        )
+        .await;
+        let say_as = |user: &'static str, id: &'static str, thread: &'static str, at: String| {
+            let pool = pool.clone();
+            async move {
+                let key = SessionKey::new("slack", None::<String>, "C1", Some(thread), user)
+                    .storage_key();
+                sqlx::query("INSERT INTO messages(id, session_key, role, content, created_at) VALUES(?, ?, 'user', 'done', ?)")
+                    .bind(id).bind(key).bind(at).execute(&pool).await.unwrap();
+            }
+        };
+        let say =
+            |id: &'static str, thread: &'static str, at: String| say_as("UOWNER", id, thread, at);
+        say("m1", "1700.1", hours_ago(4)).await;
+        // Older than the item it would answer.
+        say("m2", "1700.9", hours_ago(3)).await;
+        // The owner alert of mail-alerted was posted as 1800.5; he replied in its thread.
+        let alert_at = hours_ago(5);
+        sqlx::query("INSERT INTO chat_outbox(id, session_key, platform, text, created_at, delivered_at, posted_channel, posted_ts)
+                     VALUES(1, 'owner', 'slack', 'alert', ?, ?, 'D1', '1800.5'), (2, 'owner', 'slack', 'alert', ?, ?, 'D1', '1800.7')")
+            .bind(&alert_at).bind(&alert_at).bind(&alert_at).bind(&alert_at).execute(&pool).await.unwrap();
+        // mail-admitted's alert 1900.1 got an owner turn whose transcript was cleared since.
+        owner_row(
+            &pool,
+            "mail-admitted",
+            "mail",
+            "t-adm",
+            ("Cho", "pay the invoice"),
+            &hours_ago(6),
+            "open",
+        )
+        .await;
+        sqlx::query("INSERT INTO chat_outbox(id, session_key, platform, text, created_at, delivered_at, posted_channel, posted_ts)
+                     VALUES(3, 'owner', 'slack', 'alert', ?, ?, 'D1', '1900.1')")
+            .bind(&alert_at).bind(&alert_at).execute(&pool).await.unwrap();
+        // 1950.2 was admitted for the owner; 1960.3 (in mail-quiet's alert thread) was not.
+        sqlx::query("INSERT INTO owner_answer_obligations(adapter, conversation_id, source_message_id, channel_id, thread_id, admitted_at)
+                     VALUES('slack', 'D1', '1950.2', 'D1', '1900.1', ?), ('slack', 'D1', '1960.3', 'D1', '1800.7', ?)")
+            .bind(hours_ago(1)).bind(hours_ago(1)).execute(&pool).await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF").execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_requests(source_adapter, source_message_id, body, body_sha256,
+                    supervisor_id, goal_id, owner_principal, admitted_revision, created_at)
+             VALUES('slack', '1950.2', 'paid', ?, ?, 'g1', 'slack:T1:UOWNER', 1, ?)",
+        )
+        .bind("a".repeat(64))
+        .bind(supervisor)
+        .bind(hours_ago(1))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("PRAGMA foreign_keys = ON").execute(&pool).await.unwrap();
+        // mail-later arrived after the owner's reply and was coalesced into alert 1800.5.
+        owner_row(
+            &pool,
+            "mail-later",
+            "mail",
+            "t-mail",
+            ("Ann", "one more page"),
+            &hours_ago(3),
+            "open",
+        )
+        .await;
+        // kakao-held arrived before the reply but was held and joined alert 1800.5 only after it.
+        owner_row(
+            &pool,
+            "kakao-held",
+            "kakao",
+            "room-k",
+            ("Lee", "see you at 7"),
+            &hours_ago(6),
+            "open",
+        )
+        .await;
+        for (outbox, item, joined) in [
+            (1, "mail-alerted", alert_at.clone()),
+            (2, "mail-quiet", alert_at.clone()),
+            (3, "mail-admitted", alert_at.clone()),
+            (1, "mail-later", alert_at.clone()),
+            (1, "kakao-held", hours_ago(3)),
+        ] {
+            let report = format!("r-{item}");
+            sqlx::query("INSERT INTO delivery_obligations(id, state, body, updated_at, report_id) VALUES(?, 'delivered', '{}', ?, ?)")
+                .bind(format!("{}{item}", crate::owner_alert::OBLIGATION_PREFIX)).bind(&joined).bind(&report)
+                .execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO report_delivery_parts(outbox_id, report_id, report_json) VALUES(?, ?, '{}')")
+                .bind(outbox).bind(&report).execute(&pool).await.unwrap();
+        }
+        say("m3", "1800.5", hours_ago(4)).await;
+        // Another user's thread id that merely contains the alert ts is not its thread.
+        say("m4", "11800.7", hours_ago(1)).await;
+        // Another allowed user replied in mail-quiet's alert thread.
+        say_as("UOTHER", "m5", "1800.7", hours_ago(1)).await;
+        assert_eq!(settle_digest_items(&pool, now).await.unwrap(), (0, 3));
+        assert_eq!(
+            open_ids(&pool).await,
+            vec!["kakao-held", "mail-later", "mail-quiet", "slack-early"]
+        );
+    }
+
+    /// An owner item listed in two delivered digests without change is not listed in the
+    /// third; a digest that was not delivered does not count, and a changed item is listed
+    /// again. Each delivered listing records digest_seen_at.
+    #[tokio::test]
+    async fn an_item_listed_in_two_delivered_digests_is_not_listed_in_the_third() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-14T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let hours_ago = |h: i64| (now - TimeDelta::hours(h)).to_rfc3339();
+        owner_row(
+            &pool,
+            "repeat",
+            "mail",
+            "t-repeat",
+            ("Ann", "sign the lease"),
+            &hours_ago(2),
+            "open",
+        )
+        .await;
+        owner_row(
+            &pool,
+            "other",
+            "mail",
+            "t-other",
+            ("Bob", "call the bank"),
+            &hours_ago(1),
+            "open",
+        )
+        .await;
+        let listed =
+            |text: &Option<String>, what: &str| text.as_deref().is_some_and(|t| t.contains(what));
+        let first = build_scheduled_digest(&pool, now).await.unwrap();
+        assert!(listed(&first, "sign the lease"), "{first:?}");
+        // Delivery failed: built again, nothing counted yet.
+        let retry = build_scheduled_digest(&pool, now).await.unwrap();
+        assert!(listed(&retry, "sign the lease"));
+        acknowledge_digest_items(&pool).await.unwrap();
+        let (seen, count): (Option<String>, i64) = sqlx::query_as(
+            "SELECT digest_seen_at, digest_listed FROM inbox_decisions WHERE item_id = 'repeat'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(seen.is_some());
+        assert_eq!(count, 1);
+        let second = build_scheduled_digest(&pool, now).await.unwrap();
+        assert!(listed(&second, "sign the lease"));
+        // "other" changes between the second and the third digest and stays listed.
+        acknowledge_digest_items(&pool).await.unwrap();
+        sqlx::query("UPDATE inbox_decisions SET proposed_action = 'call the bank before 5pm' WHERE item_id = 'other'")
+            .execute(&pool).await.unwrap();
+        let third = build_scheduled_digest(&pool, now).await.unwrap();
+        assert!(!listed(&third, "sign the lease"), "{third:?}");
+        assert!(listed(&third, "call the bank before 5pm"), "{third:?}");
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM inbox_decisions WHERE item_id = 'repeat'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            status, "open",
+            "left out of the digest, never closed or deleted"
+        );
+        // A changed key starts the count again.
+        sqlx::query("UPDATE inbox_decisions SET due_at = ? WHERE item_id = 'repeat'")
+            .bind((now + TimeDelta::hours(10)).to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let fourth = build_scheduled_digest(&pool, now).await.unwrap();
+        assert!(listed(&fourth, "sign the lease"), "{fourth:?}");
     }
 }
 
