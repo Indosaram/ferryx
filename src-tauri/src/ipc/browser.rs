@@ -5309,13 +5309,15 @@ mod webview_dialog_tests {
     fn the_webview_policy_and_dialog_call_sites_are_in_place() {
         let browser = include_str!("browser.rs").replace("\r\n", "\n");
         let system = include_str!("browser_system.rs").replace("\r\n", "\n");
-        let set = fn_body(&browser, "pub async fn browser_set_dialog_policy<");
+        // rustfmt may break a call across lines, so the calls are compared without whitespace.
+        let squash = |text: &str| text.split_whitespace().collect::<String>();
+        let set = squash(fn_body(&browser, "pub async fn browser_set_dialog_policy<"));
         for call in [
             "crate::browser::bridge::add_page_document_start_script(&webview, script).await",
             "remember_webview_dialog_policy(browser_id, policy, at_document_start);",
         ] {
             assert!(
-                set.contains(call),
+                set.contains(&squash(call)),
                 "browser_set_dialog_policy must run: {call}"
             );
         }
