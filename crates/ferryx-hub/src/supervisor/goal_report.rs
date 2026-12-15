@@ -133,6 +133,24 @@ struct Facts<'a> {
     change: Option<String>,
     run: Vec<String>,
     not_run: Vec<String>,
+    /// A degraded goal held for a configuration launch failure with automatic retries left: it
+    /// waits on setup and is not reported as failed.
+    setup_wait: bool,
+}
+
+/// The headline word and next step of a goal waiting on setup.
+fn setup_wait_words() -> (String, String) {
+    (
+        format!(
+            "{}{}",
+            crate::lanes::threads::ThreadStatus::Waiting.prefix(),
+            crate::locale::text("설정 대기", "waiting on setup")
+        ),
+        crate::locale::text(
+            "설정이 갖춰지면 자동으로 다시 시도해요. 바로 다시 하려면 말씀해 주세요.",
+            "It retries automatically once the setup is fixed; tell me to retry now if you like.",
+        ),
+    )
 }
 
 /// The report body: outcome headline, then the five parts, without any line that looks like a
@@ -140,6 +158,11 @@ struct Facts<'a> {
 fn body_of(facts: &Facts<'_>) -> String {
     let Some(word) = outcome(facts.state) else {
         return String::new();
+    };
+    let (word, next) = if facts.setup_wait && facts.state == RunState::Degraded {
+        setup_wait_words()
+    } else {
+        (word.to_owned(), next_step(facts.state).to_owned())
     };
     let detail = facts
         .detail
@@ -155,7 +178,7 @@ fn body_of(facts: &Facts<'_>) -> String {
         facts.title,
         list_or_none(&facts.run),
         list_or_none(&facts.not_run),
-        next_step(facts.state),
+        next,
     );
     text.lines()
         .filter(|line| !looks_like_secret(line))
@@ -380,6 +403,12 @@ pub async fn report_settled(
             .fetch_optional(pool)
             .await?;
     let (run, not_run) = checks_of(pool, &goal.lane_key).await?;
+    let setup_wait = goal.run_state == RunState::Degraded
+        && goal
+            .state_detail
+            .as_deref()
+            .is_some_and(super::is_config_launch_failure)
+        && super::auto_retry_count(pool, goal_id).await? < super::AUTO_RETRY_LIMIT;
     let body = body_of(&Facts {
         state: goal.run_state,
         title: &title,
@@ -387,6 +416,7 @@ pub async fn report_settled(
         change: pr.map(|(url, state)| format!("pull request {url} ({state})")),
         run,
         not_run,
+        setup_wait,
     });
     if body.trim().is_empty() {
         return Ok(false);

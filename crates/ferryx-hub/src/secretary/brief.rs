@@ -155,12 +155,20 @@ pub async fn gather(
                 continue;
             }
         }
-        let detail = detail
-            .map(|detail| detail.lines().next().unwrap_or("").trim().to_owned())
-            .filter(|detail| !detail.is_empty())
-            .map(|detail| format!(" — {}", truncate(&detail, 120)))
-            .unwrap_or_default();
-        let line = format!("{title}: {}{detail}", state_word(&state));
+        // A launch hold is waiting on setup or failed, with its reason; never running.
+        let hold = (state == "degraded")
+            .then(|| detail.as_deref().and_then(crate::supervisor::launch_hold))
+            .flatten();
+        let line = if let Some(hold) = hold {
+            format!("{title}: {}", truncate(&hold.owner_line(), 140))
+        } else {
+            let detail = detail
+                .map(|detail| detail.lines().next().unwrap_or("").trim().to_owned())
+                .filter(|detail| !detail.is_empty())
+                .map(|detail| format!(" — {}", truncate(&detail, 120)))
+                .unwrap_or_default();
+            format!("{title}: {}{detail}", state_word(&state))
+        };
         if state == "awaiting_owner" {
             facts.questions.push(line);
         } else {

@@ -15,11 +15,12 @@ use crate::supervisor::admission::{
 use crate::supervisor::dispatcher::{
     DispatchResult, Dispatcher, LAUNCH_FAILED_CONFIG, LEGACY_WORKSPACE_LAUNCH_FAILURE,
 };
-use crate::supervisor::goal_report::retry_key;
+use crate::supervisor::goal_report::{report_key, retry_key};
+use crate::supervisor::obligations::{holding_line, GoalProgress, OwnerLanguage};
 use crate::supervisor::{
     auto_retry_count, bind_project_host, config_failures_due, create_project, ensure_identity,
-    goal_of, requeue_after_launch_failure, transition_goal, ChannelProvider, RunState,
-    SupervisorError, AUTO_RETRY_LIMIT,
+    goal_of, launch_hold, requeue_after_launch_failure, transition_goal, ChannelProvider,
+    LaunchHold, RunState, SupervisorError, AUTO_RETRY_LIMIT,
 };
 
 const OWNER: &str = "slack:T1:U-owner";
@@ -159,6 +160,130 @@ async fn ready_dispatches(pool: &SqlitePool, goal_id: &str) -> i64 {
 
 async fn run_state(pool: &SqlitePool, goal_id: &str) -> RunState {
     goal_of(pool, goal_id).await.unwrap().unwrap().run_state
+}
+
+/// The owner's report of `goal_id`'s current degraded settle (an unbound Slack request reports
+/// in the app transcript), and the goal's held detail.
+async fn degraded_report(pool: &SqlitePool, goal_id: &str) -> (String, String) {
+    let goal = goal_of(pool, goal_id).await.unwrap().unwrap();
+    assert_eq!(goal.run_state, RunState::Degraded);
+    let report = sqlx::query_scalar("SELECT text FROM supervisor_app_transcript WHERE request_id = ?")
+        .bind(report_key(goal_id, goal.revision, RunState::Degraded))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    (report, goal.state_detail.unwrap_or_default())
+}
+
+/// What the owner's holding line says about a held goal.
+fn holding_of(detail: &str) -> String {
+    let goal = GoalProgress {
+        title: "Write result.txt".into(),
+        run_state: RunState::Degraded.as_str().into(),
+        detail: Some(detail.into()),
+    };
+    holding_line(OwnerLanguage::Korean, "running", Some(&goal))
+}
+
+#[tokio::test]
+async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
+    let pool = owner_pool().await;
+    let goal_id = admit(&pool, "m-1").await;
+    let dispatcher = dispatcher(
+        &pool,
+        Arc::new(RecordingControl::observing()),
+        refusing_launcher(),
+    );
+    fail_for_config(&dispatcher).await;
+    let (report, detail) = degraded_report(&pool, &goal_id).await;
+    assert!(report.starts_with("⏸ 설정 대기: Write result.txt\n"), "{report}");
+    assert!(report.contains("자동으로 다시 시도"), "{report}");
+    assert!(!report.starts_with("failed"), "{report}");
+    let hold = launch_hold(&detail).expect("a launch hold");
+    assert!(
+        matches!(&hold, LaunchHold::Setup(reason) if reason.ends_with("no coding agent is installed")),
+        "{hold:?}"
+    );
+    let line = holding_of(&detail);
+    assert!(line.contains("⏸ 설정 대기: "), "{line}");
+    assert!(!line.contains("진행"), "a held launch is never shown running: {line}");
+
+    // The retry semantics are unchanged: the sweep retries it until the limit, and only the hold
+    // left with no retry is reported as failed.
+    for attempt in 1..=AUTO_RETRY_LIMIT {
+        assert_eq!(dispatcher.retry_config_failures().await.len(), 1, "attempt {attempt}");
+        assert_eq!(run_state(&pool, &goal_id).await, RunState::Ready);
+        fail_for_config(&dispatcher).await;
+        let (report, _) = degraded_report(&pool, &goal_id).await;
+        if attempt < AUTO_RETRY_LIMIT {
+            assert!(report.starts_with("⏸ 설정 대기: "), "attempt {attempt}: {report}");
+        } else {
+            assert!(report.starts_with("failed: Write result.txt\n"), "{report}");
+        }
+        backdate_last_retry(&pool, &goal_id).await;
+    }
+    assert!(dispatcher.retry_config_failures().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_terminal_launch_failure_is_shown_failed_and_is_not_retried() {
+    let pool = owner_pool().await;
+    let goal_id = admit(&pool, "m-1").await;
+    let dispatcher = dispatcher(
+        &pool,
+        Arc::new(RecordingControl::observing()),
+        Arc::new(FixedLauncher::without_agent(PANE, "the agent pane crashed while starting")),
+    );
+    let results = dispatcher.drain().await;
+    assert!(
+        matches!(
+            &results[..],
+            [DispatchResult::Held { state: RunState::Degraded, detail, .. }]
+                if detail == "LAUNCH_FAILED: the agent pane crashed while starting"
+        ),
+        "{results:?}"
+    );
+    let (report, detail) = degraded_report(&pool, &goal_id).await;
+    assert!(report.starts_with("failed: Write result.txt\n"), "{report}");
+    assert_eq!(
+        launch_hold(&detail),
+        Some(LaunchHold::Failed("the agent pane crashed while starting".into()))
+    );
+    assert_eq!(
+        holding_of(&detail),
+        "'Write result.txt' 작업: ⛔ 실행 실패: the agent pane crashed while starting"
+    );
+    assert!(dispatcher.retry_config_failures().await.is_empty());
+    assert_eq!(run_state(&pool, &goal_id).await, RunState::Degraded);
+}
+
+#[test]
+fn only_launch_failures_are_launch_holds() {
+    assert_eq!(
+        launch_hold("LAUNCH_FAILED_CONFIG: on host h: disk is low\nmore"),
+        Some(LaunchHold::Setup("on host h: disk is low".into()))
+    );
+    assert_eq!(
+        launch_hold(LEGACY_WORKSPACE_LAUNCH_FAILURE),
+        Some(LaunchHold::Setup(
+            "FERRYX_HUB_WORKSPACE is required before the hub can launch a pane".into()
+        ))
+    );
+    assert_eq!(
+        launch_hold("LAUNCH_FAILED: lane sv-x is missing"),
+        Some(LaunchHold::Failed("lane sv-x is missing".into()))
+    );
+    for other in ["VERIFIER_FAILED: verify.sh exited 1", "LAUNCH_FAILED_CONFIGURED: not the code", ""] {
+        assert_eq!(launch_hold(other), None, "{other}");
+    }
+    assert_eq!(
+        LaunchHold::Setup("disk is low".into()).owner_line(),
+        "⏸ 설정 대기: disk is low"
+    );
+    assert_eq!(
+        LaunchHold::Failed("lane sv-x is missing".into()).owner_line_in(false),
+        "⛔ launch failed: lane sv-x is missing"
+    );
 }
 
 #[tokio::test]
