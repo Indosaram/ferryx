@@ -4,7 +4,7 @@
 #   FERRYX_BUILD_OWNER_PID=<pid> scripts/pick-build-host.sh   # claim held while <pid> is alive
 #   FERRYX_BUILD_OWNER_PID=<pid> scripts/pick-build-host.sh --release <host>   # end it early
 #   scripts/build-remote.sh --os linux <slug> -- <command...>   # only hosts of that OS (linux|darwin|win32);
-#                                                 # FERRYX_BUILD_OS sets the same filter
+#                                                 # the flag form of FERRYX_BUILD_OS below
 # A claim always names its owner pid and ends when that process exits, so a host is never
 # held by a claim nobody can account for. A host whose remote command outlived its driver
 # is seen through that command's heartbeat on the host (fx_remote_run_script), not
@@ -12,6 +12,12 @@
 # wrote; `--release <host> --lease <epoch>` still ends one of those.
 # A roster line with `slots=<n>` takes up to n claims at once; stdout is still the host
 # name alone, stderr names the slot, and --release finds the caller's own slot.
+# Two optional filters narrow the roster before any claim or idle check:
+#   FERRYX_BUILD_OS=linux|darwin|windows   only lines running that OS: a line's `os=` field,
+#     else its transport (ssh-darwin, ssh-win32, ssh-unix/instabox/cloud = linux), else for a
+#     relay line `uname -s` asked through `ferryx-cli exec`. A line whose OS stays unknown
+#     (unknown transport, failed probe) is skipped. Unset, every line is a candidate.
+#   FERRYX_BUILD_NO_CLOUD=1   cloud lines are skipped (boxes are small and Linux only).
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib/build-host-claims.sh" || { echo "picker: claim library missing: $HERE/lib/build-host-claims.sh" >&2; exit 2; }
@@ -38,25 +44,31 @@ if [ "${1:-}" = "--release" ]; then
     *) echo "picker: cannot release '$2': the claim could not be removed" >&2; exit 1 ;;
   esac
 fi
-# The OS filter. Without it every roster line is a candidate, exactly as before; with
-# it a line whose OS (transport, or an `os=` roster field) differs is skipped unprobed,
-# so a high-priority host of another OS can no longer win every pick.
-WANT_OS=${FERRYX_BUILD_OS:-}
+# `--os <linux|darwin|win32>` is the command-line form of FERRYX_BUILD_OS (win32 = windows),
+# which build-remote.sh forwards; the filter itself is applied below.
 if [ "${1:-}" = "--os" ]; then
   # An explicit empty value is a usage error, never a silently disabled filter.
   [ $# -eq 2 ] && [ -n "$2" ] || { echo "usage: $0 --os <linux|darwin|win32>" >&2; exit 2; }
-  WANT_OS=$2
+  case "$2" in win32) FERRYX_BUILD_OS=windows ;; *) FERRYX_BUILD_OS=$2 ;; esac
 fi
-case "$WANT_OS" in
-  ''|linux|darwin|win32) ;;
-  *) echo "picker: unknown OS '$WANT_OS' (want linux, darwin or win32)" >&2; exit 2 ;;
-esac
 OWNER=${FERRYX_BUILD_OWNER_PID:-}
 case "$OWNER" in ''|*[!0-9]*) OWNER="" ;; esac
 [ "${OWNER:-0}" -gt 0 ] 2>/dev/null || OWNER=""
 fx_pid_alive "$OWNER" || {
   echo "picker: a claim needs a live owner process; run the build with scripts/build-remote.sh <slug> -- <command...>, or set FERRYX_BUILD_OWNER_PID to the live pid that drives it and holds the host until it exits" >&2
   exit 2
+}
+WANT_OS=${FERRYX_BUILD_OS:-}
+case "$WANT_OS" in
+  ''|linux|darwin|windows) ;;
+  *) echo "picker: FERRYX_BUILD_OS must be linux, darwin or windows (got '$WANT_OS')" >&2; exit 2 ;;
+esac
+NO_CLOUD=${FERRYX_BUILD_NO_CLOUD:-}
+
+# relay_os <host>: the OS of a relay host, asked through the same `ferryx-cli exec` channel
+# build-remote.sh runs commands on. Prints nothing when the host cannot be asked.
+relay_os() {
+  fx_uname_os "$(tmo 30 ferryx-cli exec --host "$1" -n -- /bin/sh -c 'uname -s' </dev/null 2>/dev/null | tr -d '\r' | tail -1)"
 }
 
 PROBE_UNIX='c=$(nproc 2>/dev/null || sysctl -n hw.ncpu); l=$(uptime | sed "s/.*load average[s]*: *//; s/[ ,].*//"); 
@@ -99,6 +111,9 @@ if (Test-Path $rd) {
     }
   }
 }
+
+# `-Command -` reads stdin line by line and runs a multi-line block only once a blank
+# line ends it; without the blank line above, nothing after the block ever runs.
 if (-not $r) { $r='-' }
 Write-Output "$c $l $m $d $b $r"
 PWSH
@@ -206,12 +221,22 @@ while read -r h transport target f4 f5 _rest; do
   # for clarity. `_rest` is never re-split by read, so it stays one field.
   fx_roster_fields ${f4:-} ${f5:-} ${_rest:-}
   md=$MD; mr=$MR; prio=$PRIO; nslots=$SLOTS
+  if [ "$NO_CLOUD" = 1 ] && [ "$transport" = cloud ]; then
+    echo "$h: cloud line skipped (FERRYX_BUILD_NO_CLOUD=1)" >&2
+    continue
+  fi
+  # The OS filter: the cheap answers (os= field, transport) here, a relay probe only
+  # once the host is known to have a free slot.
+  los=$OS; [ -n "$los" ] || los=$(fx_transport_os "$transport")
   if [ -n "$WANT_OS" ]; then
-    hos=$(fx_roster_os "$h" "$transport" ${f4:-} ${f5:-} ${_rest:-})
-    if [ "$hos" != "$WANT_OS" ]; then
-      echo "$h: os=${hos:-unknown}, skipped for --os $WANT_OS" >&2
+    if [ -n "$los" ] && [ "$los" != "$WANT_OS" ]; then
+      echo "$h: os $los, not $WANT_OS" >&2
       continue
     fi
+    case "$los:$transport" in
+      :relay|:ferryx-relay) ;;
+      :*) echo "$h: OS of transport $transport is unknown; skipped (FERRYX_BUILD_OS=$WANT_OS)" >&2; continue ;;
+    esac
   fi
 
   # A live or unreadable claim holds its slot; the host is a candidate while any
@@ -239,6 +264,17 @@ while read -r h transport target f4 f5 _rest; do
     done
     cloud_hosts+=("$h $target $nslots ${FERRYX_CLI:-$ccli}")
     continue
+  fi
+  if [ -n "$WANT_OS" ] && [ -z "$los" ]; then
+    los=$(relay_os "$h")
+    if [ -z "$los" ]; then
+      echo "$h: OS probe (uname -s via ferryx-cli exec) failed; skipped (FERRYX_BUILD_OS=$WANT_OS)" >&2
+      continue
+    fi
+    if [ "$los" != "$WANT_OS" ]; then
+      echo "$h: os $los, not $WANT_OS" >&2
+      continue
+    fi
   fi
   read -r cores load ram disk busy runs extra < <(probe "$transport" "$target" "$h" "$nslots") || true
   if [ -z "${cores:-}" ]; then echo "$h: unreachable" >&2; continue; fi
@@ -310,6 +346,7 @@ fi
 #   1. Docker Cloud Sandboxes ($250 credit, Medium 4 vCPU/8 GiB $0.280/h, expires 2027-05-06)
 #   2. XenoCI macOS runners (prepaid credits)
 if [ -z "$best" ]; then
+  [ -z "$WANT_OS" ] || echo "no idle host with os $WANT_OS (FERRYX_BUILD_OS=$WANT_OS); wait and retry, never another OS" >&2
   cat >&2 <<'MSG'
 no idle free host and no free cloud sandbox slot (roster lines `<name> cloud <provider> slots=<n>`).
 Paid fallbacks, in this order:
@@ -320,7 +357,6 @@ Paid fallbacks, in this order:
      Prepaid credits; the only paid path that can produce macOS app bundles.
 Ask the user before spending on either.
 MSG
-  [ -z "$WANT_OS" ] || echo "(only $WANT_OS hosts were considered)" >&2
   exit 3
 fi
 # Slots are tried lowest first, so slot 1 - the name an older picker reads - is filled

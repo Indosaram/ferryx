@@ -669,6 +669,88 @@ async fn slack_two_open_questions_select_nothing() {
     );
 }
 
+/// In a real Slack thread the question is a reply, not the root, so the owner's answer
+/// references the thread root. It still answers the thread's open question, with or without
+/// the question id in front of the option.
+#[tokio::test]
+async fn a_thread_reply_with_the_question_id_answers_the_threads_question() {
+    let (pool, _, _, _) = multi_project_pool().await;
+    let config = slack_config(false);
+    let (base, _) = serve_scripted("UBOT", Vec::new()).await;
+    let root = "8101.000001";
+    let ask = thread_message("UOWNER", "D10", "8101.000002", root, "오타 고쳐줘");
+    let admitted = admit(&config, &ask, "UBOT", true).unwrap();
+    let fake1 = FakeConversation::new(&pool, true, "Pick one");
+    with_test_api(base.clone(), "xoxb-test".into(), async {
+        try_handle(&config, &pool, &admitted, "오타 고쳐줘", None, fake1.as_ref()).await
+    })
+    .await;
+    let (question_id, thread_id, question_ts): (String, String, Option<String>) = sqlx::query_as(
+        "SELECT question_id, thread_id, question_message_ts FROM supervisor_questions WHERE status = 'open'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(thread_id, root);
+    assert_ne!(question_ts.as_deref(), Some(root), "the question is a reply in the thread");
+
+    let answer = format!("{question_id} 2");
+    let reply = thread_message("UOWNER", "D10", "8101.000003", root, &answer);
+    let admitted_reply = admit(&config, &reply, "UBOT", true).unwrap();
+    let fake2 = FakeConversation::new(&pool, true, "Starting.");
+    let text = with_test_api(base, "xoxb-test".into(), async {
+        try_handle(&config, &pool, &admitted_reply, &answer, None, fake2.as_ref()).await
+    })
+    .await
+    .expect("supervised");
+
+    assert_eq!(goals(&pool).await, 1, "{text}");
+    assert!(!text.contains("No work was registered"), "{text}");
+    let status: String = sqlx::query_scalar("SELECT status FROM supervisor_questions WHERE question_id = ?")
+        .bind(&question_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "answered");
+}
+
+/// A question the turn asked and the model recommended an option for is not sent to the
+/// owner: the recommendation is taken, the work registered, and the reply names the pick.
+#[tokio::test]
+async fn a_recommendation_in_the_asking_turn_registers_the_work_with_that_choice() {
+    let (pool, _, _, _) = multi_project_pool().await;
+    let config = slack_config(false);
+    let (base, _) = serve_scripted("UBOT", Vec::new()).await;
+    let admitted = admit(&config, &dm("UOWNER", "D11", "8201.000001", "오타 고쳐줘"), "UBOT", false).unwrap();
+    let fake = Arc::new(FakeConversation {
+        recommend: Some(2),
+        ..Arc::into_inner(FakeConversation::new(&pool, true, "On it.")).unwrap()
+    });
+    let text = with_test_api(base, "xoxb-test".into(), async {
+        try_handle(&config, &pool, &admitted, "오타 고쳐줘", None, fake.as_ref()).await
+    })
+    .await
+    .expect("supervised");
+
+    assert_eq!(goals(&pool).await, 1, "{text}");
+    let (project, second): (String, String) = sqlx::query_as(
+        "SELECT g.project_id, json_extract(q.options_json, '$[1].id')
+         FROM supervisor_goals g, supervisor_questions q",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(project, second, "the work runs in the recommended option");
+    assert!(text.contains("Picked the project 2. "), "{text}");
+    assert!(!text.contains("Not registered yet"), "{text}");
+    assert!(!text.contains("No work was registered"), "{text}");
+    let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_questions WHERE status = 'open'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(open, 0);
+}
+
 /// The model, not the hub, recommends an option: a question asks with none, a valid
 /// recommendation marks its option and shows the reason, and a bad index, a multi-line
 /// reason or another owner's question is refused.

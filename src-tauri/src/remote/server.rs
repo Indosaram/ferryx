@@ -7190,6 +7190,117 @@ async fn file_read_boundary(
     }
 }
 
+/// Serves one text file from a session's or managed worktree's root to any live paired device
+/// (View or Control, mirror or machine scope), so a phone can open the file links its chat shows.
+/// The read is jailed and text-only (`worktree_file_read`); `file_read_boundary` stays
+/// machine-only.
+async fn worktree_file_read_boundary(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Result<Response, Refusal> {
+    use super::worktree_file_read::{self as wfr, ReadRoot, WorktreeFileReadError as E};
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    let gateway_timeout = || machine_error(StatusCode::GATEWAY_TIMEOUT, "TIMEOUT");
+    // Read on this task: the browser session the middleware verified is not visible on the
+    // blocking workers below.
+    let credential = RequestCredential::of(&headers);
+    let permit = super::workspace_api::AUTH_SLOTS
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| machine_error(StatusCode::TOO_MANY_REQUESTS, "CAPACITY_EXCEEDED"))?;
+    let auth_state = state.clone();
+    let (device, mut revoked) = tokio::time::timeout_at(
+        deadline,
+        crate::ipc::run_blocking(move || {
+            let _permit = permit;
+            Ok(credential
+                .and_then(|credential| credential.device(&auth_state.auth_manager))
+                .and_then(|device| {
+                    let revoked = auth_state.auth_manager.device_revocation(&device.id).ok()?;
+                    Some((device, revoked))
+                }))
+        }),
+    )
+    .await
+    .map_err(|_| gateway_timeout())?
+    .map_err(|_| E::Unavailable)?
+    .ok_or_else(|| machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED"))?;
+    let body = tokio::time::timeout_at(
+        deadline,
+        axum::body::to_bytes(
+            request.into_body(),
+            super::machine_protocol::MACHINE_JSON_MAX_BYTES,
+        ),
+    )
+    .await
+    .map_err(|_| gateway_timeout())?
+    .map_err(|_| machine_error(StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE"))?;
+    let req: wfr::WorktreeFileReadRequest =
+        serde_json::from_slice(&body).map_err(|_| E::InvalidRequest)?;
+    let root = match req.root()? {
+        ReadRoot::Session(id) => {
+            // A machine-only session is answered exactly like an unknown one for a Mirror
+            // device, before anything else is looked up, so the route is no existence oracle.
+            reference_chat_ensure_visible(&state, &device, &id)
+                .await
+                .map_err(|_| E::SessionNotFound)?;
+            if crate::terminal::paired_runtime::Runtime::owns(&id) {
+                return Err(E::UnsupportedRemote.into());
+            }
+            let details = state
+                .session_backend
+                .describe_session(&id)
+                .await
+                .map_err(|_| E::SessionNotFound)?;
+            if details
+                .workspace_id
+                .as_deref()
+                .is_some_and(workspace_runs_off_host)
+            {
+                return Err(E::UnsupportedRemote.into());
+            }
+            details.worktree_path.ok_or(E::WorktreeNotFound)?
+        }
+        ReadRoot::Worktree { workspace_id, slug } => {
+            if workspace_runs_off_host(&workspace_id) {
+                return Err(E::UnsupportedRemote.into());
+            }
+            let registry = state.workspace_registry.clone();
+            crate::ipc::run_blocking(move || {
+                Ok(crate::ipc::worktree::remote_worktree_path(
+                    &registry,
+                    &workspace_id,
+                    &slug,
+                ))
+            })
+            .await
+            .map_err(|_| E::Unavailable)?
+            .map_err(|_| E::WorktreeNotFound)?
+        }
+    };
+    let read = crate::ipc::run_blocking(move || Ok(wfr::read_in_root(&root, &req.path, req.line)));
+    let outcome = tokio::select! {
+        biased;
+        _ = revoked.wait_for(|revoked| *revoked) => {
+            return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
+        }
+        outcome = tokio::time::timeout_at(deadline, read) => outcome,
+    };
+    let file = outcome
+        .map_err(|_| gateway_timeout())?
+        .map_err(|_| E::Unavailable)??;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(file)).into_response())
+}
+
+/// A workspace whose terminals run on an SSH remote or behind another daemon: paths its
+/// sessions print name files on THAT machine, not on this host.
+fn workspace_runs_off_host(workspace_id: &str) -> bool {
+    crate::ssh::projects::is_remote(workspace_id)
+        || workspace_id.starts_with("ssh:")
+        || workspace_id.starts_with("daemon:")
+}
+
 /// Writes one byte range of a regular host file for an authenticated machine peer.
 /// Admission matches paste-upload: the peer already holds control of this host.
 async fn file_write_boundary(
@@ -7343,16 +7454,14 @@ async fn ensure_file_read_session_is_host_local(
         .describe_session(id)
         .await
         .map_err(|_| machine_error(StatusCode::NOT_FOUND, "SESSION_NOT_FOUND"))?;
-    match details.workspace_id.as_deref() {
-        Some(ws)
-            if crate::ssh::projects::is_remote(ws)
-                || ws.starts_with("ssh:")
-                || ws.starts_with("daemon:") =>
-        {
-            Err(machine_error(StatusCode::BAD_REQUEST, "UNSUPPORTED_PATH").into())
-        }
-        _ => Ok(()),
+    if details
+        .workspace_id
+        .as_deref()
+        .is_some_and(workspace_runs_off_host)
+    {
+        return Err(machine_error(StatusCode::BAD_REQUEST, "UNSUPPORTED_PATH").into());
     }
+    Ok(())
 }
 
 /// Where a relative file-read path anchors. The session's live shell cwd wins: it is
@@ -14028,6 +14137,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             post(file_read_boundary).layer(axum::extract::DefaultBodyLimit::max(
                 super::machine_protocol::MACHINE_JSON_MAX_BYTES,
             )),
+        )
+        .route(
+            "/api/v1/workspace/worktree-file-read",
+            post(worktree_file_read_boundary),
         )
         .route(
             "/api/v1/workspace/file-write",

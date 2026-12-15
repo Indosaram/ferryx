@@ -239,7 +239,7 @@ pub(crate) fn kick(http: &reqwest::Client, host: &HostView, lease: &CredentialLe
     });
 }
 
-async fn load_attempt(
+pub(crate) async fn load_attempt(
     dir: std::path::PathBuf,
     host: &HostView,
     bearer: String,

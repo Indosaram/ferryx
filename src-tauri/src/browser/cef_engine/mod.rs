@@ -7,6 +7,8 @@
 //! engine's stdin, events on its stdout. Each tab is a Chrome-style window the engine keeps
 //! over the tab's pane: a child window of the Ferryx window on Windows, a borderless window
 //! ordered directly above it on macOS, a child X window of the Ferryx toplevel on Linux.
+//! A headless engine ([`HEADLESS_PARENT`], any OS) has no window: its tabs paint off screen
+//! and [`headless_osr`] keeps their latest frames.
 //! Closing stdin ends the engine.
 
 use crate::browser::{BrowserAppearance, BrowserError, LogicalRect};
@@ -37,18 +39,26 @@ use linux as platform;
 pub mod wayland_osr;
 
 pub mod challenges;
+pub mod headless_osr;
 pub mod system;
 
-#[cfg(target_os = "linux")]
-pub use linux::{
-    engine_parent, parent_xid, take_x_focus, OffscreenUnavailable, OFFSCREEN_PARENT,
-    WAYLAND_FALLBACK_MESSAGE, WAYLAND_REASON,
-};
-#[cfg(target_os = "macos")]
-pub use macos::window_number;
 pub use platform::ENGINE_EXE;
 #[cfg(target_os = "windows")]
 pub use windows::grant_sandbox_read;
+#[cfg(target_os = "macos")]
+pub use macos::window_number;
+#[cfg(target_os = "linux")]
+pub use linux::{
+    engine_parent, parent_xid, take_x_focus, OffscreenUnavailable, OFFSCREEN_PARENT, WAYLAND_FALLBACK_MESSAGE,
+    WAYLAND_REASON,
+};
+
+/// The engine "parent" of a headless engine, on any OS: no Ferryx window, every tab paints off
+/// screen into shared memory and [`headless_osr`] reads the frames.
+pub const HEADLESS_PARENT: isize = -1;
+
+/// The engine switch that makes every tab windowless (off screen).
+const OSR_SWITCH: &str = "--ferryx-osr";
 
 /// A pane rectangle in the units the engine places windows in: pixels relative to the Ferryx
 /// window on Windows, screen points from the top-left on macOS.
@@ -62,12 +72,7 @@ pub struct PhysicalRect {
 
 impl From<PhysicalRect> for Rect {
     fn from(rect: PhysicalRect) -> Self {
-        Self {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-        }
+        Self { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
     }
 }
 
@@ -188,12 +193,7 @@ impl EngineProcess {
         }
         let deadline = std::time::Instant::now() + timeout;
         while status.is_none() {
-            if self
-                .inner
-                .exited
-                .wait_until(&mut status, deadline)
-                .timed_out()
-            {
+            if self.inner.exited.wait_until(&mut status, deadline).timed_out() {
                 return status.is_some();
             }
         }
@@ -309,11 +309,7 @@ struct Relaunch {
 
 impl Relaunch {
     fn launch(&self) -> EngineLaunch<'_> {
-        EngineLaunch {
-            engine_dir: &self.engine_dir,
-            cache_dir: self.cache_dir.as_deref(),
-            parent: self.parent,
-        }
+        EngineLaunch { engine_dir: &self.engine_dir, cache_dir: self.cache_dir.as_deref(), parent: self.parent }
     }
 }
 
@@ -349,12 +345,7 @@ impl Tab {
             profile: profile.into(),
             handle: None,
             url: String::new(),
-            rect: PhysicalRect {
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 0,
-            },
+            rect: PhysicalRect { x: 0, y: 0, width: 0, height: 0 },
             visible: false,
             dialog: None,
             created: false,
@@ -419,30 +410,22 @@ struct PendingDevtools {
     reply: tokio::sync::oneshot::Sender<(bool, String)>,
 }
 
-static DEVTOOLS_CALLS: LazyLock<Mutex<HashMap<u32, PendingDevtools>>> =
-    LazyLock::new(Default::default);
+static DEVTOOLS_CALLS: LazyLock<Mutex<HashMap<u32, PendingDevtools>>> = LazyLock::new(Default::default);
 static NEXT_DEVTOOLS_ID: AtomicU32 = AtomicU32::new(1);
 /// Extension calls waiting for their answer, like [`DEVTOOLS_CALLS`] (ids of their own).
-static EXTENSION_CALLS: LazyLock<Mutex<HashMap<u32, PendingDevtools>>> =
-    LazyLock::new(Default::default);
+static EXTENSION_CALLS: LazyLock<Mutex<HashMap<u32, PendingDevtools>>> = LazyLock::new(Default::default);
 static NEXT_EXTENSION_ID: AtomicU32 = AtomicU32::new(1);
 
 /// What each profile's running engine announced in its `features` line
 /// (`ferryx_browser_engine_protocol::ENGINE_FEATURES`). An engine that predates the line
 /// announces nothing, so a session call or an event-driven tool is refused for it instead of
 /// being sent to an engine that would drop it.
-static ENGINE_FEATURES: LazyLock<Mutex<HashMap<String, HashSet<String>>>> =
-    LazyLock::new(Default::default);
+static ENGINE_FEATURES: LazyLock<Mutex<HashMap<String, HashSet<String>>>> = LazyLock::new(Default::default);
 
 /// Whether the engine serving `browser_id` announced `feature`.
 pub fn tab_engine_supports(browser_id: &str, feature: &str) -> bool {
-    let Some(profile) = TABS.lock().get(browser_id).map(|tab| tab.profile.clone()) else {
-        return false;
-    };
-    ENGINE_FEATURES
-        .lock()
-        .get(&profile)
-        .is_some_and(|features| features.contains(feature))
+    let Some(profile) = TABS.lock().get(browser_id).map(|tab| tab.profile.clone()) else { return false };
+    ENGINE_FEATURES.lock().get(&profile).is_some_and(|features| features.contains(feature))
 }
 
 /// Ids at and above this belong to the engine's own vault DevTools calls on the same browser
@@ -484,10 +467,7 @@ fn note_dialog(event: &Event) {
                 entry.dialog = Some((kind.clone(), message.clone()));
             }
         }
-        Event::DialogClosed { tab }
-        | Event::Loading {
-            tab, loading: true, ..
-        } => {
+        Event::DialogClosed { tab } | Event::Loading { tab, loading: true, .. } => {
             if let Some(entry) = TABS.lock().get_mut(tab) {
                 entry.dialog = None;
             }
@@ -499,15 +479,9 @@ fn note_dialog(event: &Event) {
 /// The failure of a DevTools call that got no answer in time: a dialog the page still shows
 /// blocks its script, so that is named instead of a bare timeout.
 fn timed_out(browser_id: &str, method: &str) -> BrowserError {
-    match TABS
-        .lock()
-        .get(browser_id)
-        .and_then(|tab| tab.dialog.clone())
-    {
+    match TABS.lock().get(browser_id).and_then(|tab| tab.dialog.clone()) {
         Some((kind, message)) => BrowserError::DialogBlocking { kind, message },
-        None => {
-            BrowserError::AutomationFailed(format!("{method} timed out in the Chromium engine"))
-        }
+        None => BrowserError::AutomationFailed(format!("{method} timed out in the Chromium engine")),
     }
 }
 
@@ -572,10 +546,7 @@ pub async fn wait_for_tabs() {
 
 /// Parks until `tabs` holds an entry, woken by [`insert_and_wake`]. A permit stored by an
 /// insert nobody was waiting for only costs one re-check: an empty set parks again.
-pub(crate) async fn wait_until_any<T>(
-    tabs: &Mutex<HashMap<String, T>>,
-    opened: &tokio::sync::Notify,
-) {
+pub(crate) async fn wait_until_any<T>(tabs: &Mutex<HashMap<String, T>>, opened: &tokio::sync::Notify) {
     while tabs.lock().is_empty() {
         opened.notified().await;
     }
@@ -639,8 +610,7 @@ const MAX_RESTARTS: usize = 3;
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
 
 /// Crash restart times per profile, oldest first, inside [`RESTART_WINDOW`].
-static RESTARTS: LazyLock<Mutex<HashMap<String, VecDeque<Instant>>>> =
-    LazyLock::new(Default::default);
+static RESTARTS: LazyLock<Mutex<HashMap<String, VecDeque<Instant>>>> = LazyLock::new(Default::default);
 /// Profiles whose crashed engine is being restarted with its tabs.
 static RESTARTING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
@@ -661,10 +631,7 @@ fn is_crash(status: Option<std::process::ExitStatus>) -> bool {
 /// The delay before crash restart number `attempt` (0-based) inside the window, or `None` once
 /// [`MAX_RESTARTS`] restarts happened there: the first is immediate, then 1 s, 2 s.
 fn restart_delay(recent: &mut VecDeque<Instant>, now: Instant) -> Option<Duration> {
-    while recent
-        .front()
-        .is_some_and(|at| now.duration_since(*at) >= RESTART_WINDOW)
-    {
+    while recent.front().is_some_and(|at| now.duration_since(*at) >= RESTART_WINDOW) {
         recent.pop_front();
     }
     if recent.len() >= MAX_RESTARTS {
@@ -672,11 +639,7 @@ fn restart_delay(recent: &mut VecDeque<Instant>, now: Instant) -> Option<Duratio
     }
     let attempt = recent.len() as u32;
     recent.push_back(now);
-    Some(if attempt == 0 {
-        Duration::ZERO
-    } else {
-        Duration::from_secs(1 << (attempt - 1))
-    })
+    Some(if attempt == 0 { Duration::ZERO } else { Duration::from_secs(1 << (attempt - 1)) })
 }
 
 /// Forgets a dead engine (only the one with `pid`, not a successor). An engine that exited
@@ -702,29 +665,19 @@ fn engine_gone(profile: &str, pid: u32) {
     let status = engine.process.wait();
     let crashed = !exited || is_crash(status);
     // Dropping the waiters tells every DevTools call in flight that the engine is gone.
-    DEVTOOLS_CALLS
-        .lock()
-        .retain(|_, pending| pending.profile != profile);
-    EXTENSION_CALLS
-        .lock()
-        .retain(|_, pending| pending.profile != profile);
+    DEVTOOLS_CALLS.lock().retain(|_, pending| pending.profile != profile);
+    EXTENSION_CALLS.lock().retain(|_, pending| pending.profile != profile);
     // A restarted engine announces its features again.
     ENGINE_FEATURES.lock().remove(profile);
     let restart = engine.relaunch.filter(|_| crashed).and_then(|relaunch| {
-        let delay = restart_delay(
-            RESTARTS.lock().entry(profile.to_string()).or_default(),
-            Instant::now(),
-        )?;
+        let delay = restart_delay(RESTARTS.lock().entry(profile.to_string()).or_default(), Instant::now())?;
         RESTARTING.lock().insert(profile.to_string());
         Some((delay, relaunch))
     });
     let orphaned: Vec<Orphan> = {
         let mut tabs = TABS.lock();
-        let ids: Vec<String> = tabs
-            .iter()
-            .filter(|(_, tab)| tab.profile == profile)
-            .map(|(id, _)| id.clone())
-            .collect();
+        let ids: Vec<String> =
+            tabs.iter().filter(|(_, tab)| tab.profile == profile).map(|(id, _)| id.clone()).collect();
         // Tabs coming back keep their entry (and so their engine-tab identity), and so do tabs an
         // ordinary end reports closed, until that report was handled. A final crash forgets them.
         let forget = crashed && restart.is_none();
@@ -732,19 +685,11 @@ fn engine_gone(profile: &str, pid: u32) {
             .filter_map(|id| {
                 let (url, rect, visible, open_id) = if forget {
                     drop_surface(&id);
-                    tabs.remove(&id)
-                        .map(|tab| (tab.url, tab.rect, tab.visible, tab.open_id))
+                    tabs.remove(&id).map(|tab| (tab.url, tab.rect, tab.visible, tab.open_id))
                 } else {
-                    tabs.get(&id)
-                        .map(|tab| (tab.url.clone(), tab.rect, tab.visible, tab.open_id))
+                    tabs.get(&id).map(|tab| (tab.url.clone(), tab.rect, tab.visible, tab.open_id))
                 }?;
-                Some(Orphan {
-                    tab: id,
-                    url,
-                    rect,
-                    visible,
-                    open_id,
-                })
+                Some(Orphan { tab: id, url, rect, visible, open_id })
             })
             .collect()
     };
@@ -752,13 +697,7 @@ fn engine_gone(profile: &str, pid: u32) {
         for orphan in orphaned {
             // The entry stays while the sink runs, so the close is stamped with the closed
             // window's session (`tab_session_sequence`); only that same entry is removed after.
-            (engine.sink)(
-                profile,
-                Event::Closed {
-                    tab: orphan.tab.clone(),
-                    reason: ClosedReason::EngineExited,
-                },
-            );
+            (engine.sink)(profile, Event::Closed { tab: orphan.tab.clone(), reason: ClosedReason::EngineExited });
             remove_entry(&orphan.tab, orphan.open_id);
         }
         return;
@@ -766,15 +705,10 @@ fn engine_gone(profile: &str, pid: u32) {
     tracing::warn!(%profile, pid, ?status, restarting = restart.is_some(), "the Chromium engine crashed");
     let crashed_tabs = orphaned
         .iter()
-        .map(|orphan| ferryx_browser_engine_protocol::CrashedTab {
-            tab: orphan.tab.clone(),
-            url: orphan.url.clone(),
-        })
+        .map(|orphan| ferryx_browser_engine_protocol::CrashedTab { tab: orphan.tab.clone(), url: orphan.url.clone() })
         .collect();
     (engine.sink)(profile, Event::Crashed { tabs: crashed_tabs });
-    let Some((delay, relaunch)) = restart else {
-        return;
-    };
+    let Some((delay, relaunch)) = restart else { return };
     let profile = profile.to_string();
     let sink = engine.sink;
     let thread_profile = profile.clone();
@@ -801,15 +735,10 @@ fn restart_engine(
     }
     let mut failed = Vec::new();
     for orphan in tabs {
-        let reopened = reopen(profile, &orphan, || {
-            ensure_running(&relaunch.launch(), profile, Arc::clone(&sink))
-        });
+        let reopened = reopen(profile, &orphan, || ensure_running(&relaunch.launch(), profile, Arc::clone(&sink)));
         if let Err(error) = reopened {
             tracing::warn!(%profile, tab = %orphan.tab, %error, "could not reopen a tab after the Chromium engine crashed");
-            failed.push(ferryx_browser_engine_protocol::CrashedTab {
-                tab: orphan.tab,
-                url: orphan.url,
-            });
+            failed.push(ferryx_browser_engine_protocol::CrashedTab { tab: orphan.tab, url: orphan.url });
         }
     }
     RESTARTING.lock().remove(profile);
@@ -827,9 +756,7 @@ fn send_to_tab(browser_id: &str, command: EngineCommand) -> Result<(), BrowserEr
     if send(&profile, &command) {
         Ok(())
     } else {
-        Err(BrowserError::NavigationFailed(
-            "the Chromium engine is not running".into(),
-        ))
+        Err(BrowserError::NavigationFailed("the Chromium engine is not running".into()))
     }
 }
 
@@ -865,30 +792,27 @@ fn debug_engine_args(value: Option<&str>) -> Vec<String> {
 
 /// Starts the profile's engine when it is not running, without opening a tab.
 /// Blocking: run it through `run_blocking`.
-pub fn ensure_running(
-    launch: &EngineLaunch<'_>,
-    profile: &str,
-    sink: EventSink,
-) -> Result<(), BrowserError> {
+pub fn ensure_running(launch: &EngineLaunch<'_>, profile: &str, sink: EventSink) -> Result<(), BrowserError> {
     reap_dead_engine(profile);
     start_once(
         || is_running(profile),
         || end_previous_engine(profile, PREVIOUS_ENGINE_EXIT_TIMEOUT),
         || {
-            let failed =
-                |error: std::io::Error| BrowserError::CreateFailed(format!("CEF engine: {error}"));
+            let failed = |error: std::io::Error| BrowserError::CreateFailed(format!("CEF engine: {error}"));
             let mut command = Command::new(launch.engine_dir.join(ENGINE_EXE));
             command.current_dir(launch.engine_dir);
             if let Some(cache_dir) = launch.cache_dir {
                 std::fs::create_dir_all(cache_dir).map_err(failed)?;
                 command.env("FERRYX_CEF_CACHE", cache_dir);
             }
-            platform::configure(&mut command, launch.parent);
+            if launch.parent == HEADLESS_PARENT {
+                command.arg(OSR_SWITCH);
+            } else {
+                platform::configure(&mut command, launch.parent);
+            }
             command.args(ENGINE_SWITCHES);
             if cfg!(debug_assertions) {
-                command.args(debug_engine_args(
-                    std::env::var(DEBUG_ENGINE_ARGS_ENV).ok().as_deref(),
-                ));
+                command.args(debug_engine_args(std::env::var(DEBUG_ENGINE_ARGS_ENV).ok().as_deref()));
             }
             let relaunch = Relaunch {
                 engine_dir: launch.engine_dir.to_path_buf(),
@@ -909,10 +833,9 @@ pub fn ensure_running(
 /// Forgets the profile's engine when it died since its last command, so it is replaced, not
 /// written to.
 fn reap_dead_engine(profile: &str) {
-    let dead = ENGINES
-        .lock()
-        .get(profile)
-        .and_then(|engine| engine.process.has_exited().then(|| engine.process.pid()));
+    let dead = ENGINES.lock().get(profile).and_then(|engine| {
+        engine.process.has_exited().then(|| engine.process.pid())
+    });
     if let Some(pid) = dead {
         engine_gone(profile, pid);
     }
@@ -950,15 +873,7 @@ pub fn open(
     // A dead engine is forgotten before this open's entry exists, so its end does not report
     // this open closed.
     reap_dead_engine(profile);
-    open_with(
-        profile,
-        browser_id,
-        rect,
-        url,
-        visible,
-        session_sequence,
-        || ensure_running(launch, profile, sink),
-    )
+    open_with(profile, browser_id, rect, url, visible, session_sequence, || ensure_running(launch, profile, sink))
 }
 
 /// [`open`] with `start` getting the engine running. The tab's entry goes in before the start
@@ -973,13 +888,7 @@ fn open_with(
     session_sequence: Option<u64>,
     start: impl FnOnce() -> Result<(), BrowserError>,
 ) -> Result<(), BrowserError> {
-    let tab = Tab {
-        url: url.to_string(),
-        rect,
-        visible,
-        session_sequence,
-        ..Tab::new(profile)
-    };
+    let tab = Tab { url: url.to_string(), rect, visible, session_sequence, ..Tab::new(profile) };
     let open_id = tab.open_id;
     insert_tab(browser_id, tab);
     open_entry(profile, browser_id, open_id, start)
@@ -995,25 +904,19 @@ fn open_entry(
     start: impl FnOnce() -> Result<(), BrowserError>,
 ) -> Result<(), BrowserError> {
     let opened = start().and_then(|()| {
-        let command = TABS
-            .lock()
-            .get(browser_id)
-            .filter(|tab| tab.open_id == open_id)
-            .map(|tab| EngineCommand::Open {
-                tab: browser_id.to_string(),
-                rect: tab.rect.into(),
-                visible: tab.visible,
-                url: tab.url.clone(),
-            });
+        let command = TABS.lock().get(browser_id).filter(|tab| tab.open_id == open_id).map(|tab| EngineCommand::Open {
+            tab: browser_id.to_string(),
+            rect: tab.rect.into(),
+            visible: tab.visible,
+            url: tab.url.clone(),
+        });
         match command {
             None => {
                 end_if_idle(profile);
                 Ok(())
             }
             Some(command) if send(profile, &command) => Ok(()),
-            Some(_) => Err(BrowserError::CreateFailed(
-                "the Chromium engine is not running".into(),
-            )),
+            Some(_) => Err(BrowserError::CreateFailed("the Chromium engine is not running".into())),
         }
     });
     if opened.is_err() {
@@ -1025,24 +928,13 @@ fn open_entry(
 /// Opens a crashed engine's tab again under its id, unless Ferryx closed it (or opened it
 /// again) since the crash. The check and the new entry are one step under the [`TABS`] lock,
 /// so a close at any point before the engine is sent the open is never undone.
-fn reopen(
-    profile: &str,
-    orphan: &Orphan,
-    start: impl FnOnce() -> Result<(), BrowserError>,
-) -> Result<(), BrowserError> {
+fn reopen(profile: &str, orphan: &Orphan, start: impl FnOnce() -> Result<(), BrowserError>) -> Result<(), BrowserError> {
     let open_id = {
         let mut tabs = TABS.lock();
-        let Some(entry) = tabs
-            .get_mut(&orphan.tab)
-            .filter(|entry| entry.open_id == orphan.open_id)
-        else {
+        let Some(entry) = tabs.get_mut(&orphan.tab).filter(|entry| entry.open_id == orphan.open_id) else {
             return Ok(());
         };
-        let url = if orphan.url.is_empty() {
-            "about:blank"
-        } else {
-            orphan.url.as_str()
-        };
+        let url = if orphan.url.is_empty() { "about:blank" } else { orphan.url.as_str() };
         *entry = Tab {
             url: url.to_string(),
             rect: orphan.rect,
@@ -1076,10 +968,7 @@ fn end_if_idle(profile: &str) {
 /// Removes `browser_id`'s entry when it is still the open `open_id`, not a later one.
 fn remove_entry(browser_id: &str, open_id: u64) {
     let mut tabs = TABS.lock();
-    if tabs
-        .get(browser_id)
-        .is_some_and(|tab| tab.open_id == open_id)
-    {
+    if tabs.get(browser_id).is_some_and(|tab| tab.open_id == open_id) {
         tabs.remove(browser_id);
         drop_surface(browser_id);
     }
@@ -1096,10 +985,7 @@ fn start(
     sink: EventSink,
     relaunch: Option<Relaunch>,
 ) -> std::io::Result<()> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = child.kill();
         let _ = child.wait();
@@ -1116,30 +1002,22 @@ fn start(
     let pid = process.pid();
     ENGINES.lock().insert(
         profile.to_string(),
-        Engine {
-            process: process.clone(),
-            stdin,
-            parent,
-            sink: Arc::clone(&sink),
-            relaunch,
-        },
+        Engine { process: process.clone(), stdin, parent, sink: Arc::clone(&sink), relaunch },
     );
     // The reader drops `reader_done` when it returns, which tells the exit waiter the engine's
     // last events were delivered.
     let (reader_done, reader_finished) = std::sync::mpsc::channel::<()>();
     let reader_profile = profile.to_string();
+    let headless = parent == HEADLESS_PARENT;
     if let Err(error) = std::thread::Builder::new()
         .name(format!("cef-engine-{reader_profile}"))
         .spawn(move || {
             let _reader_done = reader_done;
-            read_events(stdout, &reader_profile, pid, &sink);
+            read_events(stdout, &reader_profile, pid, headless, &sink);
         })
     {
         let mut engines = ENGINES.lock();
-        if engines
-            .get(profile)
-            .is_some_and(|engine| engine.process.pid() == pid)
-        {
+        if engines.get(profile).is_some_and(|engine| engine.process.pid() == pid) {
             engines.remove(profile);
         }
         drop(engines);
@@ -1154,10 +1032,7 @@ fn start(
         Some((watched_profile, reader_finished)),
     ) {
         let mut engines = ENGINES.lock();
-        if engines
-            .get(profile)
-            .is_some_and(|engine| engine.process.pid() == pid)
-        {
+        if engines.get(profile).is_some_and(|engine| engine.process.pid() == pid) {
             engines.remove(profile);
         }
         drop(engines);
@@ -1184,7 +1059,11 @@ fn is_owned_engine(profile: &str, pid: u32) -> bool {
 /// reader thread only sees the end of stdout, and a Chromium helper process (GPU, zygote,
 /// renderer) that outlives a killed engine keeps that pipe open (linux CI run 41801115761:
 /// four engine tabs stayed listed after SIGKILL), so process exit itself has to close the tabs.
-fn finish_engine_watch(profile: &str, pid: u32, reader_finished: &std::sync::mpsc::Receiver<()>) {
+fn finish_engine_watch(
+    profile: &str,
+    pid: u32,
+    reader_finished: &std::sync::mpsc::Receiver<()>,
+) {
     if !is_owned_engine(profile, pid) {
         return;
     }
@@ -1198,12 +1077,12 @@ fn finish_engine_watch(profile: &str, pid: u32, reader_finished: &std::sync::mps
     engine_gone(profile, pid);
 }
 
-fn read_events(stdout: std::process::ChildStdout, profile: &str, pid: u32, sink: &EventSink) {
+/// Reads the engine's events until its stdout ends. `headless`: the engine has no Ferryx window
+/// ([`HEADLESS_PARENT`]), so its off-screen frames go to [`headless_osr`] on every OS.
+fn read_events(stdout: std::process::ChildStdout, profile: &str, pid: u32, headless: bool, sink: &EventSink) {
     for line in BufReader::new(stdout).lines() {
         let Ok(line) = line else { break };
-        let Some(event) = Event::parse(&line) else {
-            continue;
-        };
+        let Some(event) = Event::parse(&line) else { continue };
         match &event {
             Event::Created { tab, handle } => {
                 if let Some(entry) = TABS.lock().get_mut(tab) {
@@ -1219,9 +1098,7 @@ fn read_events(stdout: std::process::ChildStdout, profile: &str, pid: u32, sink:
             Event::Closed { tab, reason } => {
                 // The entry stays while the sink runs, so the sink reads the closed window's
                 // session (`tab_session_sequence`); only that same entry is removed after.
-                let Some(open_id) = closing_tab(tab, *reason) else {
-                    continue;
-                };
+                let Some(open_id) = closing_tab(tab, *reason) else { continue };
                 let tab = tab.clone();
                 sink(profile, event);
                 if let Some(open_id) = open_id {
@@ -1243,20 +1120,13 @@ fn read_events(stdout: std::process::ChildStdout, profile: &str, pid: u32, sink:
                 continue;
             }
             Event::Features { names } => {
-                ENGINE_FEATURES
-                    .lock()
-                    .insert(profile.to_string(), names.iter().cloned().collect());
+                ENGINE_FEATURES.lock().insert(profile.to_string(), names.iter().cloned().collect());
                 continue;
             }
             // The media probe's binding call goes to the tab's event sink, which offers the
             // system engine; every other forwarded event serves the agent backend.
             Event::DevtoolsEvent { method, .. } if method == "Runtime.bindingCalled" => {}
-            Event::DevtoolsEvent {
-                tab,
-                session,
-                method,
-                params,
-            } => {
+            Event::DevtoolsEvent { tab, session, method, params } => {
                 deliver_devtools_event(tab, session.as_deref(), method, params);
                 continue;
             }
@@ -1271,36 +1141,31 @@ fn read_events(stdout: std::process::ChildStdout, profile: &str, pid: u32, sink:
                 continue;
             }
             // Frames of an off-screen tab go to its surface, never through the sink.
-            Event::OsrBuffer {
-                tab,
-                generation,
-                width,
-                height,
-                stride,
-                slots,
-                path,
-            } => {
+            Event::OsrBuffer { tab, generation, width, height, stride, slots, path } if headless => {
+                if let Err(error) = headless_osr::set_buffer(tab, *generation, *width, *height, *stride, *slots, path) {
+                    tracing::warn!(%tab, %error, "could not open a headless tab's frame buffer");
+                }
+                continue;
+            }
+            Event::OsrBuffer { tab, generation, width, height, stride, slots, path } => {
                 #[cfg(target_os = "linux")]
-                match ferryx_browser_engine_protocol::osr::BufferLayout::checked(
-                    *width, *height, *stride, *slots,
-                ) {
+                match ferryx_browser_engine_protocol::osr::BufferLayout::checked(*width, *height, *stride, *slots) {
                     Some(layout) => {
                         wayland_osr::set_buffer(tab, *generation, layout, path);
                     }
-                    None => {
-                        tracing::warn!(%tab, "an off-screen tab announced an unusable frame buffer")
-                    }
+                    None => tracing::warn!(%tab, "an off-screen tab announced an unusable frame buffer"),
                 }
                 #[cfg(not(target_os = "linux"))]
                 let _ = (tab, generation, width, height, stride, slots, path);
                 continue;
             }
-            Event::OsrFrame {
-                tab,
-                generation,
-                slot,
-                damage,
-            } => {
+            // A headless tab's frame is copied out and its slot handed straight back; the sink
+            // then hears of it, so whoever started the engine takes the new frame.
+            Event::OsrFrame { tab, generation, slot, damage } if headless => {
+                headless_osr::present(tab, *generation, *slot, damage);
+                release_offscreen_slot(tab, *generation, *slot);
+            }
+            Event::OsrFrame { tab, generation, slot, damage } => {
                 #[cfg(target_os = "linux")]
                 let shown = wayland_osr::present(tab, *generation, *slot, damage);
                 #[cfg(not(target_os = "linux"))]
@@ -1339,9 +1204,7 @@ fn closing_tab(tab: &str, reason: ClosedReason) -> Option<Option<u64>> {
 
 /// The session the tab's engine window was opened for; see [`Tab::session_sequence`].
 pub fn tab_session_sequence(browser_id: &str) -> Option<u64> {
-    TABS.lock()
-        .get(browser_id)
-        .and_then(|tab| tab.session_sequence)
+    TABS.lock().get(browser_id).and_then(|tab| tab.session_sequence)
 }
 
 /// Switches every engine is started with: audio and video with sound wait for a user
@@ -1371,28 +1234,18 @@ pub fn set_engine_appearance(profile: Option<&str>, appearance: &BrowserAppearan
         }
     };
     let command = appearance_command(appearance);
-    profiles
-        .into_iter()
-        .filter(|profile| send(profile, &command))
-        .collect()
+    profiles.into_iter().filter(|profile| send(profile, &command)).collect()
 }
 
 /// Opens Chromium's DevTools for the tab, in a window of their own.
 pub fn show_devtools(browser_id: &str) -> Result<(), BrowserError> {
-    send_to_tab(
-        browser_id,
-        EngineCommand::ShowDevTools {
-            tab: browser_id.to_string(),
-        },
-    )
+    send_to_tab(browser_id, EngineCommand::ShowDevTools { tab: browser_id.to_string() })
 }
 
 /// Hands a forwarded CDP event to the agent backend (child sessions, network log). A
 /// malformed params object is dropped.
 fn deliver_devtools_event(tab: &str, session: Option<&str>, method: &str, params: &str) {
-    let Ok(params) = serde_json::from_str::<serde_json::Value>(params) else {
-        return;
-    };
+    let Ok(params) = serde_json::from_str::<serde_json::Value>(params) else { return };
     crate::browser::agent::cef_backend::on_devtools_event(tab, session, method, &params);
 }
 
@@ -1406,21 +1259,8 @@ fn answer_devtools(id: u32, ok: bool, result: String) {
 /// Makes a window the engine opened on its own the window of the Ferryx tab `browser_id`.
 pub fn adopt(profile: &str, browser_id: &str, popup: u32, session_sequence: Option<u64>) -> bool {
     // The engine already made the window, so no `Created` follows for it.
-    insert_tab(
-        browser_id,
-        Tab {
-            created: true,
-            session_sequence,
-            ..Tab::new(profile)
-        },
-    );
-    let sent = send(
-        profile,
-        &EngineCommand::Adopt {
-            tab: browser_id.to_string(),
-            popup,
-        },
-    );
+    insert_tab(browser_id, Tab { created: true, session_sequence, ..Tab::new(profile) });
+    let sent = send(profile, &EngineCommand::Adopt { tab: browser_id.to_string(), popup });
     if !sent {
         TABS.lock().remove(browser_id);
     }
@@ -1433,13 +1273,7 @@ pub fn adopt(profile: &str, browser_id: &str, popup: u32, session_sequence: Opti
 /// restarting engine does not reopen it.
 pub fn discard_popup(profile: &str, popup: u32) {
     let tab = format!("popup-discarded-{profile}-{popup}");
-    if !send(
-        profile,
-        &EngineCommand::Adopt {
-            tab: tab.clone(),
-            popup,
-        },
-    ) {
+    if !send(profile, &EngineCommand::Adopt { tab: tab.clone(), popup }) {
         tracing::debug!(%profile, popup, "could not adopt a discarded engine window; closing it anyway");
     }
     send(profile, &EngineCommand::Close { tab });
@@ -1449,13 +1283,7 @@ pub fn set_bounds(browser_id: &str, rect: PhysicalRect) -> bool {
     if let Some(tab) = TABS.lock().get_mut(browser_id) {
         tab.rect = rect;
     }
-    let sent = send_to_tab(
-        browser_id,
-        EngineCommand::Bounds {
-            tab: browser_id.to_string(),
-            rect: rect.into(),
-        },
-    );
+    let sent = send_to_tab(browser_id, EngineCommand::Bounds { tab: browser_id.to_string(), rect: rect.into() });
     // The app's own windows must stop painting over the window's new area.
     repaint(browser_id);
     sent.is_ok()
@@ -1470,51 +1298,37 @@ pub fn set_visible(browser_id: &str, visible: bool) -> bool {
     #[cfg(target_os = "linux")]
     wayland_osr::set_visible(browser_id, visible);
     let tab = browser_id.to_string();
-    let command = if visible {
-        EngineCommand::Show { tab }
-    } else {
-        EngineCommand::Hide { tab }
-    };
+    let command = if visible { EngineCommand::Show { tab } } else { EngineCommand::Hide { tab } };
     send_to_tab(browser_id, command).is_ok()
 }
 
-/// Removes an off-screen tab's surface, if it has one.
+/// Removes an off-screen tab's surface or headless frame copy, if it has one.
 fn drop_surface(browser_id: &str) {
     #[cfg(target_os = "linux")]
     wayland_osr::forget(browser_id);
-    let _ = browser_id;
+    headless_osr::forget(browser_id);
 }
 
-/// Whether `browser_id` is a tab of an engine painting off screen (a native Wayland session).
+/// Whether `browser_id` is a tab of an engine painting off screen: a headless engine (any OS)
+/// or a native Wayland session.
 pub fn is_offscreen(browser_id: &str) -> bool {
+    let Some(profile) = TABS.lock().get(browser_id).map(|tab| tab.profile.clone()) else {
+        return false;
+    };
+    ENGINES.lock().get(&profile).is_some_and(|engine| is_offscreen_parent(engine.parent))
+}
+
+fn is_offscreen_parent(parent: isize) -> bool {
     #[cfg(target_os = "linux")]
-    {
-        let Some(profile) = TABS.lock().get(browser_id).map(|tab| tab.profile.clone()) else {
-            return false;
-        };
-        ENGINES
-            .lock()
-            .get(&profile)
-            .is_some_and(|engine| engine.parent == OFFSCREEN_PARENT)
+    if parent == OFFSCREEN_PARENT {
+        return true;
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = browser_id;
-        false
-    }
+    parent == HEADLESS_PARENT
 }
 
 /// Hands slot `slot` of an off-screen tab's buffer `generation` back to its engine.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn release_offscreen_slot(browser_id: &str, generation: u32, slot: u32) {
-    let _ = send_to_tab(
-        browser_id,
-        EngineCommand::OsrRelease {
-            tab: browser_id.to_string(),
-            generation,
-            slot,
-        },
-    );
+    let _ = send_to_tab(browser_id, EngineCommand::OsrRelease { tab: browser_id.to_string(), generation, slot });
 }
 
 /// Tells an off-screen tab the device scale of its pane, when that changed.
@@ -1525,21 +1339,13 @@ pub fn set_offscreen_scale(browser_id: &str, scale: f64) {
     let permille = ((scale * 1000.0).round() as u32).clamp(100, 8000);
     {
         let mut tabs = TABS.lock();
-        let Some(tab) = tabs.get_mut(browser_id) else {
-            return;
-        };
+        let Some(tab) = tabs.get_mut(browser_id) else { return };
         if tab.scale_permille == Some(permille) {
             return;
         }
         tab.scale_permille = Some(permille);
     }
-    let _ = send_to_tab(
-        browser_id,
-        EngineCommand::OsrScale {
-            tab: browser_id.to_string(),
-            scale_permille: permille,
-        },
-    );
+    let _ = send_to_tab(browser_id, EngineCommand::OsrScale { tab: browser_id.to_string(), scale_permille: permille });
 }
 
 /// Sends pointer, wheel, key, input-method or focus input to an off-screen tab. Anything else
@@ -1551,11 +1357,7 @@ pub fn offscreen_input(command: EngineCommand) -> Result<(), BrowserError> {
         | EngineCommand::OsrKey { tab, .. }
         | EngineCommand::OsrIme { tab, .. }
         | EngineCommand::OsrFocus { tab, .. } => tab.clone(),
-        _ => {
-            return Err(BrowserError::Internal(
-                "not an off-screen input command".into(),
-            ))
-        }
+        _ => return Err(BrowserError::Internal("not an off-screen input command".into())),
     };
     if !is_offscreen(&tab) {
         return Err(BrowserError::NotFound(tab));
@@ -1570,57 +1372,27 @@ pub fn close(browser_id: &str) -> bool {
         return false;
     };
     drop_surface(browser_id);
-    send(
-        &tab.profile,
-        &EngineCommand::Close {
-            tab: browser_id.to_string(),
-        },
-    );
+    send(&tab.profile, &EngineCommand::Close { tab: browser_id.to_string() });
     end_if_idle(&tab.profile);
     true
 }
 
 pub fn navigate(browser_id: &str, url: &str) -> Result<(), BrowserError> {
-    send_to_tab(
-        browser_id,
-        EngineCommand::Navigate {
-            tab: browser_id.to_string(),
-            url: url.to_string(),
-        },
-    )
+    send_to_tab(browser_id, EngineCommand::Navigate { tab: browser_id.to_string(), url: url.to_string() })
 }
 
 pub fn history(browser_id: &str, forward: bool) -> Result<(), BrowserError> {
     let tab = browser_id.to_string();
-    send_to_tab(
-        browser_id,
-        if forward {
-            EngineCommand::Forward { tab }
-        } else {
-            EngineCommand::Back { tab }
-        },
-    )
+    send_to_tab(browser_id, if forward { EngineCommand::Forward { tab } } else { EngineCommand::Back { tab } })
 }
 
 pub fn reload(browser_id: &str, ignore_cache: bool) -> Result<(), BrowserError> {
-    send_to_tab(
-        browser_id,
-        EngineCommand::Reload {
-            tab: browser_id.to_string(),
-            ignore_cache,
-        },
-    )
+    send_to_tab(browser_id, EngineCommand::Reload { tab: browser_id.to_string(), ignore_cache })
 }
 
 /// Gives the tab keyboard focus: Chrome's address bar when `address`, else the page.
 pub fn focus(browser_id: &str, address: bool) -> Result<(), BrowserError> {
-    let result = send_to_tab(
-        browser_id,
-        EngineCommand::Focus {
-            tab: browser_id.to_string(),
-            address,
-        },
-    );
+    let result = send_to_tab(browser_id, EngineCommand::Focus { tab: browser_id.to_string(), address });
     tracing::info!(%browser_id, address, sent = result.is_ok(), "CEF engine focus command");
     result
 }
@@ -1645,10 +1417,7 @@ pub fn answer_challenge(
         BrowserChallengeAnswer::Proceed => ChallengeAnswer::Proceed,
         BrowserChallengeAnswer::Cancel => ChallengeAnswer::Cancel,
         BrowserChallengeAnswer::Credentials { username, password } => {
-            ChallengeAnswer::Credentials {
-                user: username.clone(),
-                password: password.clone(),
-            }
+            ChallengeAnswer::Credentials { user: username.clone(), password: password.clone() }
         }
     };
     send(profile, &EngineCommand::AnswerChallenge { request, answer })
@@ -1682,25 +1451,14 @@ pub async fn devtools_in(
         .get(browser_id)
         .map(|tab| tab.profile.clone())
         .ok_or_else(|| BrowserError::NotFound(browser_id.to_string()))?;
-    if session.is_some()
-        && !tab_engine_supports(
-            browser_id,
-            ferryx_browser_engine_protocol::FEATURE_CDP_SESSIONS,
-        )
-    {
+    if session.is_some() && !tab_engine_supports(browser_id, ferryx_browser_engine_protocol::FEATURE_CDP_SESSIONS) {
         return Err(BrowserError::AutomationUnsupported(
             crate::browser::agent::limits::AutomationLimit::EngineUpdateRequired,
         ));
     }
     let id = next_devtools_id();
     let (reply, answer) = tokio::sync::oneshot::channel();
-    DEVTOOLS_CALLS.lock().insert(
-        id,
-        PendingDevtools {
-            profile: profile.clone(),
-            reply,
-        },
-    );
+    DEVTOOLS_CALLS.lock().insert(id, PendingDevtools { profile: profile.clone(), reply });
     let command = match session {
         Some(session) => EngineCommand::SessionDevtools {
             tab: browser_id.to_string(),
@@ -1718,9 +1476,7 @@ pub async fn devtools_in(
     };
     if !send(&profile, &command) {
         DEVTOOLS_CALLS.lock().remove(&id);
-        return Err(BrowserError::AutomationFailed(
-            "the Chromium engine is not running".into(),
-        ));
+        return Err(BrowserError::AutomationFailed("the Chromium engine is not running".into()));
     }
     let outcome = tokio::time::timeout(timeout, answer).await;
     DEVTOOLS_CALLS.lock().remove(&id);
@@ -1776,9 +1532,7 @@ fn devtools_answer(method: &str, ok: bool, raw: &str) -> Result<serde_json::Valu
         .get("message")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("the DevTools call failed");
-    Err(BrowserError::AutomationFailed(format!(
-        "{method}: {message}"
-    )))
+    Err(BrowserError::AutomationFailed(format!("{method}: {message}")))
 }
 
 /// What an extension call failing with `message` returns: `"cancelled"` (the user cancelled
@@ -1799,27 +1553,15 @@ pub async fn extensions(
         }
     };
     let (reply, answer) = tokio::sync::oneshot::channel();
-    EXTENSION_CALLS.lock().insert(
-        id,
-        PendingDevtools {
-            profile: profile.to_string(),
-            reply,
-        },
-    );
+    EXTENSION_CALLS.lock().insert(id, PendingDevtools { profile: profile.to_string(), reply });
     if !send(profile, &EngineCommand::Extensions { id, call }) {
         EXTENSION_CALLS.lock().remove(&id);
-        return Err(BrowserError::AutomationFailed(
-            "the Chromium engine is not running".into(),
-        ));
+        return Err(BrowserError::AutomationFailed("the Chromium engine is not running".into()));
     }
     let outcome = tokio::time::timeout(timeout, answer).await;
     EXTENSION_CALLS.lock().remove(&id);
     let (ok, raw) = outcome
-        .map_err(|_| {
-            BrowserError::AutomationFailed(
-                "the extension change timed out in the Chromium engine".into(),
-            )
-        })?
+        .map_err(|_| BrowserError::AutomationFailed("the extension change timed out in the Chromium engine".into()))?
         .map_err(|_| BrowserError::AutomationFailed("the Chromium engine stopped".into()))?;
     extensions_answer(ok, &raw)
 }
@@ -1827,9 +1569,7 @@ pub async fn extensions(
 /// Turns an engine extensions answer into its JSON value or a typed failure.
 fn extensions_answer(ok: bool, raw: &str) -> Result<serde_json::Value, BrowserError> {
     let value: serde_json::Value = serde_json::from_str(raw).map_err(|error| {
-        BrowserError::AutomationFailed(format!(
-            "the extensions page returned malformed JSON: {error}"
-        ))
+        BrowserError::AutomationFailed(format!("the extensions page returned malformed JSON: {error}"))
     })?;
     if ok {
         return Ok(value);
@@ -1844,33 +1584,18 @@ fn extensions_answer(ok: bool, raw: &str) -> Result<serde_json::Value, BrowserEr
 /// Tells a running engine of `profile` to apply the cookie file Ferryx staged at `path`.
 /// Returns false when that engine is not running; it applies the file when it next starts.
 pub fn import_cookies(profile: &str, path: &Path) -> bool {
-    send(
-        profile,
-        &EngineCommand::ImportCookies {
-            path: path.display().to_string(),
-        },
-    )
+    send(profile, &EngineCommand::ImportCookies { path: path.display().to_string() })
 }
 
 /// Runs a password fill script in the tab's isolated vault world inside the engine.
 pub fn fill(browser_id: &str, script: String) -> Result<(), BrowserError> {
-    send_to_tab(
-        browser_id,
-        EngineCommand::Fill {
-            tab: browser_id.to_string(),
-            script,
-        },
-    )
+    send_to_tab(browser_id, EngineCommand::Fill { tab: browser_id.to_string(), script })
 }
 
 /// Brings the tab's window back into view after the page changed: Windows repaints the app's
 /// own windows around it, macOS puts the engine's windows back above the Ferryx window.
 pub fn repaint(browser_id: &str) {
-    let Some((profile, handle)) = TABS
-        .lock()
-        .get(browser_id)
-        .map(|tab| (tab.profile.clone(), tab.handle))
-    else {
+    let Some((profile, handle)) = TABS.lock().get(browser_id).map(|tab| (tab.profile.clone(), tab.handle)) else {
         return;
     };
     let parent = ENGINES.lock().get(&profile).map(|engine| engine.parent);
@@ -1908,10 +1633,7 @@ pub(crate) mod fake {
     /// What the stand-in of `profile` announced, as an engine's `features` line would set it;
     /// an empty list is an engine that predates the line.
     pub(crate) fn set_features(profile: &str, names: &[&str]) {
-        ENGINE_FEATURES.lock().insert(
-            profile.to_string(),
-            names.iter().map(|name| name.to_string()).collect(),
-        );
+        ENGINE_FEATURES.lock().insert(profile.to_string(), names.iter().map(|name| name.to_string()).collect());
     }
 
     /// Registers `tab` under `profile` while no engine runs for that profile.
@@ -1921,13 +1643,7 @@ pub(crate) mod fake {
 
     /// Registers `tab` as an engine window opened for session `session_sequence`.
     pub(crate) fn opened_tab(profile: &str, tab: &str, session_sequence: u64) {
-        insert_tab(
-            tab,
-            Tab {
-                session_sequence: Some(session_sequence),
-                ..Tab::new(profile)
-            },
-        );
+        insert_tab(tab, Tab { session_sequence: Some(session_sequence), ..Tab::new(profile) });
     }
 
     /// Delivers an engine event line Ferryx reads before the sink (a tab's dialog opening or
@@ -1944,9 +1660,7 @@ pub(crate) mod fake {
 
     fn exited(profile: &str) {
         ENGINE_FEATURES.lock().remove(profile);
-        DEVTOOLS_CALLS
-            .lock()
-            .retain(|_, pending| pending.profile != profile);
+        DEVTOOLS_CALLS.lock().retain(|_, pending| pending.profile != profile);
         TABS.lock().retain(|_, tab| tab.profile != profile);
     }
 
@@ -1970,12 +1684,9 @@ pub(crate) mod fake {
         for line in lines {
             match Event::parse(&line) {
                 Some(Event::Devtools { id, ok, result, .. }) => answer_devtools(id, ok, result),
-                Some(Event::DevtoolsEvent {
-                    tab,
-                    session,
-                    method,
-                    params,
-                }) => deliver_devtools_event(&tab, session.as_deref(), &method, &params),
+                Some(Event::DevtoolsEvent { tab, session, method, params }) => {
+                    deliver_devtools_event(&tab, session.as_deref(), &method, &params)
+                }
                 _ => {}
             }
         }
@@ -2026,73 +1737,28 @@ mod tests {
     fn an_open_holds_its_entry_while_the_engine_starts() {
         let profile = "cold-start-profile";
         let lines = recording_engine(profile);
-        let rect = PhysicalRect {
-            x: 0,
-            y: 0,
-            width: 10,
-            height: 10,
-        };
-        open_with(
-            profile,
-            "cold-tab",
-            rect,
-            "https://a.test/",
-            true,
-            Some(5),
-            || {
-                assert_eq!(
-                    closing_tab("cold-tab", ClosedReason::Page),
-                    None,
-                    "a late page close is dropped"
-                );
-                Ok(())
-            },
-        )
+        let rect = PhysicalRect { x: 0, y: 0, width: 10, height: 10 };
+        open_with(profile, "cold-tab", rect, "https://a.test/", true, Some(5), || {
+            assert_eq!(closing_tab("cold-tab", ClosedReason::Page), None, "a late page close is dropped");
+            Ok(())
+        })
         .expect("opened");
         assert_eq!(tab_session_sequence("cold-tab"), Some(5));
 
-        let failed = open_with(
-            profile,
-            "cold-fail",
-            rect,
-            "https://a.test/",
-            true,
-            Some(6),
-            || Err(BrowserError::CreateFailed("no engine".into())),
-        );
+        let failed = open_with(profile, "cold-fail", rect, "https://a.test/", true, Some(6), || {
+            Err(BrowserError::CreateFailed("no engine".into()))
+        });
         assert!(failed.is_err());
         assert!(!is_cef_tab("cold-fail"));
 
-        open_with(
-            profile,
-            "cold-closed",
-            rect,
-            "https://a.test/",
-            true,
-            Some(7),
-            || {
-                assert!(close("cold-closed"));
-                Ok(())
-            },
-        )
+        open_with(profile, "cold-closed", rect, "https://a.test/", true, Some(7), || {
+            assert!(close("cold-closed"));
+            Ok(())
+        })
         .expect("a tab closed during the start opens nothing");
         assert!(!is_cef_tab("cold-closed"));
-        let open = EngineCommand::Open {
-            tab: "cold-tab".into(),
-            rect: rect.into(),
-            visible: true,
-            url: "https://a.test/".into(),
-        };
-        assert_eq!(
-            *lines.lock(),
-            [
-                open.to_line(),
-                EngineCommand::Close {
-                    tab: "cold-closed".into()
-                }
-                .to_line()
-            ]
-        );
+        let open = EngineCommand::Open { tab: "cold-tab".into(), rect: rect.into(), visible: true, url: "https://a.test/".into() };
+        assert_eq!(*lines.lock(), [open.to_line(), EngineCommand::Close { tab: "cold-closed".into() }.to_line()]);
         fake::remove(profile);
     }
 
@@ -2103,25 +1769,10 @@ mod tests {
     fn a_restart_does_not_reopen_a_tab_closed_meanwhile() {
         let profile = "restart-race-profile";
         let lines = recording_engine(profile);
-        let rect = PhysicalRect {
-            x: 0,
-            y: 0,
-            width: 10,
-            height: 10,
-        };
+        let rect = PhysicalRect { x: 0, y: 0, width: 10, height: 10 };
         let orphan = |tab: &str| {
-            let open_id = TABS
-                .lock()
-                .get(tab)
-                .map(|entry| entry.open_id)
-                .expect("entry");
-            Orphan {
-                tab: tab.into(),
-                url: "https://a.test/".into(),
-                rect,
-                visible: true,
-                open_id,
-            }
+            let open_id = TABS.lock().get(tab).map(|entry| entry.open_id).expect("entry");
+            Orphan { tab: tab.into(), url: "https://a.test/".into(), rect, visible: true, open_id }
         };
         // Closed during the new engine's start.
         fake::opened_tab(profile, "race-during", 3);
@@ -2149,23 +1800,12 @@ mod tests {
         let kept = orphan("race-kept");
         reopen(profile, &kept, || Ok(())).expect("reopened");
         assert_eq!(tab_session_sequence("race-kept"), Some(6));
-        let open = EngineCommand::Open {
-            tab: "race-kept".into(),
-            rect: rect.into(),
-            visible: true,
-            url: "https://a.test/".into(),
-        };
+        let open = EngineCommand::Open { tab: "race-kept".into(), rect: rect.into(), visible: true, url: "https://a.test/".into() };
         assert_eq!(
             *lines.lock(),
             [
-                EngineCommand::Close {
-                    tab: "race-during".into()
-                }
-                .to_line(),
-                EngineCommand::Close {
-                    tab: "race-before".into()
-                }
-                .to_line(),
+                EngineCommand::Close { tab: "race-during".into() }.to_line(),
+                EngineCommand::Close { tab: "race-before".into() }.to_line(),
                 open.to_line(),
             ]
         );
@@ -2198,45 +1838,21 @@ mod tests {
             let _ = sender.lock().send((event, sequence));
         });
         let profile = "exit-seq-profile";
-        TABS.lock().insert(
-            "exit-seq-tab".to_string(),
-            Tab {
-                session_sequence: Some(42),
-                ..Tab::new(profile)
-            },
-        );
+        TABS.lock().insert("exit-seq-tab".to_string(), Tab { session_sequence: Some(42), ..Tab::new(profile) });
         start(command, profile, 0, sink, None).expect("stand-in engine starts");
         assert_eq!(
-            receiver
-                .recv_timeout(Duration::from_secs(15))
-                .expect("closed event"),
-            (
-                Event::Closed {
-                    tab: "exit-seq-tab".into(),
-                    reason: ClosedReason::EngineExited
-                },
-                Some(42)
-            )
+            receiver.recv_timeout(Duration::from_secs(15)).expect("closed event"),
+            (Event::Closed { tab: "exit-seq-tab".into(), reason: ClosedReason::EngineExited }, Some(42))
         );
         assert!(wait_forgotten("exit-seq-tab"));
     }
 
     #[test]
     fn logical_bounds_scale_to_physical_pixels() {
-        let bounds = LogicalRect {
-            x: 10.5,
-            y: 20.0,
-            width: 300.25,
-            height: 200.0,
-        };
+        let bounds = LogicalRect { x: 10.5, y: 20.0, width: 300.25, height: 200.0 };
         assert_eq!(
             to_physical(&bounds, 1.5),
-            PhysicalRect {
-                x: 16,
-                y: 30,
-                width: 450,
-                height: 300
-            }
+            PhysicalRect { x: 16, y: 30, width: 450, height: 300 }
         );
     }
 
@@ -2245,10 +1861,7 @@ mod tests {
         assert!(!is_cef_tab("no-such-tab"));
         assert!(!set_visible("no-such-tab", true));
         assert!(!close("no-such-tab"));
-        assert!(matches!(
-            navigate("no-such-tab", "https://a.test/"),
-            Err(BrowserError::NotFound(_))
-        ));
+        assert!(matches!(navigate("no-such-tab", "https://a.test/"), Err(BrowserError::NotFound(_))));
     }
 
     #[test]
@@ -2256,10 +1869,7 @@ mod tests {
         let value = " --remote-debugging-port=9222  stray\t--use-fake-device-for-media-stream -x ";
         assert_eq!(
             debug_engine_args(Some(value)),
-            [
-                "--remote-debugging-port=9222",
-                "--use-fake-device-for-media-stream"
-            ]
+            ["--remote-debugging-port=9222", "--use-fake-device-for-media-stream"]
         );
         assert!(debug_engine_args(None).is_empty());
         assert!(debug_engine_args(Some("  \t ")).is_empty());
@@ -2271,14 +1881,7 @@ mod tests {
         #[cfg(target_os = "windows")]
         let mut command = {
             let mut command = Command::new("cmd");
-            command.args([
-                "/C",
-                if exits {
-                    "exit 0"
-                } else {
-                    "ping -n 60 127.0.0.1 >NUL"
-                },
-            ]);
+            command.args(["/C", if exits { "exit 0" } else { "ping -n 60 127.0.0.1 >NUL" }]);
             command
         };
         #[cfg(not(target_os = "windows"))]
@@ -2287,11 +1890,7 @@ mod tests {
             command.args(["-c", if exits { "exit 0" } else { "exec sleep 60" }]);
             command
         };
-        command
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("stand-in engine starts")
+        command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("stand-in engine starts")
     }
 
     /// Only an engine that ended cleanly is an ordinary end; a non-zero exit, a signal or an
@@ -2304,9 +1903,7 @@ mod tests {
         {
             use std::os::unix::process::ExitStatusExt;
             assert!(is_crash(Some(std::process::ExitStatus::from_raw(1 << 8))));
-            assert!(is_crash(Some(std::process::ExitStatus::from_raw(
-                libc::SIGKILL
-            ))));
+            assert!(is_crash(Some(std::process::ExitStatus::from_raw(libc::SIGKILL))));
         }
         assert!(is_crash(None));
     }
@@ -2318,31 +1915,13 @@ mod tests {
         let start = Instant::now();
         let mut recent = VecDeque::new();
         assert_eq!(restart_delay(&mut recent, start), Some(Duration::ZERO));
-        assert_eq!(
-            restart_delay(&mut recent, start + Duration::from_secs(1)),
-            Some(Duration::from_secs(1))
-        );
-        assert_eq!(
-            restart_delay(&mut recent, start + Duration::from_secs(2)),
-            Some(Duration::from_secs(2))
-        );
-        assert_eq!(
-            restart_delay(&mut recent, start + Duration::from_secs(3)),
-            None
-        );
-        assert_eq!(
-            restart_delay(&mut recent, start + Duration::from_secs(59)),
-            None
-        );
+        assert_eq!(restart_delay(&mut recent, start + Duration::from_secs(1)), Some(Duration::from_secs(1)));
+        assert_eq!(restart_delay(&mut recent, start + Duration::from_secs(2)), Some(Duration::from_secs(2)));
+        assert_eq!(restart_delay(&mut recent, start + Duration::from_secs(3)), None);
+        assert_eq!(restart_delay(&mut recent, start + Duration::from_secs(59)), None);
         // The first restart left the window: one more is allowed.
-        assert_eq!(
-            restart_delay(&mut recent, start + Duration::from_secs(60)),
-            Some(Duration::from_secs(2))
-        );
-        assert_eq!(
-            restart_delay(&mut recent, start + Duration::from_secs(200)),
-            Some(Duration::ZERO)
-        );
+        assert_eq!(restart_delay(&mut recent, start + Duration::from_secs(60)), Some(Duration::from_secs(2)));
+        assert_eq!(restart_delay(&mut recent, start + Duration::from_secs(200)), Some(Duration::ZERO));
     }
 
     #[test]
@@ -2364,37 +1943,23 @@ mod tests {
                 Some(Vec::new())
             }),
         );
-        let appearance = BrowserAppearance {
-            dark: true,
-            system: true,
-            background: Some("#1e1e1e".into()),
-        };
-        assert_eq!(
-            set_engine_appearance(Some("look-profile"), &appearance),
-            ["look-profile"]
-        );
+        let appearance =
+            BrowserAppearance { dark: true, system: true, background: Some("#1e1e1e".into()) };
+        assert_eq!(set_engine_appearance(Some("look-profile"), &appearance), ["look-profile"]);
         assert!(set_engine_appearance(Some("no-engine-look-profile"), &appearance).is_empty());
         show_devtools("look-tab").expect("devtools reach the engine");
-        assert!(matches!(
-            show_devtools("no-such-look-tab"),
-            Err(BrowserError::NotFound(_))
-        ));
+        assert!(matches!(show_devtools("no-such-look-tab"), Err(BrowserError::NotFound(_))));
         fake::remove("look-profile");
         let lines = lines.lock().clone();
         assert_eq!(
-            lines
-                .iter()
-                .map(|line| EngineCommand::parse(line))
-                .collect::<Vec<_>>(),
+            lines.iter().map(|line| EngineCommand::parse(line)).collect::<Vec<_>>(),
             [
                 Some(EngineCommand::Appearance {
                     dark: true,
                     system: true,
                     background: Some("#1e1e1e".into())
                 }),
-                Some(EngineCommand::ShowDevTools {
-                    tab: "look-tab".into()
-                }),
+                Some(EngineCommand::ShowDevTools { tab: "look-tab".into() }),
             ]
         );
     }
@@ -2424,45 +1989,15 @@ mod tests {
             let restarting = will_restart("crash-profile");
             let _ = sender.lock().send((event, restarting));
         });
-        let rect = PhysicalRect {
-            x: 1,
-            y: 2,
-            width: 300,
-            height: 200,
-        };
-        TABS.lock().insert(
-            "crash-tab".into(),
-            Tab {
-                url: "https://a.test/".into(),
-                rect,
-                visible: true,
-                ..Tab::new(profile)
-            },
-        );
+        let rect = PhysicalRect { x: 1, y: 2, width: 300, height: 200 };
+        TABS.lock().insert("crash-tab".into(), Tab { url: "https://a.test/".into(), rect, visible: true, ..Tab::new(profile) });
         let mut command = Command::new("sh");
-        command.args([
-            "-c",
-            "echo '@ferryx address crash-tab https://a.test/page'; exit 1",
-        ]);
-        let relaunch = Relaunch {
-            engine_dir: dir.path().to_path_buf(),
-            cache_dir: None,
-            parent: 0,
-        };
+        command.args(["-c", "echo '@ferryx address crash-tab https://a.test/page'; exit 1"]);
+        let relaunch = Relaunch { engine_dir: dir.path().to_path_buf(), cache_dir: None, parent: 0 };
         start(command, profile, 0, sink, Some(relaunch)).expect("stand-in engine starts");
 
-        let next = || {
-            receiver
-                .recv_timeout(Duration::from_secs(15))
-                .expect("engine event")
-        };
-        assert_eq!(
-            next().0,
-            Event::Address {
-                tab: "crash-tab".into(),
-                url: "https://a.test/page".into()
-            }
-        );
+        let next = || receiver.recv_timeout(Duration::from_secs(15)).expect("engine event");
+        assert_eq!(next().0, Event::Address { tab: "crash-tab".into(), url: "https://a.test/page".into() });
         assert_eq!(
             next(),
             (
@@ -2482,22 +2017,51 @@ mod tests {
             url: "https://a.test/page".into(),
         }
         .to_line();
-        assert_eq!(
-            next().0,
-            Event::Title {
-                tab: "crash-tab".into(),
-                title: open_line
-            }
-        );
+        assert_eq!(next().0, Event::Title { tab: "crash-tab".into(), title: open_line });
         // The restarted stand-in exits 0: an ordinary end closes the tab.
-        assert_eq!(
-            next().0,
-            Event::Closed {
-                tab: "crash-tab".into(),
-                reason: ClosedReason::EngineExited
-            }
-        );
+        assert_eq!(next().0, Event::Closed { tab: "crash-tab".into(), reason: ClosedReason::EngineExited });
         assert!(wait_forgotten("crash-tab"));
+    }
+
+    /// A headless engine's frames go through `read_events` end to end: the announced buffer is
+    /// opened, the frame is read into the tab's page copy before the sink hears of it, and the
+    /// slot goes back to the engine as `osr-release`. The stand-in echoes that line as a title,
+    /// then exits cleanly, which closes the tab.
+    #[cfg(unix)]
+    #[test]
+    fn a_headless_engines_frame_is_read_and_its_slot_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let buffer = dir.path().join("ferryx-osr-headless-e2e");
+        // One 2x2 slot, every byte 0x7f.
+        std::fs::write(&buffer, [0x7fu8; 2 * 2 * 4]).unwrap();
+        let profile = "headless-profile";
+        let tab = "headless-tab";
+        let (sender, receiver) = mpsc::channel();
+        let sender = Mutex::new(sender);
+        let sink: EventSink = Arc::new(move |_: &str, event: Event| {
+            let frame = matches!(event, Event::OsrFrame { .. }).then(|| headless_osr::frame("headless-tab")).flatten();
+            let _ = sender.lock().send((event, frame));
+        });
+        TABS.lock().insert(tab.into(), Tab { url: "https://a.test/".into(), ..Tab::new(profile) });
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            r#"printf '@ferryx osr-buffer headless-tab 1 2 2 8 1 %s\n@ferryx osr-frame headless-tab 1 0 0,0,2,2\n' "$0"; while read line; do case "$line" in osr-release*) echo "@ferryx title headless-tab $line"; exit 0;; esac; done"#,
+            buffer.to_str().unwrap(),
+        ]);
+        start(command, profile, HEADLESS_PARENT, sink, None).expect("stand-in engine starts");
+
+        let next = || receiver.recv_timeout(Duration::from_secs(15)).expect("engine event");
+        let (event, frame) = next();
+        assert_eq!(event, Event::OsrFrame { tab: tab.into(), generation: 1, slot: 0, damage: vec![Rect { x: 0, y: 0, width: 2, height: 2 }] });
+        let frame = frame.expect("the frame was read before the sink heard of it");
+        assert_eq!((frame.width, frame.height, frame.sequence), (2, 2, 1));
+        assert!(frame.bgra.iter().all(|byte| *byte == 0x7f));
+        let release = EngineCommand::OsrRelease { tab: tab.into(), generation: 1, slot: 0 }.to_line();
+        assert_eq!(next().0, Event::Title { tab: tab.into(), title: release });
+        assert_eq!(next().0, Event::Closed { tab: tab.into(), reason: ClosedReason::EngineExited });
+        assert!(wait_forgotten(tab));
+        headless_osr::forget(tab);
     }
 
     /// A crashed engine with no way to restart (or past its budget) reports the crash once,
@@ -2523,17 +2087,9 @@ mod tests {
             let restarting = will_restart("final-crash-profile");
             let _ = sender.lock().send((event, restarting));
         });
-        TABS.lock().insert(
-            "final-crash-tab".into(),
-            Tab {
-                url: "https://b.test/".into(),
-                ..Tab::new(profile)
-            },
-        );
+        TABS.lock().insert("final-crash-tab".into(), Tab { url: "https://b.test/".into(), ..Tab::new(profile) });
         start(command, profile, 0, sink, None).expect("stand-in engine starts");
-        let (event, restarting) = receiver
-            .recv_timeout(Duration::from_secs(15))
-            .expect("crash event");
+        let (event, restarting) = receiver.recv_timeout(Duration::from_secs(15)).expect("crash event");
         assert_eq!(
             event,
             Event::Crashed {
@@ -2551,32 +2107,18 @@ mod tests {
     /// exited, and one that ignored the quit (killed once the wait is over).
     #[test]
     fn a_new_engine_ends_the_previous_one_of_its_profile_first() {
-        assert_eq!(
-            end_previous_engine("exit-none", Duration::ZERO),
-            PreviousEngine::None
-        );
+        assert_eq!(end_previous_engine("exit-none", Duration::ZERO), PreviousEngine::None);
 
         let done = EngineProcess::spawn_detached(quitting_engine(true)).expect("watch done");
         EXITING.lock().insert("exit-done".to_string(), done);
-        assert_eq!(
-            end_previous_engine("exit-done", Duration::from_secs(30)),
-            PreviousEngine::Exited
-        );
+        assert_eq!(end_previous_engine("exit-done", Duration::from_secs(30)), PreviousEngine::Exited);
         assert!(!EXITING.lock().contains_key("exit-done"));
 
         let stuck = EngineProcess::spawn_detached(quitting_engine(false)).expect("watch stuck");
-        EXITING
-            .lock()
-            .insert("exit-stuck".to_string(), stuck.clone());
-        assert_eq!(
-            end_previous_engine("exit-stuck", Duration::ZERO),
-            PreviousEngine::Killed
-        );
+        EXITING.lock().insert("exit-stuck".to_string(), stuck.clone());
+        assert_eq!(end_previous_engine("exit-stuck", Duration::ZERO), PreviousEngine::Killed);
         assert!(stuck.has_exited());
-        assert_eq!(
-            end_previous_engine("exit-stuck", Duration::ZERO),
-            PreviousEngine::None
-        );
+        assert_eq!(end_previous_engine("exit-stuck", Duration::ZERO), PreviousEngine::None);
     }
 
     /// The previous engine is ended only when a new one is about to start, under the launch
@@ -2597,14 +2139,8 @@ mod tests {
             serde_json::json!({"result": {"value": 1}})
         );
         assert_eq!(
-            devtools_answer(
-                "Page.navigate",
-                false,
-                r#"{"code":-32000,"message":"Cannot navigate"}"#
-            ),
-            Err(BrowserError::AutomationFailed(
-                "Page.navigate: Cannot navigate".into()
-            ))
+            devtools_answer("Page.navigate", false, r#"{"code":-32000,"message":"Cannot navigate"}"#),
+            Err(BrowserError::AutomationFailed("Page.navigate: Cannot navigate".into()))
         );
         assert!(matches!(
             devtools_answer("Page.enable", true, "not json"),
@@ -2615,41 +2151,23 @@ mod tests {
 
     #[test]
     fn extensions_answers_map_to_values_and_typed_failures() {
-        assert_eq!(
-            extensions_answer(true, "[]").unwrap(),
-            serde_json::json!([])
-        );
-        assert_eq!(
-            extensions_answer(true, "null").unwrap(),
-            serde_json::Value::Null
-        );
+        assert_eq!(extensions_answer(true, "[]").unwrap(), serde_json::json!([]));
+        assert_eq!(extensions_answer(true, "null").unwrap(), serde_json::Value::Null);
         assert_eq!(
             extensions_answer(false, r#"{"message":"cancelled"}"#),
-            Err(BrowserError::AutomationFailed(
-                EXTENSION_CALL_CANCELLED.into()
-            ))
+            Err(BrowserError::AutomationFailed(EXTENSION_CALL_CANCELLED.into()))
         );
-        assert!(matches!(
-            extensions_answer(true, "not json"),
-            Err(BrowserError::AutomationFailed(_))
-        ));
+        assert!(matches!(extensions_answer(true, "not json"), Err(BrowserError::AutomationFailed(_))));
     }
 
     #[tokio::test]
     async fn an_extension_call_without_a_running_engine_fails_at_once() {
         assert!(!is_running("no-such-profile"));
-        let error = extensions(
-            "no-such-profile",
-            ExtensionCall::List,
-            Duration::from_secs(1),
-        )
-        .await
-        .expect_err("no engine");
+        let error = extensions("no-such-profile", ExtensionCall::List, Duration::from_secs(1))
+            .await
+            .expect_err("no engine");
         assert!(matches!(error, BrowserError::AutomationFailed(_)));
-        assert!(!EXTENSION_CALLS
-            .lock()
-            .values()
-            .any(|pending| pending.profile == "no-such-profile"));
+        assert!(!EXTENSION_CALLS.lock().values().any(|pending| pending.profile == "no-such-profile"));
     }
 
     /// A stand-in engine answers an extension call: the answer reaches the caller, and the
@@ -2671,49 +2189,29 @@ mod tests {
             command
         };
         let (reply, answer) = tokio::sync::oneshot::channel();
-        EXTENSION_CALLS.lock().insert(
-            id,
-            PendingDevtools {
-                profile: "ext-profile".into(),
-                reply,
-            },
-        );
+        EXTENSION_CALLS.lock().insert(id, PendingDevtools { profile: "ext-profile".into(), reply });
         let (sender, receiver) = std::sync::mpsc::channel();
         let sender = Mutex::new(sender);
         let sink: EventSink = Arc::new(move |_: &str, event: Event| {
             let _ = sender.lock().send(event);
         });
-        TABS.lock()
-            .insert("ext-tab".into(), Tab::new("ext-profile"));
+        TABS.lock().insert("ext-tab".into(), Tab::new("ext-profile"));
         start(command, "ext-profile", 0, sink, None).expect("stand-in engine starts");
         let (ok, raw) = tokio::time::timeout(Duration::from_secs(10), answer)
             .await
             .expect("answer in time")
             .expect("answer delivered");
         assert_eq!(extensions_answer(ok, &raw).unwrap(), serde_json::json!([7]));
-        let first = receiver
-            .recv_timeout(Duration::from_secs(10))
-            .expect("closed event");
-        assert_eq!(
-            first,
-            Event::Closed {
-                tab: "ext-tab".into(),
-                reason: ClosedReason::EngineExited
-            }
-        );
+        let first = receiver.recv_timeout(Duration::from_secs(10)).expect("closed event");
+        assert_eq!(first, Event::Closed { tab: "ext-tab".into(), reason: ClosedReason::EngineExited });
         assert!(!EXTENSION_CALLS.lock().contains_key(&id));
     }
 
     #[tokio::test]
     async fn a_devtools_call_on_an_unknown_tab_is_not_found() {
-        let error = devtools(
-            "no-such-tab",
-            "Page.enable",
-            serde_json::json!({}),
-            Duration::from_secs(1),
-        )
-        .await
-        .expect_err("unknown tab");
+        let error = devtools("no-such-tab", "Page.enable", serde_json::json!({}), Duration::from_secs(1))
+            .await
+            .expect_err("unknown tab");
         assert!(matches!(error, BrowserError::NotFound(_)));
     }
 
@@ -2737,13 +2235,7 @@ mod tests {
             command
         };
         let (reply, answer) = tokio::sync::oneshot::channel();
-        DEVTOOLS_CALLS.lock().insert(
-            id,
-            PendingDevtools {
-                profile: "dt-profile".into(),
-                reply,
-            },
-        );
+        DEVTOOLS_CALLS.lock().insert(id, PendingDevtools { profile: "dt-profile".into(), reply });
         let (sender, receiver) = std::sync::mpsc::channel();
         let sender = Mutex::new(sender);
         let sink: EventSink = Arc::new(move |_: &str, event: Event| {
@@ -2756,20 +2248,9 @@ mod tests {
             .expect("answer in time")
             .expect("answer delivered");
         assert!(ok);
-        assert_eq!(
-            devtools_answer("Runtime.evaluate", ok, &raw).unwrap(),
-            serde_json::json!([7])
-        );
-        let closed = receiver
-            .recv_timeout(Duration::from_secs(10))
-            .expect("closed event");
-        assert_eq!(
-            closed,
-            Event::Closed {
-                tab: "dt-tab".into(),
-                reason: ClosedReason::EngineExited
-            }
-        );
+        assert_eq!(devtools_answer("Runtime.evaluate", ok, &raw).unwrap(), serde_json::json!([7]));
+        let closed = receiver.recv_timeout(Duration::from_secs(10)).expect("closed event");
+        assert_eq!(closed, Event::Closed { tab: "dt-tab".into(), reason: ClosedReason::EngineExited });
     }
 
     /// A stand-in engine prints two events and exits: the events reach the sink in order, and
@@ -2779,19 +2260,13 @@ mod tests {
         #[cfg(target_os = "windows")]
         let command = {
             let mut command = Command::new("cmd");
-            command.args([
-                "/C",
-                "echo @ferryx created stand-in-tab 7& echo @ferryx title stand-in-tab Hello",
-            ]);
+            command.args(["/C", "echo @ferryx created stand-in-tab 7& echo @ferryx title stand-in-tab Hello"]);
             command
         };
         #[cfg(not(target_os = "windows"))]
         let command = {
             let mut command = Command::new("sh");
-            command.args([
-                "-c",
-                "echo '@ferryx created stand-in-tab 7'; echo '@ferryx title stand-in-tab Hello'",
-            ]);
+            command.args(["-c", "echo '@ferryx created stand-in-tab 7'; echo '@ferryx title stand-in-tab Hello'"]);
             command
         };
         let (sender, receiver) = mpsc::channel();
@@ -2800,33 +2275,24 @@ mod tests {
             let _ = sender.lock().send((profile.to_string(), event));
         });
         let profile = "stand-in-profile";
-        TABS.lock()
-            .insert("stand-in-tab".to_string(), Tab::new(profile));
+        TABS.lock().insert(
+            "stand-in-tab".to_string(),
+            Tab::new(profile),
+        );
         start(command, profile, 0, sink, None).expect("stand-in engine starts");
 
         let mut events = Vec::new();
         while events.len() < 3 {
-            let (from, event) = receiver
-                .recv_timeout(Duration::from_secs(10))
-                .expect("engine event");
+            let (from, event) = receiver.recv_timeout(Duration::from_secs(10)).expect("engine event");
             assert_eq!(from, profile);
             events.push(event);
         }
         assert_eq!(
             events,
             vec![
-                Event::Created {
-                    tab: "stand-in-tab".into(),
-                    handle: 7
-                },
-                Event::Title {
-                    tab: "stand-in-tab".into(),
-                    title: "Hello".into()
-                },
-                Event::Closed {
-                    tab: "stand-in-tab".into(),
-                    reason: ClosedReason::EngineExited
-                },
+                Event::Created { tab: "stand-in-tab".into(), handle: 7 },
+                Event::Title { tab: "stand-in-tab".into(), title: "Hello".into() },
+                Event::Closed { tab: "stand-in-tab".into(), reason: ClosedReason::EngineExited },
             ]
         );
         assert!(wait_forgotten("stand-in-tab"));
@@ -2863,41 +2329,13 @@ mod tests {
             let _ = sender.lock().send((event, sequence));
         });
         let profile = "reopen-profile";
-        TABS.lock().insert(
-            "reopen-tab".to_string(),
-            Tab {
-                session_sequence: Some(42),
-                ..Tab::new(profile)
-            },
-        );
+        TABS.lock().insert("reopen-tab".to_string(), Tab { session_sequence: Some(42), ..Tab::new(profile) });
         start(command, profile, 0, sink, None).expect("stand-in engine starts");
 
-        let next = || {
-            receiver
-                .recv_timeout(Duration::from_secs(10))
-                .expect("engine event")
-        };
-        assert_eq!(
-            next(),
-            (
-                Event::Created {
-                    tab: "reopen-tab".into(),
-                    handle: 3
-                },
-                None
-            )
-        );
+        let next = || receiver.recv_timeout(Duration::from_secs(10)).expect("engine event");
+        assert_eq!(next(), (Event::Created { tab: "reopen-tab".into(), handle: 3 }, None));
         // Read inside the sink: the entry is removed only once the sink returned.
-        assert_eq!(
-            next(),
-            (
-                Event::Closed {
-                    tab: "reopen-tab".into(),
-                    reason: ClosedReason::Page
-                },
-                Some(42)
-            )
-        );
+        assert_eq!(next(), (Event::Closed { tab: "reopen-tab".into(), reason: ClosedReason::Page }, Some(42)));
     }
 
     /// A killed engine whose helper process still holds its stdout (linux CI run 41801115761):
@@ -2908,40 +2346,25 @@ mod tests {
     #[test]
     fn an_exited_engine_closes_its_tabs_while_a_helper_holds_stdout() {
         let mut command = Command::new("sh");
-        command.args([
-            "-c",
-            "sleep 30 & echo '@ferryx created helper-tab 9'; exit 0",
-        ]);
+        command.args(["-c", "sleep 30 & echo '@ferryx created helper-tab 9'; exit 0"]);
         let (sender, receiver) = mpsc::channel();
         let sender = Mutex::new(sender);
         let sink: EventSink = Arc::new(move |profile: &str, event: Event| {
             let _ = sender.lock().send((profile.to_string(), event));
         });
         let profile = "helper-holds-stdout-profile";
-        TABS.lock()
-            .insert("helper-tab".to_string(), Tab::new(profile));
+        TABS.lock().insert("helper-tab".to_string(), Tab::new(profile));
         start(command, profile, 0, sink, None).expect("stand-in engine starts");
 
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let mut events = Vec::new();
-        while !events.contains(&Event::Closed {
-            tab: "helper-tab".into(),
-            reason: ClosedReason::EngineExited,
-        }) {
+        while !events.contains(&Event::Closed { tab: "helper-tab".into(), reason: ClosedReason::EngineExited }) {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
-            let (from, event) = receiver
-                .recv_timeout(left)
-                .expect("tab closed after the engine exited");
+            let (from, event) = receiver.recv_timeout(left).expect("tab closed after the engine exited");
             assert_eq!(from, profile);
             events.push(event);
         }
-        assert_eq!(
-            events.first(),
-            Some(&Event::Created {
-                tab: "helper-tab".into(),
-                handle: 9
-            })
-        );
+        assert_eq!(events.first(), Some(&Event::Created { tab: "helper-tab".into(), handle: 9 }));
         assert!(wait_forgotten("helper-tab"));
         assert!(!ENGINES.lock().contains_key(profile));
     }
@@ -3003,32 +2426,15 @@ mod tests {
         let process = EngineProcess::spawn_detached(child).expect("watch print engine");
         let profile = "print-profile";
         let sink: EventSink = Arc::new(|_: &str, _: Event| {});
-        ENGINES.lock().insert(
-            profile.to_string(),
-            Engine {
-                process,
-                stdin,
-                parent: 0,
-                sink,
-                relaunch: None,
-            },
-        );
+        ENGINES.lock().insert(profile.to_string(), Engine { process, stdin, parent: 0, sink, relaunch: None });
         TABS.lock().insert("print-tab".into(), Tab::new(profile));
 
         let app = tauri::test::mock_app();
         app.manage(Arc::new(crate::browser::BrowserManager::new()));
-        crate::ipc::browser_system::cmd_browser_print(
-            app.handle().clone(),
-            app.state(),
-            "print-tab".into(),
-        )
-        .await
-        .expect("print reaches the engine");
-        let pdf = dir
-            .path()
-            .join("My Report.pdf")
-            .to_string_lossy()
-            .to_string();
+        crate::ipc::browser_system::cmd_browser_print(app.handle().clone(), app.state(), "print-tab".into())
+            .await
+            .expect("print reaches the engine");
+        let pdf = dir.path().join("My Report.pdf").to_string_lossy().to_string();
         system::print_pdf("print-tab", &pdf).expect("pdf reaches the engine");
 
         TABS.lock().remove("print-tab");
@@ -3042,25 +2448,9 @@ mod tests {
             .filter(|line| !line.is_empty())
             .collect();
         lines.sort();
-        let pdf_line = EngineCommand::PrintPdf {
-            tab: "print-tab".into(),
-            path: pdf.clone(),
-        }
-        .to_line();
-        assert_eq!(
-            EngineCommand::parse(&pdf_line),
-            Some(EngineCommand::PrintPdf {
-                tab: "print-tab".into(),
-                path: pdf
-            })
-        );
-        let mut expected = vec![
-            EngineCommand::Print {
-                tab: "print-tab".into(),
-            }
-            .to_line(),
-            pdf_line,
-        ];
+        let pdf_line = EngineCommand::PrintPdf { tab: "print-tab".into(), path: pdf.clone() }.to_line();
+        assert_eq!(EngineCommand::parse(&pdf_line), Some(EngineCommand::PrintPdf { tab: "print-tab".into(), path: pdf }));
+        let mut expected = vec![EngineCommand::Print { tab: "print-tab".into() }.to_line(), pdf_line];
         expected.sort();
         assert_eq!(lines, expected);
     }
@@ -3069,22 +2459,14 @@ mod tests {
     #[tokio::test]
     async fn print_on_a_tab_without_a_running_engine_fails() {
         use tauri::Manager;
-        TABS.lock()
-            .insert("orphan-print-tab".into(), Tab::new("no-engine-profile"));
+        TABS.lock().insert("orphan-print-tab".into(), Tab::new("no-engine-profile"));
         let app = tauri::test::mock_app();
         app.manage(Arc::new(crate::browser::BrowserManager::new()));
-        let error = crate::ipc::browser_system::cmd_browser_print(
-            app.handle().clone(),
-            app.state(),
-            "orphan-print-tab".into(),
-        )
-        .await
-        .expect_err("no engine");
+        let error = crate::ipc::browser_system::cmd_browser_print(app.handle().clone(), app.state(), "orphan-print-tab".into())
+            .await
+            .expect_err("no engine");
         assert_eq!(error.code.to_string(), "BROWSER_NAVIGATION_FAILED");
-        assert!(matches!(
-            system::print_pdf("orphan-print-tab", "/tmp/x.pdf"),
-            Err(BrowserError::NavigationFailed(_))
-        ));
+        assert!(matches!(system::print_pdf("orphan-print-tab", "/tmp/x.pdf"), Err(BrowserError::NavigationFailed(_))));
         TABS.lock().remove("orphan-print-tab");
     }
 }

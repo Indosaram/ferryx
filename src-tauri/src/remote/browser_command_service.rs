@@ -70,12 +70,8 @@ async fn forward_browser_context(
             };
         }
     };
-    let Some(host) = known.into_iter().find(|host| host.host_id == host_id) else {
-        return DaemonResponse::Error {
-            code: Some("NOT_FOUND".into()),
-            message: format!("no paired host is named {host_id}"),
-            details: None,
-        };
+    let Some(host) = crate::cli::exec::resolve_host(&known, &host_id) else {
+        return unknown_host(&host_id);
     };
     let request = crate::paired_host::client::OperationRequest {
         host_id: host.host_id,
@@ -217,6 +213,17 @@ fn browser_operation(ctx: BrowserCommandContext) -> crate::paired_host::client::
     }
 }
 
+/// The refusal for a token that names no paired host. The token is resolved by
+/// `cli::exec::resolve_host` (host id, display label or machine id), so `ferryx <name>
+/// capabilities` and `ferryx-cli exec --host <name>` accept the same names.
+fn unknown_host(name: &str) -> DaemonResponse {
+    DaemonResponse::Error {
+        code: Some("NOT_FOUND".into()),
+        message: format!("no paired host is named {name}"),
+        details: None,
+    }
+}
+
 /// Reads one paired host's advertised capabilities.
 ///
 /// A read is safe to repeat, so an ambiguous answer is reported as unknown rather than being
@@ -238,12 +245,8 @@ pub(crate) async fn forward_capabilities(
             }
         }
     };
-    let Some(host) = known.into_iter().find(|host| host.host_id == host_id) else {
-        return DaemonResponse::Error {
-            code: Some("NOT_FOUND".into()),
-            message: format!("no paired host is named {host_id}"),
-            details: None,
-        };
+    let Some(host) = crate::cli::exec::resolve_host(&known, &host_id) else {
+        return unknown_host(&host_id);
     };
     let request = crate::paired_host::client::OperationRequest {
         host_id: host.host_id,
@@ -311,6 +314,62 @@ mod tests {
             details,
             Some(serde_json::json!({ "type": "prompt", "message": "Name?" }))
         );
+    }
+
+    fn host(
+        host_id: &str,
+        display_label: &str,
+        machine_id: &str,
+    ) -> crate::paired_host::inventory::HostView {
+        crate::paired_host::inventory::HostView {
+            host_id: host_id.into(),
+            relay_origin: "https://relay.test".into(),
+            machine_id: machine_id.into(),
+            display_label: display_label.into(),
+            grant_scope: crate::paired_host::inventory::GrantScope::Machine,
+            generation: crate::scoped_contracts::Epoch(1),
+            auth_status: crate::paired_host::inventory::AuthStatus::Paired,
+            online: true,
+            ssh_host_id: None,
+            device_id: None,
+            unavailable_reason: None,
+            published_origins: Vec::new(),
+        }
+    }
+
+    /// 12a: a roster name (display label) or machine id reaches the same host as its host id,
+    /// exactly as `ferryx-cli exec --host` resolves it.
+    #[test]
+    fn forwarding_resolves_a_host_by_id_label_or_machine_id() {
+        let known = vec![
+            host("h-1", "omarchy", "m-1"),
+            host("h-2", "maho-mac", "m-2"),
+        ];
+        for name in ["h-2", "maho-mac", "m-2"] {
+            let found = crate::cli::exec::resolve_host(&known, name).expect(name);
+            assert_eq!(found.host_id, "h-2", "{name}");
+        }
+        assert!(crate::cli::exec::resolve_host(&known, "nobody").is_none());
+    }
+
+    /// 12a: an unknown name still answers NOT_FOUND with the message it had before.
+    #[tokio::test]
+    async fn an_unknown_name_keeps_its_not_found_error() {
+        let root = tempfile::tempdir().unwrap();
+        let hosts = crate::paired_host::service::PairedHostService::open_test_loopback(
+            root.path().join("paired"),
+        );
+        let DaemonResponse::Error {
+            code,
+            message,
+            details,
+        } = forward_capabilities(&hosts, "nobody".into()).await
+        else {
+            panic!("expected an error response");
+        };
+        assert_eq!(code.as_deref(), Some("NOT_FOUND"));
+        assert_eq!(message, "no paired host is named nobody");
+        assert_eq!(details, None);
     }
 
     /// 26b: a forwarded command serializes the whole fencing tuple onto the machine operation.

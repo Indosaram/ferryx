@@ -24,6 +24,7 @@ pub const CLI_GROUPS: &[&str] = &[
     "browser",
     "pair",
     "direct-trust",
+    "direct",
     "join",
     "remote",
     "session",
@@ -544,6 +545,27 @@ pub const CATALOG: &[Command] = &[
         exit_codes: OK_OR_FAILURE,
     },
     Command {
+        name: "direct",
+        summary: "Show direct-path telemetry, probe request latency over one pinned route, or classify this machine's NAT",
+        output: "json",
+        subcommands: &[
+            sub!("status", &[], &[JSON]),
+            sub!(
+                "probe",
+                &[],
+                &[required!("--machine"), required!("--route"), value!("--samples")],
+            ),
+            sub!("nat", &[], &[JSON]),
+        ],
+        exit_codes: &[
+            ("0", "ok"),
+            ("2", "usage error"),
+            ("3", "the named route is unavailable (reason json; a probe never falls back)"),
+            ("4", "daemon too old to report direct-path status"),
+            ("5", "daemon unavailable, no STUN server resolved, or other failure"),
+        ],
+    },
+    Command {
         name: "join",
         summary: "Join this machine to an account from one link, or mint that link as the owner",
         output: "text or json (--json)",
@@ -999,6 +1021,39 @@ mod tests {
             ]
         );
         assert_eq!(entry["exitCodes"].as_object().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn direct_group_is_catalogued() {
+        use crate::cli::direct::{
+            EXIT_DAEMON_TOO_OLD, EXIT_OK, EXIT_OTHER, EXIT_ROUTE_UNAVAILABLE, EXIT_USAGE,
+        };
+        assert!(CLI_GROUPS.contains(&"direct"));
+        let entry = describe_json("direct").unwrap();
+        let names: Vec<&str> = entry["subcommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|sub| sub["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["status", "probe", "nat"]);
+        for code in [
+            EXIT_OK,
+            EXIT_USAGE,
+            EXIT_ROUTE_UNAVAILABLE,
+            EXIT_DAEMON_TOO_OLD,
+            EXIT_OTHER,
+        ] {
+            assert!(
+                entry["exitCodes"][code.to_string()].is_string(),
+                "direct exit code {code}"
+            );
+        }
+        let probe = &entry["subcommands"][1]["flags"];
+        assert!(probe
+            .as_array()
+            .unwrap()
+            .contains(&json!({ "name": "--route", "takesValue": true, "required": true })));
     }
 
     #[test]

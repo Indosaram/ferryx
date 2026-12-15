@@ -413,3 +413,23 @@ describe("plain host request deadlines", () => {
     expect((error as Error).name).toBe("AbortError");
   });
 });
+
+describe("plain host response bodies", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("remoteFetch rejects an aborted streamed body", async () => {
+    // A streaming relay answers 200 before the body is complete; a host lost mid-body aborts it.
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"entries":[{"name":'));
+        controller.error(new TypeError("network error"));
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status: 200, headers: { "content-type": "application/json" } })));
+    const response = await remoteFetch(BASE, "/api/v1/fs/directories");
+    expect(response.status).toBe(200);
+    await expect(response.json()).rejects.toThrow("network error");
+  });
+});

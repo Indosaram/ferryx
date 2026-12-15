@@ -19,6 +19,9 @@ pub struct TurnRecord {
     /// A goal the reply names or the thread is bound to is held `degraded`, so it is not
     /// running ([`stalled_goal`]).
     pub stalled: Option<StalledGoal>,
+    /// Choices this turn made for the owner from the model's recommendation, one line each, so
+    /// the reply names them and the owner can redirect the work.
+    pub picked: Vec<String>,
 }
 
 /// A goal of this owner held `degraded`, as the reply has to report it.
@@ -146,27 +149,41 @@ pub(super) fn update_record(
     }
 }
 
+/// The question the owner's reply answers, with the answer text and whether the reply pointed
+/// at the question message itself (`true`) or was only written in the thread the question was
+/// asked in (`false`). A Slack thread reply carries the thread root as its reference, never
+/// the question message, so the one open question of that thread is the one it answers.
 pub(super) async fn referenced_question(
     pool: &SqlitePool,
     actor: &ActorContext,
     scope: &ConversationScope,
     reference: &str,
-) -> Result<Option<(String, String)>, WorkToolRejection> {
-    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
-        "SELECT question_id, channel_id, conversation_id, thread_id, status FROM supervisor_questions
+) -> Result<Option<(String, String, bool)>, WorkToolRejection> {
+    let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT question_id, channel_id, status, question_message_ts FROM supervisor_questions
          WHERE owner_principal = ? AND adapter = 'slack'
-           AND question_message_ts = ? ORDER BY created_at",
+           AND (question_message_ts = ? OR (thread_id = ? AND status = 'open')) ORDER BY created_at",
     )
     .bind(&actor.principal)
+    .bind(reference)
     .bind(reference)
     .fetch_all(pool)
     .await
     .map_err(|error| WorkToolRejection::new("SUPERVISOR_STORE", &error.to_string()))?;
-    if rows.len() > 1 {
+    let (explicit, in_thread): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .partition(|row| row.3.as_deref() == Some(reference));
+    let explicitly = !explicit.is_empty();
+    // Two questions behind one message select nothing; in a thread the newest open question is
+    // the one the owner read last.
+    if explicit.len() > 1 {
         return Ok(None);
     }
-    let Some((question_id, channel, _conversation, _thread, status)) = rows.into_iter().next()
-    else {
+    let Some((question_id, channel, status, _)) = (if explicitly {
+        explicit.into_iter().next()
+    } else {
+        in_thread.into_iter().last()
+    }) else {
         return Ok(None);
     };
     let scope_channel = scope.channel_key.split(':').nth(3).unwrap_or_default();
@@ -179,5 +196,5 @@ pub(super) async fn referenced_question(
             "That clarification is stale or the answer is invalid.",
         ));
     }
-    Ok(Some((question_id, actor.source_body.trim().to_owned())))
+    Ok(Some((question_id, actor.source_body.trim().to_owned(), explicitly)))
 }

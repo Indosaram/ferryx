@@ -50,6 +50,8 @@ pub mod file_open_with;
 pub mod file_preview;
 #[cfg(feature = "desktop")]
 pub mod file_preview_contract;
+// Not gated on `desktop`: headless daemons serve the phone worktree file read with these bounds.
+pub mod file_preview_text;
 #[cfg(feature = "desktop")]
 pub mod github_issue;
 // Not gated on `desktop`: the hub's lane pull-request sync runs in the headless daemon too, and it

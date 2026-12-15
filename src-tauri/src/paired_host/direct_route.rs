@@ -111,6 +111,7 @@ impl Default for Entry {
 pub struct DirectRoutes {
     entries: Arc<Mutex<HashMap<String, Entry>>>,
     events: broadcast::Sender<RouteEvent>,
+    metrics: Arc<super::direct_metrics::DirectPathMetrics>,
     // Never reused, even across reset(), so a stale attempt cannot publish.
     next_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -121,7 +122,9 @@ impl Default for DirectRoutes {
     }
 }
 
-pub static GLOBAL_DIRECT_ROUTES: LazyLock<DirectRoutes> = LazyLock::new(DirectRoutes::new);
+pub static GLOBAL_DIRECT_ROUTES: LazyLock<DirectRoutes> = LazyLock::new(|| {
+    DirectRoutes::with_metrics(Arc::clone(&super::direct_metrics::GLOBAL_DIRECT_METRICS))
+});
 
 /// Woken by [`DirectRoutes::clear_backoff_all`]; direct workers wait on it next to their backoff.
 pub static NETWORK_CHANGED: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
@@ -133,12 +136,22 @@ pub(crate) fn backoff(failures: u32) -> Duration {
 
 impl DirectRoutes {
     pub fn new() -> Self {
+        Self::with_metrics(Arc::default())
+    }
+
+    /// A cache whose route transitions and attempt outcomes are recorded into `metrics`.
+    pub fn with_metrics(metrics: Arc<super::direct_metrics::DirectPathMetrics>) -> Self {
         let (events, _) = broadcast::channel(64);
         Self {
             entries: Arc::new(Mutex::new(HashMap::new())),
             events,
+            metrics,
             next_epoch: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         }
+    }
+
+    pub fn metrics(&self) -> &Arc<super::direct_metrics::DirectPathMetrics> {
+        &self.metrics
     }
 
     /// Subscribe BEFORE triggering an attempt to observe every transition.
@@ -147,6 +160,7 @@ impl DirectRoutes {
     }
 
     fn emit(&self, host_id: &str, epoch: u64, state: RouteState) {
+        self.metrics.record_route(host_id, &state);
         let _ = self.events.send(RouteEvent {
             host_id: host_id.to_owned(),
             epoch,

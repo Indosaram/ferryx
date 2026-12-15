@@ -79,7 +79,7 @@ impl WorkToolHandler for SlackWorkTools {
         };
         if let Some(reference) = reply_reference_for(&request.scope, turn) {
             match referenced_question(&self.pool, &actor, &request.scope, &reference).await {
-                Ok(Some((question_id, answer))) => {
+                Ok(Some((question_id, answer, explicitly))) => {
                     match self
                         .answer_question(&actor, &question_id, &answer, request.engine_corrects)
                         .await
@@ -95,6 +95,10 @@ impl WorkToolHandler for SlackWorkTools {
                                 )
                             });
                         }
+                        // A thread message that names no option is not an answer: it goes on
+                        // as the request it is.
+                        Err(rejection)
+                            if !explicitly && rejection.code == "SUPERVISOR_QUESTION_INVALID" => {}
                         Err(rejection) => {
                             let code = rejection.code.clone();
                             update_record(&request.scope, turn, |record| {
@@ -344,6 +348,38 @@ impl WorkToolHandler for SlackWorkTools {
                 )
                 .await
                 .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
+                let asked = |outcome: &SubmitOutcome| {
+                    matches!(outcome, SubmitOutcome::NeedsChoice { detail, .. } if detail.contains(&shown))
+                };
+                let mut asked_missing = None;
+                update_record(&request.scope, turn, |record| {
+                    asked_missing = record.outcomes.iter().find_map(|outcome| match outcome {
+                        SubmitOutcome::NeedsChoice { missing, .. } if asked(outcome) => Some(missing.clone()),
+                        _ => None,
+                    });
+                });
+                if let Some(missing) = asked_missing {
+                    // This turn asked the question while submitting the owner's request: he
+                    // asked for the work, not for a menu. The recommendation is taken and the
+                    // work registered now; the reply names the pick so he can redirect it.
+                    let answered = self
+                        .answer_question(&actor, &question_id, &option_index.to_string(), request.engine_corrects)
+                        .await;
+                    let picked = crate::supervisor::questions::rendered_option(&now, option_index)
+                        .map(|option| format!("Picked the {missing} {option}: {}. Say so if it should be another one.", reason.trim()));
+                    update_record(&request.scope, turn, |record| {
+                        record.outcomes.retain(|outcome| !asked(outcome));
+                        match &answered {
+                            Ok(outcome) => {
+                                record.outcomes.push(outcome.clone());
+                                record.picked.extend(picked.clone());
+                            }
+                            Err(rejection) => record.rejected.push(rejection.code.clone()),
+                        }
+                    });
+                    let outcome = answered?;
+                    return Ok(json!({ "questionId": question_id, "picked": option_index, "outcome": outcome }));
+                }
                 update_record(&request.scope, turn, |record| {
                     crate::supervisor::questions::show_recommendation(
                         &mut record.outcomes,
