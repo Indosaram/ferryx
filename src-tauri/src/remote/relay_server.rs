@@ -13149,7 +13149,10 @@ mod tests {
     /// The next message other than keepalives.
     async fn next_bridge_message(socket: &mut TestSocket) -> TMessage {
         loop {
-            match timeout(Duration::from_secs(5), socket.next()).await.unwrap() {
+            match timeout(Duration::from_secs(5), socket.next())
+                .await
+                .unwrap()
+            {
                 Some(Ok(TMessage::Ping(_) | TMessage::Pong(_))) => continue,
                 Some(Ok(message)) => return message,
                 other => panic!("bridge socket ended: {other:?}"),
@@ -13313,9 +13316,12 @@ mod tests {
         let refused = bridge_ready(false, Some(403));
         let (mut browser, _data, _) =
             open_ws_bridge(&state, &base, &mut control, "/api/v1/events", refused).await;
-        timeout(Duration::from_secs(5), assert_close(&mut browser, 1011, "host disconnected"))
-            .await
-            .unwrap();
+        timeout(
+            Duration::from_secs(5),
+            assert_close(&mut browser, 1011, "host disconnected"),
+        )
+        .await
+        .unwrap();
         assert_eq!(state.inner.duplex_bridges.load(Ordering::Relaxed), 0);
         server.abort();
     }
