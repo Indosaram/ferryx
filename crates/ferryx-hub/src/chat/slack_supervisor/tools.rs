@@ -8,7 +8,7 @@ impl SlackWorkTools {
         answer: &str,
         engine_corrects: bool,
     ) -> Result<SubmitOutcome, WorkToolRejection> {
-        let Some((mut draft, selected)) = crate::supervisor::questions::answer_question(
+        let Some(answered) = crate::supervisor::questions::answer_question(
             &self.pool,
             &actor.principal,
             question_id,
@@ -22,6 +22,17 @@ impl SlackWorkTools {
                 "That clarification is stale or the answer is invalid.",
             ));
         };
+        let crate::supervisor::questions::Answered {
+            mut draft,
+            selected,
+            by_typo,
+        } = answered;
+        // A typo the hub read as a project name is named in the reply.
+        let typo_project = if by_typo && draft.missing == "project" {
+            Some(selected.clone())
+        } else {
+            None
+        };
         match draft.missing.as_str() {
             "project" => {
                 draft.work.project_id = Some(selected.clone());
@@ -34,9 +45,26 @@ impl SlackWorkTools {
             "host" => draft.work.host_id = Some(selected),
             _ => return Err(WorkToolRejection::new("SUPERVISOR_QUESTION_INVALID", "Unsupported clarification.")),
         }
-        admission::handle_message(&self.pool, &self.runtime, actor, Some(&draft.work), engine_corrects)
-            .await
-            .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))
+        let mut outcome = admission::handle_message(
+            &self.pool,
+            &self.runtime,
+            actor,
+            Some(&draft.work),
+            engine_corrects,
+        )
+        .await
+        .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
+        if let Some(project_id) = &typo_project {
+            let named = crate::supervisor::app_work::announce_inferred(
+                &self.pool,
+                project_id,
+                &mut outcome,
+            );
+            if let Err(error) = named.await {
+                tracing::warn!(%error, "the typo-matched project was not named in the reply");
+            }
+        }
+        Ok(outcome)
     }
 
     pub fn new(pool: SqlitePool, runtime: Arc<crate::supervisor::SupervisorRuntime>) -> Self {
@@ -140,8 +168,9 @@ impl WorkToolHandler for SlackWorkTools {
                             work.host_id = Some(host_id);
                         }
                     } else {
-                        // The open project question this message may answer, and the thread
-                        // whose goals may name the project.
+                        // The recent open project question of this conversation (its thread)
+                        // this message may answer, and the thread whose goals may name the
+                        // project.
                         let channel_id = request
                             .scope
                             .channel_key
@@ -159,7 +188,7 @@ impl WorkToolHandler for SlackWorkTools {
                             &actor.principal,
                             ChannelProvider::Slack.as_str(),
                             channel_id,
-                            None,
+                            Some(request.scope.key().as_str()),
                         )
                         .await
                         .map_err(|error| {
@@ -193,6 +222,8 @@ impl WorkToolHandler for SlackWorkTools {
                 if let (Some(project_id), Some(cwd)) = (work.project_id.as_deref(), work.cwd.take()) {
                     work.cwd = crate::supervisor::app_work::validate_cwd_hint(&self.pool, project_id, &cwd).await;
                 }
+                // The project the owner confirms first: option 1 of the question it asks.
+                let mut confirming = None;
                 let confirm = if inferred {
                     crate::supervisor::app_work::inferred_needs_confirmation(
                         &actor.source_body,
@@ -207,8 +238,14 @@ impl WorkToolHandler for SlackWorkTools {
                     (Some(why), Some(project_id)) => {
                         work.project_id = None;
                         work.host_id = None;
-                        crate::supervisor::app_work::confirm_inferred(&self.pool, &project_id, why)
-                            .await
+                        let outcome = crate::supervisor::app_work::confirm_inferred(
+                            &self.pool,
+                            &project_id,
+                            why,
+                        )
+                        .await;
+                        confirming = Some(project_id);
+                        outcome
                     }
                     _ => {
                         let mut admitted = admission::handle_message(
@@ -253,6 +290,18 @@ impl WorkToolHandler for SlackWorkTools {
                             crate::supervisor::app_work::host_options(&self.pool, work.project_id.as_deref().unwrap_or_default()).await
                         }
                         .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
+                        let options = match &confirming {
+                            Some(project_id) => {
+                                crate::supervisor::app_work::confirmation_options(
+                                    &self.pool, project_id, options,
+                                )
+                                .await
+                                .map_err(|error| {
+                                    WorkToolRejection::new(error.code(), &error.to_string())
+                                })?
+                            }
+                            None => options,
+                        };
                         let channel_id = request.scope.channel_key.split(':').nth(3).unwrap_or_default();
                         let thread_id = request.scope.channel_key.split(':').nth(4).unwrap_or_default();
                         let (question_id, question) = crate::supervisor::questions::ask(
@@ -265,6 +314,18 @@ impl WorkToolHandler for SlackWorkTools {
                             },
                             &options,
                         ).await.map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
+                        let question = match &confirming {
+                            Some(_) => {
+                                crate::supervisor::app_work::recommend_inferred(
+                                    &self.pool,
+                                    &actor.principal,
+                                    &question_id,
+                                    question,
+                                )
+                                .await
+                            }
+                            None => question,
+                        };
                         SubmitOutcome::NeedsChoice { missing, detail: format!("{detail}\n{question}\nReply in this thread with the question id and an option number or name: {question_id}") }
                     }
                     Ok(outcome) => outcome,

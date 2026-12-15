@@ -950,3 +950,104 @@ async fn the_dashboard_chat_is_a_supervisor_turn() {
         .unwrap();
     assert_eq!(adapter, ChannelProvider::Desktop.as_str());
 }
+
+/// One owner DM in thread `root` of channel `channel` (todo 21 tests).
+fn dm_in_thread(channel: &str, root: &str, ts: &str, text: &str) -> Value {
+    let mut event = dm("UOWNER", channel, ts, text);
+    event["event"]["thread_ts"] = json!(root);
+    event
+}
+
+/// One supervised turn for `event`, as the Slack ingress runs it; the reply it posts.
+async fn t21_turn(pool: &SqlitePool, fake: &FakeConversation, event: &Value) -> String {
+    let config = slack_config(false);
+    let admitted = admit(&config, event, "UBOT", false).unwrap();
+    let text = event["event"]["text"].as_str().unwrap();
+    try_handle(&config, pool, &admitted, text, None, fake)
+        .await
+        .expect("supervised")
+}
+
+/// Todo 21 (verify attempt 2): a Slack project question arms the owner's next message as its
+/// answer only in the question's own conversation (thread) and only while it is recent, and a
+/// typo answer is named in the reply.
+#[tokio::test]
+async fn slack_answers_only_a_recent_question_of_the_same_thread() {
+    let (pool, _, ferryx, _) = multi_project_pool().await;
+    let fake = FakeConversation::new(&pool, true, "Which project?");
+    let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
+    with_test_api(base, "xoxb-test".into(), async {
+        let ask = dm("UOWNER", "D21", "7901.000001", "오타 고쳐줘");
+        let asked = t21_turn(&pool, &fake, &ask).await;
+        assert!(asked.contains("1. ferryx"), "{asked}");
+
+        // Another thread of the same DM does not answer that question.
+        let elsewhere = dm_in_thread("D21", "7850.000001", "7901.000002", "ferryxx");
+        let reply = t21_turn(&pool, &fake, &elsewhere).await;
+        assert_eq!(goals(&pool).await, 0, "{reply}");
+
+        // The question's own conversation does, and the typo is named.
+        let answer = dm("UOWNER", "D21", "7901.000003", "ferryxx");
+        let reply = t21_turn(&pool, &fake, &answer).await;
+        assert_eq!(goals(&pool).await, 1, "{reply}");
+        assert!(reply.contains("프로젝트: ferryx로 진행"), "{reply}");
+        let project: String = sqlx::query_scalar("SELECT project_id FROM supervisor_goals")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(project, ferryx);
+
+        // A question older than the pending window arms nothing.
+        let again = dm("UOWNER", "D21", "7901.000004", "오타 고쳐줘");
+        t21_turn(&pool, &fake, &again).await;
+        sqlx::query("UPDATE supervisor_questions SET created_at = '2000-01-01T00:00:00+00:00'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let stale = dm("UOWNER", "D21", "7901.000005", "ferryxx");
+        let reply = t21_turn(&pool, &fake, &stale).await;
+        assert_eq!(goals(&pool).await, 1, "{reply}");
+    })
+    .await;
+}
+
+/// Todo 21 (verify attempt 2): a destructive request in a thread whose lane belongs to a goal on
+/// `other` is not run on the inferred project: it is asked with `other` as option 1, marked
+/// recommended, and `네` confirms it.
+#[tokio::test]
+async fn slack_confirms_a_thread_inferred_project_before_a_destructive_request() {
+    let (pool, _, _, other) = multi_project_pool().await;
+    let fake = FakeConversation::new(&pool, true, "On it.");
+    let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
+    with_test_api(base, "xoxb-test".into(), async {
+        let first = dm("UOWNER", "D22", "7950.000001", "other 고쳐줘");
+        t21_turn(&pool, &fake, &first).await;
+        let lane_key: String = sqlx::query_scalar("SELECT lane_key FROM supervisor_goals")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let thread = crate::lanes::threads::thread_ref("D22", "7950.000001");
+        crate::lanes::threads::remember_thread_ref(&pool, &lane_key, &thread)
+            .await
+            .unwrap();
+
+        let risky = dm_in_thread("D22", "7950.000001", "7950.000002", "npm publish 해줘");
+        let asked = t21_turn(&pool, &fake, &risky).await;
+        assert_eq!(goals(&pool).await, 1, "ran before confirming: {asked}");
+        assert!(asked.contains("1. other"), "{asked}");
+        assert!(asked.contains("(recommended)"), "{asked}");
+
+        let yes = dm_in_thread("D22", "7950.000001", "7950.000003", "네");
+        let reply = t21_turn(&pool, &fake, &yes).await;
+        assert_eq!(goals(&pool).await, 2, "{reply}");
+        let projects: Vec<String> = sqlx::query_scalar("SELECT project_id FROM supervisor_goals")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(
+            projects.iter().all(|project| *project == other),
+            "{projects:?}"
+        );
+    })
+    .await;
+}

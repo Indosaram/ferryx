@@ -365,7 +365,8 @@ async fn t21_submit(tools: &AppWorkTools, request_id: &str, text: &str) -> Value
 }
 
 /// Todo 21: a reply to the project question with a typo of exactly one project's name
-/// (`feryx`) answers it; the owner named it, so the reply does not announce a choice.
+/// (`feryx`) answers it; the hub read the typo, so the reply names the project. An everyday
+/// reply (`done`, one edit from no name here but close to short ones) is never a typo.
 #[tokio::test]
 async fn a_typo_of_one_project_name_answers_the_question() {
     let pool = many_project_pool().await;
@@ -378,8 +379,19 @@ async fn a_typo_of_one_project_name_answers_the_question() {
     assert_eq!(admitted["outcome"], "admitted", "{admitted}");
     let (project_id, _) = goal_target(&pool).await;
     assert_eq!(project_id, project_id_of(&projects, "ferryx"));
-    let acknowledgment = admitted["acknowledgment"].as_str().unwrap_or_default();
-    assert!(!acknowledgment.contains("프로젝트:"), "{admitted}");
+    let acknowledgment = admitted["acknowledgment"].as_str().unwrap();
+    assert!(
+        acknowledgment.starts_with("프로젝트: ferryx로 진행\n"),
+        "{acknowledgment}"
+    );
+    use crate::supervisor::questions::names_closely;
+    for reply in ["done", "fine", "yes", "ok"] {
+        assert!(!names_closely(reply, "pane"), "{reply}");
+        assert!(!names_closely(reply, "dome"), "{reply}");
+    }
+    // A four-letter name takes one typo only.
+    assert!(!names_closely("pnae", "pane"));
+    assert!(names_closely("panes", "pane"));
 }
 
 /// Todo 21: a bare option number answers the open project question with that option, and the
@@ -517,6 +529,56 @@ async fn the_only_project_is_announced_and_confirmed_before_a_destructive_reques
     let state = confirmed["outcome"].as_str().unwrap_or_default();
     assert!(["admitted", "awaiting_owner"].contains(&state), "{state}");
     assert_eq!(goals(&pool).await, 2);
+}
+
+/// Todo 21 (verify attempt 2): with several projects, a destructive request on a project
+/// inferred from part of the answer lists that project as option 1, recommended, and `네`
+/// confirms it.
+#[tokio::test]
+async fn a_destructive_request_confirms_the_inferred_project_as_option_one() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let tools = t21_tools(&pool);
+    t21_submit(&tools, "req-t21-20", "고쳐줘").await;
+
+    let outcome = t21_submit(&tools, "req-t21-21", "npm publish panehub").await;
+    assert_eq!(outcome["outcome"], "needs_choice", "{outcome}");
+    let detail = outcome["detail"].as_str().unwrap();
+    assert!(detail.contains("1. pane"), "{detail}");
+    assert!(detail.contains("(recommended)"), "{detail}");
+    assert_eq!(goals(&pool).await, 0);
+
+    let confirmed = t21_submit(&tools, "req-t21-22", "네").await;
+    assert_eq!(confirmed["outcome"], "admitted", "{confirmed}");
+    let (project_id, _) = goal_target(&pool).await;
+    assert_eq!(project_id, project_id_of(&projects, "pane"));
+}
+
+/// Todo 21 (verify attempt 2): a mentioned session decides the project, so a number in the
+/// same message does not answer (and close) the pending question.
+#[tokio::test]
+async fn a_mention_leaves_the_pending_question_open() {
+    let pool = many_project_pool().await;
+    let mention = SessionRef::new("host-a", "pty-1");
+    let tools = tools_with_fleet(
+        &pool,
+        fleet_with(mention.clone(), "host-a", "/home/owner/code/other"),
+    );
+    t21_submit(&tools, "req-t21-23", "고쳐줘").await;
+
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let turn = AppTurnGuard::begin_with_mentions(runtime.turns(), "req-t21-m", "2", vec![mention]);
+    tools
+        .handle(app(Some(turn.token()), submit()))
+        .await
+        .unwrap();
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM supervisor_questions WHERE missing = 'project' AND status = 'open'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(open, 1, "the mention outranked the number");
 }
 
 #[tokio::test]

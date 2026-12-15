@@ -31,11 +31,13 @@ pub struct TurnContext<'a> {
 /// 1. the project whose checkout contains the cwd of the first session the owner addressed with
 ///    `@`;
 /// 2. else, when the owner owes a project question ([`TurnContext::answering`]), the answer in
-///    the owner's message alone ([`project_of_answer`]): an option number, the single project it
-///    names as a word or with at most two typos, or, inferred, the single project whose name
-///    of [`questions::CLOSE_MATCH_MIN_CHARS`] or more it contains (or that contains it). The
-///    proposal title gets no say in it, so a title the model derived from an earlier turn
-///    cannot turn a one-name answer into a refusal;
+///    the owner's message alone ([`project_of_answer`]): an option number or a confirmation of
+///    the recommended option, the single project it names as a word, or, inferred, the single
+///    project it names with a typo ([`questions::names_closely`]) or whose name of
+///    [`questions::CLOSE_MATCH_MIN_CHARS`] or more it contains (or that contains it); an
+///    inferred answer yields to the thread's project (rule 5). The proposal title gets no say
+///    in it, so a title the model derived from an earlier turn cannot turn a one-name answer
+///    into a refusal;
 /// 3. else the single project whose name or repository identity basename the owner message and
 ///    the proposal title name as a whole word, case-insensitively;
 /// 4. else the single repository on this host's disk ([`discovery::local_candidates`]) they
@@ -54,14 +56,22 @@ pub async fn resolve_project(
     title: &str,
     turn: &TurnContext<'_>,
 ) -> Result<Option<ProjectResolution>, AdmissionError> {
-    let answering = if turn.answering {
-        project_of_answer(pool, supervisor_id, owner_text, turn.question_id).await?
-    } else {
-        None
-    };
+    // A mentioned session decides first, so the answer path (which may mark the open question
+    // answered) runs only without one.
     let mentioned = project_of_mentions(pool, supervisor_id, turn.mentions, turn.sessions).await;
+    let answering = match (&mentioned, turn.answering) {
+        (None, true) => {
+            project_of_answer(pool, supervisor_id, owner_text, turn.question_id).await?
+        }
+        _ => None,
+    };
     let found = match (mentioned, answering) {
         (Some(project_id), _) => Some((project_id, false)),
+        // A guessed answer (a typo or part of a name) yields to the thread's own project.
+        (None, Some((project_id, true))) => {
+            let bound = project_of_thread(pool, supervisor_id, turn.thread).await?;
+            Some((bound.unwrap_or(project_id), true))
+        }
         (None, Some(answer)) => Some(answer),
         (None, None) => named_or_inferred(pool, supervisor_id, owner_text, title, turn).await?,
     };
@@ -97,10 +107,10 @@ async fn named_or_inferred(
 }
 
 /// The project the owner's reply to a project question names, and whether the hub inferred it:
-/// an option number of the open question `question_id` (which answers that question), else the
-/// single project the reply names as a word, else the single one it names with at most two
-/// typos, else (inferred) the single one whose name of four or more characters it contains or
-/// that contains it. Several are refused.
+/// an option number or a confirmation (`yes`, `네`) of the open question `question_id` (which
+/// answers that question), else the single project the reply names as a word, else (inferred)
+/// the single one it names with a typo, else (inferred) the single one whose name of four or
+/// more characters it contains or that contains it. Several are refused.
 pub(super) async fn project_of_answer(
     pool: &SqlitePool,
     supervisor_id: &str,
@@ -109,7 +119,7 @@ pub(super) async fn project_of_answer(
 ) -> Result<Option<(String, bool)>, AdmissionError> {
     let reply = owner_text.trim();
     let number = reply.trim_end_matches('.').parse::<usize>().is_ok();
-    if number {
+    if number || questions::is_affirmative(reply) {
         let Some(question_id) = question_id else {
             return Ok(None);
         };
@@ -125,7 +135,7 @@ pub(super) async fn project_of_answer(
             return Ok(None);
         };
         let answered = questions::answer_question(pool, &owner, question_id, reply).await?;
-        return Ok(answered.map(|(_, project_id)| (project_id, false)));
+        return Ok(answered.map(|answered| (answered.selected, answered.by_typo)));
     }
     if let Some(project_id) = project_of_names(pool, supervisor_id, reply, "").await? {
         return Ok(Some((project_id, false)));
@@ -138,7 +148,7 @@ pub(super) async fn project_of_answer(
             .then_some(project_id)
     }));
     if let Some(project_id) = close {
-        return Ok(Some((project_id, false)));
+        return Ok(Some((project_id, true)));
     }
     let reply = reply.to_lowercase();
     let long = |text: &str| text.chars().count() >= questions::CLOSE_MATCH_MIN_CHARS;
@@ -245,9 +255,13 @@ pub(super) async fn only_project(
     })
 }
 
+/// How long an open project question arms the owner's next message as its answer.
+pub(crate) const PENDING_QUESTION_MINUTES: i64 = 30;
+
 /// The owner's open project question asked through `adapter` in `channel_id` (and, when given,
-/// in the conversation `conversation_id`), newest first: the question his next message may
-/// answer.
+/// in the conversation `conversation_id`, which names the thread) within the last
+/// [`PENDING_QUESTION_MINUTES`], newest first: the question his next message may answer. An
+/// older question, or one asked in another conversation, arms nothing.
 pub(crate) async fn open_project_question(
     pool: &SqlitePool,
     owner: &str,
@@ -258,7 +272,7 @@ pub(crate) async fn open_project_question(
     let question_id: Option<String> = sqlx::query_scalar(
         "SELECT question_id FROM supervisor_questions
           WHERE owner_principal = ? AND adapter = ? AND channel_id = ? AND missing = 'project'
-            AND status = 'open' AND (? IS NULL OR conversation_id = ?)
+            AND status = 'open' AND (? IS NULL OR conversation_id = ?) AND created_at >= ?
           ORDER BY created_at DESC LIMIT 1",
     )
     .bind(owner)
@@ -266,6 +280,7 @@ pub(crate) async fn open_project_question(
     .bind(channel_id)
     .bind(conversation_id)
     .bind(conversation_id)
+    .bind(pending_since())
     .fetch_optional(pool)
     .await?;
     Ok(question_id)
@@ -293,8 +308,15 @@ pub(crate) fn inferred_needs_confirmation(
     })
 }
 
+/// The oldest `created_at` of a question that still arms an answer (questions store RFC 3339).
+fn pending_since() -> String {
+    let age = chrono::Duration::minutes(PENDING_QUESTION_MINUTES);
+    (chrono::Utc::now() - age).to_rfc3339()
+}
+
 /// The project choice a destructive or external request on an inferred project waits for: the
-/// owner confirms `project_id` (or picks another) by its number before anything runs.
+/// owner confirms `project_id` (option 1, [`confirmation_options`]) with `1` or `yes`, or
+/// picks another, before anything runs.
 pub(crate) async fn confirm_inferred(
     pool: &SqlitePool,
     project_id: &str,
@@ -304,10 +326,60 @@ pub(crate) async fn confirm_inferred(
     Ok(SubmitOutcome::NeedsChoice {
         missing: "project".into(),
         detail: crate::locale::text(
-            &format!("위험하거나 외부로 나가는 작업({why})이라 추정한 프로젝트 {name}로 진행해도 되는지 확인이 필요해요."),
-            &format!("This request is destructive or external ({why}): confirm the inferred project {name} before it runs."),
+            &format!("위험하거나 외부로 나가는 작업({why})이라 추정한 프로젝트 {name}로 진행해도 되는지 확인이 필요해요. {name}(1번)로 진행하려면 1 또는 '네'로 답해 주세요."),
+            &format!("This request is destructive or external ({why}): confirm the inferred project {name} before it runs. Reply 1 or yes to go ahead with {name}."),
         ),
     })
+}
+
+/// The options of the question that confirms `project_id`: that project first, then the
+/// other options in their order.
+pub(crate) async fn confirmation_options(
+    pool: &SqlitePool,
+    project_id: &str,
+    options: Vec<questions::QuestionOption>,
+) -> Result<Vec<questions::QuestionOption>, AdmissionError> {
+    let (mut first, rest): (Vec<_>, Vec<_>) = options
+        .into_iter()
+        .partition(|option| option.id == project_id);
+    if first.is_empty() {
+        let path: Option<String> = sqlx::query_scalar(
+            "SELECT git_common_dir FROM supervisor_project_hosts WHERE project_id = ?
+              ORDER BY host_id <> ?, host_id LIMIT 1",
+        )
+        .bind(project_id)
+        .bind(crate::agent_control::LOCAL_HOST_ID)
+        .fetch_optional(pool)
+        .await?;
+        first.push(questions::QuestionOption {
+            id: project_id.to_owned(),
+            name: project_name(pool, project_id).await?,
+            path: path.as_deref().map(admission::checkout_root),
+        });
+    }
+    first.truncate(1);
+    first.extend(rest);
+    first.truncate(MAX_PROJECT_OPTIONS);
+    Ok(first)
+}
+
+/// Marks option 1 of the confirmation question `question_id` (the inferred project) as the
+/// recommended one, so `yes` or `네` picks it ([`questions::answer_question`]), and returns
+/// the question as it now reads; `question` unchanged when it could not be marked.
+pub(crate) async fn recommend_inferred(
+    pool: &SqlitePool,
+    owner: &str,
+    question_id: &str,
+    question: String,
+) -> String {
+    let reason = crate::locale::text("추정한 프로젝트", "the project inferred for this request");
+    match questions::recommend(pool, owner, question_id, 1, &reason).await {
+        Ok((_, now)) => now,
+        Err(error) => {
+            tracing::warn!(%error, question_id, "the inferred project was not recommended");
+            question
+        }
+    }
 }
 
 /// Tells the owner, in the first reply, which project the hub chose for him: the
