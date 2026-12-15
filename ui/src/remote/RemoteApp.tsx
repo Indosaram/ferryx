@@ -234,8 +234,8 @@ const RemoteTerminal = lazy(() =>
 const RemoteBrowserWorkspace = lazy(() =>
   import("./RemoteBrowserWorkspace").then((m) => ({ default: m.RemoteBrowserWorkspace }))
 );
-const RemoteBrowserNewTab = lazy(() =>
-  import("./RemoteBrowserWorkspace").then((m) => ({ default: m.RemoteBrowserNewTab }))
+const RemoteBrowserNoTab = lazy(() =>
+  import("./RemoteBrowserWorkspace").then((m) => ({ default: m.RemoteBrowserNoTab }))
 );
 
 const MobileChatWorkspace = lazy(() =>
@@ -295,7 +295,14 @@ import { toast } from "sonner";
 import { AccountSheet, getStoredAccountEmail, storeAccountEmail } from "./home/AccountSheet";
 import { createSupervisorFrameBus, useMachineEventSockets } from "./home/machineSupervisorSources";
 import { DIRECT_SIDEBAR_MACHINE, useRemoteSidebarMachines } from "./useRemoteSidebarMachines";
-import { closeHeadlessTab, isHeadlessBrowserId, type BrowserSessionSummary, type HostRequest } from "./headlessBrowserApi";
+import {
+  HEADLESS_BROWSER_CAPABILITY,
+  canOpenBrowserView,
+  closeHeadlessTab,
+  isHeadlessBrowserId,
+  type BrowserSessionSummary,
+  type HostRequest,
+} from "./headlessBrowserApi";
 import { directSidebarInventory } from "./directSidebarInventory";
 import { useRemoteSidebarModel } from "./useRemoteSidebarModel";
 import { AccountButton } from "./home/AccountButton";
@@ -7837,7 +7844,8 @@ export const RemoteHostConnection: React.FC<{
   const offlineLastTarget = isAccountMode && !token && continuityLoaded
     ? resolveWaitingLastTarget(continuityPointer, accountDiscovery, getAccountLastSelectedTarget(relayUrl))
     : null;
-  const canOpenBrowser = Boolean(token);
+  const headlessBrowserSupported = chatGateway?.capabilities.includes(HEADLESS_BROWSER_CAPABILITY) === true;
+  const canOpenBrowser = canOpenBrowserView(Boolean(token), browserSessions.length, chatGateway?.capabilities);
   const phoneAlertsSupported = !isMobileCompanion() && typeof navigator !== "undefined" && "serviceWorker" in navigator;
   const CONNECTION_SHORT: Record<string, string> = {
     relay: "Relay",
@@ -8756,7 +8764,8 @@ export const RemoteHostConnection: React.FC<{
                   onCloseTab={isHeadlessBrowserId(selectedBrowserId) ? () => closeBrowserTab(selectedBrowserId) : undefined}
                 />
               ) : (
-                <RemoteBrowserNewTab
+                <RemoteBrowserNoTab
+                  headlessSupported={headlessBrowserSupported}
                   request={browserHostRequest}
                   subscribeEvents={subscribeBrowserEvents}
                   onOpened={handleBrowserTabOpened}

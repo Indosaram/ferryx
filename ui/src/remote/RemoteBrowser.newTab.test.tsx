@@ -4,6 +4,8 @@ import {
   BrowserRouteError,
   ENGINE_INSTALL_FINISHED_EVENT,
   ENGINE_INSTALL_PROGRESS_EVENT,
+  HEADLESS_BROWSER_CAPABILITY,
+  canOpenBrowserView,
   closeHeadlessTab,
   isHeadlessBrowserId,
   normalizeTabUrl,
@@ -11,7 +13,13 @@ import {
   parseEngineInstallFrame,
   type HostRequest,
 } from "./headlessBrowserApi";
-import { RemoteBrowserNewTab, RemoteBrowserWorkspace } from "./RemoteBrowserWorkspace";
+import {
+  INSTALL_STATUS_POLL_LIMIT,
+  INSTALL_STATUS_POLL_MS,
+  RemoteBrowserNewTab,
+  RemoteBrowserNoTab,
+  RemoteBrowserWorkspace,
+} from "./RemoteBrowserWorkspace";
 
 const MB = 1024 * 1024;
 
@@ -62,12 +70,17 @@ function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 
-function text(status: number, body: string): Response {
-  return new Response(body, { status, headers: { "Content-Type": "text/plain" } });
+/** A route's refusal in the gateway's structured envelope. */
+function refused(status: number, code: string, message: string, details: Record<string, unknown> = {}): Response {
+  return json(status, { error: { code, message, retryable: false, requestId: "r-1", details } });
 }
 
 const OPENED = { browserId: "headless-1", url: "https://example.com", visible: true };
-const NOT_INSTALLED = "BROWSER_ENGINE_NOT_INSTALLED: The Chromium browser engine is not installed; install it with POST /api/v1/browser/engine/install";
+const notInstalled = () =>
+  refused(503, "BROWSER_ENGINE_NOT_INSTALLED", "The Chromium browser engine is not installed", {
+    installable: true,
+    installedVersion: null,
+  });
 
 async function answer(call: HostCall, response: Response) {
   await act(async () => {
@@ -89,12 +102,13 @@ async function submitAddress(host: ReturnType<typeof fakeHost>, address: string,
 
 async function reachInstallCard(host: ReturnType<typeof fakeHost>) {
   const open = await submitAddress(host, "example.com", 0);
-  await answer(open, text(503, NOT_INSTALLED));
+  await answer(open, notInstalled());
   await screen.findByTestId("remote-browser-engine-install-btn");
 }
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -167,7 +181,7 @@ describe("RemoteBrowserNewTab", () => {
 
     const installSent = host.nextCall(1);
     fireEvent.click(screen.getByTestId("remote-browser-engine-install-btn"));
-    await answer(await installSent, text(409, "BROWSER_ENGINE_INSTALL_BUSY: an engine install is already running"));
+    await answer(await installSent, refused(409, "BROWSER_ENGINE_INSTALL_BUSY", "an engine install is already running"));
     expect(screen.getByTestId("remote-browser-engine-install-joined")).toBeTruthy();
 
     host.emit(ENGINE_INSTALL_PROGRESS_EVENT, { receivedBytes: 100 * MB, totalBytes: 100 * MB });
@@ -192,17 +206,91 @@ describe("RemoteBrowserNewTab", () => {
     expect(onOpened).toHaveBeenCalledWith(OPENED);
   });
 
-  it("names the engine version a host needs to paint tabs off screen, with no install offered", async () => {
+  it("sends the user to the desktop app when the engine cannot paint tabs off screen, with no install or update offered", async () => {
     const host = fakeHost();
     renderNewTab(host);
     const open = await submitAddress(host, "https://example.com", 0);
     await answer(
       open,
-      text(501, "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED: The Chromium browser engine cannot render headless tabs here: requires engine >= 156.2.0-ferryx.3"),
+      refused(501, "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED", "requires engine >= 156.2.0-ferryx.3", {
+        installable: false,
+        installedVersion: "156.2.0-ferryx.2",
+        requiredVersion: "156.2.0-ferryx.3",
+      }),
     );
     const card = await screen.findByTestId("remote-browser-engine-unsupported");
-    expect(card.textContent).toContain("156.2.0-ferryx.3");
+    expect(card.textContent).toContain("desktop app");
+    expect(card.textContent?.toLowerCase()).not.toContain("update");
     expect(screen.queryByTestId("remote-browser-engine-install-btn")).toBeNull();
+  });
+
+  it("reads the install's outcome from the host when no event reaches the phone", async () => {
+    const host = fakeHost();
+    const onOpened = renderNewTab(host);
+    await reachInstallCard(host);
+    vi.useFakeTimers();
+
+    const installSent = host.nextCall(1);
+    fireEvent.click(screen.getByTestId("remote-browser-engine-install-btn"));
+    await answer(await installSent, json(202, { installed: false, started: true }));
+
+    const firstSent = host.nextCall(2);
+    await act(() => vi.advanceTimersByTimeAsync(INSTALL_STATUS_POLL_MS));
+    const first = await firstSent;
+    expect(first.path).toBe("/api/v1/browser/engine");
+    await answer(first, json(200, { ready: false, installing: true, lastInstall: null }));
+    expect(screen.getByTestId("remote-browser-engine-install-size").textContent).toBe("Starting the download...");
+
+    const secondSent = host.nextCall(3);
+    await act(() => vi.advanceTimersByTimeAsync(INSTALL_STATUS_POLL_MS));
+    const reopenSent = host.nextCall(4);
+    await answer(await secondSent, json(200, { ready: true, installing: false, lastInstall: { ok: true } }));
+    const reopen = await reopenSent;
+    expect(reopen.path).toBe("/api/v1/browser/sessions");
+    await answer(reopen, json(201, OPENED));
+    expect(onOpened).toHaveBeenCalledWith(OPENED);
+  });
+
+  it("shows a failed install the host reports when its event never arrived", async () => {
+    const host = fakeHost();
+    renderNewTab(host);
+    await reachInstallCard(host);
+    vi.useFakeTimers();
+
+    const installSent = host.nextCall(1);
+    fireEvent.click(screen.getByTestId("remote-browser-engine-install-btn"));
+    await answer(await installSent, json(202, { installed: false, started: true }));
+    const statusSent = host.nextCall(2);
+    await act(() => vi.advanceTimersByTimeAsync(INSTALL_STATUS_POLL_MS));
+    await answer(
+      await statusSent,
+      json(200, {
+        ready: false,
+        installing: false,
+        lastInstall: { ok: false, code: "BROWSER_ENGINE_INSTALL_FAILED", message: "m", details: { reason: "network" } },
+      }),
+    );
+    expect(screen.getByTestId("remote-browser-engine-install-error").textContent).toContain("internet connection");
+  });
+
+  it("stops waiting after a bounded number of reads that never end the install", async () => {
+    const host = fakeHost();
+    renderNewTab(host);
+    await reachInstallCard(host);
+    vi.useFakeTimers();
+
+    const installSent = host.nextCall(1);
+    fireEvent.click(screen.getByTestId("remote-browser-engine-install-btn"));
+    await answer(await installSent, json(202, { installed: false, started: true }));
+    for (let poll = 0; poll < INSTALL_STATUS_POLL_LIMIT; poll += 1) {
+      const sent = host.nextCall(2 + poll);
+      await act(() => vi.advanceTimersByTimeAsync(INSTALL_STATUS_POLL_MS));
+      await answer(await sent, json(200, { ready: false, installing: true, lastInstall: null }));
+    }
+    expect(screen.getByTestId("remote-browser-engine-install-error").textContent).toContain("stopped reporting");
+    expect(screen.getByTestId("remote-browser-engine-install-retry")).toBeTruthy();
+    await act(() => vi.advanceTimersByTimeAsync(INSTALL_STATUS_POLL_MS * 2));
+    expect(host.calls).toHaveLength(2 + INSTALL_STATUS_POLL_LIMIT);
   });
 
   it("says why an install failed and offers a retry", async () => {
@@ -230,10 +318,46 @@ describe("RemoteBrowserNewTab", () => {
     const host = fakeHost();
     renderNewTab(host);
     const open = await submitAddress(host, "example.com", 0);
-    await answer(open, text(503, "BROWSER_UNAVAILABLE: this host serves no headless browser"));
+    await answer(open, refused(503, "BROWSER_UNAVAILABLE", "this host serves no headless browser"));
     const alert = await screen.findByTestId("remote-browser-new-tab-error");
     expect(alert.textContent).toContain("Update Ferryx");
     expect(screen.getByTestId("remote-browser-new-tab-btn")).toBeTruthy();
+  });
+});
+
+describe("RemoteBrowserNoTab", () => {
+  it("offers a new tab when the host advertises headless tabs", () => {
+    const host = fakeHost();
+    render(<RemoteBrowserNoTab headlessSupported request={host.request} subscribeEvents={host.subscribeEvents} onOpened={vi.fn()} />);
+    expect(screen.getByTestId("remote-browser-new-tab-form")).toBeTruthy();
+  });
+
+  it("keeps the plain empty view, with no new tab offered, when the host does not", () => {
+    const host = fakeHost();
+    const onRefresh = vi.fn();
+    render(
+      <RemoteBrowserNoTab
+        headlessSupported={false}
+        request={host.request}
+        subscribeEvents={host.subscribeEvents}
+        onOpened={vi.fn()}
+        onRefresh={onRefresh}
+        onBack={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("remote-browser-empty").textContent).toContain("No browser is open in this worktree");
+    expect(screen.queryByTestId("remote-browser-new-tab-form")).toBeNull();
+    fireEvent.click(screen.getByTestId("remote-fetch-browsers-btn"));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(host.calls).toHaveLength(0);
+  });
+
+  it("opens the browser view only for an open tab or an advertised headless browser", () => {
+    expect(canOpenBrowserView(true, 0, [HEADLESS_BROWSER_CAPABILITY])).toBe(true);
+    expect(canOpenBrowserView(true, 1, [])).toBe(true);
+    expect(canOpenBrowserView(true, 0, [])).toBe(false);
+    expect(canOpenBrowserView(true, 0, undefined)).toBe(false);
+    expect(canOpenBrowserView(false, 1, [HEADLESS_BROWSER_CAPABILITY])).toBe(false);
   });
 });
 
@@ -270,18 +394,18 @@ describe("RemoteBrowserWorkspace close action", () => {
 });
 
 describe("headlessBrowserApi", () => {
-  it("reads the gateway's CODE: message text and a structured JSON body", () => {
-    const fromText = parseBrowserRouteError(409, "BROWSER_ENGINE_INSTALL_BUSY: an engine install is already running");
-    expect([fromText.code, fromText.status, fromText.message]).toEqual([
-      "BROWSER_ENGINE_INSTALL_BUSY",
-      409,
-      "an engine install is already running",
-    ]);
-    const fromJson = parseBrowserRouteError(501, JSON.stringify({ code: "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED", message: "m", details: { requiredVersion: "156.2.0-ferryx.3" } }));
-    expect(fromJson.code).toBe("BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED");
-    expect(fromJson.details).toEqual({ requiredVersion: "156.2.0-ferryx.3" });
+  it("reads the gateway's structured error envelope and nothing else", () => {
+    const envelope = JSON.stringify({
+      error: { code: "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED", message: "m", details: { requiredVersion: "156.2.0-ferryx.3" } },
+    });
+    const parsed = parseBrowserRouteError(501, envelope);
+    expect([parsed.code, parsed.status, parsed.message]).toEqual(["BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED", 501, "m"]);
+    expect(parsed.details).toEqual({ requiredVersion: "156.2.0-ferryx.3" });
+    // Text that merely looks like a code is not read as one.
+    expect(parseBrowserRouteError(409, "BROWSER_ENGINE_INSTALL_BUSY: busy").code).toBe("HTTP_409");
     expect(parseBrowserRouteError(502, "Bad gateway: upstream").code).toBe("HTTP_502");
     expect(parseBrowserRouteError(500, "").code).toBe("HTTP_500");
+    expect(parseBrowserRouteError(400, JSON.stringify({ code: "X" })).code).toBe("HTTP_400");
   });
 
   it("decodes engine install frames, text or parsed, and ignores everything else", () => {
@@ -294,13 +418,22 @@ describe("headlessBrowserApi", () => {
     expect(
       parseEngineInstallFrame({ event: ENGINE_INSTALL_FINISHED_EVENT, payload: { ok: false, code: "BROWSER_ENGINE_INSTALL_FAILED", message: "m", details: { reason: "network" } } }),
     ).toEqual({ kind: "finished", ok: false, code: "BROWSER_ENGINE_INSTALL_FAILED", message: "m", reason: "network" });
+    // The machine events socket (an account phone's) names the kind `type`.
+    expect(
+      parseEngineInstallFrame(JSON.stringify({ sequence: "4", type: ENGINE_INSTALL_PROGRESS_EVENT, payload: { receivedBytes: 3, totalBytes: 4 } })),
+    ).toEqual({ kind: "progress", receivedBytes: 3, totalBytes: 4 });
+    expect(parseEngineInstallFrame({ type: ENGINE_INSTALL_FINISHED_EVENT, payload: { ok: true } })).toEqual({ kind: "finished", ok: true });
     expect(parseEngineInstallFrame(JSON.stringify({ event: "inventoryInvalidated", payload: {} }))).toBeNull();
     expect(parseEngineInstallFrame("not json")).toBeNull();
   });
 
   it("closes a headless tab by id and treats a tab already gone as closed", async () => {
     const paths: Array<[string, string | undefined]> = [];
-    const answers = [new Response(null, { status: 204 }), text(404, "BROWSER_NOT_FOUND: headless-2"), text(403, "BROWSER_FORBIDDEN: no")];
+    const answers = [
+      new Response(null, { status: 204 }),
+      refused(404, "BROWSER_NOT_FOUND", "headless-2"),
+      refused(403, "BROWSER_FORBIDDEN", "no"),
+    ];
     const request: HostRequest = async (path, init) => {
       paths.push([path, init?.method]);
       return answers.shift()!;

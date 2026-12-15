@@ -20,8 +20,8 @@ import { useRemoteBrowserDriver } from "./useRemoteBrowserDriver";
 import { userFacingError } from "./userFacingError";
 import {
   BrowserRouteError,
-  OFFSCREEN_ENGINE_MIN_VERSION,
   formatDownloadSize,
+  getEngineInstallStatus,
   installBrowserEngine,
   normalizeTabUrl,
   openHeadlessTab,
@@ -550,7 +550,13 @@ const INSTALL_FAILURE_COPY: Record<string, string> = {
   badSignature: "The downloaded engine didn't pass verification, so it wasn't installed.",
   unsigned: "The downloaded engine didn't pass verification, so it wasn't installed.",
   unsupported: "No browser engine is published for your computer's platform.",
+  noWord: "Your computer stopped reporting on the install. Check that it's online, then try again.",
 };
+
+/** How often the install card reads the host's install state while it waits. */
+export const INSTALL_STATUS_POLL_MS = 3_000;
+/** How many reads (here, about fifteen minutes) before the card stops waiting. */
+export const INSTALL_STATUS_POLL_LIMIT = 300;
 
 function routeCode(error: unknown): string | null {
   return error instanceof BrowserRouteError ? error.code : null;
@@ -651,6 +657,39 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
       }),
     [subscribeEvents, finishInstall, setPhase],
   );
+
+  // The events socket is only one way to hear the outcome: it can drop, and an older host or a
+  // relay path may never carry it. While the card waits, the host's install state is read on a
+  // bounded interval too, so the card always moves on.
+  const installing = phase.kind === "installing";
+  useEffect(() => {
+    if (!installing) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let polls = 0;
+    const poll = async () => {
+      polls += 1;
+      const status = await getEngineInstallStatus(request).catch(() => null);
+      if (cancelled || phaseRef.current.kind !== "installing") return;
+      if (status && !status.installing) {
+        const last = status.lastInstall;
+        if (status.ready || last?.ok) finishInstall();
+        else if (last) setPhase({ kind: "installFailed", reason: last.reason, message: last.message });
+        else setPhase({ kind: "installFailed", reason: null, message: "The install stopped on your computer." });
+        return;
+      }
+      if (polls >= INSTALL_STATUS_POLL_LIMIT) {
+        setPhase({ kind: "installFailed", reason: "noWord", message: "" });
+        return;
+      }
+      timer = setTimeout(() => void poll(), INSTALL_STATUS_POLL_MS);
+    };
+    timer = setTimeout(() => void poll(), INSTALL_STATUS_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [installing, request, finishInstall, setPhase]);
 
   const install = useCallback(async () => {
     const starting: NewTabPhase = { kind: "installing", receivedBytes: null, totalBytes: null, joined: false };
@@ -777,12 +816,11 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
     body = (
       <section data-testid="remote-browser-engine-unsupported" aria-labelledby="remote-browser-engine-title" className={card}>
         <h2 id="remote-browser-engine-title" className="text-base font-semibold text-chat-foreground">
-          Update the browser engine
+          Open the Ferryx app on your computer
         </h2>
         <p role="alert" className="text-sm text-chat-foreground-secondary">
-          The browser engine on your computer is too old to open tabs without the Ferryx app. It needs engine version{" "}
-          <span className="font-mono text-chat-foreground">{OFFSCREEN_ENGINE_MIN_VERSION}</span> or newer. Update Ferryx on
-          your computer, then try again.
+          This computer's browser engine can't run tabs without the Ferryx desktop app yet. Open the Ferryx desktop app on
+          your computer instead, and its browser tabs will show up here.
         </p>
         <div className="flex flex-wrap gap-2">
           <button type="button" onClick={() => setPhase({ kind: "form", error: null })} className={secondaryBtn}>
@@ -856,6 +894,48 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
   return (
     <div data-testid="remote-browser-new-tab" className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-chat-foreground">
       {body}
+    </div>
+  );
+};
+
+export interface RemoteBrowserNoTabProps extends RemoteBrowserNewTabProps {
+  /** The host advertises headless tabs (`browserHeadlessV1`) for this device. */
+  headlessSupported: boolean;
+}
+
+/**
+ * The browser view with no tab selected. A host that serves headless tabs offers a new one; any
+ * other host (an older one, or a view-only device) keeps the plain "no browser open" view.
+ */
+export const RemoteBrowserNoTab: React.FC<RemoteBrowserNoTabProps> = ({ headlessSupported, ...newTab }) => {
+  if (headlessSupported) return <RemoteBrowserNewTab {...newTab} />;
+  const { listFailed = false, onRefresh, onBack } = newTab;
+  return (
+    <div data-testid="remote-browser-empty" className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center text-chat-foreground">
+      <p className="text-sm">
+        {listFailed ? "Couldn't load the browsers open on your computer." : "No browser is open in this worktree on your computer."}
+      </p>
+      <div className="flex flex-wrap items-center justify-center gap-2">
+        {onRefresh && (
+          <button
+            type="button"
+            data-testid="remote-fetch-browsers-btn"
+            onClick={onRefresh}
+            className="flex h-11 items-center rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            Check again
+          </button>
+        )}
+        {onBack && (
+          <button
+            type="button"
+            onClick={onBack}
+            className="flex h-11 items-center rounded-lg border border-chat-border px-4 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            Back to chat
+          </button>
+        )}
+      </div>
     </div>
   );
 };

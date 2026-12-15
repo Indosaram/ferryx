@@ -2,7 +2,7 @@
  * The phone's side of the host's headless browser routes (opened without the desktop app):
  * `POST /api/v1/browser/sessions` opens a tab, `DELETE /api/v1/browser/sessions/{id}` closes one,
  * `POST /api/v1/browser/engine/install` installs the browser engine, whose progress and outcome
- * arrive on the `/api/v1/events` socket.
+ * arrive on the `/api/v1/events` socket, and `GET /api/v1/browser/engine` reads where it stands.
  *
  * Errors are branched on their typed `code`, never on message text.
  */
@@ -19,8 +19,20 @@ export interface BrowserSessionSummary {
 /** Every headless tab's browser id starts with this; desktop tab ids never do. */
 export const HEADLESS_BROWSER_ID_PREFIX = "headless-";
 
-/** The first engine that paints tabs off screen on macOS and Windows (Linux: ferryx.2). */
-export const OFFSCREEN_ENGINE_MIN_VERSION = "156.2.0-ferryx.3";
+/** Advertised in `/api/v1/capabilities` when this device may open headless tabs on the host. */
+export const HEADLESS_BROWSER_CAPABILITY = "browserHeadlessV1";
+
+/**
+ * Whether the phone offers its browser view: a tab is already open on the host, or the host
+ * advertises headless tabs this device may open. Otherwise there is nothing to show there.
+ */
+export function canOpenBrowserView(
+  connected: boolean,
+  openTabs: number,
+  capabilities: readonly string[] | undefined,
+): boolean {
+  return connected && (openTabs > 0 || capabilities?.includes(HEADLESS_BROWSER_CAPABILITY) === true);
+}
 
 export const ENGINE_INSTALL_PROGRESS_EVENT = "browserEngineInstallProgress";
 export const ENGINE_INSTALL_FINISHED_EVENT = "browserEngineInstallFinished";
@@ -43,45 +55,23 @@ export class BrowserRouteError extends Error {
   }
 }
 
-function isErrorCode(token: string): boolean {
-  if (token.length === 0) return false;
-  for (const char of token) {
-    const upper = char >= "A" && char <= "Z";
-    const digit = char >= "0" && char <= "9";
-    if (!upper && !digit && char !== "_") return false;
-  }
-  return true;
-}
-
 /**
- * Reads a refused route's body: a structured `{code, message, details}` JSON body, or the
- * gateway's `CODE: message` text. A body with neither gets `HTTP_<status>`.
+ * Reads a refused route's body, the gateway's structured envelope
+ * `{error: {code, message, details}}`. Any other body gets `HTTP_<status>`.
  */
 export function parseBrowserRouteError(status: number, body: string): BrowserRouteError {
-  const text = body.trim();
-  if (text.startsWith("{")) {
-    try {
-      const parsed = JSON.parse(text) as { code?: unknown; message?: unknown; details?: unknown };
-      if (typeof parsed.code === "string" && parsed.code.length > 0) {
-        return new BrowserRouteError(
-          parsed.code,
-          typeof parsed.message === "string" ? parsed.message : parsed.code,
-          status,
-          parsed.details,
-        );
-      }
-    } catch {
-      return new BrowserRouteError(`HTTP_${status}`, text, status);
-    }
+  const fallback = new BrowserRouteError(`HTTP_${status}`, body.trim() || `HTTP ${status}`, status);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return fallback;
   }
-  const colon = text.indexOf(":");
-  if (colon > 0) {
-    const code = text.slice(0, colon);
-    if (isErrorCode(code)) {
-      return new BrowserRouteError(code, text.slice(colon + 1).trim(), status);
-    }
-  }
-  return new BrowserRouteError(`HTTP_${status}`, text || `HTTP ${status}`, status);
+  const error = parsed && typeof parsed === "object" ? (parsed as { error?: unknown }).error : undefined;
+  if (!error || typeof error !== "object") return fallback;
+  const { code, message, details } = error as { code?: unknown; message?: unknown; details?: unknown };
+  if (typeof code !== "string" || code.length === 0) return fallback;
+  return new BrowserRouteError(code, typeof message === "string" ? message : code, status, details);
 }
 
 async function refusal(response: Response): Promise<BrowserRouteError> {
@@ -134,6 +124,8 @@ export type EngineInstallFrame =
   | { kind: "finished"; ok: true }
   | { kind: "finished"; ok: false; code: string; message: string; reason: string | null };
 
+export type EngineInstallFinished = Extract<EngineInstallFrame, { kind: "finished" }>;
+
 /** Decodes one `/api/v1/events` frame (text or parsed) when it is about an engine install. */
 export function parseEngineInstallFrame(frame: unknown): EngineInstallFrame | null {
   let message: unknown = frame;
@@ -146,31 +138,62 @@ export function parseEngineInstallFrame(frame: unknown): EngineInstallFrame | nu
     }
   }
   if (!message || typeof message !== "object") return null;
-  const { event, payload } = message as { event?: unknown; payload?: unknown };
+  // The mirror's socket names a frame's kind `event`; the machine events socket names it `type`.
+  const { event, type, payload } = message as { event?: unknown; type?: unknown; payload?: unknown };
+  const kind = event ?? type;
   if (!payload || typeof payload !== "object") return null;
   const body = payload as Record<string, unknown>;
-  if (event === ENGINE_INSTALL_PROGRESS_EVENT) {
+  if (kind === ENGINE_INSTALL_PROGRESS_EVENT) {
     const received = body.receivedBytes;
     const total = body.totalBytes;
     if (typeof received !== "number" || typeof total !== "number") return null;
     return { kind: "progress", receivedBytes: received, totalBytes: total };
   }
-  if (event === ENGINE_INSTALL_FINISHED_EVENT) {
-    if (body.ok === true) return { kind: "finished", ok: true };
-    const details = body.details;
-    const reason =
-      details && typeof details === "object" && typeof (details as { reason?: unknown }).reason === "string"
-        ? (details as { reason: string }).reason
-        : null;
-    return {
-      kind: "finished",
-      ok: false,
-      code: typeof body.code === "string" ? body.code : "BROWSER_ENGINE_INSTALL_FAILED",
-      message: typeof body.message === "string" ? body.message : "",
-      reason,
-    };
-  }
+  if (kind === ENGINE_INSTALL_FINISHED_EVENT) return parseInstallFinished(body);
   return null;
+}
+
+/** Decodes a `browserEngineInstallFinished` payload: `{ok: true}` or `{ok: false, code, message, details}`. */
+function parseInstallFinished(body: Record<string, unknown>): EngineInstallFinished {
+  if (body.ok === true) return { kind: "finished", ok: true };
+  const details = body.details;
+  const reason =
+    details && typeof details === "object" && typeof (details as { reason?: unknown }).reason === "string"
+      ? (details as { reason: string }).reason
+      : null;
+  return {
+    kind: "finished",
+    ok: false,
+    code: typeof body.code === "string" ? body.code : "BROWSER_ENGINE_INSTALL_FAILED",
+    message: typeof body.message === "string" ? body.message : "",
+    reason,
+  };
+}
+
+/**
+ * Where the host's engine install stands: `ready` once the engine can open tabs, `installing`
+ * while an install runs, and `lastInstall` the outcome of the last install, if any.
+ */
+export interface EngineInstallStatus {
+  ready: boolean;
+  installing: boolean;
+  lastInstall: EngineInstallFinished | null;
+}
+
+/**
+ * Reads the install's state from the host, for a phone whose events socket dropped or never
+ * carried the install's events.
+ */
+export async function getEngineInstallStatus(request: HostRequest): Promise<EngineInstallStatus> {
+  const response = await request("/api/v1/browser/engine");
+  if (!response.ok) throw await refusal(response);
+  const body = (await response.json()) as { ready?: unknown; installing?: unknown; lastInstall?: unknown };
+  const last = body.lastInstall;
+  return {
+    ready: body.ready === true,
+    installing: body.installing === true,
+    lastInstall: last && typeof last === "object" ? parseInstallFinished(last as Record<string, unknown>) : null,
+  };
 }
 
 export function formatDownloadSize(bytes: number): string {
