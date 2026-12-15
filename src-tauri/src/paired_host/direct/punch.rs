@@ -62,12 +62,15 @@ pub async fn execute_nonce_punch(
     let mut peer_ack_received = false;
     let mut peek_buf = vec![0u8; 65535];
     let mut discard_buf = vec![0u8; 65535];
+    // Diagnosis only (GAP-10): a peer behind endpoint-dependent NAT reaches us from a port other
+    // than the one it published, which shows up here as punch packets from an unexpected source.
+    let (mut probes_sent, mut from_peer, mut from_elsewhere) = (0u32, 0u32, 0u32);
 
     while tokio::time::Instant::now() < deadline {
         tokio::select! {
             _ = send_interval.tick() => {
                 match socket.send_to(&probe_packet, peer_addr).await {
-                    Ok(_) => {}
+                    Ok(_) => probes_sent += 1,
                     Err(e) if is_transient_reset(&e) => {}
                     Err(e) => return Err(PunchError::Io(e)),
                 }
@@ -92,6 +95,8 @@ pub async fn execute_nonce_punch(
                                             let incoming_expected_nonce = &discard_buf[41..73];
 
                                             if incoming_sender_nonce == peer_nonce && incoming_expected_nonce == local_nonce {
+                                                from_peer += 1;
+                                                tracing::trace!(%peer_addr, msg_type, "authenticated punch packet");
                                                 peer_authenticated = true;
                                                 if msg_type == PUNCH_MSG_PROBE {
                                                     socket.send_to(&ack_packet, peer_addr).await?;
@@ -110,6 +115,10 @@ pub async fn execute_nonce_punch(
                                 let _ = socket.recv_from(&mut discard_buf).await;
                             }
                         } else {
+                            if len >= 8 && peek_buf[0..8] == PUNCH_MAGIC {
+                                from_elsewhere += 1;
+                                tracing::trace!(%from, expected = %peer_addr, "punch packet from an unexpected source");
+                            }
                             let _ = socket.recv_from(&mut discard_buf).await;
                         }
                     }
@@ -131,5 +140,13 @@ pub async fn execute_nonce_punch(
         }
     }
 
+    tracing::debug!(
+        %peer_addr,
+        probes_sent,
+        from_peer,
+        from_elsewhere,
+        peer_authenticated,
+        "UDP hole punch timed out"
+    );
     Err(PunchError::Timeout)
 }

@@ -19,7 +19,9 @@ use crate::remote::auth::{
 use crate::remote::protocol::{
     AccountGrantOfferDelivered, AccountGrantOfferDelivery, ControlAuth, ControlAuthResponse,
     ControlChallenge, PairingPinClaimed, PairingState, RegisterPairingPin, RegisterPairingPinAck,
-    SupervisorLeaseAck, SupervisorLeaseRequest, SUPERVISOR_LEASE_CAPABILITY,
+    SupervisorLeaseAck, SupervisorLeaseRequest, WsBridgeOpen, WsBridgeReady,
+    DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_CAPABILITY, SUPERVISOR_LEASE_CAPABILITY,
+    WS_BRIDGE_VERSION,
 };
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
@@ -49,6 +51,14 @@ const ALLOCATE_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// bound covers the relay's 30s wait for the peer's half plus the handshake itself.
 const DATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DATA_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(45);
+/// Set to `0` to stop advertising [`DAEMON_WS_BRIDGE_CAPABILITY`]; read at every control
+/// connect, so the change applies from the next reconnect.
+const WS_BRIDGE_KILL_SWITCH_ENV: &str = "FERRYX_RELAY_WS_BRIDGE";
+
+/// Whether the daemon advertises the ws-bridge capability, given [`WS_BRIDGE_KILL_SWITCH_ENV`].
+fn ws_bridge_enabled(kill_switch: Option<std::ffi::OsString>) -> bool {
+    kill_switch.as_deref() != Some(std::ffi::OsStr::new("0"))
+}
 
 /// Sends one control frame, bounded by [`CONTROL_WRITE_TIMEOUT`]. Expiry is an error so a
 /// relay that stops reading cannot stall every notice, ACK and attach reply behind it.
@@ -549,6 +559,8 @@ struct SessionRequest {
     session_id: String,
     #[serde(default)]
     opaque: bool,
+    #[serde(default)]
+    ws_bridge: bool,
 }
 
 /// Control-link history for this client lifetime. Times are Unix milliseconds.
@@ -903,19 +915,9 @@ impl RelayClient {
     }
 
     async fn connect_control_unbounded(&self) -> anyhow::Result<(ControlSocket, Vec<String>)> {
-        let mut request = self.control_url()?.into_client_request()?;
-        if self.identity.is_none() {
-            request.headers_mut().insert(
-                AUTHORIZATION,
-                format!("Bearer {}", self.machine_token).parse()?,
-            );
-        }
-        let machine_id = self.machine_id();
-        if !machine_id.is_empty() {
-            if let Ok(val) = machine_id.parse() {
-                request.headers_mut().insert("x-ferryx-machine-id", val);
-            }
-        }
+        let request = self.control_upgrade_request(ws_bridge_enabled(std::env::var_os(
+            WS_BRIDGE_KILL_SWITCH_ENV,
+        )))?;
         // Nagle off: control frames are small and latency-sensitive on the WAN leg.
         let (mut socket, _) =
             tokio_tungstenite::connect_async_with_config(request, None, true).await?;
@@ -958,6 +960,36 @@ impl RelayClient {
             .await??;
         }
         Ok((socket, capabilities))
+    }
+
+    /// The control upgrade request. A relay that predates [`DAEMON_CAPABILITIES_HEADER`]
+    /// ignores it, so the header is sent to every relay unless the kill switch is set.
+    fn control_upgrade_request(
+        &self,
+        ws_bridge: bool,
+    ) -> anyhow::Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
+        let mut request = self.control_url()?.into_client_request()?;
+        if self.identity.is_none() {
+            request.headers_mut().insert(
+                AUTHORIZATION,
+                format!("Bearer {}", self.machine_token).parse()?,
+            );
+        }
+        let machine_id = self.machine_id();
+        if !machine_id.is_empty() {
+            if let Ok(val) = machine_id.parse() {
+                request.headers_mut().insert("x-ferryx-machine-id", val);
+            }
+        }
+        if ws_bridge {
+            request.headers_mut().insert(
+                DAEMON_CAPABILITIES_HEADER,
+                tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                    DAEMON_WS_BRIDGE_CAPABILITY,
+                ),
+            );
+        }
+        Ok(request)
     }
 
     /// A URL that fails relay validation is never dialed: falling back to the raw string
@@ -1264,7 +1296,11 @@ impl RelayClient {
                         continue;
                     }
                     match serde_json::from_str::<SessionRequest>(&text) {
-                        Ok(SessionRequest { session_id, opaque }) => {
+                        Ok(SessionRequest {
+                            session_id,
+                            opaque,
+                            ws_bridge,
+                        }) => {
                             // The notice carries no request id, so an opaque notice for a
                             // browser attach can arrive while a local allocation is pending
                             // and be reported to that caller. The notice still means "open
@@ -1283,7 +1319,7 @@ impl RelayClient {
                             }
                             let client = self.clone();
                             sessions.spawn(async move {
-                                match client.handle_session(&session_id, opaque).await {
+                                match client.handle_session(&session_id, opaque, ws_bridge).await {
                                     Ok(()) => tracing::debug!(
                                         "relay data channel for session {session_id} ended"
                                     ),
@@ -1329,8 +1365,14 @@ impl RelayClient {
 
     /// Opens a data channel for `session_id` against the relay and proxies
     /// frames bidirectionally between it and the local loopback gateway
-    /// until either side disconnects.
-    async fn handle_session(&self, session_id: &str, opaque: bool) -> anyhow::Result<()> {
+    /// until either side disconnects. A plaintext `ws_bridge` session bridges WebSocket
+    /// messages to a gateway WebSocket instead of bytes to a gateway TCP connection.
+    async fn handle_session(
+        &self,
+        session_id: &str,
+        opaque: bool,
+        ws_bridge: bool,
+    ) -> anyhow::Result<()> {
         let url = self.data_url(session_id)?;
         // Nagle off on the WAN leg too: terminal echoes must not wait on delayed ACKs.
         let (ws, _response) = tokio::time::timeout(
@@ -1339,6 +1381,9 @@ impl RelayClient {
         )
         .await
         .map_err(|_| anyhow::anyhow!("relay data channel connect timed out"))??;
+        if ws_bridge && !opaque {
+            return bridge_gateway_websocket(ws, &self.gateway_addr).await;
+        }
         if !opaque {
             return proxy_ws_to_tcp(ws, self.connect_gateway().await?).await;
         }
@@ -1683,6 +1728,155 @@ async fn proxy_ws_to_tcp(
 /// How long the surviving direction of a data-channel proxy may keep flushing after the
 /// other direction ended.
 const PROXY_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+type GatewaySocket = tokio_tungstenite::WebSocketStream<TcpStream>;
+
+/// Whether a [`WsBridgeOpen`] target names one of the four browser bridge route families the
+/// relay forwards (events, browser screencast, DAG stream, terminal), with the query only the
+/// DAG and terminal routes carry.
+fn ws_bridge_target_allowed(target: &str) -> bool {
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (target, None),
+    };
+    if !crate::remote::relay_server::valid_socket_target(path)
+        || path
+            .rsplit('/')
+            .next()
+            .is_some_and(|id| id == "." || id == "..")
+    {
+        return false;
+    }
+    match query {
+        None => true,
+        Some(query) => {
+            (path.starts_with("/api/v1/terminal/")
+                || path == crate::remote::dag_api::DAG_SOCKET_TARGET)
+                && !query.is_empty()
+                && query.bytes().all(|b| b.is_ascii_graphic() && b != b'#')
+        }
+    }
+}
+
+/// Reads the relay's [`WsBridgeOpen`] and opens the gateway WebSocket it names. `Err` is the
+/// status the relay is answered with.
+async fn open_bridge_gateway(
+    relay: &mut ControlSocket,
+    gateway_addr: &str,
+) -> Result<GatewaySocket, u16> {
+    let open: WsBridgeOpen = loop {
+        match relay.next().await {
+            Some(Ok(Message::Text(text))) => {
+                break serde_json::from_str(&text).map_err(|_| 400u16)?
+            }
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            _ => return Err(400),
+        }
+    };
+    if open.v != WS_BRIDGE_VERSION {
+        return Err(400);
+    }
+    if !ws_bridge_target_allowed(&open.target) {
+        tracing::warn!(
+            bridge_target = %open.target,
+            "ws bridge refused a target outside the bridge routes"
+        );
+        return Err(403);
+    }
+    let mut request = format!("ws://{gateway_addr}{}", open.target)
+        .into_client_request()
+        .map_err(|_| 400u16)?;
+    let mut authorization =
+        tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&open.authorization)
+            .map_err(|_| 400u16)?;
+    authorization.set_sensitive(true);
+    request.headers_mut().insert(AUTHORIZATION, authorization);
+    let gateway = TcpStream::connect(gateway_addr).await.map_err(|_| 502u16)?;
+    gateway.set_nodelay(true).map_err(|_| 502u16)?;
+    match tokio_tungstenite::client_async(request, gateway).await {
+        Ok((socket, _)) => Ok(socket),
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            Err(response.status().as_u16())
+        }
+        Err(_) => Err(502),
+    }
+}
+
+/// Serves a plaintext `ws_bridge` data half: answers the relay's [`WsBridgeOpen`] with
+/// [`WsBridgeReady`] within [`DATA_HANDSHAKE_TIMEOUT`], then forwards messages 1:1 between the
+/// relay and the gateway WebSocket. The gateway keeps enforcing its own message limits.
+async fn bridge_gateway_websocket(
+    mut relay: ControlSocket,
+    gateway_addr: &str,
+) -> anyhow::Result<()> {
+    let opened = tokio::time::timeout(
+        DATA_HANDSHAKE_TIMEOUT,
+        open_bridge_gateway(&mut relay, gateway_addr),
+    )
+    .await
+    .unwrap_or(Err(504));
+    let ready = WsBridgeReady {
+        v: WS_BRIDGE_VERSION,
+        ready: opened.is_ok(),
+        status: opened.as_ref().err().copied(),
+    };
+    let answer = serde_json::to_string(&ready)?;
+    let gateway = match opened {
+        Ok(gateway) => gateway,
+        Err(status) => {
+            let _ = tokio::time::timeout(PROXY_DRAIN_TIMEOUT, async {
+                relay.send(Message::Text(answer.into())).await?;
+                relay.close(None).await
+            })
+            .await;
+            anyhow::bail!("ws bridge refused with status {status}");
+        }
+    };
+    relay.send(Message::Text(answer.into())).await?;
+
+    let (relay_tx, relay_rx) = relay.split();
+    let (gateway_tx, gateway_rx) = gateway.split();
+    let upstream = std::pin::pin!(forward_ws_messages(relay_rx, gateway_tx));
+    let downstream = std::pin::pin!(forward_ws_messages(gateway_rx, relay_tx));
+    // The side that did not end yet carries the peer's close acknowledgement; it gets one drain
+    // window, so a dead peer cannot pin this task.
+    match futures_util::future::select(upstream, downstream).await {
+        futures_util::future::Either::Left(((), remaining)) => {
+            let _ = tokio::time::timeout(PROXY_DRAIN_TIMEOUT, remaining).await;
+        }
+        futures_util::future::Either::Right(((), remaining)) => {
+            let _ = tokio::time::timeout(PROXY_DRAIN_TIMEOUT, remaining).await;
+        }
+    }
+    Ok(())
+}
+
+/// Forwards WebSocket messages unchanged (Text, Binary, Ping, Pong, Close with its code and
+/// reason) until a Close passes through or the source ends; an ended source closes the sink.
+async fn forward_ws_messages<R, W>(mut source: R, mut sink: W)
+where
+    R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    W: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    loop {
+        match source.next().await {
+            Some(Ok(Message::Frame(_))) => continue,
+            Some(Ok(Message::Close(frame))) => {
+                let _ = sink.send(Message::Close(frame)).await;
+                return;
+            }
+            Some(Ok(message)) => {
+                if sink.send(message).await.is_err() {
+                    return;
+                }
+            }
+            Some(Err(_)) | None => {
+                let _ = sink.send(Message::Close(None)).await;
+                return;
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2938,5 +3132,433 @@ mod tests {
         client_task.abort();
         assert!(client_task.await.unwrap_err().is_cancelled());
         relay_task.abort();
+    }
+
+    type RelaySide = tokio_tungstenite::WebSocketStream<TcpStream>;
+    type HandshakeRequest = tokio_tungstenite::tungstenite::handshake::server::Request;
+
+    /// The relay's end of an upgraded data half and the daemon's end of it.
+    async fn bridge_data_pair() -> (RelaySide, ControlSocket) {
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let (tcp, _) = relay.accept().await.unwrap();
+            tokio_tungstenite::accept_async(tcp).await.unwrap()
+        });
+        let (daemon, _) =
+            tokio_tungstenite::connect_async(format!("ws://{relay_addr}/tunnel/data/s"))
+                .await
+                .unwrap();
+        (accept.await.unwrap(), daemon)
+    }
+
+    fn bridge_open(target: &str) -> Message {
+        let open = WsBridgeOpen {
+            v: WS_BRIDGE_VERSION,
+            target: target.into(),
+            authorization: "Bearer device-token".into(),
+        };
+        Message::Text(serde_json::to_string(&open).unwrap().into())
+    }
+
+    async fn next_relay_frame(relay: &mut RelaySide) -> Message {
+        tokio::time::timeout(Duration::from_secs(10), relay.next())
+            .await
+            .expect("timed out waiting for the daemon")
+            .expect("data half ended")
+            .expect("websocket error")
+    }
+
+    async fn next_ready(relay: &mut RelaySide) -> (String, WsBridgeReady) {
+        let frame = next_relay_frame(relay).await;
+        let text = frame.to_text().unwrap().to_owned();
+        let ready = serde_json::from_str(&text).unwrap();
+        (text, ready)
+    }
+
+    fn spawn_bridge(
+        daemon: ControlSocket,
+        gateway_addr: String,
+    ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+        tokio::spawn(async move { bridge_gateway_websocket(daemon, &gateway_addr).await })
+    }
+
+    async fn bridge_result(
+        bridge: tokio::task::JoinHandle<anyhow::Result<()>>,
+    ) -> anyhow::Result<()> {
+        tokio::time::timeout(PROXY_DRAIN_TIMEOUT * 4, bridge)
+            .await
+            .expect("the bridge must end")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn control_upgrade_sends_daemon_capabilities_header() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = oneshot::channel();
+        let relay = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let inspect = crate::remote::InspectHandshake(move |request: &HandshakeRequest| {
+                let header = |name: &str| {
+                    request
+                        .headers()
+                        .get(name)
+                        .map(|value| value.to_str().unwrap().to_owned())
+                };
+                let _ = seen_tx.send((
+                    header(DAEMON_CAPABILITIES_HEADER),
+                    header("x-ferryx-machine-id"),
+                ));
+            });
+            tokio_tungstenite::accept_hdr_async(tcp, inspect)
+                .await
+                .unwrap()
+        });
+        let client = RelayClient::with_gateway(format!("http://{addr}"), "tok", LOCAL_GATEWAY_ADDR)
+            .with_machine_id("machine-1");
+        let _control = client.connect_control().await.unwrap();
+        let (capabilities, machine_id) = tokio::time::timeout(Duration::from_secs(5), seen_rx)
+            .await
+            .expect("the relay saw no upgrade")
+            .unwrap();
+        // The test process must not set FERRYX_RELAY_WS_BRIDGE=0.
+        assert_eq!(capabilities.as_deref(), Some(DAEMON_WS_BRIDGE_CAPABILITY));
+        assert_eq!(machine_id.as_deref(), Some("machine-1"));
+        drop(relay.await.unwrap());
+    }
+
+    #[test]
+    fn ws_bridge_kill_switch_omits_header() {
+        assert!(!ws_bridge_enabled(Some("0".into())));
+        assert!(ws_bridge_enabled(None));
+        assert!(ws_bridge_enabled(Some("1".into())));
+        let client = RelayClient::with_gateway("https://relay.example", "tok", LOCAL_GATEWAY_ADDR)
+            .with_machine_id("machine-1");
+        let off = client
+            .control_upgrade_request(ws_bridge_enabled(Some("0".into())))
+            .unwrap();
+        assert!(off.headers().get(DAEMON_CAPABILITIES_HEADER).is_none());
+        assert_eq!(off.headers()["x-ferryx-machine-id"], "machine-1");
+        let on = client
+            .control_upgrade_request(ws_bridge_enabled(None))
+            .unwrap();
+        assert_eq!(
+            on.headers()[DAEMON_CAPABILITIES_HEADER],
+            DAEMON_WS_BRIDGE_CAPABILITY
+        );
+    }
+
+    /// Runs one control session against a relay fixture that sends `notice`, then proves the
+    /// data half is a byte proxy to a raw TCP gateway. Returns the capabilities header the
+    /// relay saw on the control upgrade.
+    async fn tcp_proxy_round_trip(notice: &'static str) -> Option<String> {
+        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_addr = gateway.local_addr().unwrap();
+        let gateway_task = tokio::spawn(async move {
+            let (mut socket, _) = gateway.accept().await.unwrap();
+            let mut buf = [0u8; 5];
+            socket.read_exact(&mut buf).await.unwrap();
+            let mut reply = b"echo:".to_vec();
+            reply.extend_from_slice(&buf);
+            socket.write_all(&reply).await.unwrap();
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = listener.local_addr().unwrap();
+        let (header_tx, header_rx) = oneshot::channel();
+        let (data_tx, data_rx) = oneshot::channel();
+        let relay_task = tokio::spawn(async move {
+            let (control, _) = listener.accept().await.unwrap();
+            let inspect = crate::remote::InspectHandshake(move |request: &HandshakeRequest| {
+                let _ = header_tx.send(
+                    request
+                        .headers()
+                        .get(DAEMON_CAPABILITIES_HEADER)
+                        .map(|value| value.to_str().unwrap().to_owned()),
+                );
+            });
+            let mut control = tokio_tungstenite::accept_hdr_async(control, inspect)
+                .await
+                .unwrap();
+            control.send(Message::Text(notice.into())).await.unwrap();
+            let (data, _) = listener.accept().await.unwrap();
+            data_tx
+                .send(tokio_tungstenite::accept_async(data).await.unwrap())
+                .unwrap();
+            while let Some(Ok(_)) = control.next().await {}
+        });
+        let client = RelayClient::with_gateway(
+            format!("http://{relay_addr}"),
+            "tok",
+            gateway_addr.to_string(),
+        );
+        let client_task = tokio::spawn(async move {
+            let _ = client.run_control_session().await;
+        });
+        let mut data = tokio::time::timeout(Duration::from_secs(5), data_rx)
+            .await
+            .expect("no data half opened")
+            .unwrap();
+        data.send(Message::Binary(b"hello".to_vec().into()))
+            .await
+            .unwrap();
+        match next_relay_frame(&mut data).await {
+            Message::Binary(reply) => assert_eq!(reply.as_ref(), b"echo:hello"),
+            other => panic!("expected the gateway's raw bytes, got {other:?}"),
+        }
+        gateway_task.await.unwrap();
+        client_task.abort();
+        relay_task.abort();
+        header_rx.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn notice_without_ws_bridge_uses_tcp_proxy() {
+        tcp_proxy_round_trip(r#"{"session_id":"sess-1","opaque":false}"#).await;
+    }
+
+    #[tokio::test]
+    async fn control_upgrade_header_ignored_by_legacy_relay_contract() {
+        use crate::remote::relay_server::IncomingSessionNotice;
+        // A notice from a relay that predates the field means "no ws bridge".
+        let legacy: SessionRequest =
+            serde_json::from_str(r#"{"session_id":"s1","opaque":false}"#).unwrap();
+        assert!(!legacy.ws_bridge);
+        let notice: IncomingSessionNotice = serde_json::from_str(r#"{"session_id":"s1"}"#).unwrap();
+        assert!(!notice.opaque && !notice.ws_bridge);
+        // A notice without the bridge keeps the exact legacy wire shape.
+        assert_eq!(
+            serde_json::to_value(&notice).unwrap(),
+            serde_json::json!({"session_id": "s1", "opaque": false})
+        );
+        // A daemon that predates the field still parses a bridged notice.
+        #[derive(serde::Deserialize)]
+        struct LegacySessionRequest {
+            session_id: String,
+            #[serde(default)]
+            opaque: bool,
+        }
+        let bridged = serde_json::to_string(&IncomingSessionNotice {
+            session_id: "s2".into(),
+            opaque: false,
+            ws_bridge: true,
+        })
+        .unwrap();
+        let old: LegacySessionRequest = serde_json::from_str(&bridged).unwrap();
+        assert_eq!((old.session_id.as_str(), old.opaque), ("s2", false));
+        let new: SessionRequest = serde_json::from_str(&bridged).unwrap();
+        assert!(new.ws_bridge);
+        // The old control flow: a relay that reads neither the header nor the field still gets
+        // its byte-proxied session, and the daemon did send the header.
+        let header = tcp_proxy_round_trip(r#"{"session_id":"sess-1"}"#).await;
+        assert_eq!(header.as_deref(), Some(DAEMON_WS_BRIDGE_CAPABILITY));
+    }
+
+    #[tokio::test]
+    async fn ws_bridge_session_forwards_text_binary_and_close_code() {
+        use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_addr = gateway.local_addr().unwrap().to_string();
+        let (seen_tx, seen_rx) = oneshot::channel();
+        let gateway_task = tokio::spawn(async move {
+            let (tcp, _) = gateway.accept().await.unwrap();
+            let inspect = crate::remote::InspectHandshake(move |request: &HandshakeRequest| {
+                let authorization = request.headers()[AUTHORIZATION].to_str().unwrap();
+                let _ = seen_tx.send((request.uri().to_string(), authorization.to_owned()));
+            });
+            let mut socket = tokio_tungstenite::accept_hdr_async(tcp, inspect)
+                .await
+                .unwrap();
+            let first = socket.next().await.unwrap().unwrap();
+            assert_eq!(first, Message::Text("from-relay".into()));
+            let second = socket.next().await.unwrap().unwrap();
+            assert_eq!(second, Message::Binary(vec![1, 2, 3].into()));
+            socket
+                .send(Message::Text("from-gateway".into()))
+                .await
+                .unwrap();
+            socket
+                .send(Message::Binary(vec![9, 8].into()))
+                .await
+                .unwrap();
+            socket
+                .close(Some(CloseFrame {
+                    code: CloseCode::from(4001),
+                    reason: "bye".into(),
+                }))
+                .await
+                .unwrap();
+            while let Some(Ok(_)) = socket.next().await {}
+        });
+        let (mut relay, daemon) = bridge_data_pair().await;
+        let bridge = spawn_bridge(daemon, gateway_addr);
+        relay
+            .send(bridge_open("/api/v1/terminal/t1?cols=80&rows=24"))
+            .await
+            .unwrap();
+        let (text, ready) = next_ready(&mut relay).await;
+        assert_eq!(text, r#"{"v":1,"ready":true}"#);
+        assert!(ready.ready);
+        let (uri, authorization) = seen_rx.await.unwrap();
+        assert_eq!(uri, "/api/v1/terminal/t1?cols=80&rows=24");
+        assert_eq!(authorization, "Bearer device-token");
+        relay
+            .send(Message::Text("from-relay".into()))
+            .await
+            .unwrap();
+        relay
+            .send(Message::Binary(vec![1, 2, 3].into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_relay_frame(&mut relay).await,
+            Message::Text("from-gateway".into())
+        );
+        assert_eq!(
+            next_relay_frame(&mut relay).await,
+            Message::Binary(vec![9, 8].into())
+        );
+        match next_relay_frame(&mut relay).await {
+            Message::Close(Some(frame)) => {
+                assert_eq!(frame.code, CloseCode::from(4001));
+                assert_eq!(frame.reason.as_str(), "bye");
+            }
+            other => panic!("expected the gateway's close frame, got {other:?}"),
+        }
+        while let Some(Ok(_)) = relay.next().await {}
+        bridge_result(bridge).await.unwrap();
+        gateway_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_bridge_forwards_4mib_binary_from_gateway() {
+        let payload: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_addr = gateway.local_addr().unwrap().to_string();
+        let gateway_task = tokio::spawn(async move {
+            let (tcp, _) = gateway.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            socket.send(Message::Binary(payload.into())).await.unwrap();
+            socket.close(None).await.unwrap();
+            while let Some(Ok(_)) = socket.next().await {}
+        });
+        let (mut relay, daemon) = bridge_data_pair().await;
+        let bridge = spawn_bridge(daemon, gateway_addr);
+        relay
+            .send(bridge_open("/api/v1/browser/b-1"))
+            .await
+            .unwrap();
+        assert!(next_ready(&mut relay).await.1.ready);
+        match next_relay_frame(&mut relay).await {
+            Message::Binary(bytes) => {
+                assert_eq!(bytes.len(), expected.len());
+                assert!(
+                    bytes.as_ref() == expected.as_slice(),
+                    "payload changed in transit"
+                );
+            }
+            other => panic!("expected one 4 MiB binary message, got {other:?}"),
+        }
+        while let Some(Ok(_)) = relay.next().await {}
+        bridge_result(bridge).await.unwrap();
+        gateway_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_bridge_rejects_target_outside_bridge_routes() {
+        for allowed in [
+            "/api/v1/events",
+            "/api/v1/terminal/t-1",
+            "/api/v1/terminal/t-1?render=ghostty&cols=80",
+            "/api/v1/browser/b.1",
+            "/api/v1/workspace/dag?workspaceId=ws-1",
+        ] {
+            assert!(ws_bridge_target_allowed(allowed), "{allowed}");
+        }
+        for refused in [
+            "/api/v1/devices",
+            "/api/v1/capabilities",
+            "/api/v1/events?x=1",
+            "/api/v1/browser/b?x=1",
+            "/api/v1/terminal/",
+            "/api/v1/terminal/..",
+            "/api/v1/terminal/a/b",
+            "/api/v1/terminal/t?",
+            "/api/v1/terminal/t?a b",
+            "/api/v1/terminal/t?a#b",
+            "//evil/api/v1/events",
+            "ws://evil/api/v1/events",
+            "",
+        ] {
+            assert!(!ws_bridge_target_allowed(refused), "{refused}");
+        }
+
+        // A gateway that must never be dialed: its accept queue is inspected afterwards.
+        let gateway = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        gateway.set_nonblocking(true).unwrap();
+        let gateway_addr = gateway.local_addr().unwrap().to_string();
+        let (mut relay, daemon) = bridge_data_pair().await;
+        let bridge = spawn_bridge(daemon, gateway_addr);
+        relay.send(bridge_open("/api/v1/devices")).await.unwrap();
+        let (text, ready) = next_ready(&mut relay).await;
+        assert_eq!(text, r#"{"v":1,"ready":false,"status":403}"#);
+        assert_eq!(
+            ready,
+            WsBridgeReady {
+                v: WS_BRIDGE_VERSION,
+                ready: false,
+                status: Some(403)
+            }
+        );
+        assert!(matches!(
+            next_relay_frame(&mut relay).await,
+            Message::Close(_)
+        ));
+        let error = bridge_result(bridge).await.unwrap_err();
+        assert!(error.to_string().contains("403"), "{error}");
+        let accepted = gateway.accept();
+        assert!(
+            matches!(&accepted, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "the gateway was dialed: {accepted:?}"
+        );
+        println!("ws bridge refused /api/v1/devices with 403; no gateway connection was made");
+    }
+
+    #[tokio::test]
+    async fn ws_bridge_gateway_401_answers_ready_false_401() {
+        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_addr = gateway.local_addr().unwrap().to_string();
+        // The gateway refuses the upgrade the way axum does for a bad device token.
+        let gateway_task = tokio::spawn(async move {
+            let (mut tcp, _) = gateway.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0u8; 1];
+                tcp.read_exact(&mut byte).await.unwrap();
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8(head).unwrap();
+            assert!(
+                head.starts_with("GET /api/v1/events HTTP/1.1\r\n"),
+                "{head}"
+            );
+            tcp.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let (mut relay, daemon) = bridge_data_pair().await;
+        let bridge = spawn_bridge(daemon, gateway_addr);
+        relay.send(bridge_open("/api/v1/events")).await.unwrap();
+        let (text, ready) = next_ready(&mut relay).await;
+        assert_eq!(text, r#"{"v":1,"ready":false,"status":401}"#);
+        assert!(!ready.ready);
+        assert!(matches!(
+            next_relay_frame(&mut relay).await,
+            Message::Close(_)
+        ));
+        let error = bridge_result(bridge).await.unwrap_err();
+        assert!(error.to_string().contains("401"), "{error}");
+        gateway_task.await.unwrap();
     }
 }

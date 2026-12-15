@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use parking_lot::Mutex;
+use serde::Serialize;
 use url::Url;
 
 use super::direct::bridge::bridge_tcp_listener_to_quic;
@@ -21,7 +22,9 @@ use super::direct::datagram::{spawn_datagram_reader, DatagramMux};
 use super::direct::offer::{DirectConnectionOffer, DirectRole};
 use super::direct::punch::execute_nonce_punch;
 use super::direct::quic::create_quic_endpoint;
-use super::direct::stun::discover_public_endpoint;
+use super::direct::stun::{
+    discover_public_endpoint, probe_nat_mapping, symmetric_nat_skip, NatClass, NAT_PROBE_TIMEOUT,
+};
 use super::direct_metrics::{DirectFailureReason, DirectSide};
 use super::direct_route::{DirectGuard, DirectRoutes, RETRY_BASE};
 use super::direct_wire::{
@@ -43,6 +46,89 @@ pub enum DirectConnectError {
     Untrusted,
     #[error("direct transport failed: {0}")]
     Transport(String),
+    /// Both ends map UDP per destination, so neither published endpoint is the one the other
+    /// side will see. Skipped without a punch (D1.14); not a fault of either host.
+    #[error("both ends are behind endpoint-dependent (symmetric) NAT; staying on relay")]
+    SymmetricNat,
+}
+
+/// Applies the one skip rule ([`symmetric_nat_skip`]) before any offer or punch: only a pair
+/// whose BOTH classes are endpoint-dependent is skipped. A host that does not publish its class
+/// reads as [`NatClass::Unknown`] and is always attempted.
+pub fn check_nat_pair(own: NatClass, host: NatClass) -> Result<(), DirectConnectError> {
+    if symmetric_nat_skip(own, host) {
+        Err(DirectConnectError::SymmetricNat)
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether outbound UDP reached any STUN server during [`diagnose_nat`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UdpOut {
+    Ok,
+    Blocked,
+}
+
+/// What `ferryx-cli direct nat` prints: the mapped address each default STUN server saw for
+/// one socket (in [`DEFAULT_STUN_SERVERS`] order, `null` for no answer) and its class.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NatDiagnosis {
+    pub servers: Vec<String>,
+    pub mapped_v4: Vec<Option<String>>,
+    pub mapping: NatClass,
+    pub udp_out: UdpOut,
+}
+
+impl NatDiagnosis {
+    pub fn from_mapped(mapped: &[Option<SocketAddrV4>]) -> Self {
+        Self {
+            servers: DEFAULT_STUN_SERVERS
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+            mapped_v4: mapped
+                .iter()
+                .map(|addr| addr.map(|addr| addr.to_string()))
+                .collect(),
+            mapping: NatClass::from_mapped(mapped),
+            udp_out: if mapped.iter().any(Option::is_some) {
+                UdpOut::Ok
+            } else {
+                UdpOut::Blocked
+            },
+        }
+    }
+}
+
+/// Classifies this machine's NAT (D1.14): one fresh UDP socket asks both default STUN servers
+/// for its mapped address and compares the full `ip:port`. Ends within the DNS budget plus
+/// [`NAT_PROBE_TIMEOUT`]; `Err` only when no server name resolves to IPv4.
+pub async fn diagnose_nat() -> Result<NatDiagnosis, String> {
+    let lookups = DEFAULT_STUN_SERVERS.into_iter().map(|name| async move {
+        match tokio::time::timeout(Duration::from_millis(1500), tokio::net::lookup_host(name)).await
+        {
+            Ok(Ok(mut addrs)) => addrs.find(SocketAddr::is_ipv4),
+            _ => None,
+        }
+    });
+    let resolved: Vec<Option<SocketAddr>> = futures_util::future::join_all(lookups).await;
+    let servers: Vec<SocketAddr> = resolved.iter().flatten().copied().collect();
+    if servers.is_empty() {
+        return Err("no STUN server name resolved to an IPv4 address".to_owned());
+    }
+    let socket = crate::paired_host::direct::bind_direct_socket(None)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut answers = probe_nat_mapping(&socket, &servers, NAT_PROBE_TIMEOUT)
+        .await
+        .into_iter();
+    let mapped: Vec<Option<SocketAddrV4>> = resolved
+        .iter()
+        .map(|server| server.and_then(|_| answers.next().flatten()))
+        .collect();
+    Ok(NatDiagnosis::from_mapped(&mapped))
 }
 
 fn transport(err: impl std::fmt::Display) -> DirectConnectError {
@@ -165,17 +251,13 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
                 tracing::info!(host_id, %reason, "direct path lost; falling back to relay");
                 routes.mark_disconnected(host_id, epoch, Instant::now());
             }
-            Ok(Err(DirectConnectError::Unsupported)) => {
+            Ok(Err(err @ (DirectConnectError::Unsupported | DirectConnectError::SymmetricNat))) => {
                 metrics.record_failure(
                     DirectSide::Client,
                     host_id,
-                    DirectFailureReason::Unsupported,
+                    DirectFailureReason::from_connect_error(&err),
                 );
-                log_attempt_failure(
-                    host_id,
-                    &DirectConnectError::Unsupported,
-                    failures.saturating_add(1),
-                );
+                log_attempt_failure(host_id, &err, failures.saturating_add(1));
                 routes.fail(host_id, epoch, Instant::now());
                 failures = failures.max(6);
             }

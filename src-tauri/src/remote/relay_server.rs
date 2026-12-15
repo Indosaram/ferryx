@@ -368,6 +368,10 @@ pub struct IncomingSessionNotice {
     pub session_id: String,
     #[serde(default)]
     pub opaque: bool,
+    /// Set only for a daemon that advertised `wsBridgeV1`: the data half carries a raw
+    /// WebSocket frame bridge (`WsBridgeOpen`) instead of a byte stream.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ws_bridge: bool,
 }
 
 /// Which of the two tunnel halves a pending registry entry holds.
@@ -1990,6 +1994,7 @@ impl RelayState {
         match channel.tx.try_send(IncomingSessionNotice {
             session_id: session_id.into(),
             opaque,
+            ws_bridge: false,
         }) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => return Err(IssueRejection::Busy),
@@ -2406,6 +2411,7 @@ impl RelayState {
                 .try_send(IncomingSessionNotice {
                     session_id,
                     opaque: false,
+                    ws_bridge: false,
                 })
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         }
@@ -2507,7 +2513,7 @@ async fn socket_ticket_handler(
     Ok(Json(SocketTicketResponse { ticket, expires_at }).into_response())
 }
 
-fn valid_socket_target(target: &str) -> bool {
+pub(crate) fn valid_socket_target(target: &str) -> bool {
     target == "/api/v1/events"
         || target.strip_prefix("/api/v1/terminal/").is_some_and(|id| {
             !id.is_empty()
@@ -3535,6 +3541,14 @@ const MAX_INFORMATIONAL_RESPONSES: usize = 8;
 /// How long a request on a pooled (idle) data channel waits for its first response byte before
 /// the channel is presumed dead and the request is replayed on a fresh one.
 const POOLED_FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounds a whole streamed response body; each read also waits at most `TRANSFER_TIMEOUT`.
+const STREAMED_BODY_DEADLINE: Duration = Duration::from_secs(10 * 60);
+/// A response that declares a body of at most this many bytes is read whole, so its channel
+/// returns to the pool as soon as the response is built.
+const STREAM_MIN_BODY: usize = 64 * 1024;
+/// Largest piece a streamed body hands the client at a time, and how many it queues.
+const STREAM_CHUNK_MAX: usize = 64 * 1024;
+const STREAM_QUEUE_CHUNKS: usize = 8;
 
 /// How large a forwarded response one reference-chat route may return.
 ///
@@ -4148,6 +4162,8 @@ async fn proxy_http(
     // slice of it rather than a copy.
     let raw = Bytes::from(raw);
     let head = method == Method::HEAD;
+    // An outcome-unknown mutation keeps its all-or-nothing answer, so it is never streamed.
+    let stream = !mutation && stream_http_enabled();
     let max_response = if path
         .strip_prefix("/api/v1/")
         .is_some_and(reference_chat_http_path)
@@ -4167,30 +4183,55 @@ async fn proxy_http(
                 attached.store(true, Ordering::SeqCst);
                 // An idle channel can die silently (a NAT drops it): bound the wait for its
                 // first response byte, then replay this safe request on a fresh channel.
-                match http_round_trip(socket, &raw, head, max_response, Some(POOLED_FIRST_RESPONSE_TIMEOUT)).await {
-                    Ok((response, reusable)) => {
+                match http_round_trip(
+                    socket,
+                    &raw,
+                    head,
+                    max_response,
+                    Some(POOLED_FIRST_RESPONSE_TIMEOUT),
+                    stream,
+                )
+                .await
+                {
+                    Ok(RoundTrip::Complete(response, reusable)) => {
                         if let Some(socket) = reusable {
                             state.return_pooled_data(machine, control_generation, socket);
                         }
                         return Ok(response);
+                    }
+                    Ok(RoundTrip::Streaming(body)) => {
+                        return Ok(body.into_response(
+                            state,
+                            machine,
+                            control_generation,
+                            None,
+                            max_response,
+                        ));
                     }
                     Err(RoundTripError::Unanswered) => {}
                     Err(RoundTripError::Failed(status)) => return Err(status),
                 }
             }
         }
-        let (socket, _guard, control_generation) = state
+        let (socket, guard, control_generation) = state
             .open_session_channel_at(machine, expected_generation)
             .await?;
         forwarded.store(true, Ordering::SeqCst);
         attached.store(true, Ordering::SeqCst);
-        match http_round_trip(socket, &raw, head, max_response, None).await {
-            Ok((response, reusable)) => {
+        match http_round_trip(socket, &raw, head, max_response, None, stream).await {
+            Ok(RoundTrip::Complete(response, reusable)) => {
                 if let Some(socket) = reusable {
                     state.return_pooled_data(machine, control_generation, socket);
                 }
                 Ok(response)
             }
+            Ok(RoundTrip::Streaming(body)) => Ok(body.into_response(
+                state,
+                machine,
+                control_generation,
+                Some(guard),
+                max_response,
+            )),
             Err(RoundTripError::Unanswered) if mutation => {
                 Ok(reference_chat_outcome_unknown(&request_id))
             }
@@ -4264,8 +4305,25 @@ enum RoundTripError {
     Failed(StatusCode),
 }
 
-/// Sends one HTTP request over a data channel and reads exactly one response.
-/// Returns the channel back when it can carry another request.
+/// What one round trip over a data channel produced.
+enum RoundTrip {
+    /// The whole response, and the channel back when it can carry another request.
+    Complete(Response, Option<WebSocket>),
+    /// The final head arrived and its body is still on its way.
+    Streaming(StreamingResponse),
+}
+
+/// `FERRYX_RELAY_STREAM_HTTP=0` restores fully buffered proxied responses. Read per request.
+fn stream_http_enabled() -> bool {
+    !std::env::var("FERRYX_RELAY_STREAM_HTTP").is_ok_and(|value| value.trim() == "0")
+}
+
+/// Sends one HTTP request over a data channel and reads its response.
+///
+/// With `stream` set, a response whose body is still arriving once its final head is complete
+/// comes back as [`RoundTrip::Streaming`], unless its declared length is at most
+/// [`STREAM_MIN_BODY`]. Everything else is read whole, and the channel comes back with it when
+/// it can carry another request.
 async fn http_round_trip(
     mut socket: WebSocket,
     raw: &Bytes,
@@ -4274,7 +4332,8 @@ async fn http_round_trip(
     // When set, an empty response after this long is `Unanswered` (the channel is presumed
     // dead before the host saw the request).
     first_response_timeout: Option<Duration>,
-) -> Result<(Response, Option<WebSocket>), RoundTripError> {
+    mut stream: bool,
+) -> Result<RoundTrip, RoundTripError> {
     let mut sent = 0;
     while sent < raw.len() {
         let end = (sent + MAX_MESSAGE_SIZE).min(raw.len());
@@ -4319,20 +4378,220 @@ async fn http_round_trip(
             return Err(RoundTripError::Failed(StatusCode::BAD_GATEWAY));
         }
         if !eof && !progress.may_be_complete(&response, head) {
+            // The tracker located the final head and its body is still incomplete.
+            if stream
+                && !progress.parse_always
+                && matches!(
+                    progress.body,
+                    Some(BodyProgress::Until(_) | BodyProgress::Chunk(_) | BodyProgress::Eof)
+                )
+            {
+                match parse_response_head(&response, head, max_response)
+                    .map_err(RoundTripError::Failed)?
+                {
+                    Some(parsed)
+                        if !matches!(
+                            parsed.framing,
+                            BodyFraming::Length(length) if length <= STREAM_MIN_BODY
+                        ) =>
+                    {
+                        let reusable_len = reusable_response_length(&response, head);
+                        return Ok(RoundTrip::Streaming(StreamingResponse {
+                            socket,
+                            head: parsed,
+                            received: response,
+                            reusable_len,
+                        }));
+                    }
+                    // A small declared body is read whole so its channel returns to the pool at
+                    // once; a head the parser does not accept yet is left to the buffered parse.
+                    _ => stream = false,
+                }
+            }
             continue;
         }
-        if let Some(parsed) =
-            parse_http_response_within(&response, head, eof, max_response)
-                .map_err(RoundTripError::Failed)?
+        if let Some(parsed) = parse_http_response_within(&response, head, eof, max_response)
+            .map_err(RoundTripError::Failed)?
         {
             let reusable = !eof && response_is_reusable(&response, head);
-            return Ok((parsed, reusable.then_some(socket)));
+            return Ok(RoundTrip::Complete(parsed, reusable.then_some(socket)));
         }
         if eof {
             return Err(lost(&response));
         }
         progress.parse_always = true;
     }
+}
+
+/// A proxied response whose final head is complete while its body is still arriving on
+/// `socket`.
+struct StreamingResponse {
+    socket: WebSocket,
+    head: ResponseHead,
+    /// Every wire byte received so far: the head, then the first body bytes.
+    received: Vec<u8>,
+    /// The exact wire length of the response when its head leaves the channel reusable.
+    reusable_len: Option<usize>,
+}
+
+impl StreamingResponse {
+    /// Answers with the filtered head at once and pumps the body from a task that owns the
+    /// channel (and `guard`, a fresh channel's session). The task returns the channel to the
+    /// pool only after a clean framing end of a reusable response; an error, an early client
+    /// drop, the cap, the deadline or a suspension drops it and aborts the client's body.
+    fn into_response(
+        self,
+        state: &RelayState,
+        machine: &str,
+        control_generation: u64,
+        guard: Option<SessionGuard>,
+        max_response: usize,
+    ) -> Response {
+        let mut suspension = match &guard {
+            Some(guard) => state.session_suspension_receiver(&guard.session_id),
+            None => state.control_suspension_receiver(control_generation),
+        };
+        let (tx, rx) = mpsc::channel(STREAM_QUEUE_CHUNKS);
+        let complete = Arc::new(AtomicBool::new(false));
+        let mut response = filter_response_head(
+            self.head.status,
+            &self.head.headers,
+            Body::from_stream(streamed_body(rx, Arc::clone(&complete))),
+        );
+        if let BodyFraming::Length(length) = self.head.framing {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+        }
+        let state = state.clone();
+        let machine = machine.to_owned();
+        tokio::spawn(async move {
+            let _guard = guard;
+            match pump_streamed_body(self, &tx, &mut suspension, max_response).await {
+                Ok(reusable) => {
+                    if let Some(socket) = reusable {
+                        state.return_pooled_data(&machine, control_generation, socket);
+                    }
+                    // Before the sender drops: the body ends cleanly only once this is set.
+                    complete.store(true, Ordering::Release);
+                }
+                Err(reason) => tracing::warn!(
+                    stage = "upstream_body_transfer",
+                    %machine,
+                    reason,
+                    "relay aborted a streamed host response body"
+                ),
+            }
+        });
+        response
+    }
+}
+
+/// The client side of a streamed body: the pump's pieces, then a clean end only when the pump
+/// marked the body complete. Any other end is an error, so the client's HTTP stack aborts the
+/// response instead of presenting a truncated body as whole.
+fn streamed_body(
+    rx: mpsc::Receiver<Bytes>,
+    complete: Arc<AtomicBool>,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
+    futures_util::stream::unfold(Some(rx), move |rx| {
+        let complete = Arc::clone(&complete);
+        async move {
+            let mut rx = rx?;
+            match rx.recv().await {
+                Some(piece) => Some((Ok(piece), Some(rx))),
+                None if complete.load(Ordering::Acquire) => None,
+                None => Some((
+                    Err(std::io::Error::other(
+                        "the relay aborted the host's response body",
+                    )),
+                    None,
+                )),
+            }
+        }
+    })
+}
+
+/// Decodes a streamed body off its channel into `tx`. Returns the channel when the body ended
+/// cleanly and the channel can carry another request.
+async fn pump_streamed_body(
+    streaming: StreamingResponse,
+    tx: &mpsc::Sender<Bytes>,
+    suspension: &mut watch::Receiver<Option<String>>,
+    max_response: usize,
+) -> Result<Option<WebSocket>, &'static str> {
+    let StreamingResponse {
+        mut socket,
+        head,
+        received,
+        reusable_len,
+    } = streaming;
+    let mut decoder = BodyDecoder::new(head.framing, max_response);
+    let mut wire = received.len();
+    let mut pending = Bytes::from(received).slice(head.body_start..);
+    let deadline = tokio::time::Instant::now() + STREAMED_BODY_DEADLINE;
+    let mut eof = false;
+    loop {
+        let mut pieces = Vec::new();
+        let consumed = decoder
+            .decode(&pending, |range| pieces.push(pending.slice(range)))
+            .map_err(|_| "malformed body framing")?;
+        pending = pending.slice(consumed..);
+        for piece in pieces {
+            send_body_piece(tx, piece).await?;
+        }
+        if decoder.finished(eof) {
+            return Ok((!eof && reusable_len == Some(wire)).then_some(socket));
+        }
+        if eof {
+            return Err("the host closed the channel mid-body");
+        }
+        let message = tokio::select! {
+            biased;
+            () = tx.closed() => return Err("the client dropped the body"),
+            _ = next_suspension_reason(suspension) => return Err("the session was suspended"),
+            () = tokio::time::sleep_until(deadline) => {
+                return Err("the streamed body deadline passed")
+            }
+            message = timeout(TRANSFER_TIMEOUT, socket.recv()) => {
+                message.map_err(|_| "the host made no progress")?
+            }
+        };
+        let bytes = match message {
+            Some(Ok(Message::Binary(bytes))) => bytes,
+            Some(Ok(Message::Text(text))) => Bytes::copy_from_slice(text.as_bytes()),
+            Some(Ok(Message::Close(_))) | None => {
+                eof = true;
+                Bytes::new()
+            }
+            Some(Ok(_)) => continue,
+            Some(Err(_)) => return Err("the host channel failed"),
+        };
+        wire += bytes.len();
+        if wire > max_response {
+            return Err("the response passed the relay cap");
+        }
+        pending = if pending.is_empty() {
+            bytes
+        } else {
+            Bytes::from([&pending[..], &bytes[..]].concat())
+        };
+    }
+}
+
+/// Queues one decoded piece for the client in parts of at most [`STREAM_CHUNK_MAX`]. A client
+/// that leaves the queue full for [`TRANSFER_TIMEOUT`] ends the body, so it cannot pin the
+/// channel.
+async fn send_body_piece(tx: &mpsc::Sender<Bytes>, mut piece: Bytes) -> Result<(), &'static str> {
+    while !piece.is_empty() {
+        let part = piece.split_to(piece.len().min(STREAM_CHUNK_MAX));
+        match timeout(TRANSFER_TIMEOUT, tx.send(part)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err("the client dropped the body"),
+            Err(_) => return Err("the client stopped reading"),
+        }
+    }
+    Ok(())
 }
 
 /// Tracks how far a buffered HTTP/1.1 response has been framed, so a response that arrives
@@ -4493,55 +4752,50 @@ impl ResponseProgress {
 /// True only when `raw` is exactly one complete HTTP/1.1 keep-alive response
 /// whose length is fixed by its headers, so no stray bytes stay on the channel.
 fn response_is_reusable(raw: &[u8], head: bool) -> bool {
-    let Some(end) = raw.windows(4).position(|b| b == b"\r\n\r\n") else {
-        return false;
-    };
-    let Ok(text) = std::str::from_utf8(&raw[..end]) else {
-        return false;
-    };
+    reusable_response_length(raw, head) == Some(raw.len())
+}
+
+/// The wire length of the response that starts `raw` when it is an HTTP/1.1 keep-alive response
+/// whose length is fixed by its headers, or `None` when its channel must not carry another one.
+fn reusable_response_length(raw: &[u8], head: bool) -> Option<usize> {
+    let end = raw.windows(4).position(|b| b == b"\r\n\r\n")?;
+    let text = std::str::from_utf8(&raw[..end]).ok()?;
     let mut lines = text.split("\r\n");
     let mut status_line = lines.next().unwrap_or_default().split_whitespace();
     if status_line.next() != Some("HTTP/1.1") {
-        return false;
+        return None;
     }
-    let Some(status) = status_line.next().and_then(|s| s.parse::<u16>().ok()) else {
-        return false;
-    };
+    let status = status_line.next()?.parse::<u16>().ok()?;
     if (100..200).contains(&status) {
-        return false;
+        return None;
     }
     let mut length = None;
     for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
-            return false;
-        };
+        let (name, value) = line.split_once(':')?;
         let (name, value) = (name.trim(), value.trim());
         if name.eq_ignore_ascii_case("connection")
-            && value.split(',').any(|v| v.trim().eq_ignore_ascii_case("close"))
+            && value
+                .split(',')
+                .any(|v| v.trim().eq_ignore_ascii_case("close"))
         {
-            return false;
+            return None;
         }
         if name.eq_ignore_ascii_case("transfer-encoding") {
-            return false;
+            return None;
         }
         if name.eq_ignore_ascii_case("content-length") {
-            let Ok(n) = value.parse::<usize>() else {
-                return false;
-            };
+            let n = value.parse::<usize>().ok()?;
             if length.replace(n).is_some() {
-                return false;
+                return None;
             }
         }
     }
     let body = if head || status == 204 || status == 304 {
         0
     } else {
-        match length {
-            Some(n) => n,
-            None => return false,
-        }
+        length?
     };
-    raw.len() == end + 4 + body
+    Some(end + 4 + body)
 }
 
 /// Decode HTTP framing independently of WebSocket message boundaries.
@@ -4557,16 +4811,58 @@ fn parse_http_response_within(
     eof: bool,
     max_body: usize,
 ) -> Result<Option<Response>, StatusCode> {
+    let Some(parsed) = parse_response_head(raw, head, max_body)? else {
+        return Ok(None);
+    };
+    let data = &raw[parsed.body_start..];
+    let mut decoder = BodyDecoder::new(parsed.framing, max_body);
+    let mut body = Vec::new();
+    decoder.decode(data, |range| body.extend_from_slice(&data[range]))?;
+    if !decoder.finished(eof) {
+        return Ok(None);
+    }
+    Ok(Some(filter_response_head(
+        parsed.status,
+        &parsed.headers,
+        Body::from(body),
+    )))
+}
+
+/// The final (non-informational) head of a host response.
+struct ResponseHead {
+    status: StatusCode,
+    /// The host's headers, before [`filter_response_head`].
+    headers: HeaderMap,
+    /// Offset of the first body byte, past any informational responses.
+    body_start: usize,
+    framing: BodyFraming,
+}
+
+/// How a response body is delimited on the wire.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BodyFraming {
+    Empty,
+    Length(usize),
+    Chunked,
+    UntilEof,
+}
+
+/// Parses the final response head at the start of `raw`, or `None` while it is incomplete.
+fn parse_response_head(
+    raw: &[u8],
+    head: bool,
+    max_body: usize,
+) -> Result<Option<ResponseHead>, StatusCode> {
     let bad = StatusCode::BAD_GATEWAY;
     // Informational (1xx) blocks precede the final response. Skip them iteratively, and
     // refuse a host that sends more than a handful: each one used to be a recursive call.
-    let mut raw = raw;
+    let mut start = 0;
     let mut informational = 0usize;
     let (end, mut lines, status) = loop {
-        let Some(end) = raw.windows(4).position(|b| b == b"\r\n\r\n") else {
+        let Some(end) = find_from(raw, start, b"\r\n\r\n") else {
             return Ok(None);
         };
-        let text = std::str::from_utf8(&raw[..end]).map_err(|_| bad)?;
+        let text = std::str::from_utf8(&raw[start..end]).map_err(|_| bad)?;
         let mut lines = text.split("\r\n");
         let mut status_line = lines.next().ok_or(bad)?.split_whitespace();
         if !matches!(status_line.next(), Some("HTTP/1.1" | "HTTP/1.0")) {
@@ -4585,7 +4881,7 @@ fn parse_http_response_within(
         if informational > MAX_INFORMATIONAL_RESPONSES {
             return Err(bad);
         }
-        raw = &raw[end + 4..];
+        start = end + 4;
     };
     let mut headers = HeaderMap::new();
     for line in lines.by_ref() {
@@ -4595,9 +4891,9 @@ fn parse_http_response_within(
             value.trim().parse().map_err(|_| bad)?,
         );
     }
-    let data = &raw[end + 4..];
-    let body = if head || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {
-        Vec::new()
+    let framing = if head || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED
+    {
+        BodyFraming::Empty
     } else if let Some(encoding) = headers.get("transfer-encoding") {
         // Coding names are case-insensitive. Only plain chunked is accepted: the relay cannot
         // undo another transfer coding, and stripping the hop header would leave the client
@@ -4609,59 +4905,152 @@ fn parse_http_response_within(
         {
             return Err(bad);
         }
-        let mut remaining = data;
-        let mut decoded = Vec::new();
-        loop {
-            let Some(end) = remaining.windows(2).position(|b| b == b"\r\n") else {
-                return Ok(None);
-            };
-            let size = std::str::from_utf8(&remaining[..end])
-                .map_err(|_| bad)?
-                .split(';')
-                .next()
-                .ok_or(bad)?;
-            let size = usize::from_str_radix(size, 16).map_err(|_| bad)?;
-            remaining = &remaining[end + 2..];
-            if size == 0 {
-                if !remaining.starts_with(b"\r\n")
-                    && !remaining.windows(4).any(|b| b == b"\r\n\r\n")
-                {
-                    return Ok(None);
-                }
-                break;
-            }
-            if size > max_body {
-                return Err(bad);
-            }
-            if remaining.len() < size + 2 {
-                return Ok(None);
-            }
-            if &remaining[size..size + 2] != b"\r\n" {
-                return Err(bad);
-            }
-            decoded.extend_from_slice(&remaining[..size]);
-            remaining = &remaining[size + 2..];
-        }
-        decoded
+        BodyFraming::Chunked
     } else if let Some(length) = headers.get("content-length") {
         let length: usize = length.to_str().map_err(|_| bad)?.parse().map_err(|_| bad)?;
         if length > max_body {
             return Err(bad);
         }
-        if data.len() < length {
-            return Ok(None);
-        }
-        data[..length].to_vec()
+        BodyFraming::Length(length)
     } else {
-        if !eof {
-            return Ok(None);
-        }
-        data.to_vec()
+        BodyFraming::UntilEof
     };
-    let mut response = Response::new(Body::from(body));
+    Ok(Some(ResponseHead {
+        status,
+        headers,
+        body_start: end + 4,
+        framing,
+    }))
+}
+
+/// Incremental HTTP/1.1 body decoder shared by buffered and streamed responses. Each call
+/// emits the payload ranges of its input that are complete, and reports how much input it
+/// consumed; an incomplete chunk-size line or trailer section stays unconsumed.
+struct BodyDecoder {
+    state: BodyState,
+    /// Largest accepted chunk size.
+    max_chunk: usize,
+}
+
+#[derive(Clone, Copy)]
+enum BodyState {
+    Length(usize),
+    ChunkSize,
+    ChunkData(usize),
+    ChunkEnd,
+    Trailers,
+    UntilEof,
+    Done,
+}
+
+impl BodyDecoder {
+    fn new(framing: BodyFraming, max_chunk: usize) -> Self {
+        let state = match framing {
+            BodyFraming::Empty | BodyFraming::Length(0) => BodyState::Done,
+            BodyFraming::Length(length) => BodyState::Length(length),
+            BodyFraming::Chunked => BodyState::ChunkSize,
+            BodyFraming::UntilEof => BodyState::UntilEof,
+        };
+        Self { state, max_chunk }
+    }
+
+    /// True once the body has ended; a body delimited by the channel closing ends at `eof`.
+    fn finished(&self, eof: bool) -> bool {
+        match self.state {
+            BodyState::Done => true,
+            BodyState::UntilEof => eof,
+            _ => false,
+        }
+    }
+
+    fn decode(
+        &mut self,
+        input: &[u8],
+        mut emit: impl FnMut(std::ops::Range<usize>),
+    ) -> Result<usize, StatusCode> {
+        let bad = StatusCode::BAD_GATEWAY;
+        let mut at = 0;
+        loop {
+            match self.state {
+                BodyState::Done => return Ok(at),
+                BodyState::UntilEof => {
+                    if at < input.len() {
+                        emit(at..input.len());
+                    }
+                    return Ok(input.len());
+                }
+                BodyState::Length(remaining) | BodyState::ChunkData(remaining) => {
+                    let take = remaining.min(input.len() - at);
+                    if take > 0 {
+                        emit(at..at + take);
+                    }
+                    at += take;
+                    let left = remaining - take;
+                    let chunked = matches!(self.state, BodyState::ChunkData(_));
+                    self.state = match (chunked, left) {
+                        (false, 0) => BodyState::Done,
+                        (false, left) => BodyState::Length(left),
+                        (true, 0) => BodyState::ChunkEnd,
+                        (true, left) => BodyState::ChunkData(left),
+                    };
+                    if left > 0 {
+                        return Ok(at);
+                    }
+                }
+                BodyState::ChunkEnd => {
+                    let Some(crlf) = input.get(at..at + 2) else {
+                        return Ok(at);
+                    };
+                    if crlf != b"\r\n" {
+                        return Err(bad);
+                    }
+                    at += 2;
+                    self.state = BodyState::ChunkSize;
+                }
+                BodyState::ChunkSize => {
+                    let Some(end) = find_from(input, at, b"\r\n") else {
+                        return Ok(at);
+                    };
+                    let size = std::str::from_utf8(&input[at..end])
+                        .map_err(|_| bad)?
+                        .split(';')
+                        .next()
+                        .ok_or(bad)?;
+                    let size = usize::from_str_radix(size, 16).map_err(|_| bad)?;
+                    if size > self.max_chunk {
+                        return Err(bad);
+                    }
+                    at = end + 2;
+                    self.state = if size == 0 {
+                        BodyState::Trailers
+                    } else {
+                        BodyState::ChunkData(size)
+                    };
+                }
+                BodyState::Trailers => {
+                    // The last chunk is followed by optional trailers and an empty line.
+                    if input[at..].starts_with(b"\r\n") {
+                        at += 2;
+                    } else if let Some(end) = find_from(input, at, b"\r\n\r\n") {
+                        at = end + 4;
+                    } else {
+                        return Ok(at);
+                    }
+                    self.state = BodyState::Done;
+                }
+            }
+        }
+    }
+}
+
+/// The client-facing head of a host response, shared by buffered and streamed responses:
+/// hop-by-hop headers and the host's length are dropped, and the relay's cache, sniffing and
+/// content-type guards are applied.
+fn filter_response_head(status: StatusCode, upstream: &HeaderMap, body: Body) -> Response {
+    let mut response = Response::new(body);
     *response.status_mut() = status;
-    for (name, value) in &headers {
-        if name != "content-length" && !hop_header(name.as_str(), &headers) {
+    for (name, value) in upstream {
+        if name != "content-length" && !hop_header(name.as_str(), upstream) {
             response.headers_mut().append(name.clone(), value.clone());
         }
     }
@@ -4686,7 +5075,7 @@ fn parse_http_response_within(
         "default-src 'none'".parse().unwrap(),
     );
     headers.insert("x-content-type-options", "nosniff".parse().unwrap());
-    Ok(Some(response))
+    response
 }
 
 fn apply_cors_headers(headers: &mut HeaderMap) {
@@ -7264,8 +7653,24 @@ mod tests {
             state.register_control_channel("preview-host".into());
         let body = vec![b'A'; 11 * 1024 * 1024];
         let path = "/api/v1/reference-chat/sess-1/files/att-1?hostId=h";
-        let http = proxy_http(&state, "preview-host", Some(generation), Method::GET, path,
-            HeaderMap::new(), Vec::new());
+        // The body is read while the host sends it: a streamed body only flows while it is read.
+        let http = async {
+            let response = proxy_http(
+                &state,
+                "preview-host",
+                Some(generation),
+                Method::GET,
+                path,
+                HeaderMap::new(),
+                Vec::new(),
+            )
+            .await?;
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            Ok::<_, StatusCode>((status, body.len()))
+        };
         let peer = async {
             let notice = notices.recv().await.unwrap();
             let (mut data, _) = tokio_tungstenite::connect_async(format!(
@@ -7284,24 +7689,741 @@ mod tests {
             // the status assertion below reports, so a send error here only ends the upload.
             let _ = data.send(TMessage::Binary(head.into_bytes().into())).await;
             for chunk in body.chunks(MAX_MESSAGE_SIZE) {
-                if data.send(TMessage::Binary(chunk.to_vec().into())).await.is_err() {
+                if data
+                    .send(TMessage::Binary(chunk.to_vec().into()))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
             data
         };
         let (response, _data) =
-            timeout(Duration::from_secs(30), async { tokio::join!(http, peer) }).await.unwrap();
-        let status = response.map(|response| response.status());
+            timeout(Duration::from_secs(30), async { tokio::join!(http, peer) })
+                .await
+                .unwrap();
         assert_eq!(
-            status,
-            Ok(StatusCode::OK),
+            response,
+            Ok((StatusCode::OK, body.len())),
             "an 11 MB reference-chat preview must be relayed, not refused"
         );
         state.unregister_control_channel("preview-host", generation);
         server.abort();
     }
 
+    // `FERRYX_RELAY_STREAM_HTTP` is process-global: tests that rely on streaming hold this for
+    // reading, and the kill-switch test holds it for writing while it flips the variable.
+    static STREAM_HTTP_ENV_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+    /// Accepts the next data channel the relay asks for and reads the proxied request off it.
+    async fn accept_proxied_request(
+        base: &str,
+        notices: &mut mpsc::Receiver<IncomingSessionNotice>,
+        expect_prefix: &[u8],
+    ) -> (TestDataSocket, String) {
+        let notice = timeout(Duration::from_secs(5), notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (mut data, _) =
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{}", notice.session_id))
+                .await
+                .unwrap();
+        let request = timeout(Duration::from_secs(5), data.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data();
+        assert!(
+            request.starts_with(expect_prefix),
+            "{:?}",
+            String::from_utf8_lossy(&request)
+        );
+        (data, notice.session_id)
+    }
+
+    async fn send_wire(data: &mut TestDataSocket, bytes: &[u8]) {
+        data.send(TMessage::Binary(bytes.to_vec().into()))
+            .await
+            .unwrap();
+    }
+
+    async fn get_path(
+        state: &RelayState,
+        machine: &str,
+        generation: u64,
+        path: &str,
+    ) -> Result<Response, StatusCode> {
+        proxy_http(
+            state,
+            machine,
+            Some(generation),
+            Method::GET,
+            path,
+            HeaderMap::new(),
+            Vec::new(),
+        )
+        .await
+    }
+
+    fn pattern_body(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn identity_head(len: usize) -> String {
+        format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\n\r\n")
+    }
+
+    /// Resolves once the relay has dropped its end of a data channel.
+    async fn until_relay_hangs_up(data: &mut TestDataSocket) {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                match data.next().await {
+                    None | Some(Err(_)) | Some(Ok(TMessage::Close(_))) => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await
+        .expect("the relay must drop the channel");
+    }
+
+    fn pooled(state: &RelayState, machine: &str) -> usize {
+        state
+            .inner
+            .data_pool
+            .lock()
+            .get(machine)
+            .map_or(0, Vec::len)
+    }
+
+    #[tokio::test]
+    async fn streamed_response_first_chunk_reaches_client_before_upstream_finishes() {
+        let _env = STREAM_HTTP_ENV_LOCK.read().await;
+        let state = test_state(vec![]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("stream-first".into());
+        let body = pattern_body(1024 * 1024);
+        let first_len = 32 * 1024;
+        let (response, mut data) = tokio::join!(
+            get_path(&state, "stream-first", generation, "/api/v1/capabilities"),
+            async {
+                let (mut data, _) =
+                    accept_proxied_request(&base, &mut notices, b"GET /api/v1/capabilities").await;
+                send_wire(&mut data, identity_head(body.len()).as_bytes()).await;
+                send_wire(&mut data, &body[..first_len]).await;
+                data
+            }
+        );
+        let response = response.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            body.len().to_string().as_str()
+        );
+        let mut stream = response.into_body().into_data_stream();
+        // Only the head and the first chunk were sent, so the client reads that chunk now.
+        let mut received = timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("the first chunk must arrive before the host finishes")
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        assert_eq!(received[..], body[..received.len()]);
+        // The gate opens: the host sends the rest only now.
+        let rest = async {
+            for chunk in body[first_len..].chunks(MAX_MESSAGE_SIZE) {
+                send_wire(&mut data, chunk).await;
+            }
+        };
+        let read = async {
+            while let Some(piece) = stream.next().await {
+                received.extend_from_slice(&piece.unwrap());
+            }
+        };
+        timeout(Duration::from_secs(10), async { tokio::join!(rest, read) })
+            .await
+            .unwrap();
+        assert_eq!(received, body);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn streamed_chunked_and_identity_bodies_match_buffered_bytes() {
+        let _env = STREAM_HTTP_ENV_LOCK.read().await;
+        let state = test_state(vec![]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let body = pattern_body(300 * 1024);
+        let mut identity = identity_head(body.len()).into_bytes();
+        identity.extend_from_slice(&body);
+        let mut chunked = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for piece in body.chunks(7000) {
+            chunked.extend_from_slice(format!("{:x};ext=1\r\n", piece.len()).as_bytes());
+            chunked.extend_from_slice(piece);
+            chunked.extend_from_slice(b"\r\n");
+        }
+        chunked.extend_from_slice(b"0\r\nX-Trailer: 1\r\n\r\n");
+        for (machine, wire, declares_length) in [
+            ("match-identity", identity, true),
+            ("match-chunked", chunked, false),
+        ] {
+            let buffered = parse_http_response(&wire, false, true).unwrap().unwrap();
+            let buffered = to_bytes(buffered.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(buffered[..], body[..]);
+            let (generation, mut notices, _grants) = state.register_control_channel(machine.into());
+            let head_end = find_from(&wire, 0, b"\r\n\r\n").unwrap() + 4;
+            let read = async {
+                let response = get_path(&state, machine, generation, "/api/v1/capabilities")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.headers().contains_key(header::CONTENT_LENGTH),
+                    declares_length
+                );
+                to_bytes(response.into_body(), usize::MAX).await.unwrap()
+            };
+            let peer = async {
+                let (mut data, _) =
+                    accept_proxied_request(&base, &mut notices, b"GET /api/v1/capabilities").await;
+                send_wire(&mut data, &wire[..head_end + 100]).await;
+                // Odd message boundaries split chunk-size lines and chunk terminators.
+                for piece in wire[head_end + 100..].chunks(5000) {
+                    send_wire(&mut data, piece).await;
+                }
+                data
+            };
+            let (streamed, _data) =
+                timeout(Duration::from_secs(10), async { tokio::join!(read, peer) })
+                    .await
+                    .unwrap();
+            assert_eq!(
+                streamed, buffered,
+                "{machine}: streamed bytes differ from buffered bytes"
+            );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn streamed_body_over_cap_aborts_and_never_pools() {
+        let _env = STREAM_HTTP_ENV_LOCK.read().await;
+        let state = test_state(vec![]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let (generation, mut notices, _grants) = state.register_control_channel("over-cap".into());
+        let read = async {
+            let response = get_path(&state, "over-cap", generation, "/api/v1/capabilities")
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            to_bytes(response.into_body(), usize::MAX).await
+        };
+        let peer = async {
+            let (mut data, _) =
+                accept_proxied_request(&base, &mut notices, b"GET /api/v1/capabilities").await;
+            send_wire(
+                &mut data,
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .await;
+            let piece = vec![b'x'; 60 * 1024];
+            let mut frame = format!("{:x}\r\n", piece.len()).into_bytes();
+            frame.extend_from_slice(&piece);
+            frame.extend_from_slice(b"\r\n");
+            for _ in 0..MAX_HTTP_SIZE / piece.len() + 4 {
+                if data
+                    .send(TMessage::Binary(frame.clone().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            data
+        };
+        let (body, _data) = timeout(Duration::from_secs(30), async { tokio::join!(read, peer) })
+            .await
+            .unwrap();
+        assert!(
+            body.is_err(),
+            "a body past the cap must abort, not end cleanly"
+        );
+        assert_eq!(pooled(&state, "over-cap"), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn declared_length_over_cap_is_502_before_streaming() {
+        let _env = STREAM_HTTP_ENV_LOCK.read().await;
+        let state = test_state(vec![]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("declared-cap".into());
+        let (response, _data) = tokio::join!(
+            get_path(&state, "declared-cap", generation, "/api/v1/capabilities"),
+            async {
+                let (mut data, _) =
+                    accept_proxied_request(&base, &mut notices, b"GET /api/v1/capabilities").await;
+                send_wire(&mut data, identity_head(MAX_HTTP_SIZE + 1).as_bytes()).await;
+                data
+            }
+        );
+        assert_eq!(response.err(), Some(StatusCode::BAD_GATEWAY));
+        assert_eq!(pooled(&state, "declared-cap"), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn client_drop_mid_body_drops_socket_not_pooled() {
+        let _env = STREAM_HTTP_ENV_LOCK.read().await;
+        let state = test_state(vec![]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("client-drop".into());
+        let body = pattern_body(1024 * 1024);
+        let (response, mut data) = tokio::join!(
+            get_path(&state, "client-drop", generation, "/api/v1/capabilities"),
+            async {
+                let (mut data, _) =
+                    accept_proxied_request(&base, &mut notices, b"GET /api/v1/capabilities").await;
+                send_wire(&mut data, identity_head(body.len()).as_bytes()).await;
+                send_wire(&mut data, &body[..32 * 1024]).await;
+                data
+            }
+        );
+        assert_eq!(response.as_ref().unwrap().status(), StatusCode::OK);
+        drop(response);
+        until_relay_hangs_up(&mut data).await;
+        assert_eq!(pooled(&state, "client-drop"), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn clean_streamed_response_returns_socket_to_pool_and_reuses_it() {
+        let _env = STREAM_HTTP_ENV_LOCK.read().await;
+        let state = test_state(vec![]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("stream-reuse".into());
+        let body = pattern_body(128 * 1024);
+        let (response, mut data) = tokio::join!(
+            get_path(&state, "stream-reuse", generation, "/api/v1/capabilities"),
+            async {
+                let (mut data, _) =
+                    accept_proxied_request(&base, &mut notices, b"GET /api/v1/capabilities").await;
+                let mut wire = identity_head(body.len()).into_bytes();
+                wire.extend_from_slice(&body[..1000]);
+                send_wire(&mut data, &wire).await;
+                for chunk in body[1000..].chunks(MAX_MESSAGE_SIZE) {
+                    send_wire(&mut data, chunk).await;
+                }
+                data
+            }
+        );
+        let received = to_bytes(response.unwrap().into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(received[..], body[..]);
+        // The body's clean end is only signalled after the pump returned the channel.
+        assert_eq!(pooled(&state, "stream-reuse"), 1);
+        let (status, ()) = tokio::join!(
+            get_via_relay(&state, "stream-reuse", generation),
+            answer_one(&mut data, b"GET /api/v1/capabilities HTTP/1.1\r\n")
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            notices.try_recv().is_err(),
+            "the reused request must not open a channel"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unanswered_pooled_get_still_replays_on_fresh_channel() {
+        let _env = STREAM_HTTP_ENV_LOCK.read().await;
+        let state = test_state(vec![]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("stream-replay".into());
+        let (status, mut idle) =
+            tokio::join!(get_via_relay(&state, "stream-replay", generation), async {
+                let (mut data, _) =
+                    accept_proxied_request(&base, &mut notices, b"GET /api/v1/capabilities").await;
+                data.send(TMessage::Binary(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+                        .to_vec()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                data
+            });
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(pooled(&state, "stream-replay"), 1);
+        // The pooled channel dies while idle, before any response byte of the next request.
+        idle.close(None).await.unwrap();
+        let body = pattern_body(256 * 1024);
+        let read = async {
+            let response = get_path(&state, "stream-replay", generation, "/api/v1/capabilities")
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            to_bytes(response.into_body(), usize::MAX).await.unwrap()
+        };
+        let fresh = async {
+            let (mut data, _) =
+                accept_proxied_request(&base, &mut notices, b"GET /api/v1/capabilities").await;
+            send_wire(&mut data, identity_head(body.len()).as_bytes()).await;
+            for chunk in body.chunks(MAX_MESSAGE_SIZE) {
+                send_wire(&mut data, chunk).await;
+            }
+            data
+        };
+        let (received, _fresh) =
+            timeout(Duration::from_secs(10), async { tokio::join!(read, fresh) })
+                .await
+                .unwrap();
+        assert_eq!(received[..], body[..]);
+        assert_eq!(
+            pooled(&state, "stream-replay"),
+            1,
+            "the fresh channel is pooled after its clean end"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reference_chat_mutation_stays_buffered_and_outcome_unknown() {
+        let _env = STREAM_HTTP_ENV_LOCK.read().await;
+        let state = test_state(vec![]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("mutation-buffered".into());
+        let path = "/api/v1/reference-chat/sess-1/submit?hostId=h";
+        let http = proxy_http(
+            &state,
+            "mutation-buffered",
+            Some(generation),
+            Method::POST,
+            path,
+            HeaderMap::new(),
+            br#"{"requestId":"req-buffered","text":"hi"}"#.to_vec(),
+        );
+        let peer = async {
+            let (mut data, _) = accept_proxied_request(
+                &base,
+                &mut notices,
+                b"POST /api/v1/reference-chat/sess-1/submit",
+            )
+            .await;
+            // A body that streaming would start forwarding at once, then the channel is lost.
+            send_wire(
+                &mut data,
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"ok",
+            )
+            .await;
+            data.close(None).await.unwrap();
+        };
+        let (response, ()) = timeout(Duration::from_secs(10), async { tokio::join!(http, peer) })
+            .await
+            .unwrap();
+        let response = response.expect("a lost mutation answer is typed uncertainty");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "OPERATION_OUTCOME_UNKNOWN");
+        assert_eq!(body["requestId"], "req-buffered");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn head_phase_timeout_keeps_relay_stage_header() {
+        let _env = STREAM_HTTP_ENV_LOCK.read().await;
+        let state = test_state(vec![]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("head-timeout".into());
+        let http_fut = get_path(
+            &state,
+            "head-timeout",
+            generation,
+            "/api/v1/workspace/projects",
+        );
+        tokio::pin!(http_fut);
+        let accepted =
+            accept_proxied_request(&base, &mut notices, b"GET /api/v1/workspace/projects");
+        let (mut data, _) = tokio::select! {
+            res = &mut http_fut => panic!("completed prematurely: {:?}", res.map(|r| r.status())),
+            accepted = accepted => accepted,
+        };
+        // The head never completes: no blank line ends it.
+        let partial = send_wire(&mut data, b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n");
+        tokio::select! {
+            res = &mut http_fut => panic!("completed prematurely: {:?}", res.map(|r| r.status())),
+            () = partial => {}
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(41)).await;
+        let res = http_fut.await.expect("a stage timeout is a response");
+        assert_eq!(res.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(
+            res.headers()
+                .get(RELAY_STAGE_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT)
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn filtered_headers_identical_in_streamed_mode() {
+        let _env = STREAM_HTTP_ENV_LOCK.read().await;
+        let state = test_state(vec![]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("stream-headers".into());
+        let body = pattern_body(100 * 1024);
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: a=b\r\nClear-Site-Data: \"*\"\r\nService-Worker-Allowed: /\r\nCache-Control: public\r\nConnection: x-hop\r\nX-Hop: 1\r\nX-Keep: yes\r\nX-Keep: twice\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut wire = head.clone().into_bytes();
+        wire.extend_from_slice(&body);
+        let buffered = parse_http_response(&wire, false, true).unwrap().unwrap();
+        let (response, _data) = tokio::join!(
+            get_path(&state, "stream-headers", generation, "/api/v1/capabilities"),
+            async {
+                let (mut data, _) =
+                    accept_proxied_request(&base, &mut notices, b"GET /api/v1/capabilities").await;
+                send_wire(&mut data, head.as_bytes()).await;
+                for chunk in body.chunks(MAX_MESSAGE_SIZE) {
+                    send_wire(&mut data, chunk).await;
+                }
+                data
+            }
+        );
+        let response = response.unwrap();
+        let mut streamed = response.headers().clone();
+        assert_eq!(
+            streamed.remove(header::CONTENT_LENGTH).unwrap(),
+            body.len().to_string().as_str(),
+            "a streamed identity body forwards its length"
+        );
+        assert_eq!(&streamed, buffered.headers());
+        assert_eq!(streamed["content-type"], "text/plain");
+        assert!(!streamed.contains_key("x-hop") && !streamed.contains_key("set-cookie"));
+        assert_eq!(
+            to_bytes(response.into_body(), usize::MAX).await.unwrap()[..],
+            body[..]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_kill_switch_restores_buffered_mode() {
+        let _env = STREAM_HTTP_ENV_LOCK.write().await;
+        // Head plus part of a body, then the host is gone: a buffered relay answers 502, a
+        // streaming relay has already answered 200 and aborts the body.
+        async fn truncated(
+            state: &RelayState,
+            base: &str,
+            machine: &str,
+        ) -> Result<Response, StatusCode> {
+            let (generation, mut notices, _grants) = state.register_control_channel(machine.into());
+            let (response, ()) = tokio::join!(
+                get_path(state, machine, generation, "/api/v1/capabilities"),
+                async {
+                    let (mut data, _) =
+                        accept_proxied_request(base, &mut notices, b"GET /api/v1/capabilities")
+                            .await;
+                    let mut wire = identity_head(200 * 1024).into_bytes();
+                    wire.extend_from_slice(&[b'x'; 1000]);
+                    send_wire(&mut data, &wire).await;
+                    data.close(None).await.unwrap();
+                }
+            );
+            response
+        }
+        let state = test_state(vec![]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        unsafe {
+            std::env::set_var("FERRYX_RELAY_STREAM_HTTP", "0");
+        }
+        let buffered = truncated(&state, &base, "kill-switch-off").await;
+        unsafe {
+            std::env::remove_var("FERRYX_RELAY_STREAM_HTTP");
+        }
+        assert_eq!(buffered.err(), Some(StatusCode::BAD_GATEWAY));
+        let streamed = truncated(&state, &base, "kill-switch-on").await.unwrap();
+        assert_eq!(streamed.status(), StatusCode::OK);
+        assert!(to_bytes(streamed.into_body(), usize::MAX).await.is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn streamed_body_closes_on_suspension_reason() {
+        let _env = STREAM_HTTP_ENV_LOCK.read().await;
+        let state = test_state(vec![]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("stream-suspend".into());
+        let body = pattern_body(1024 * 1024);
+        let (response, (mut data, session_id)) = tokio::join!(
+            get_path(&state, "stream-suspend", generation, "/api/v1/capabilities"),
+            async {
+                let (mut data, session_id) =
+                    accept_proxied_request(&base, &mut notices, b"GET /api/v1/capabilities").await;
+                send_wire(&mut data, identity_head(body.len()).as_bytes()).await;
+                send_wire(&mut data, &body[..32 * 1024]).await;
+                (data, session_id)
+            }
+        );
+        let mut stream = response.unwrap().into_body().into_data_stream();
+        timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let signal = state
+            .inner
+            .pending_sessions
+            .lock()
+            .get(&session_id)
+            .map(|entry| Arc::clone(&entry.suspension))
+            .expect("the streaming body keeps its session registered");
+        signal.send_replace(Some(SUSPENSION_REASON.to_string()));
+        until_relay_hangs_up(&mut data).await;
+        let ended = timeout(Duration::from_secs(5), async {
+            loop {
+                match stream.next().await {
+                    Some(Ok(_)) => {}
+                    other => break other,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(ended, Some(Err(_))),
+            "a suspended body must abort, not end cleanly"
+        );
+        assert_eq!(pooled(&state, "stream-suspend"), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn slow_client_send_timeout_aborts_without_pooling() {
+        let _env = STREAM_HTTP_ENV_LOCK.read().await;
+        let state = test_state(vec![]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("slow-client".into());
+        let body = pattern_body(4 * 1024 * 1024);
+        let (response, data) = tokio::join!(
+            get_path(&state, "slow-client", generation, "/api/v1/capabilities"),
+            async {
+                let (mut data, _) =
+                    accept_proxied_request(&base, &mut notices, b"GET /api/v1/capabilities").await;
+                send_wire(&mut data, identity_head(body.len()).as_bytes()).await;
+                data
+            }
+        );
+        // The client never reads, so the pump fills its queue and waits on it.
+        let response = response.unwrap();
+        let (mut sink, mut hangup) = data.split();
+        let sender = tokio::spawn(async move {
+            for chunk in body.chunks(MAX_MESSAGE_SIZE) {
+                if sink
+                    .send(TMessage::Binary(chunk.to_vec().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        // Real time on purpose: under a paused clock the runtime can jump past the bound before
+        // it delivers the hang-up the pump's timeout caused.
+        let closed = timeout(TRANSFER_TIMEOUT + Duration::from_secs(15), async {
+            loop {
+                match hangup.next().await {
+                    None | Some(Err(_)) | Some(Ok(TMessage::Close(_))) => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await;
+        assert!(
+            closed.is_ok(),
+            "a client that stops reading must not pin the channel"
+        );
+        assert_eq!(pooled(&state, "slow-client"), 0);
+        assert!(to_bytes(response.into_body(), usize::MAX).await.is_err());
+        sender.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn small_complete_response_returned_buffered_and_pooled() {
+        let _env = STREAM_HTTP_ENV_LOCK.read().await;
+        let state = test_state(vec![]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("small-buffered".into());
+        let body = pattern_body(1000);
+        let (response, _data) = tokio::join!(
+            get_path(&state, "small-buffered", generation, "/api/v1/capabilities"),
+            async {
+                let (mut data, _) =
+                    accept_proxied_request(&base, &mut notices, b"GET /api/v1/capabilities").await;
+                // The head and the body arrive in separate messages.
+                send_wire(&mut data, identity_head(body.len()).as_bytes()).await;
+                send_wire(&mut data, &body).await;
+                data
+            }
+        );
+        let response = response.unwrap();
+        // Pooled before the body is read: a caller that drops it unread leaks nothing.
+        assert_eq!(pooled(&state, "small-buffered"), 1);
+        assert_eq!(
+            to_bytes(response.into_body(), usize::MAX).await.unwrap()[..],
+            body[..]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn device_token_check_returns_pooled_channel() {
+        let _env = STREAM_HTTP_ENV_LOCK.read().await;
+        let state = test_state(vec![]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let (_generation, mut notices, _grants) =
+            state.register_control_channel("token-pool".into());
+        let devices = br#"[{"id":"d1","name":"phone"}]"#;
+        let (authorized, _data) = tokio::join!(
+            state.authorize_device_token("token-pool", "fresh-device-token"),
+            async {
+                let (mut data, _) =
+                    accept_proxied_request(&base, &mut notices, b"GET /api/v1/devices").await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    devices.len()
+                );
+                send_wire(&mut data, head.as_bytes()).await;
+                send_wire(&mut data, devices).await;
+                data
+            }
+        );
+        assert_eq!(authorized, Ok(true));
+        assert_eq!(
+            pooled(&state, "token-pool"),
+            1,
+            "the status-only check must not leak the channel"
+        );
+        server.abort();
+    }
 
     #[tokio::test]
     async fn data_channel_is_reused_across_http_requests() {

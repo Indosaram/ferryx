@@ -516,7 +516,7 @@ pub const CATALOG: &[Command] = &[
     },
     Command {
         name: "direct",
-        summary: "Show direct-path telemetry or probe request latency over one pinned route",
+        summary: "Show direct-path telemetry, probe request latency over one pinned route, or classify this machine's NAT",
         output: "json",
         subcommands: &[
             sub!("status", &[], &[JSON]),
@@ -525,13 +525,14 @@ pub const CATALOG: &[Command] = &[
                 &[],
                 &[required!("--machine"), required!("--route"), value!("--samples")],
             ),
+            sub!("nat", &[], &[JSON]),
         ],
         exit_codes: &[
             ("0", "ok"),
             ("2", "usage error"),
             ("3", "the named route is unavailable (reason json; a probe never falls back)"),
             ("4", "daemon too old to report direct-path status"),
-            ("5", "daemon unavailable or other failure"),
+            ("5", "daemon unavailable, no STUN server resolved, or other failure"),
         ],
     },
     Command {
@@ -967,7 +968,7 @@ mod tests {
             .iter()
             .map(|sub| sub["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["status", "probe"]);
+        assert_eq!(names, ["status", "probe", "nat"]);
         for code in [
             EXIT_OK,
             EXIT_USAGE,

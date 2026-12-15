@@ -9,10 +9,14 @@
 //!   check), an 8 MiB-class `GET /api/v1/capabilities` body (identity or chunked framing, chosen
 //!   per request by the `x-relay-perf-framing` header) and a terminal WebSocket that echoes probe
 //!   messages, discards client data and streams paced output on request. Prints `READY` once the
-//!   relay accepted the control channel. `--advertise-ws-bridge` is recorded but inert until the
-//!   daemon can advertise the ws-bridge capability.
+//!   relay accepted the control channel. Without `--advertise-ws-bridge` it sets
+//!   `FERRYX_RELAY_WS_BRIDGE=0`, so the daemon omits the ws-bridge capability and the relay keeps
+//!   the duplex bridge.
 //! - `probe`: waits (bounded) for the relay's `/healthz`; exits 3 with `relay not reachable`.
 //! - `m1`: timed GETs of the capabilities body through the relay; one JSON line per run.
+//! - `truncated`: one identity GET, one GET whose gateway connection fails after 1 MiB of a
+//!   chunked body, then one more identity GET; one JSON line saying whether the client saw the
+//!   body abort and whether the next request ran on a fresh data channel.
 //! - `m2`: paced browser terminal streams through the relay's WebSocket bridge with a 10 Hz echo
 //!   RTT probe; one JSON line per run.
 //! - `summarize`: joins the client JSON lines with the relay, daemon and socket samples into one
@@ -27,7 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message as GatewayMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -46,6 +50,11 @@ use tokio_tungstenite::tungstenite::Message as ClientMessage;
 const BODY_BYTES: usize = 8 * 1024 * 1024 - 64 * 1024;
 const CHUNK_BYTES: usize = 64 * 1024;
 const FRAMING_HEADER: &str = "x-relay-perf-framing";
+/// Names the gateway TCP connection (its peer port) that served a request: one per relay data
+/// channel, so two requests on one pooled channel share it.
+const CONN_HEADER: &str = "x-relay-perf-conn";
+/// The `truncated` framing sends this much of a chunked body, then fails the connection.
+const TRUNCATE_AFTER_BYTES: usize = 1024 * 1024;
 const TERMINAL_ID: &str = "relay-perf";
 const MIB: f64 = 1024.0 * 1024.0;
 /// Samples are taken every 200 ms; a window closes on the first sample at or after its end.
@@ -157,6 +166,7 @@ async fn main() {
             "daemon" => daemon(&args).await,
             "probe" => probe(&args).await,
             "m1" => m1(&args).await,
+            "truncated" => truncated(&args).await,
             "m2" => m2(&args).await,
             "summarize" => summarize(&args),
             other => Err(Failure {
@@ -203,27 +213,37 @@ async fn devices(State(gateway): State<Gateway>, headers: HeaderMap) -> Response
     Json(json!([])).into_response()
 }
 
-async fn capabilities(State(gateway): State<Gateway>, headers: HeaderMap) -> Response {
+async fn capabilities(
+    State(gateway): State<Gateway>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
     if !authorized(&headers, &gateway.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let chunked = headers
+    let framing = headers
         .get(FRAMING_HEADER)
-        .is_some_and(|value| value.as_bytes() == b"chunked");
-    let content_type = [(CONTENT_TYPE, "application/octet-stream")];
-    if !chunked {
-        return (content_type, gateway.body.clone()).into_response();
-    }
-    // A stream without a size hint goes out with `Transfer-Encoding: chunked`.
+        .map(|value| value.as_bytes())
+        .unwrap_or_default();
+    let head = [
+        (CONTENT_TYPE.as_str(), "application/octet-stream".to_owned()),
+        (CONN_HEADER, peer.port().to_string()),
+    ];
     let body = gateway.body.clone();
-    let chunks = (0..body.len()).step_by(CHUNK_BYTES).map(move |start| {
-        Ok::<_, std::io::Error>(body.slice(start..(start + CHUNK_BYTES).min(body.len())))
-    });
-    (
-        content_type,
-        Body::from_stream(futures_util::stream::iter(chunks)),
-    )
-        .into_response()
+    let len = match framing {
+        b"chunked" => body.len(),
+        b"truncated" => TRUNCATE_AFTER_BYTES,
+        _ => return (head, body).into_response(),
+    };
+    // A stream without a size hint goes out with `Transfer-Encoding: chunked`; a failed stream
+    // makes the gateway drop the connection mid-body, as a host lost mid-response would.
+    let chunks = (0..len)
+        .step_by(CHUNK_BYTES)
+        .map(move |start| Ok(body.slice(start..(start + CHUNK_BYTES).min(len))))
+        .chain(
+            (len < BODY_BYTES).then(|| Err(std::io::Error::other("harness: host lost mid-body"))),
+        );
+    (head, Body::from_stream(futures_util::stream::iter(chunks))).into_response()
 }
 
 async fn terminal(
@@ -326,10 +346,9 @@ async fn daemon(args: &Args) -> Outcome {
     let machine_id = args.text("machine-id")?.to_owned();
     let token = args.token()?;
     let ready_secs: u64 = args.number("ready-timeout-secs", 20)?;
-    if args.flag("advertise-ws-bridge") {
-        eprintln!(
-            "relay_perf daemon: --advertise-ws-bridge recorded; inert until the daemon ws-bridge capability exists"
-        );
+    if !args.flag("advertise-ws-bridge") {
+        // Read by the relay client at every control connect; set before the client starts.
+        std::env::set_var("FERRYX_RELAY_WS_BRIDGE", "0");
     }
 
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -350,7 +369,13 @@ async fn daemon(args: &Args) -> Outcome {
                     .collect::<Vec<u8>>(),
             ),
         });
-    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+    });
 
     let client = RelayClient::with_gateway(relay.clone(), token, gateway_addr.to_string())
         .with_machine_id(machine_id);
@@ -503,6 +528,71 @@ async fn m1(args: &Args) -> Outcome {
             "ttfbMs": millis(ttfb),
             "totalMs": millis(total),
         }))?;
+    }
+    Ok(())
+}
+
+/// One GET as the `truncated` mode sees it: status, serving connection, body bytes and how the
+/// body ended (`None` when it ended cleanly).
+async fn fetch_outcome(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    framing: &str,
+) -> Result<(u16, String, usize, Option<String>), String> {
+    let mut response = client
+        .get(url)
+        .bearer_auth(token)
+        .header(FRAMING_HEADER, framing)
+        .send()
+        .await
+        .map_err(|err| format!("GET {url}: {err}"))?;
+    let status = response.status().as_u16();
+    let conn = response
+        .headers()
+        .get(CONN_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let mut bytes = 0usize;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => bytes += chunk.len(),
+            Ok(None) => return Ok((status, conn, bytes, None)),
+            Err(err) => return Ok((status, conn, bytes, Some(err.to_string()))),
+        }
+    }
+}
+
+async fn truncated(args: &Args) -> Outcome {
+    let relay = args.relay()?;
+    let machine = args.text("machine-id")?;
+    let token = args.token()?;
+    let mut out = JsonLines::open(args.text("out")?)?;
+    let url = format!("{relay}/host/{machine}/api/v1/capabilities");
+    let client = http_client()?;
+    let warm = fetch_outcome(&client, &url, &token, "identity").await?;
+    let cut = fetch_outcome(&client, &url, &token, "truncated").await?;
+    let next = fetch_outcome(&client, &url, &token, "identity").await?;
+    let aborted = cut.0 == 200 && cut.3.is_some() && cut.2 < BODY_BYTES;
+    let fresh = !next.1.is_empty() && next.1 != cut.1;
+    let whole = |outcome: &(u16, String, usize, Option<String>)| {
+        outcome.0 == 200 && outcome.2 == BODY_BYTES && outcome.3.is_none()
+    };
+    out.write(&json!({
+        "metric": "truncated",
+        "warm": {"status": warm.0, "conn": warm.1, "bytes": warm.2, "error": warm.3},
+        "truncated": {"status": cut.0, "conn": cut.1, "bytes": cut.2, "error": cut.3},
+        "next": {"status": next.0, "conn": next.1, "bytes": next.2, "error": next.3},
+        "truncatedReusedPooledChannel": cut.1 == warm.1,
+        "bodyAborted": aborted,
+        "nextOnFreshChannel": fresh,
+    }))?;
+    if !(whole(&warm) && aborted && fresh && whole(&next)) {
+        return Err(format!(
+            "truncated: expected a whole warm body, an aborted 200 and a whole next body on a fresh channel; got warm={warm:?} truncated={cut:?} next={next:?}"
+        )
+        .into());
     }
     Ok(())
 }

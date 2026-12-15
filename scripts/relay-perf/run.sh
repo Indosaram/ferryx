@@ -25,6 +25,8 @@
 #   --harness-host NAME     roster host to use instead of picking an idle one
 #   --out DIR               result root (<checkout>/.omo/evidence/relay-perf-wave2/relay-perf)
 #   --advertise-ws-bridge   pass --advertise-ws-bridge to the harness daemon
+#   --truncated             after M1, run the harness `truncated` check (a body cut after 1 MiB)
+#                           into raw/truncated.jsonl
 # Env: RELAY_PERF_VPS - ssh alias of the relay host (oracle-vps).
 # Exit: 0 done; 2 usage or a missing precondition; 3 relay not reachable or no idle Linux host;
 # 4 staging port reachable from outside; 1 anything else.
@@ -41,10 +43,10 @@ MACHINE_ID=relay-perf-harness
 # Evaluated on the relay host: run as the relay's service user against its user manager.
 AS_FERRYX='sudo -n -u ferryx env XDG_RUNTIME_DIR=/run/user/$(id -u ferryx)'
 
-usage() { sed -n '2,30p' "$0" >&2; exit 2; }
+usage() { sed -n '2,32p' "$0" >&2; exit 2; }
 
 label='' relay_bin='' port=18443 connect_port='' runs_m1=20 runs_m2=20 m2_secs=60
-rev=relay-perf-wave2 harness_host='' out_root=$REPO/.omo/evidence/relay-perf-wave2/relay-perf advertise=0
+rev=relay-perf-wave2 harness_host='' out_root=$REPO/.omo/evidence/relay-perf-wave2/relay-perf advertise=0 truncated=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --label) label=${2:?}; shift 2 ;;
@@ -58,6 +60,7 @@ while [ $# -gt 0 ]; do
     --harness-host) harness_host=${2:?}; shift 2 ;;
     --out) out_root=${2:?}; shift 2 ;;
     --advertise-ws-bridge) advertise=1; shift ;;
+    --truncated) truncated=1; shift ;;
     *) usage ;;
   esac
 done
@@ -110,6 +113,7 @@ teardown() {
     ssh -o BatchMode=yes "$harness_target" "pkill -f -- '$remote_run/relay_perf'; rm -f '$remote_run/token'" 2>/dev/null
   fi
   if [ "$staging" = 1 ]; then
+    vps "sudo -n journalctl _SYSTEMD_USER_UNIT=$UNIT.service --no-pager -o short-iso" >"$out/relay-journal.txt" 2>&1
     vps "$AS_FERRYX systemctl --user stop $UNIT 2>/dev/null; $AS_FERRYX systemctl --user reset-failed $UNIT 2>/dev/null;
          sudo -n rm -rf $PERF_DIR/home $PERF_DIR/account $PERF_DIR/machine_keys.json $PERF_DIR/token.env"
   fi
@@ -213,7 +217,7 @@ exit 0
 fi
 
 vps_addr=$5 vps_ip=$6 relay_pid=$7 port=$8 cport=$9 runs_m1=${10} runs_m2=${11} m2_secs=${12} machine=${13}
-advertise=${14} relay_sha=${15} relay_bin=${16} relay_clk=${17}
+advertise=${14} relay_sha=${15} relay_bin=${16} relay_clk=${17} truncated=${18:-0}
 harness_commit=$(cat harness-commit.txt)
 
 if command -v nc >/dev/null 2>&1; then
@@ -284,6 +288,11 @@ log "M1 identity x$runs_m1"
 ./relay_perf m1 "${common[@]}" --framing identity --runs "$runs_m1"
 log "M1 chunked x$runs_m1"
 ./relay_perf m1 "${common[@]}" --framing chunked --runs "$runs_m1"
+if [ "$truncated" = 1 ]; then
+  log "truncated body check"
+  ./relay_perf truncated --relay "$relay" --machine-id "$machine" --token-file token --out truncated.jsonl \
+    || log "truncated check failed (exit $?); see truncated.jsonl"
+fi
 log "M2 x$runs_m2 (${m2_secs}s each)"
 ./relay_perf m2 "${common[@]}" --runs "$runs_m2" --secs "$m2_secs"
 sleep 1
@@ -355,7 +364,7 @@ log "staging relay up: pid $relay_pid, port $port, binary $relay_bin ($relay_sha
 harness_rc=0
 ssh -A -o BatchMode=yes "$harness_target" bash -l "$remote_run/harness.sh" measure "$remote_run" "$rev" "$label" \
   "$vps_addr" "$vps_ip" "$relay_pid" "$port" "$connect_port" "$runs_m1" "$runs_m2" "$m2_secs" "$MACHINE_ID" \
-  "$advertise" "$relay_sha" "$relay_bin" "$relay_clk" </dev/null >>"$out/harness.log" 2>&1 || harness_rc=$?
+  "$advertise" "$relay_sha" "$relay_bin" "$relay_clk" "$truncated" </dev/null >>"$out/harness.log" 2>&1 || harness_rc=$?
 
 ssh -o BatchMode=yes "$harness_target" "rm -f '$remote_run/token' '$remote_run/relay_perf'; tar -C '$remote_run' -czf - ." \
   | tar -xzf - -C "$out/raw" || log "could not copy the raw results back from $harness_host"
