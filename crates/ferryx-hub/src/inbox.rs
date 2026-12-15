@@ -761,16 +761,10 @@ fn group_digest_rows(rows: Vec<DigestRow>) -> Vec<DigestGroup> {
             actions[index] = row
                 .action
                 .as_deref()
-                .map(|action| digest_text_line(action, DIGEST_WHAT_CHARS))
-                .filter(|action| !action.is_empty());
+                .and_then(|action| digest_what(&row.source, action));
         }
         if group.what.is_none() {
-            let snippet = match row.source.as_str() {
-                "cron" => strip_cron_boilerplate(&row.snippet),
-                _ => row.snippet.as_str(),
-            };
-            group.what =
-                Some(digest_text_line(snippet, DIGEST_WHAT_CHARS)).filter(|what| !what.is_empty());
+            group.what = digest_what(&row.source, &row.snippet);
         }
     }
     for (group, action) in groups.iter_mut().zip(actions) {
@@ -782,6 +776,16 @@ fn group_digest_rows(rows: Vec<DigestRow>) -> Vec<DigestGroup> {
 }
 
 /// A cron failure snippet opens with "cron script failed with Some(N): "; the cause follows it.
+/// What to do on one owner line: `text` without the cron failure prefix (a cron item stores
+/// the same failure text as its snippet and its proposed action) as one clean line.
+fn digest_what(source: &str, text: &str) -> Option<String> {
+    let text = match source {
+        "cron" => strip_cron_boilerplate(text),
+        _ => text,
+    };
+    Some(digest_text_line(text, DIGEST_WHAT_CHARS)).filter(|what| !what.is_empty())
+}
+
 fn strip_cron_boilerplate(snippet: &str) -> &str {
     let trimmed = snippet.trim_start();
     trimmed
@@ -1036,23 +1040,27 @@ pub async fn build_scheduled_digest(
             usage.digest_line()
         )
     };
-    let auth = (!errors.is_empty()).then(|| {
-        let mut block = locale
+    let auth = (!errors.is_empty()).then(|| DigestBlock {
+        heading: locale
             .pick("## 다시 로그인 필요", "## Source authentication")
-            .to_owned();
-        for (source,) in &errors {
-            let label = crate::owner_alert::source_label(source);
-            block.push_str(&if locale.is_korean() {
-                format!("\n- [{label}] 로그인 만료")
-            } else {
-                format!("\n- [{source}] login required")
-            });
-        }
-        block
+            .to_owned(),
+        lines: errors
+            .iter()
+            .map(|(source,)| {
+                let line = if locale.is_korean() {
+                    let label = crate::owner_alert::source_label(source);
+                    format!("- [{}] 로그인 만료", digest_text_line(label, 40))
+                } else {
+                    format!("- [{}] login required", digest_text_line(source, 40))
+                };
+                (line, 1)
+            })
+            .collect(),
+        hidden: 0,
     });
-    let mut tail: Vec<String> = bot_digest_line(bot).into_iter().collect();
+    let bot_line = bot_digest_line(bot);
     let remediation = crate::cron_remediate::digest_section(pool, now).await?;
-    if failed > 0 || remediation.is_some() {
+    let cron = (failed > 0 || remediation.is_some()).then(|| {
         let mut lines = Vec::new();
         if failed > 0 {
             let line = if locale.is_korean() {
@@ -1071,25 +1079,33 @@ pub async fn build_scheduled_digest(
                 lines.push((line, 1));
             }
         }
-        let fixed = tail
-            .iter()
-            .chain(&auth)
-            .map(|block| block.len() + 2)
-            .sum::<usize>()
-            + usage_line.len()
-            + 2;
-        let cron = DigestBlock {
+        DigestBlock {
             heading: locale.pick("## 크론", "## Cron").to_owned(),
             lines,
             hidden: 0,
-        };
-        tail.push(cron.render(DIGEST_TAIL_MAX_BYTES.saturating_sub(fixed)));
+        }
+    });
+    // The cron and sign-in sections share what the bot and usage lines leave of the tail.
+    let fixed = bot_line.as_ref().map_or(0, |line| line.len() + 2) + usage_line.len();
+    let mut budget = DIGEST_TAIL_MAX_BYTES.saturating_sub(fixed);
+    let mut tail: Vec<String> = bot_line.into_iter().collect();
+    for block in [cron, auth].into_iter().flatten() {
+        let text = block.render(budget.saturating_sub(2));
+        budget = budget.saturating_sub(text.len() + 2);
+        tail.push(text);
     }
-    tail.extend(auth);
     tail.push(usage_line);
     let tail = tail.join("\n\n");
     let owner = owner.render(DIGEST_MAX_BYTES.saturating_sub(tail.len() + 2));
-    Ok(Some(format!("{owner}\n\n{tail}")))
+    let mut message = format!("{owner}\n\n{tail}");
+    if message.len() > DIGEST_MAX_BYTES {
+        let mut end = DIGEST_MAX_BYTES;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+    }
+    Ok(Some(message))
 }
 
 #[cfg(test)]
@@ -1488,6 +1504,108 @@ mod tests {
             "{digest}"
         );
         eprintln!("QA failure: PASS");
+    }
+
+    /// A failing cron job stores "cron script failed with Some(1): boom" as both its snippet
+    /// and its proposed action; its digest line says only the cause.
+    #[tokio::test]
+    async fn a_cron_failure_line_says_only_the_cause() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        let at = (now - TimeDelta::hours(1)).to_rfc3339();
+        let mut tx = pool.begin_write().await.unwrap();
+        crate::schedule::upsert_cron_owner_item(
+            &mut tx,
+            &crate::schedule::CronOwnerItem {
+                job_id: "job-a",
+                title: "job-a: 확인 필요 - failed: cron script failed with Some(1): boom",
+                action: "cron script failed with Some(1): boom",
+                reason: "failed",
+                lane_key: None,
+                at: &at,
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let digest = build_scheduled_digest(&pool, now).await.unwrap().unwrap();
+        assert!(digest.lines().any(|line| line == "- [크론] job-a: boom"), "{digest}");
+    }
+
+    /// Every section at once and each of them oversized (forty owner items with long links,
+    /// two hundred expired sign-ins with long source names, fifty failed cron runs, bot items)
+    /// still make one message of at most 3500 bytes that ends with the usage line.
+    #[tokio::test]
+    async fn an_oversized_day_still_fits_one_message() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ago = |h: i64| (now - TimeDelta::hours(h)).to_rfc3339();
+        for n in 0..40 {
+            let id = format!("o{n}");
+            let who = format!("발신자{n}");
+            owner_row(
+                &pool,
+                &id,
+                "mail",
+                &id,
+                (&who, "청구서 확인 부탁드립니다"),
+                &ago(1),
+                "open",
+            )
+            .await;
+            sqlx::query("UPDATE inbox_items SET link = ? WHERE id = ?")
+                .bind(format!("https://mail.google.com/mail/u/0/#inbox/{n:0>60}"))
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for n in 0..5 {
+            let id = format!("b{n}");
+            owner_row(&pool, &id, "kakao", &id, ("방", "예약"), &ago(2), "open").await;
+            sqlx::query("UPDATE inbox_decisions SET class = 'bot' WHERE item_id = ?")
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for n in 0..200 {
+            sqlx::query(
+                "INSERT INTO inbox_cursors(source, cursor, updated_at, error) VALUES(?, 'c', ?, 'auth_expired')",
+            )
+            .bind(format!("source-with-a-rather-long-name-{n:0>40}"))
+            .bind(ago(1))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        for n in 0..50 {
+            sqlx::query(
+                "INSERT INTO cron_runs(id, job_id, status, started_at, finished_at, output) VALUES(?, 'job', 'failed', ?, ?, '')",
+            )
+            .bind(format!("r{n}"))
+            .bind(ago(2))
+            .bind(ago(2))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let digest = build_scheduled_digest(&pool, now).await.unwrap().unwrap();
+        assert!(digest.len() <= DIGEST_MAX_BYTES, "{} bytes", digest.len());
+        assert_eq!(crate::chat::mrkdwn::render(&digest).len(), 1);
+        assert!(digest.starts_with("## 대표 확인 필요 — 40곳, 40건\n- [메일] "), "{digest}");
+        assert!(digest.contains("\n## 다시 로그인 필요\n"), "{digest}");
+        assert!(digest.contains("\n봇이 처리할 수 있는 항목 5건"), "{digest}");
+        assert!(
+            digest
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("사용량: 최근 24시간 크론 실행 50회"),
+            "{digest}"
+        );
     }
 
     #[tokio::test]
