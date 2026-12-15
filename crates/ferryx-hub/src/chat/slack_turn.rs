@@ -660,8 +660,18 @@ pub fn apply_commitments(report: &mut crate::report_gate::Report, commitments: C
 
 /// The one notice of a turn the hub truly cannot deliver: no resume lane could be queued, so
 /// the message will not be answered unless the owner sends it again. States what happened and
-/// what the owner should do, with no internal name in it.
-fn undeliverable_notice() -> String {
+/// what the owner should do, with no internal name in it. A `failure` that carries
+/// [`omo_client::REFLECTION_BUSY`] also names that cause: the bot's memory reflection run held
+/// the engine, which the owner can wait out instead of suspecting the message itself.
+fn undeliverable_notice(failure: &str) -> String {
+    if failure.contains(omo_client::REFLECTION_BUSY) {
+        let reason = omo_client::owner_failure_reason(failure);
+        let text = crate::locale::text(
+            &format!("메시지를 엔진에 전달하지 못했고 자동 재시도도 걸지 못했어요 ({reason}). 잠시 뒤 다시 보내 주세요."),
+            &format!("I couldn't hand the message to the engine or schedule an automatic retry ({reason}). Please send it again in a moment."),
+        );
+        return format!("\u{26a0}\u{fe0f} {text}");
+    }
     format!("\u{26a0}\u{fe0f} {}", crate::locale::text(
         "메시지를 엔진에 전달하지 못했고 자동 재시도도 걸지 못했어요. 잠시 뒤 다시 보내 주세요.",
         "I couldn't hand the message to the engine or schedule an automatic retry. Please send it again in a moment.",
@@ -761,7 +771,7 @@ async fn notify_unqueued(
             // A prompt the engine never acknowledged says that plainly; any other failure keeps
             // its own reason, which is the only thing the owner can act on.
             let notice = if failure.contains(omo_client::TURN_START_ACK_TIMEOUT) {
-                undeliverable_notice()
+                undeliverable_notice(failure)
             } else {
                 omo_client::owner_failure_text(failure)
             };
@@ -870,7 +880,7 @@ async fn notify_ack_failure_for(
         }
     }
     let reply_key = SessionKey::new("slack", None::<String>, channel, turn.reply_thread.clone(), "owner").storage_key();
-    let notice = undeliverable_notice();
+    let notice = undeliverable_notice(&failure);
     // Several owner turns failing together would each claim a notice: the same text already
     // queued to this conversation within the window is recorded as a duplicate, not posted again.
     // The check, the outbox row and the receipt commit in one write transaction, so two
@@ -3354,8 +3364,80 @@ mod tests {
         assert_eq!(ack_notices(&pool).await, vec![("queued".to_owned(), Some(id))]);
         let text: String = sqlx::query_scalar("SELECT text FROM chat_outbox WHERE id=?")
             .bind(id).fetch_one(&pool).await.unwrap();
-        assert_eq!(text, undeliverable_notice());
+        assert_eq!(
+            text,
+            undeliverable_notice(omo_client::TURN_START_ACK_TIMEOUT)
+        );
         assert_eq!(outbox_count(&pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_reflection_busy_ack_notice_names_the_cause() {
+        let pool = crate::storage::memory().await.unwrap();
+        let (base, calls) = super::super::slack_web::mock::serve_scripted("UBOT", Vec::new()).await;
+        let busy = format!(
+            "{}: {}",
+            omo_client::REFLECTION_BUSY,
+            omo_client::TURN_START_ACK_TIMEOUT
+        );
+        let busy_result: Result<omo_client::TurnOutcome> =
+            Err(crate::HubError::message(busy.clone()));
+        // Supervised owner turns stay off the resume ladder, so their ACK timeout ends in the
+        // one undeliverable notice.
+        for ts in ["busy.1", "plain.1"] {
+            crate::supervisor::obligations::open_obligation(
+                &pool,
+                "slack",
+                "D1",
+                ts,
+                Some("D1"),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        super::super::slack::with_test_api(base, "xoxb-test".into(), async {
+            let turn = ack_turn("busy.1");
+            settle_failure(&pool, &turn, &busy, "busy.1", &busy_result).await;
+            // The same owner turn failing again keeps its one notice.
+            settle_failure(&pool, &turn, &busy, "busy.1", &busy_result).await;
+            settle_failure(
+                &pool,
+                &ack_turn("plain.1"),
+                omo_client::TURN_START_ACK_TIMEOUT,
+                "plain.1",
+                &ack_timeout(),
+            )
+            .await;
+        })
+        .await;
+        let texts: Vec<String> = sqlx::query_scalar("SELECT text FROM chat_outbox ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        println!("QA: queued owner notices: {texts:#?}");
+        assert_eq!(texts.len(), 2, "one notice per owner turn: {texts:?}");
+        assert!(texts[0].contains("메모리 정리(reflection)"), "{}", texts[0]);
+        assert_eq!(texts[0], undeliverable_notice(&busy));
+        assert_eq!(
+            texts[1],
+            undeliverable_notice(omo_client::TURN_START_ACK_TIMEOUT)
+        );
+        assert!(!texts[1].contains("reflection"), "{}", texts[1]);
+        assert_eq!(ack_notices(&pool).await.len(), 2);
+        let posted = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| method == "chat.postMessage")
+            .count();
+        assert_eq!(posted, 0, "the notice goes through the outbox only");
+        let english = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
+            undeliverable_notice(&busy)
+        });
+        println!("QA: English owner notice: {english:?}");
+        assert!(english.contains("memory reflection run"), "{english}");
+        assert!(!english.contains("REFLECTION_BUSY"), "{english}");
     }
 
     #[tokio::test]
