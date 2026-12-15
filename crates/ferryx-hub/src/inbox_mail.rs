@@ -315,6 +315,113 @@ mod tests {
         assert_eq!(email_id_of("kakao:1"), None);
     }
 
+    fn sample(email_id: &str, sender: &str, subject: &str, category: Option<&str>) -> MailMessage {
+        MailMessage {
+            sender: sender.into(),
+            subject: subject.into(),
+            snippet: "see the message".into(),
+            ..message(email_id, "2026-12-14T01:00:00Z", category)
+        }
+    }
+
+    async fn decision_of(pool: &sqlx::SqlitePool, id: &str) -> Option<(String, String)> {
+        sqlx::query_as("SELECT class, reason FROM inbox_decisions WHERE item_id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Collected mail with real sender and subject headers: a security or billing notice is an
+    /// owner item, filed with no judge call; a newsletter is fyi; a mail the owner muted is left
+    /// for triage, which applies his rule.
+    #[tokio::test]
+    async fn collected_security_mail_is_an_owner_item_and_a_newsletter_is_fyi() {
+        let pool = crate::storage::memory().await.unwrap();
+        let rules = crate::inbox_prefilter::PrefilterRules::default();
+        let (items, _) = items_from(
+            &[
+                sample("e1", "Railway <team@railway.app>", "Security Incident Notification", Some("notification")),
+                sample("e2", "GitHub <noreply@github.com>", "[GitHub] Payment failed for your account", Some("notification")),
+                sample("e3", "Weekly <newsletter@brand.example>", "This week in tools", None),
+                sample("e4", "Muted Vendor <billing@vendor.example>", "Invoice 42", None),
+            ],
+            None,
+        );
+        crate::report_rules::record(
+            &pool,
+            &crate::report_rules::scope_from_alert("mail", Some("Muted Vendor <billing@vendor.example>"), None, None),
+            crate::report_rules::Effect::Mute,
+            "stop these",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(crate::inbox_sources::commit_with_rules(&pool, &items, &rules).await.unwrap(), 4);
+        let owner = Some(("owner".to_owned(), "account-critical mail".to_owned()));
+        assert_eq!(decision_of(&pool, "mail:acc:e1").await, owner);
+        assert_eq!(decision_of(&pool, "mail:acc:e2").await, owner);
+        assert_eq!(
+            decision_of(&pool, "mail:acc:e3").await,
+            Some(("fyi".to_owned(), "direct notification mail".to_owned()))
+        );
+        assert_eq!(decision_of(&pool, "mail:acc:e4").await, None, "the owner's mute decides in triage");
+    }
+
+    /// "Surfaced to the owner" is recorded only once his alert went out: not while the item is
+    /// only an owner decision, not when the report gate held the alert back, only after the
+    /// transport delivered it.
+    #[tokio::test]
+    async fn a_vendor_reply_is_recorded_surfaced_only_after_its_alert_was_delivered() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = crate::storage::now_rfc3339();
+        sqlx::query(
+            "INSERT INTO inbox_items(id, source, source_ref, author, title, snippet, received_at, raw_hash, collected_at)
+             VALUES('mail:acc:v1', 'mail', 'acc:v1', 'Vendor <sales@vendor.example>', 'Re: purchase order', 'we can ship', ?, 'h', ?)",
+        )
+        .bind(&now).bind(&now)
+        .execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO action_loop_outcomes(item_key, kind, source, line, status, attempts, enqueued_at, updated_at)
+             VALUES('inbox:mail:acc:v1', 'inbox', 'mail', 'Vendor reply', 'enqueued', 1, ?, ?)",
+        )
+        .bind(&now).bind(&now)
+        .execute(&pool).await.unwrap();
+        let record = |detail: &'static str| {
+            let pool = pool.clone();
+            async move {
+                crate::autonomy::record_outcome(
+                    &pool,
+                    "inbox:mail:acc:v1",
+                    "executed",
+                    None,
+                    Some(detail),
+                    &crate::autonomy::Readback::from_env(),
+                )
+                .await
+            }
+        };
+        let obligation = format!("{}mail:acc:v1", crate::owner_alert::OBLIGATION_PREFIX);
+        assert!(record("surfaced to owner").await.is_err(), "no alert at all");
+        sqlx::query("INSERT INTO delivery_obligations(id, state, body, updated_at) VALUES(?, 'suppressed', 'held', ?)")
+            .bind(&obligation).bind(&now)
+            .execute(&pool).await.unwrap();
+        assert!(record("surfaced to owner").await.is_err(), "the gate held it back");
+        sqlx::query("UPDATE delivery_obligations SET state = 'pending' WHERE id = ?")
+            .bind(&obligation)
+            .execute(&pool).await.unwrap();
+        assert!(record("대표에게 보고함").await.is_err(), "queued, not delivered");
+        // Handled without telling anyone is not a surfacing claim.
+        record("replied with the catalog").await.unwrap();
+        sqlx::query("UPDATE delivery_obligations SET state = 'delivered' WHERE id = ?")
+            .bind(&obligation)
+            .execute(&pool).await.unwrap();
+        record("surfaced to owner").await.unwrap();
+        let detail: String = sqlx::query_scalar("SELECT detail FROM action_loop_outcomes WHERE item_key = 'inbox:mail:acc:v1'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(detail, "surfaced to owner");
+    }
+
     #[test]
     fn a_zele_cursor_reads_as_unix_seconds() {
         assert_eq!(cursor_instant(Some("1764583200")).unwrap().to_rfc3339(), "2025-12-01T10:00:00+00:00");

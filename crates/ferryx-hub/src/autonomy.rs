@@ -738,6 +738,14 @@ impl Readback {
     }
 }
 
+/// Whether an outcome detail says the owner was told about the item.
+fn claims_owner_told(detail: &str) -> bool {
+    let detail = detail.to_lowercase();
+    ["surfaced", "notified", "told", "alerted", "알렸", "보고했", "보고함", "전달했", "전달함"]
+        .iter()
+        .any(|word| detail.contains(*word))
+}
+
 /// `verified` sticks only when `{program} cal get {external_id}` prints the item key.
 pub async fn record_outcome(
     pool: &SqlitePool,
@@ -767,18 +775,23 @@ pub async fn record_outcome(
             "{item_key} is already verified and cannot be overwritten with {status}"
         )));
     }
-    if status == "executed" && external_id.is_none() {
+    if status == "executed" {
         if let Some(item_id) = item_key.strip_prefix("inbox:") {
             let kind: Option<String> =
                 sqlx::query_scalar("SELECT kind FROM action_loop_outcomes WHERE item_key = ?")
                     .bind(item_key)
                     .fetch_optional(pool)
                     .await?;
-            if kind.as_deref() == Some("inbox_owner")
+            // An owner item closed without an external action, or any item whose detail says
+            // the owner was told, is true only once his alert went out: the report gate sent it
+            // and the transport took the line (2026-12-14 audit: a vendor reply was recorded
+            // as "surfaced to owner" with no post at all).
+            let owner_item = matches!(kind.as_deref(), Some("inbox_owner" | "inbox_urgent"));
+            if ((owner_item && external_id.is_none()) || detail.is_some_and(claims_owner_told))
                 && !crate::owner_alert::delivered(pool, item_id).await?
             {
                 return Err(HubError::message(format!(
-                    "`{item_key}` needs the owner and the gateway has no delivered owner alert for it yet, so `executed` would claim he was told when he was not"
+                    "the gateway has no delivered owner alert for `{item_key}` yet, so this `executed` would claim the owner was told when he was not"
                 )));
             }
         }
