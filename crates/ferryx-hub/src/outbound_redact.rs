@@ -82,13 +82,44 @@ static URL_USERINFO: LazyLock<Regex> =
 static SLACK_WEBHOOK: LazyLock<Regex> = LazyLock::new(|| {
     regex(r#"(?i)(https?://hooks\.slack\.com/(?:services|workflows|triggers)/)([^\s<>|)"'\[]+)"#)
 });
-/// Secret-bearing URL query parameters; a value ends before `)` so a markdown link survives.
-static URL_PARAMS: LazyLock<Regex> = LazyLock::new(|| {
+/// Names of URL parameters that carry a secret, matched lowercase with `-` read as `_`
+/// (`x-api-token`, `X-Amz-Signature`).
+static SECRET_PARAM_NAMES: LazyLock<Regex> = LazyLock::new(|| {
     regex(concat!(
-        r"(?i)([?&](?:[a-z_]*token|code|[a-z_]*key|sig|signature|auth|session|magic|otp",
-        r#"|payment_key|[a-z_]*secret|auto_?login)=)([^&#\s<>|)"'\[]+)"#,
+        r"^(?:[a-z_]*token|code|[a-z_]*key|sig|[a-z_]*_sig|[a-z_]*signature|auth|session|magic",
+        r"|otp|payment_key|[a-z_]*secret|auto_?login)$",
     ))
 });
+/// Names whose values are ids, searches, refs or paths the owner needs (a Drive file id, a
+/// YouTube playlist, a search query, a branch), never masked for looking random.
+static PLAIN_PARAM_NAMES: LazyLock<Regex> = LazyLock::new(|| {
+    regex(concat!(
+        r"^(?:id|list|q|query|search|keywords?|ref|branch|next|continue",
+        r"|redirect(?:_uri|_url|_to)?|return(?:_to|_url|to)?)$",
+    ))
+});
+/// Percent escapes, single or double encoded.
+static PERCENT_ESCAPE: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"%(?:25)?([0-9A-Fa-f]{2})"));
+/// A URL parameter in a query (`?a=`, `&a=`, `&amp;a=`) or a fragment (`#token=`); the value
+/// ends before `)` so a markdown link survives.
+static URL_PARAMS: LazyLock<Regex> =
+    LazyLock::new(|| regex(r#"([?&#](?:amp;)?([A-Za-z0-9_.-]+)=)([^&#\s<>|)"'\[]+)"#));
+/// The same inside a percent-encoded URL, such as a redirect target
+/// (`target=https%3A%2F%2Fx%2F%3Fautologin%3D...`), single or double encoded. The value stops at
+/// an encoded `&` or `#` and at the encoded `%` that would start a double-encoded one.
+static ENCODED_URL_PARAMS: LazyLock<Regex> = LazyLock::new(|| {
+    regex(concat!(
+        r"(?i)(%(?:25)?(?:3F|26|23)([A-Za-z0-9_.-]+)%(?:25)?3D)",
+        r"((?:[A-Za-z0-9_.~!*+-]|%(?:25)?(?:[013-9A-F][0-9A-F]|2[0-247-9A-F]))+)",
+    ))
+});
+/// How long a random-looking parameter value must be to count as a secret whatever its name
+/// (`t=` of a payment link, `od=` of a mail sign-in link).
+const OPAQUE_PARAM_MIN: usize = 32;
+/// The longest letter/digit run such a value must have, so `+`/`-`/`_`-joined words
+/// (`rust+tokio+spawn`, `fix-ci-red-2026`) are not taken for a token.
+const OPAQUE_RUN_MIN: usize = 12;
 /// Password-like labels, an optional particle or label word (`비밀번호가`, `비밀번호 안내:`,
 /// `password is`), and the value. The value needs a digit or symbol, so prose such as
 /// "비밀번호를 변경하세요" or "password reset link" is left alone.
@@ -174,9 +205,8 @@ pub fn redact_with(text: &str, literals: &str) -> String {
     out = JSON_SECRETS
         .replace_all(&out, keep_both.as_str())
         .into_owned();
-    out = URL_PARAMS
-        .replace_all(&out, keep_label.as_str())
-        .into_owned();
+    out = mask_url_params(&out, &ENCODED_URL_PARAMS);
+    out = mask_url_params(&out, &URL_PARAMS);
     out = replace_ascii_bounded(&out, &PASSWORDS, |caps| {
         let value = &caps[3];
         let has_separator = !caps[2].is_empty();
@@ -195,6 +225,65 @@ pub fn redact_with(text: &str, literals: &str) -> String {
     replace_numbers(&out, &CODE_DIGITS, |text, range| {
         is_code(text, range, &labels)
     })
+}
+
+/// Masks the value of each `pattern` match (groups: 1 = everything up to the value, 2 = name,
+/// 3 = value) that [`secret_param`] calls a secret. A `#name=value` counts only inside a URL,
+/// so plain text such as `#key=value` stays.
+fn mask_url_params(text: &str, pattern: &Regex) -> String {
+    pattern
+        .replace_all(text, |caps: &Captures| {
+            let whole = caps.get(0).expect("group 0 always matches");
+            let in_url = || {
+                let before = &text[..whole.start()];
+                let word = before
+                    .rfind(|c: char| c.is_whitespace() || "<>|()\"'".contains(c))
+                    .map_or(before, |at| &before[at + 1..]);
+                word.contains("://")
+            };
+            if (!caps[1].starts_with('#') || in_url()) && secret_param(&caps[2], &caps[3]) {
+                format!("{}{REDACTED}", &caps[1])
+            } else {
+                caps[0].to_owned()
+            }
+        })
+        .into_owned()
+}
+
+/// A parameter is a secret by its name (`token`, `code`, `X-Amz-Signature`, ...) or because its
+/// value has token entropy: once percent-decoded, at least [`OPAQUE_PARAM_MIN`] characters of a
+/// base64 alphabet with upper case, lower case and digits and a letter/digit run of
+/// [`OPAQUE_RUN_MIN`]. Plain names ([`PLAIN_PARAM_NAMES`]), paths and URLs (`/...`, `x://`),
+/// hex ids (UUID, SHA, Notion) and joined words stay.
+fn secret_param(name: &str, value: &str) -> bool {
+    let name = name.to_ascii_lowercase().replace('-', "_");
+    if SECRET_PARAM_NAMES.is_match(&name) {
+        return true;
+    }
+    if PLAIN_PARAM_NAMES.is_match(&name) {
+        return false;
+    }
+    let value = PERCENT_ESCAPE.replace_all(value, |caps: &Captures| {
+        u8::from_str_radix(&caps[1], 16)
+            .ok()
+            .filter(u8::is_ascii)
+            .map_or_else(|| caps[0].to_owned(), |byte| char::from(byte).to_string())
+    });
+    let longest_run = value
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    value.len() >= OPAQUE_PARAM_MIN
+        && !value.starts_with('/')
+        && !value.contains("://")
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-=+/".contains(c))
+        && value.chars().any(|c| c.is_ascii_digit())
+        && value.chars().any(|c| c.is_ascii_uppercase())
+        && value.chars().any(|c| c.is_ascii_lowercase())
+        && longest_run >= OPAQUE_RUN_MIN
 }
 
 /// Replaces `literal` everywhere except inside an existing [`REDACTED`] marker, so a literal
@@ -970,6 +1059,146 @@ mod tests {
             masked("https://pin.it/a?code=99887766&auth=zz&sig=s1"),
             "https://pin.it/a?code=[redacted]&auth=[redacted]&sig=[redacted]"
         );
+    }
+
+    /// Shapes of the links task 31 found still unmasked in old bot posts (synthetic values of the
+    /// same length and alphabet): a clone.is `#token=` fragment, a Pinterest sign-in mail link with
+    /// an opaque `od=` and an autologin token inside the percent-encoded `target=`, and a payment
+    /// link whose long `t=` sits next to `code=`.
+    #[test]
+    fn fragment_encoded_and_opaque_url_tokens_are_masked() {
+        let token = "kQ7xZ2mN4pR8sT1vW3yB5_dF6gH9jK0lM2nP4qR6-sT";
+        let od = "Vb8xR2pL".repeat(23);
+        let user = "AbCdEfGhIjKlMnOpQrStUvWx";
+        let pairs = [
+            (
+                format!("https://clone.is/AbCdEf123456#token={token}"),
+                "https://clone.is/AbCdEf123456#token=[redacted]".to_owned(),
+            ),
+            (
+                format!("<https://clone.is/AbCdEf123456#token={token}|Clone 열기>"),
+                "<https://clone.is/AbCdEf123456#token=[redacted]|Clone 열기>".to_owned(),
+            ),
+            (
+                format!("https://abcdefghijklm.co.kr/abcdefghijklmn?code=12345678&t={token}"),
+                "https://abcdefghijklm.co.kr/abcdefghijklmn?code=[redacted]&t=[redacted]"
+                    .to_owned(),
+            ),
+            (
+                format!("https://abcdefghijklm.co.kr/abcdefghijklmn?code=1&amp;t={token} 예약"),
+                "https://abcdefghijklm.co.kr/abcdefghijklmn?code=[redacted]&amp;t=[redacted] 예약"
+                    .to_owned(),
+            ),
+            (
+                format!(
+                    "https://www.pinterest.com/email/click/?user_id={user}&od={od}%3D%3D\
+                     &target=https%3A%2F%2Fwww.pinterest.com%2Fautologin%2F%3Fautologin_token%3D\
+                     {token}%26next%3D%252Fhome%252Fpins"
+                ),
+                format!(
+                    "https://www.pinterest.com/email/click/?user_id={user}&od=[redacted]\
+                     &target=https%3A%2F%2Fwww.pinterest.com%2Fautologin%2F%3Fautologin_token%3D\
+                     [redacted]%26next%3D%252Fhome%252Fpins"
+                ),
+            ),
+            (
+                format!(
+                    "go?target=https%253A%252F%252Fx.co%252F%253Fauto_login%253D{token}%2526a%253Db"
+                ),
+                "go?target=https%253A%252F%252Fx.co%252F%253Fauto_login%253D[redacted]%2526a%253Db"
+                    .to_owned(),
+            ),
+            (
+                format!("go?target=https%3A%2F%2Fx.com%2Fgo%3Fs%3D{token}%23top"),
+                "go?target=https%3A%2F%2Fx.com%2Fgo%3Fs%3D[redacted]%23top".to_owned(),
+            ),
+        ];
+        check(
+            &pairs
+                .iter()
+                .map(|(raw, want)| (raw.as_str(), want.as_str()))
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn signed_url_signatures_and_hyphenated_secret_names_are_masked() {
+        let hex = "0123456789abcdef".repeat(4);
+        let pairs = [
+            (
+                format!(
+                    "https://b.s3.amazonaws.com/f.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256\
+                     &X-Amz-Expires=600&X-Amz-Signature={hex}"
+                ),
+                "https://b.s3.amazonaws.com/f.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256\
+                 &X-Amz-Expires=600&X-Amz-Signature=[redacted]"
+                    .to_owned(),
+            ),
+            (
+                format!("https://storage.googleapis.com/b/o?X-Goog-Signature={hex}&X-Goog-Date=1"),
+                "https://storage.googleapis.com/b/o?X-Goog-Signature=[redacted]&X-Goog-Date=1"
+                    .to_owned(),
+            ),
+            (
+                "https://x.co/f?Signature=abc123def&sig=0a1b2c3d".to_owned(),
+                "https://x.co/f?Signature=[redacted]&sig=[redacted]".to_owned(),
+            ),
+            (
+                "https://x.co/a?x-api-token=AbC123&x-auth-token=Zz9&api-key=k1&access-token=t2"
+                    .to_owned(),
+                "https://x.co/a?x-api-token=[redacted]&x-auth-token=[redacted]\
+                 &api-key=[redacted]&access-token=[redacted]"
+                    .to_owned(),
+            ),
+            (
+                "go?target=https%3A%2F%2Fx.co%2Fa%3Fx-api-token%3DAbC123%26b%3D1".to_owned(),
+                "go?target=https%3A%2F%2Fx.co%2Fa%3Fx-api-token%3D[redacted]%26b%3D1".to_owned(),
+            ),
+        ];
+        check(
+            &pairs
+                .iter()
+                .map(|(raw, want)| (raw.as_str(), want.as_str()))
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    /// Long values that look random by length alone but are ids, playlists, searches, paths or
+    /// branch names the owner needs, and `#name=value` outside a URL.
+    #[test]
+    fn owner_needed_link_values_and_plain_text_fragments_are_left_alone() {
+        for text in [
+            "https://www.google.com/search?q=rust+tokio+spawn+blocking+error+E0277",
+            "https://www.youtube.com/playlist?list=PLx9Kq2Lm8Rt4Vz7Yb1Nc5Df3Gh6Jk0Wp",
+            "https://drive.google.com/open?id=1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCd",
+            "https://docs.google.com/a?query=Q4Revenue2026ByRegionAndProductLineSummary",
+            "https://x.com/login?next=%2Fdashboard%2Fproject%2F12345%2Fsettings",
+            "https://x.com/login?redirect_uri=%2Fapp%2FAbCdEf1234567890GhIjKlMnOp",
+            "https://github.com/o/r/pull/123/files?ref=hsr-t35-reliability-followup-2026",
+            "https://x.co/p?slug=Fix-CI-Red-2026-12-15-Hub-Slack-Reliability",
+            "https://x.co/r?u=https%3A%2F%2Fexample.com%2FAbCdEf1234567890GhIjKl",
+            "설정 #key=AbCdEf1234567890GhIjKlMnOpQrSt12 참고",
+            "note #token=AbCdEf1234567890 in the doc",
+        ] {
+            assert_eq!(masked(text), text);
+        }
+    }
+
+    #[test]
+    fn identifiers_paths_and_short_values_in_urls_are_left_alone() {
+        for text in [
+            "https://www.notion.so/Plan-abc?p=0123456789abcdef0123456789abcdef&pm=s",
+            "https://x.com/a?id=123e4567-e89b-12d3-a456-426614174000",
+            "https://github.com/o/r/compare?sha=0123456789abcdef0123456789abcdef01234567",
+            "https://x.com/login?next=/settings/notifications/channel1234567890abcdef",
+            "https://github.com/o/r/blob/main/a.rs#L120-L140",
+            "https://x.com/r?target=https%3A%2F%2Fexample.com%2Fdocs%3Fpage%3D2%26lang%3Dko",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s",
+            "https://x.com/s?q=release+notes+2026",
+            "https://x.com/app#/settings?tab=profile",
+        ] {
+            assert_eq!(masked(text), text);
+        }
     }
 
     #[test]
