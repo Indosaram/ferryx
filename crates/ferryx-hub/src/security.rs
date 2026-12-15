@@ -73,6 +73,9 @@ pub fn destructive_or_external(effect: Option<Effect>, text: &str) -> Option<&'s
     if let Some(why) = effect.and_then(effect_reason) {
         return Some(why);
     }
+    if let Some(why) = fail_closed(text) {
+        return Some(why);
+    }
     for line in text.lines() {
         // An mhc permission title: `Command: $ <cmd>` and `  - <pattern>` lines.
         let line = line.trim();
@@ -84,6 +87,115 @@ pub fn destructive_or_external(effect: Option<Effect>, text: &str) -> Option<&'s
         }
     }
     None
+}
+
+/// Registry clients whose later `publish`/`push`/`upload` puts a release in public.
+const REGISTRY_CLIENTS: &[&str] = &[
+    "npm", "pnpm", "yarn", "bun", "cargo", "twine", "gem", "dotnet", "poetry", "uv",
+];
+/// Options whose value names packages or features, not a subcommand.
+const VALUE_OPTIONS: &[&str] = &["--features", "-f", "--filter", "--package", "-p", "-w"];
+const DELETE_PATH_RE: &str =
+    r"(^|/)(accounts?|users?|repos|repositories|orgs?|organizations)(/|$|\?)";
+
+/// Fail-closed scan of the whole text, whatever program, wrapper, quote or substitution
+/// carries it (`busybox`, `doas`, `su -c`, `script -c`, `ssh host --`, `$(...)`,
+/// backticks, `kubectl exec`, `find -exec`): over-asking is acceptable, under-asking is not.
+fn fail_closed(text: &str) -> Option<&'static str> {
+    let flat: String = text
+        .chars()
+        .map(|c| if "'\"`()$\\{}".contains(c) { ' ' } else { c })
+        .collect();
+    for part in flat.split(|c| matches!(c, ';' | '&' | '|' | '\n')) {
+        let tokens: Vec<String> = part.split_whitespace().map(scan_token).collect();
+        if let Some(why) = scan_tokens(&tokens) {
+            return Some(why);
+        }
+    }
+    None
+}
+
+fn scan_token(token: &str) -> String {
+    token.to_ascii_lowercase()
+}
+
+/// `token` is `word`, or a path to the program `word` (`/usr/bin/pkill`).
+fn named(token: &str, word: &str) -> bool {
+    token == word || token.strip_suffix(word).is_some_and(|dir| dir.ends_with('/'))
+}
+
+fn scan_tokens(tokens: &[String]) -> Option<&'static str> {
+    let has = |word: &str| tokens.iter().any(|token| named(token, word));
+    let after = |word: &str| tokens.iter().position(|token| named(token, word));
+    if has("pkill") || has("killall") {
+        return Some(KILL_MANY);
+    }
+    if let Some(kill) = after("kill") {
+        let pids = tokens[kill + 1..].iter().take_while(|token| is_pid_like(token));
+        let pids: Vec<String> = pids.cloned().collect();
+        // `xargs kill` and `find -exec kill {} +` kill whatever the input names.
+        let fed = tokens[..kill]
+            .iter()
+            .any(|t| matches!(t.as_str(), "xargs" | "-exec" | "-execdir"));
+        if fed || kills_many(&pids) {
+            return Some(KILL_MANY);
+        }
+    }
+    if let Some(push) = after("push").filter(|_| has("git")) {
+        if forced_push(&tokens[push..]) {
+            return Some("forced git push");
+        }
+    }
+    if let Some(why) = registry_publish(tokens) {
+        return Some(why);
+    }
+    if let Some(gh) = after("gh") {
+        if tokens[gh..].windows(2).any(|w| w[0] == "repo" && w[1] == "delete") {
+            return Some(ACCOUNT);
+        }
+    }
+    if has("vercel") && has("--prod") {
+        return Some(PUBLIC);
+    }
+    let client = ["curl", "http", "https", "xh", "wget", "gh"].iter().any(|c| has(c));
+    if client && deletes_resource(tokens) {
+        return Some(ACCOUNT);
+    }
+    None
+}
+
+fn is_pid_like(token: &str) -> bool {
+    let digits = token.trim_start_matches('-');
+    token.starts_with('-') || token == "0" || digits.chars().all(|c| c.is_ascii_digit())
+}
+
+/// `npm --registry URL publish`, `pnpm --filter pkg publish`, `cargo +nightly publish`,
+/// `gem push`, `dotnet nuget push`; not `cargo test publish` nor `--features publish`.
+fn registry_publish(tokens: &[String]) -> Option<&'static str> {
+    let client = tokens
+        .iter()
+        .position(|token| REGISTRY_CLIENTS.iter().any(|name| named(token, name)))?;
+    let rest = &tokens[client + 1..];
+    let cargo_test = named(&tokens[client], "cargo") && rest.iter().any(|t| t == "test");
+    for (i, token) in rest.iter().enumerate() {
+        let verb = matches!(token.as_str(), "publish" | "push" | "upload");
+        let valued = i > 0 && VALUE_OPTIONS.contains(&rest[i - 1].as_str());
+        if verb && !valued && !cargo_test {
+            return Some("publish");
+        }
+    }
+    None
+}
+
+/// `-X DELETE`, `-XDELETE`, `--request DELETE` or httpie's `DELETE` on an account, user,
+/// repository or organization path.
+fn deletes_resource(tokens: &[String]) -> bool {
+    static PATH: OnceLock<Regex> = OnceLock::new();
+    let path = PATH.get_or_init(|| Regex::new(DELETE_PATH_RE).expect("valid regex"));
+    let delete = tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "delete" | "-xdelete" | "--request=delete"));
+    delete && tokens.iter().any(|t| path.is_match(t))
 }
 
 /// [`destructive_or_external`] of one command line, and of every command it wraps
@@ -546,6 +658,35 @@ mod tests {
             "kill -9 `pgrep node`",
             "pgrep node | xargs -r kill -9",
             "GIT_SSH=x git push --force origin x",
+            // Attempt 3: fail-closed scan of the whole text.
+            "npm --registry https://registry.npmjs.org publish",
+            "npm -w pkg publish",
+            "pnpm --filter pkg publish",
+            "cargo +nightly publish",
+            "yarn npm publish",
+            "busybox sh -c 'pkill node'",
+            "busybox pkill node",
+            "doas pkill node",
+            "doas git push --force",
+            "su -c 'pkill node'",
+            "runuser -u x -- pkill node",
+            "script -qc 'git push --force' /dev/null",
+            "sudo --user root pkill node",
+            "ssh host -- pkill node",
+            "env -S 'pkill node'",
+            "kubectl exec pod -- pkill node",
+            "docker exec app killall node",
+            "find . -name '*.pid' -exec kill {} +",
+            "echo `pkill node`",
+            "echo $(git push --force origin x)",
+            "x=$(npm publish)",
+            "curl -XDELETE https://api.x/v1/accounts/42",
+            "gh api -X DELETE repos/o/r",
+            "http DELETE https://api.x/orgs/acme",
+            "gem push x.gem",
+            "dotnet nuget push pkg.nupkg",
+            "git push origin x --force-with-lease",
+            "/usr/bin/pkill node",
         ] {
             assert!(destructive_or_external(None, text).is_some(), "{text}");
         }
