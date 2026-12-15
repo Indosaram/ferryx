@@ -524,7 +524,7 @@ mod unsupported {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
@@ -705,7 +705,7 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    fn os_listing() -> String {
+    pub(crate) fn os_listing() -> String {
         #[cfg(target_os = "macos")]
         let (program, args) = ("pmset", &["-g", "assertions"][..]);
         #[cfg(target_os = "linux")]

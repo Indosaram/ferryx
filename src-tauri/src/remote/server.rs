@@ -15807,6 +15807,68 @@ mod tests {
         json["ticket"].as_str().expect("ticket").to_string()
     }
 
+    #[tokio::test]
+    async fn authenticated_remote_activity_and_socket_attach_take_the_awake_lease() {
+        use futures_util::StreamExt;
+
+        let state = Arc::new(RemoteGatewayState::new(
+            Arc::new(TerminalService::default()),
+            WorkspaceRegistry::new(),
+        ));
+        state.set_active_selection(RemoteActiveDesktopSelection {
+            workspace_id: Some("ws1".into()),
+            worktree_slug: Some("main".into()),
+            ..Default::default()
+        });
+        let pin = state
+            .auth_manager
+            .create_pairing_code(DevicePermission::Control);
+        let (token, _device) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "awake-lease")
+            .unwrap();
+        let (addr, stop_tx, task) = spawn_browser_test_gateway(Arc::clone(&state)).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let capabilities = format!("http://{addr}/api/v1/capabilities");
+
+        client.get(&capabilities).send().await.unwrap();
+        client
+            .get(&capabilities)
+            .header("Authorization", "Bearer not-a-device-token")
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            !state.activity_lease.wanted(),
+            "an unauthenticated request must not keep the host awake"
+        );
+
+        let resp = client
+            .post(format!("http://{addr}/api/v1/socket-ticket"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "target": "/api/v1/events" }))
+            .send()
+            .await
+            .unwrap();
+        let ticket: serde_json::Value = resp.json().await.unwrap();
+        assert!(
+            state.activity_lease.wanted(),
+            "an authenticated request keeps the host awake"
+        );
+
+        let ticket = ticket["ticket"].as_str().expect("ticket");
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/events?ticket={ticket}"))
+                .await
+                .expect("ws upgrade");
+        ws.next().await.expect("snapshot").expect("snapshot frame");
+        assert_eq!(state.activity_lease.sockets(), 1);
+
+        drop(ws);
+        let _ = stop_tx.send(());
+        task.abort();
+    }
+
     /// R4-3: the desktop scope is derived server-side from the authenticated
     /// connection's authoritative selection. A blank or forged query scope may never
     /// widen the visible inventory, identify may not return a hidden session, and

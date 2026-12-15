@@ -169,7 +169,27 @@ impl Default for ActivityLease {
 
 impl ActivityLease {
     pub fn new() -> Self {
+        // Unit tests across the crate build gateways; none of them may take a real OS assertion.
+        #[cfg(test)]
+        let power: Arc<dyn AwakePower> = Arc::new(tests::NoPower);
+        #[cfg(not(test))]
+        let power: Arc<dyn AwakePower> = Arc::new(SystemPower);
+        Self::with_power(power)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_system_power() -> Self {
         Self::with_power(Arc::new(SystemPower))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sockets(&self) -> usize {
+        self.shared.demand.lock().sockets
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wanted(&self) -> bool {
+        self.shared.demand.lock().wanted_at(Instant::now())
     }
 
     pub(crate) fn with_power(power: Arc<dyn AwakePower>) -> Self {
@@ -366,9 +386,21 @@ async fn drive(shared: Arc<Shared>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    pub(crate) struct NoPower;
+
+    impl AwakePower for NoPower {
+        fn acquire(&self) -> (Box<dyn Send>, bool) {
+            (Box::new(()), true)
+        }
+
+        fn battery_low(&self) -> bool {
+            false
+        }
+    }
 
     #[derive(Default)]
     struct FakePower {
@@ -546,5 +578,31 @@ mod tests {
         drop(lease);
         until_held(&mut status, false, SOON).await;
         assert_eq!(power.released.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[tokio::test(start_paused = true)]
+    #[ignore = "takes a real OS sleep assertion; run on a host with --ignored --nocapture"]
+    async fn live_lease_is_listed_by_the_os_while_a_client_is_attached() {
+        use crate::power::sleep_inhibit::tests::os_listing;
+        let listing = || async { tokio::task::spawn_blocking(os_listing).await.unwrap() };
+        let listed = |listing: &str| listing.matches(REASON).count();
+        let lease = ActivityLease::with_system_power();
+        let mut status = lease.subscribe();
+
+        let before = listing().await;
+        println!("=== before attach ===\n{before}");
+        let socket = lease.attach();
+        until_held(&mut status, true, SOON).await;
+        assert!(status.borrow().inhibiting, "the OS refused the sleep assertion");
+        let during = listing().await;
+        println!("=== while attached ===\n{during}");
+        assert_eq!(listed(&during), listed(&before) + 1);
+
+        drop(socket);
+        until_held(&mut status, false, HTTP_ACTIVITY_LEASE + SOON).await;
+        let after = listing().await;
+        println!("=== {HTTP_ACTIVITY_LEASE:?} after detach ===\n{after}");
+        assert_eq!(listed(&after), listed(&before));
     }
 }
