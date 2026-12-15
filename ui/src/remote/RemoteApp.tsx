@@ -7086,8 +7086,9 @@ export const RemoteHostConnection: React.FC<{
     if (!model.context.workspaceId || !token) return;
     openWorktreeDialogFor({ machineId: activeMachineId, workspaceId: model.context.workspaceId });
   }, [activeMachineId, model.context.workspaceId, openWorktreeDialogFor, token]);
-  /** One request to a worktree route on `machineId`: the active link when it is that machine,
-   * otherwise a fresh account connection that is closed afterwards. Null when it is unreachable. */
+  /** One request to a worktree route on `machineId`: the active link when it is that machine, then
+   * the discovery tunnel the sidebar already reads through, otherwise a fresh account connection
+   * that is closed afterwards. Null when it is unreachable. */
   const worktreeRequest = useCallback(async (
     machineId: string | null,
     path: string,
@@ -7102,15 +7103,21 @@ export const RemoteHostConnection: React.FC<{
       return { status: response.status, body: await response.text() };
     }
     if (!isAccountMode || !machineId) return null;
-    const connection = await accountDiscovery.acquireConnection(machineId);
-    if (!connection) return null;
-    try {
-      const response = await connection.transport.fetchLike(path, {
+    const send = async (link: { transport: Pick<TunnelTransport, "fetchLike">; deviceToken: string }) => {
+      const response = await link.transport.fetchLike(path, {
         method: init.method,
-        headers: headers(connection.deviceToken),
+        headers: headers(link.deviceToken),
         ...(init.body === undefined ? {} : { body: init.body }),
       });
       return { status: response.status, body: new TextDecoder().decode(response.body) };
+    };
+    // Borrowing the pooled tunnel keeps the sidebar's link open, so its refetch sees the change.
+    const pooled = accountDiscovery.peekConnection(machineId);
+    if (pooled) return send(pooled);
+    const connection = await accountDiscovery.acquireConnection(machineId);
+    if (!connection) return null;
+    try {
+      return await send(connection);
     } finally {
       try { connection.close(); } catch {}
     }
