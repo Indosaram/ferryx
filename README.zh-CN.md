@@ -28,109 +28,69 @@
 
 ## 下载
 
-| 平台 | 软件包 | |
+| 平台 | 软件包 | 链接 |
 | :--- | :--- | :--- |
-| **macOS** | arm64 DMG（Apple Silicon） | [`.dmg`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_aarch64.dmg) |
-| **Windows** | Microsoft Store（首选）/ 安装程序（备选） | [Store](https://apps.microsoft.com/detail/9NLHQL5JNLM4) / [`.exe`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_x64-setup.exe) |
+| **macOS** | Apple Silicon（arm64）DMG，已签名并经过公证 | [`.dmg`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_aarch64.dmg) |
+| **Windows** | Microsoft Store，或 x64 安装程序 | [Store](https://apps.microsoft.com/detail/9NLHQL5JNLM4) · [`.exe`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_x64-setup.exe) |
 | **Linux** | 便携式 AppImage（x64） | [`.AppImage`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_amd64.AppImage) |
 | **Linux** | Debian / Ubuntu 软件包（x64） | [`.deb`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_amd64.deb) |
-| **Linux（无头）** | 服务器 / VPS PTY 守护进程和 CLI（仅 x64；arm64 请[从源码构建](CONTRIBUTING.md#build-prerequisites)） | [`install.sh`](https://relay.ferryx.dev/install.sh)（`curl -fsSL https://relay.ferryx.dev/install.sh \| bash`） |
+| **Linux 服务器** | 无头守护进程和 CLI（x64；arm64 请[从源码构建](CONTRIBUTING.md#build-prerequisites)） | [`install.sh`](https://relay.ferryx.dev/install.sh)，参见[连接远程机器](#连接远程机器无需-ssh) |
 
-macOS、Windows 和 Linux 的下载链接会指向最新版本。进行本地发行版组装时，会将无头版 `ferryx-cli` 放在 Linux AppImage 和 `.deb` 旁边（文件名为
-`ferryx-cli-linux-amd64`）；如果存在通用 macOS CLI，也会将其作为
-`ferryx-cli-darwin-arm64` 一同放置。因此，上面的一行安装命令在发行版包含当前构建产物时会解析到该产物，否则会安全失败。Linux arm64 没有预构建的 `ferryx-cli`；安装程序会以退出码 2 结束并提示从源码构建。安装程序会根据发行版的 `SHA256SUMS.txt` 校验下载的 `ferryx-cli`，不匹配时拒绝安装。其他下载请使用与二进制文件一同发布的校验和验证：
+所有链接都指向最新版本。请使用与下载文件一同发布的校验和进行验证：
 
 ```bash
 sha256sum -c SHA256SUMS.txt
 ```
 
-## 速度、隔离与完全掌控
+<details>
+<summary>无头安装程序如何选择二进制文件</summary>
 
-每一层都围绕低延迟和智能体自主协作进行设计。
+进行本地发行版组装时，会将无头版 `ferryx-cli` 放在 Linux AppImage 和 `.deb` 旁边（文件名为 `ferryx-cli-linux-amd64`）；如果存在 macOS CLI，也会以 `ferryx-cli-darwin-arm64` 一同放置。发行版包含当前构建产物时，安装程序会解析到该产物，否则会安全失败。Linux arm64 没有预构建的 `ferryx-cli`；安装程序会以退出码 2 结束并提示从源码构建。安装程序会根据发行版的 `SHA256SUMS` 校验下载的 `ferryx-cli`，不匹配时拒绝安装。
 
-### 原生 Ghostty 与 wgpu 引擎
+</details>
 
-桌面终端窗格使用 libghostty-vt 解析输出，并通过 Ferryx 自有的 GPU 加速 wgpu
-管线渲染，提供清晰的字体栅格化效果和低延迟吞吐。
+## 功能一览
 
-- libghostty 终端核心
-- wgpu GPU 管线
-- 离屏 WGPU 渲染基准（800x480 px，50 帧）：Apple M4 Max 上 p50 3.10 ms、p95 4.34 ms
+- **并行运行智能体**：在分屏窗格中运行 OmO、Claude Code、Codex、Antigravity、OpenCode、pi、omp、GJC、GitHub Copilot CLI、Cursor CLI、Grok、Kimi、Cline、Aider、Crush、Droid 或任意 CLI，每个智能体使用独立的 Git worktree，并可直接从标签栏启动。
+- **谁在等你**：每个窗格的实时状态（工作中、等待中、空闲）驱动标签指示和桌面通知。
+- **会话比窗口活得更久**：无头 Rust PTY 守护进程拥有所有终端。关闭 GUI 后智能体继续运行；重新打开时会重新连接并重放错过的输出。
+- **无需 SSH 的远程机器**：通过仅向外发起的中继隧道配对 Linux 服务器、VPS 和云主机：无需入站 SSH、开放端口或公网 IP。
+- **把手机当遥控器**：在移动端网页客户端登录后，即可查看流式终端并操控智能体。
+- **原生渲染**：libghostty-vt 解析输出，Ferryx 自有的 wgpu 管线负责渲染。Tauri v2 使用平台 WebView，不使用 Electron。
+- **随需分屏**：垂直和水平分屏、指针拖动调整大小，标签可拖到任意窗格。
 
-### 多智能体工作区
+核心支持 macOS、Windows 和 Linux。Dock 徽章和透明原生表面窗口等部分操作系统集成仍以 macOS 为主，Windows 上的 emoji 不显示颜色。离屏 WGPU 渲染基准见[性能](#性能)。
 
-在彼此隔离的分屏窗格中并行运行 AI 编码智能体（OmO、Claude Code、Codex、Antigravity、OpenCode、
-pi、omp、GJC、GitHub Copilot CLI、Cursor CLI、Grok、Kimi、Cline、Aider、Crush、Droid），
-并查看实时状态指示。
+### 会话比窗口活得更久
 
-- 每个智能体使用独立 worktree
-- 实时状态指示
-- 可直接从标签栏启动
+工作区状态会自动生成快照，GUI 可以重新连接到正在运行的守护进程。关闭 GUI 后，由守护进程拥有的进程仍会继续运行；停止守护进程或重启主机仍可能终止正在运行的 PTY。
 
-### 灵活的分屏平铺
+### 连接远程机器（无需 SSH）
 
-支持任意垂直和水平分屏，提供指针拖动调整大小和流畅的布局过渡。
+Ferryx 将无头 Linux 服务器、VPS 和云实例配对为拥有项目的机器。中继隧道仅向外发起，因此位于 NAT 或防火墙之后、没有公网 IP 的机器也能连接。当两台机器可以通过 UDP 互通时，已配对的会话还会在不中断终端的情况下切换到直连、端到端加密的 QUIC 路径；该路径中断时会回退到中继。中继始终是基础通道，直连路径是机会性的。
 
-- 垂直和水平分屏
-- 指针拖动调整大小
-- 可将标签拖到任意窗格
-
-### 移动端网页配对
-
-登录 Ferryx 账户完成身份验证后远程访问。将终端输出流式传输到无需依赖的
-DOM 终端网格，并随时随地操控智能体。
-
-- 通过邮箱魔法链接登录账户
-- 流式终端网格
-- 用手机操控智能体
-
-### 远程 Linux 机器配对（无需 SSH）
-
-将无头 Linux 服务器、VPS 和云实例配对为拥有项目的机器。
-Ferryx 使用仅向外发起的中继隧道，因此位于 NAT 或防火墙之后，或没有公网 IP / 开放 SSH 端口的机器也能顺畅连接。
-当两台机器可以通过 UDP 互通时，已配对的会话还会在不中断终端的情况下切换到直连、端到端加密的 QUIC 路径；该路径中断时会回退到中继。中继始终是基础通道，直连路径是机会性的。
-如需使用自己的中继服务而不是默认服务，请遵循
-[自托管中继指南](https://ferryx.dev/docs/self-hosted-relay/)，了解 TLS、邮件投递、机器注册，以及独立的桌面账户和网关设置。
-
-- 无头 `ferryx-cli` 不需要显示服务器，也不链接 GTK、WebKitGTK 或 JavaScriptCore；在 Linux 上只需要 glibc（`libc`、`libm`、`libgcc_s`）
-- 仅向外发起的加密中继隧道：无需入站 SSH、开放端口或公网 IP
-- 原生终端分屏和远程 Git worktree 可直接在该机器上运行
+无头 `ferryx-cli` 不需要显示服务器，也不链接 GTK、WebKitGTK 或 JavaScriptCore；在 Linux 上只需要 glibc（`libc`、`libm`、`libgcc_s`）。原生终端分屏和远程 Git worktree 可直接在该机器上运行。
 
 ```bash
-# 1. 在远程机器上通过一行命令安装（Linux x64、macOS）。安装 ferryx-cli 后会运行
-#    `ferryx-cli up`：它会输出账户批准链接，并安装一个让守护进程持续运行的服务。
-#    只想安装二进制文件时请传入 --no-up：
-#    curl -fsSL https://relay.ferryx.dev/install.sh | sh -s -- --no-up
+# 在远程机器上通过一行命令安装（Linux x64、macOS）。安装后会运行 `ferryx-cli up`：
+# 它会输出账户批准链接，并安装一个让守护进程持续运行的服务。
+# 只想安装二进制文件时，在 `sh` 后加上 `-s -- --no-up`。
 curl -fsSL https://relay.ferryx.dev/install.sh | bash
-
-# 手动方式（使用了 --no-up，或安装时没有连接终端）：
-# 2. 在专用服务或终端中启动无头 PTY 守护进程；
-#    此前台进程运行时，请使用第二个终端执行第 3 步。
-ferryx-cli --daemon
-
-# 3. 通过电子邮件 magic link 将机器关联到账户（无需开放端口或在 GUI 中复制 PIN）
-ferryx-cli account login --email you@example.com --origin https://your-account-service.example
-# 在电子邮件中打开授权链接；命令会等待批准。
-# 设置了 FERRYX_ACCOUNT_ORIGIN 或之前已保存账户 origin 时，可省略 --origin。
 ```
 
-### 零 Electron 开销
+手动方式（使用了 `--no-up`，或安装时没有连接终端）：
 
-使用 Tauri v2 和平台原生 WebKit 或 WebView2 引擎，并搭配无头
-Rust PTY 守护进程。核心支持 macOS、Windows 和 Linux；Dock 徽章和透明原生表面窗口等部分操作系统集成仍以 macOS 为主，Windows 上的 emoji 不显示颜色。
+```bash
+# 1. 在专用服务或单独的终端中启动无头 PTY 守护进程。
+ferryx-cli --daemon
 
-- Tauri v2 外壳
-- 无头 Rust PTY 守护进程
-- macOS、Windows、Linux
+# 2. 在第二个终端中，通过电子邮件 magic link 将机器关联到账户。
+#    设置了 FERRYX_ACCOUNT_ORIGIN 或之前已保存账户 origin 时，可省略 --origin。
+ferryx-cli account login --email you@example.com --origin https://your-account-service.example
+# 在电子邮件中打开授权链接；命令会等待批准。
+```
 
-### 可靠的持久化
-
-工作区状态会自动生成快照，GUI 可以重新连接到正在运行的守护进程。
-关闭 GUI 后，由守护进程拥有的进程仍会继续运行；停止守护进程或重启主机仍可能终止正在运行的 PTY。
-
-- 布局快照
-- 守护进程在 GUI 关闭后仍会运行
-- 重新连接时重放输出
+如需使用自己的中继服务而不是默认服务，请遵循[自托管中继指南](https://ferryx.dev/docs/self-hosted-relay/)，了解 TLS、邮件投递、机器注册，以及独立的桌面账户和网关设置。
 
 ## Ferryx 适合你吗？
 

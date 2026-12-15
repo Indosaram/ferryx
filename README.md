@@ -30,126 +30,91 @@ from Slack or Discord and checks it before reporting.
 
 ## Download
 
-| Platform | Package | |
+| Platform | Package | Link |
 | :--- | :--- | :--- |
-| **macOS** | arm64 DMG (Apple Silicon) | [`.dmg`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_aarch64.dmg) |
-| **Windows** | Microsoft Store (Primary) / Installer (Secondary) | [Store](https://apps.microsoft.com/detail/9NLHQL5JNLM4) / [`.exe`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_x64-setup.exe) |
+| **macOS** | Apple Silicon (arm64) DMG, signed and notarized | [`.dmg`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_aarch64.dmg) |
+| **Windows** | Microsoft Store, or the x64 installer | [Store](https://apps.microsoft.com/detail/9NLHQL5JNLM4) · [`.exe`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_x64-setup.exe) |
 | **Linux** | Portable AppImage (x64) | [`.AppImage`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_amd64.AppImage) |
 | **Linux** | Debian / Ubuntu package (x64) | [`.deb`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_amd64.deb) |
-| **Linux (Headless)** | Server / VPS PTY Daemon & CLI (x64 only; arm64: [build from source](CONTRIBUTING.md#build-prerequisites)) | [`install.sh`](https://relay.ferryx.dev/install.sh) (`curl -fsSL https://relay.ferryx.dev/install.sh \| bash`) |
+| **Linux server** | Headless daemon and CLI (x64; arm64 [builds from source](CONTRIBUTING.md#build-prerequisites)) | [`install.sh`](https://relay.ferryx.dev/install.sh), see [Connect a remote machine](#connect-a-remote-machine-no-ssh) |
 
-The macOS, Windows, and Linux links resolve against the latest release. Local release assembly
-stages the headless `ferryx-cli` beside the Linux AppImage and `.deb` (as
-`ferryx-cli-linux-amd64`) and, when the universal macOS CLI is present, as
-`ferryx-cli-darwin-arm64`, so the one-line installer above resolves a current artifact when
-the release publishes one and otherwise fails closed. No prebuilt `ferryx-cli` exists for Linux
-arm64; the installer exits with code 2 there and points to the source build. The installers
-check the downloaded `ferryx-cli` against the release's `SHA256SUMS` and refuse a mismatch.
-Verify other downloads with the checksums published alongside the binaries:
+Every link resolves to the latest release. Verify a download against the checksums published
+with it:
 
 ```bash
 sha256sum -c SHA256SUMS.txt
 ```
 
-## Speed. Isolation. Total control.
+<details>
+<summary>How the headless installer picks its binary</summary>
 
-Every layer is engineered for minimal latency and autonomous agent collaboration.
+Local release assembly stages the headless `ferryx-cli` beside the Linux AppImage and `.deb`
+(as `ferryx-cli-linux-amd64`) and, when the macOS CLI is present, as `ferryx-cli-darwin-arm64`.
+The installer resolves a current artifact when the release publishes one and otherwise fails
+closed. No prebuilt `ferryx-cli` exists for Linux arm64; the installer exits with code 2 there
+and points to the source build. It checks the downloaded `ferryx-cli` against the release's
+`SHA256SUMS` and refuses a mismatch.
 
-### Native Ghostty & wgpu engine
+</details>
 
-Desktop terminal panes parse output with libghostty-vt and render through Ferryx's own
-GPU-accelerated wgpu pipeline, giving crisp font rasterization and low-latency throughput.
+## What you get
 
-- libghostty terminal core
-- wgpu GPU pipeline
-- Measured render latency: see [Performance](#performance)
+- **Agents in parallel.** Run OmO, Claude Code, Codex, Antigravity, OpenCode, pi, omp, GJC, GitHub Copilot CLI, Cursor CLI, Grok, Kimi, Cline, Aider, Crush, Droid or any CLI in split panes, each in its own Git worktree, launched from the tab bar.
+- **Who is waiting on you.** Live per-pane status (working, waiting, idle) drives the tab indicator and desktop notifications.
+- **Sessions that outlive the window.** A headless Rust PTY daemon owns every terminal. Closing the GUI leaves agents running; reopening it reattaches and replays missed output.
+- **Remote machines without SSH.** Pair Linux servers, VPSs and cloud boxes over an outbound-only relay tunnel: no inbound SSH, open ports or public IP.
+- **Your phone as a remote.** Sign in on the mobile web client to stream a terminal and steer agents.
+- **Native rendering.** libghostty-vt parses output and Ferryx's own wgpu pipeline renders it. Tauri v2 on the platform WebView; no Electron.
+- **Splits that fit the work.** Vertical and horizontal splits, pointer-drag resizing, and tabs you can drag into any pane.
 
-### Multi-agent workspaces
+The core runs on macOS, Windows and Linux. Some OS integrations, such as Dock badges and the
+transparent native-surface window, remain macOS-first, and Windows renders emoji without color.
+The offscreen render benchmark is under [Performance](#performance).
 
-Run parallel AI coding agents (OmO, Claude Code, Codex, Antigravity, OpenCode, pi, omp, GJC,
-GitHub Copilot CLI, Cursor CLI, Grok, Kimi, Cline, Aider, Crush, Droid) in isolated split
-panes with real-time status indicators.
+### Sessions that outlive the window
 
-- Isolated worktree per agent
-- Live status indicators
-- Launch straight from the tab bar
-
-### Flexible split-pane tiling
-
-Arbitrary vertical and horizontal splits with pointer-drag resizing and smooth layout
-transitions.
-
-- Vertical and horizontal splits
-- Pointer drag resizing
-- Drag tabs into any pane
-
-### Mobile web pairing
-
-Authenticated remote access after you sign in to your Ferryx account. Stream terminal output to a dependency-free
-DOM terminal grid and steer agents from anywhere.
-
-- Account sign-in via email magic link
-- Streamed terminal grid
-- Steer agents from a phone
-
-### Remote Linux machine pairing (No SSH required)
-
-Pair headless Linux servers, VPSs, and cloud instances as project-owning machines.
-Ferryx uses an outbound-only relay tunnel, so machines behind NAT, firewalls, or without
-public IPs / open SSH ports connect seamlessly.
-When both machines can reach each other over UDP, a paired session also moves onto a direct,
-end-to-end encrypted QUIC path without dropping the terminal, and falls back to the relay if
-that path breaks. The relay stays the baseline; the direct path is opportunistic.
-To operate your own relay instead of the default service, follow the
-[self-hosted relay guide](https://ferryx.dev/docs/self-hosted-relay/) for TLS, mail delivery,
-machine enrollment, and the separate desktop account and gateway settings.
-
-- Headless `ferryx-cli` needs no display server and links no GTK, WebKitGTK, or JavaScriptCore; on Linux it needs only glibc (`libc`, `libm`, `libgcc_s`)
-- Outbound encrypted relay tunnel: no inbound SSH, open ports, or public IP needed
-- Native terminal split-panes and remote Git worktrees run directly on the machine
-
-Local-port forwards for a saved SSH machine are documented in [docs/SSH_TUNNELS.md](docs/SSH_TUNNELS.md).
-
-```bash
-# 1. One-line install on the remote machine (Linux x64, macOS). After installing ferryx-cli it
-#    runs `ferryx-cli up`, which prints an approval link for your account and installs a
-#    service that keeps the daemon running. Pass --no-up to install the binary only:
-#    curl -fsSL https://relay.ferryx.dev/install.sh | sh -s -- --no-up
-curl -fsSL https://relay.ferryx.dev/install.sh | bash
-
-# Manual path (after --no-up, or when no terminal was attached during install):
-# 2. Start the headless PTY daemon in a dedicated service or terminal;
-#    use a second terminal for step 3 while this foreground process runs.
-ferryx-cli --daemon
-
-# 3. Link machine to your account via email magic link (no open ports or GUI PIN copying needed)
-ferryx-cli account login --email you@example.com --origin https://your-account-service.example
-# Open the authorization link in your email; the command waits for approval.
-# --origin defaults to https://relay.ferryx.dev; environment, saved origin and enrollment overrides are preserved.
-```
-
-### Zero Electron overhead
-
-Tauri v2 with the platform's native WebKit or WebView2 engine, paired with a headless
-Rust PTY daemon. The core runs on macOS, Windows, and Linux; selected OS integrations
-such as Dock badges and the transparent native-surface window remain macOS-first, and
-Windows renders emoji without color.
-
-- Tauri v2 shell
-- Headless Rust PTY daemon
-- macOS, Windows, Linux
-
-### Resilient persistence
-
-Workspace state snapshots automatically and the GUI can reattach to a running daemon.
-Closing the GUI leaves daemon-owned processes running; stopping the daemon or rebooting
-the host can still end live PTYs. The session survival, memory footprint and throughput
-results measured for each release, and which upgrades keep live sessions, are on the
+Workspace state snapshots automatically and the GUI can reattach to a running daemon. Closing
+the GUI leaves daemon-owned processes running; stopping the daemon or rebooting the host can
+still end live PTYs. Session survival, memory footprint and throughput measured for each
+release, and which upgrades keep live sessions, are on the
 [reliability page](https://ferryx.dev/docs/reliability/).
 
-- Layout snapshots
-- Daemon survives the GUI
-- Reattach with output replay
+### Connect a remote machine (no SSH)
+
+Ferryx pairs headless Linux servers, VPSs and cloud instances as machines that own projects.
+The relay tunnel is outbound-only, so machines behind NAT or a firewall connect without a public
+IP. When both machines can reach each other over UDP, a paired session also moves onto a direct,
+end-to-end encrypted QUIC path without dropping the terminal, and falls back to the relay if
+that path breaks. The relay stays the baseline; the direct path is opportunistic.
+
+The headless `ferryx-cli` needs no display server and links no GTK, WebKitGTK or
+JavaScriptCore; on Linux it needs only glibc (`libc`, `libm`, `libgcc_s`). Native split panes
+and remote Git worktrees run directly on the machine.
+
+```bash
+# One-line install on the remote machine (Linux x64, macOS). It then runs `ferryx-cli up`,
+# which prints an approval link for your account and installs a service that keeps the
+# daemon running. Add `-s -- --no-up` after `sh` to install the binary only.
+curl -fsSL https://relay.ferryx.dev/install.sh | bash
+```
+
+Manual path, after `--no-up` or when no terminal was attached during install:
+
+```bash
+# 1. Start the headless PTY daemon in a service or its own terminal.
+ferryx-cli --daemon
+
+# 2. In a second terminal, link the machine to your account by email magic link.
+#    --origin defaults to https://relay.ferryx.dev; environment, saved origin and
+#    enrollment overrides are preserved.
+ferryx-cli account login --email you@example.com --origin https://your-account-service.example
+# Open the link in the email; the command waits for approval.
+```
+
+To run your own relay instead of the default service, follow the
+[self-hosted relay guide](https://ferryx.dev/docs/self-hosted-relay/) for TLS, mail delivery,
+machine enrollment, and the separate desktop account and gateway settings. Local-port forwards
+for a saved SSH machine are documented in [docs/SSH_TUNNELS.md](docs/SSH_TUNNELS.md).
 
 ## Is Ferryx for you?
 
@@ -290,11 +255,6 @@ The command is idempotent: it skips a download that is already present and verif
 package runs it from `cargo tauri build --config src-tauri/tauri.offline-mhc.conf.json`. A dev
 build works without it. The hub uses `FERRYX_HUB_MHC_BIN` when set, else an mhc bundled next to
 the running executable, else the installed runtime, else `mhc` from your PATH.
-
-`bun scripts/bump-mhc.mjs` moves the pin to the latest mhc release after verifying it with the
-pinned minisign key (`--check` reports whether the pin is behind). A release `prepare` refuses a
-commit whose pin is behind the latest mhc release; see the
-[local release runbook](docs/releases/LOCAL_RELEASE_RUNBOOK.md).
 
 `bun scripts/bump-mhc.mjs` moves the pin to the latest mhc release after verifying it with the
 pinned minisign key (`--check` reports whether the pin is behind). A release `prepare` refuses a
