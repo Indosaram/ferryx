@@ -234,8 +234,9 @@ pub const BOOT_CHECK_TOPIC: &str = "hub:boot-check";
 /// What the daemon knows at hub start that the hub database does not.
 #[derive(Debug, Clone)]
 pub struct BootFacts {
-    /// The home platform has an owner id ([`crate::hub::Hub::owner_configured`]).
-    pub owner_configured: bool,
+    /// The variable that would set the home platform's missing owner id
+    /// ([`crate::hub::Hub::missing_owner_variable`]); `None` when an owner is set.
+    pub owner_missing: Option<&'static str>,
     /// The supervisor's pane workspace resolved, or why it did not.
     pub workspace: std::result::Result<(), String>,
     /// This daemon's supervisor lease; `None` for an unleased hub.
@@ -295,44 +296,47 @@ impl BootCheck {
 }
 
 /// Scheduled jobs of every kind the hub runs.
-async fn job_count(pool: &sqlx::SqlitePool) -> Result<i64, sqlx::Error> {
+async fn job_count(conn: &mut sqlx::SqliteConnection) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT (SELECT COUNT(*) FROM scheduled_jobs) + (SELECT COUNT(*) FROM cron_jobs)",
     )
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await
 }
 
-/// Remembers the job count while it is not zero, so a later start that finds none can tell a
-/// lost job table from a hub that never had jobs. `hub stop` and every self-check call it.
-pub async fn record_job_count(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
-    let count = job_count(pool).await?;
-    if count > 0 {
-        sqlx::query(
-            "INSERT INTO hub_meta(key, value) VALUES(?, ?)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        )
-        .bind(LAST_JOB_COUNT_KEY)
-        .bind(count.to_string())
-        .execute(pool)
-        .await?;
-    }
+async fn store_job_count(conn: &mut sqlx::SqliteConnection, count: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(LAST_JOB_COUNT_KEY)
+    .bind(count.to_string())
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
-/// Jobs that were there before and are gone now.
-async fn jobs_missing(pool: &sqlx::SqlitePool) -> Result<Option<LivenessIssue>, sqlx::Error> {
+/// Remembers the job count, zero included, so the next start can tell a job table that went
+/// from some jobs to none across a stop from one the owner emptied on purpose. `hub stop`
+/// calls it; every self-check records the count it found.
+pub async fn record_job_count(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    let count = job_count(&mut conn).await?;
+    store_job_count(&mut conn, count).await
+}
+
+/// Jobs that were there at the last stop or start and are gone now. The count found is the
+/// next start's baseline.
+async fn jobs_missing(conn: &mut sqlx::SqliteConnection) -> Result<Option<LivenessIssue>, sqlx::Error> {
     let before: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
         .bind(LAST_JOB_COUNT_KEY)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await?;
     let before = before
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(0);
-    let now = job_count(pool).await?;
-    if now > 0 {
-        record_job_count(pool).await?;
-    }
+    let now = job_count(conn).await?;
+    store_job_count(conn, now).await?;
     Ok((before > 0 && now == 0).then(|| LivenessIssue {
         code: BOOT_JOBS_MISSING,
         count: before,
@@ -345,15 +349,23 @@ async fn jobs_missing(pool: &sqlx::SqlitePool) -> Result<Option<LivenessIssue>, 
 
 /// The start self-check: owner, workspace, jobs and the supervisor lease. A database read that
 /// fails skips its check and is logged, like [`pipeline_issues`].
-pub async fn boot_check(pool: &sqlx::SqlitePool, facts: &BootFacts) -> BootCheck {
+pub async fn boot_check(pool: &sqlx::SqlitePool, facts: &BootFacts) -> crate::error::Result<BootCheck> {
+    use crate::storage::WriteTx;
+    let mut tx = pool.begin_write().await?;
+    let check = boot_check_in(&mut tx, facts).await;
+    tx.commit().await?;
+    Ok(check)
+}
+
+async fn boot_check_in(conn: &mut sqlx::SqliteConnection, facts: &BootFacts) -> BootCheck {
     let mut check = BootCheck::default();
-    if !facts.owner_configured {
+    if let Some(variable) = facts.owner_missing {
         check.issues.push(LivenessIssue {
             code: BOOT_OWNER_MISSING,
             count: 1,
             detail: crate::locale::text(
-                "오너 ID가 설정되지 않았어요(FERRYX_HUB_SLACK_OWNER)",
-                "no owner id is set (FERRYX_HUB_SLACK_OWNER)",
+                &format!("오너 ID가 설정되지 않았어요({variable})"),
+                &format!("no owner id is set ({variable})"),
             ),
         });
     }
@@ -367,7 +379,7 @@ pub async fn boot_check(pool: &sqlx::SqlitePool, facts: &BootFacts) -> BootCheck
             ),
         });
     }
-    match jobs_missing(pool).await {
+    match jobs_missing(conn).await {
         Ok(issue) => check.issues.extend(issue),
         Err(error) => tracing::warn!(%error, "readiness: start job check skipped"),
     }
@@ -420,13 +432,18 @@ pub async fn self_check(
     home_session: &str,
     facts: &BootFacts,
 ) -> crate::error::Result<bool> {
-    let check = boot_check(pool, facts).await;
+    use crate::storage::WriteTx;
+    // One write transaction from the job count to the recorded state: a concurrent run (an old
+    // and a new lease client during a rebind) waits for it and then finds the state told.
+    let mut tx = pool.begin_write().await?;
+    let check = boot_check_in(&mut tx, facts).await;
     let state = check.state();
     let told: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
         .bind(BOOT_CHECK_STATE_KEY)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?;
     if told.as_deref() == Some(state.as_str()) {
+        tx.commit().await?;
         return Ok(false);
     }
     let now = crate::storage::now_rfc3339();
@@ -438,7 +455,7 @@ pub async fn self_check(
     )
     .bind(&now)
     .bind(BOOT_CHECK_TOPIC)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     let queued = match check.line() {
         Some(line) => {
@@ -454,7 +471,7 @@ pub async fn self_check(
                 &line,
             )
             .with_state(&format!("{state}@{id}"));
-            crate::report_gate::queue(pool, home_session, &report, false)
+            crate::report_gate::queue_delivery_in(&mut tx, home_session, &report, false, &line, None)
                 .await?
                 .1
                 .map(|id| (id, line))
@@ -467,8 +484,9 @@ pub async fn self_check(
     )
     .bind(BOOT_CHECK_STATE_KEY)
     .bind(&state)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     let Some((id, line)) = queued else {
         return Ok(false);
     };
@@ -673,7 +691,7 @@ mod tests {
 
     fn healthy() -> BootFacts {
         BootFacts {
-            owner_configured: true,
+            owner_missing: None,
             workspace: Ok(()),
             lease: None,
         }
@@ -736,7 +754,7 @@ mod tests {
         let pool = liveness_pool().await;
         let transport = sent(true);
         let no_owner = BootFacts {
-            owner_configured: false,
+            owner_missing: Some("FERRYX_HUB_SLACK_OWNER"),
             ..healthy()
         };
 
@@ -771,14 +789,14 @@ mod tests {
             .await
             .unwrap();
         let broken = BootFacts {
-            owner_configured: false,
+            owner_missing: Some("FERRYX_HUB_DISCORD_OWNER"),
             workspace: Err("FERRYX_HUB_WORKSPACE is unset".into()),
             lease: Some(crate::control::LiveLease {
                 role: crate::control::LeaseRole::Unleased,
                 ..crate::control::LiveLease::default()
             }),
         };
-        let check = boot_check(&pool, &broken).await;
+        let check = boot_check(&pool, &broken).await.unwrap();
         assert_eq!(
             codes(&check.issues),
             vec![
@@ -788,6 +806,14 @@ mod tests {
                 BOOT_LEASE_UNAVAILABLE
             ]
         );
+        assert!(check.line().unwrap().contains("FERRYX_HUB_DISCORD_OWNER"));
+        // That check recorded the empty table as the new baseline; the start below compares
+        // with the count before the stop again.
+        sqlx::query("UPDATE hub_meta SET value = '1' WHERE key = ?")
+            .bind(LAST_JOB_COUNT_KEY)
+            .execute(&pool)
+            .await
+            .unwrap();
         assert!(start(&pool, &transport, &broken, true).await);
         let posts = transport.0.lock().unwrap();
         assert_eq!(posts.len(), 1, "{posts:?}");
@@ -842,6 +868,66 @@ mod tests {
             "the unsent line is cancelled: {lines:?}"
         );
         assert_eq!(crate::chat::reply::flush_pending(&pool).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_job_table_emptied_before_a_stop_is_not_missing_jobs() {
+        let pool = liveness_pool().await;
+        seed_job(&pool, "daily", 1, 0, "{}").await;
+        let transport = sent(true);
+        assert!(!start(&pool, &transport, &healthy(), true).await);
+
+        // The owner deletes every job, then the hub stops: the stop records zero.
+        sqlx::query("DELETE FROM scheduled_jobs")
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::control::mark_stopped(&pool).await.unwrap();
+        let check = boot_check(&pool, &healthy()).await.unwrap();
+        assert!(check.issues.is_empty(), "{check:?}");
+        assert!(!start(&pool, &transport, &healthy(), true).await);
+        assert!(transport.0.lock().unwrap().is_empty());
+
+        // Jobs again, a stop with them, and a start that finds none: that is told, once.
+        seed_job(&pool, "again", 1, 0, "{}").await;
+        crate::control::mark_stopped(&pool).await.unwrap();
+        sqlx::query("DELETE FROM scheduled_jobs")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(start(&pool, &transport, &healthy(), true).await);
+        assert!(!start(&pool, &transport, &healthy(), true).await);
+        let posts = transport.0.lock().unwrap();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert!(posts[0].contains("예약 작업이 0개예요(중지 전 1개)"), "{}", posts[0]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_self_checks_post_one_line() {
+        let pool = crate::storage::memory().await.unwrap();
+        let transport = sent(true);
+        let no_owner = BootFacts {
+            owner_missing: Some("FERRYX_HUB_TELEGRAM_OWNER"),
+            ..healthy()
+        };
+        let runs: Vec<_> = (0..8)
+            .map(|_| {
+                let pool = pool.clone();
+                let transport = transport.clone();
+                let facts = no_owner.clone();
+                tokio::spawn(async move { start(&pool, &transport, &facts, true).await })
+            })
+            .collect();
+        let mut queued = 0;
+        for run in runs {
+            queued += usize::from(run.await.unwrap());
+        }
+        assert_eq!(queued, 1);
+        let posts = transport.0.lock().unwrap();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert!(posts[0].contains("FERRYX_HUB_TELEGRAM_OWNER"), "{}", posts[0]);
+        drop(posts);
+        assert_eq!(queued_lines(&pool).await.len(), 1);
     }
 
     #[test]

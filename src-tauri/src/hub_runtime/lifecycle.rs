@@ -89,6 +89,7 @@ pub(super) async fn park() {
     panel_autonomy::uninstall();
     slot_set(&SUPERVISOR_VIEW, None);
     slot_set(&SUPERVISOR_LAUNCH, None);
+    HUB_PUBLISHED.send_replace(false);
     ferryx_hub::storage::close_fully(&hub.pool).await;
     tracing::info!("ferryx hub is parked until hub start");
 }
@@ -269,7 +270,7 @@ impl GenerationEffects for DaemonEffects {
             .map(drop)
             .map_err(|error| error.to_string());
         let facts = ferryx_hub::readiness::BootFacts {
-            owner_configured: launch.hub.owner_configured(),
+            owner_missing: launch.hub.missing_owner_variable(),
             workspace,
             lease: lease_gate().map(|gate| lease_status(Some(gate.as_ref()))),
         };

@@ -161,9 +161,20 @@ impl Hub {
         self.configured_owner_id().unwrap_or_else(|| "owner".into())
     }
 
-    /// Whether the home platform has an owner id; without one owner notices have no DM.
-    pub fn owner_configured(&self) -> bool {
-        self.configured_owner_id().is_some()
+    /// The variable that sets the home platform's owner id, when none is set: without one
+    /// owner notices have no DM. `None` when the owner is configured.
+    pub fn missing_owner_variable(&self) -> Option<&'static str> {
+        if self.configured_owner_id().is_some() {
+            return None;
+        }
+        let platform = self.home_platform();
+        Some(if platform.eq_ignore_ascii_case("discord") {
+            "FERRYX_HUB_DISCORD_OWNER"
+        } else if platform.eq_ignore_ascii_case("telegram") {
+            "FERRYX_HUB_TELEGRAM_OWNER"
+        } else {
+            "FERRYX_HUB_SLACK_OWNER"
+        })
     }
 
     fn configured_owner_id(&self) -> Option<String> {
