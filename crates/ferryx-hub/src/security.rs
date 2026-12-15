@@ -290,7 +290,7 @@ fn quoted_strings(code: &str) -> Vec<String> {
 }
 
 /// Flags whose value is prose (a title, body or message), not an action.
-const PROSE_FLAGS: &[&str] = &["-t", "--title", "-b", "--body", "-m", "--message", "--notes"];
+const PROSE_FLAGS: &[&str] = &["-t", "--title", "-b", "--body", "-m", "--message"];
 
 /// [`ACTION_WORDS`] in a command that is not a read or a local edit.
 fn text_reason(segment: &str) -> Option<&'static str> {
@@ -416,7 +416,8 @@ fn deletes_an_account(tokens: &[String]) -> bool {
     static RESOURCE: OnceLock<Regex> = OnceLock::new();
     let resource = RESOURCE.get_or_init(|| Regex::new(RESOURCE_RE).expect("valid regex"));
     let delete = tokens.iter().any(|t| t.eq_ignore_ascii_case("DELETE"));
-    delete && tokens.iter().any(|t| t.contains("://") && resource.is_match(t))
+    let url = |t: &String| t.contains("://") && resource.is_match(t);
+    delete && tokens.iter().any(url)
 }
 
 /// `git [-C dir] push` with `--force*`, a short flag cluster holding `f`, or a `+refspec`.
