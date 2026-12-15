@@ -7,6 +7,7 @@ import { ANNOUNCE_MESSAGE_MAX_CHARS, announcementText, shouldAnnounce } from "./
 import { referenceActionCategoryOfTool, referenceWorkActivitySummary, type ReferenceWorkMember, type ReferenceWorkNesting } from "../referenceWorkGroup";
 import { highlightLinesSync, isCodeBlockTooLarge, loadHighlight } from "./codeHighlight";
 import type { ReferencePart } from "../referenceTypes";
+import { parseReferenceHistoryPage } from "../../agentConversation";
 
 afterEach(cleanup);
 
@@ -31,11 +32,8 @@ describe("work group activity summary", () => {
     );
   });
 
-  it("counts diff parts as file changes and tasks as orchestration", () => {
-    const diff: ReferencePart = {
-      kind: "diff",
-      patch: { ref: "p", byteLength: 4, digest: "d", truncated: false },
-    };
+  it("counts edit calls as file changes and tasks as orchestration", () => {
+    const edit: ReferencePart = { kind: "tool", name: "edit", summary: "", input: "", output: "" };
     const tasks: ReferencePart = {
       kind: "taskResult",
       tasks: [
@@ -43,7 +41,7 @@ describe("work group activity summary", () => {
         { id: "t2", title: "y", status: "completed", result: "r" },
       ],
     };
-    expect(referenceWorkActivitySummary([member(diff, 0), member(tasks, 1)], emptyNesting)).toBe(
+    expect(referenceWorkActivitySummary([member(edit, 0), member(tasks, 1)], emptyNesting)).toBe(
       "Edited 1 file and ran 2 tasks",
     );
   });
@@ -244,30 +242,45 @@ describe("message images", () => {
   });
 });
 
-describe("open diff", () => {
-  it("offers Open diff only when the pane wires a handler, and hands it the part", () => {
-    const part: ReferencePart = {
-      kind: "diff",
-      patch: { ref: "p", byteLength: 4, digest: "d", truncated: false },
-      body: "diff --git a/src/a.ts b/src/a.ts\n+new",
-    };
-    const { unmount } = render(
-      <MobileChatMessage id="m" role="assistant" content="" referenceParts={[part]} />,
-    );
-    expect(screen.queryByTestId("reference-open-diff")).not.toBeInTheDocument();
-    unmount();
+describe("retired diff parts", () => {
+  function parsedParts(parts: readonly unknown[]): readonly ReferencePart[] {
+    const page = parseReferenceHistoryPage({
+      source: "claude-transcript",
+      availability: "native",
+      turns: [{ role: "assistant", parts }],
+      cursor: null,
+      hasMore: false,
+      generation: "gen-1",
+      unavailableReason: null,
+    });
+    return page.turns[0]!.parts;
+  }
 
-    const onOpenDiff = vi.fn();
-    render(
-      <MobileChatMessage
-        id="m"
-        role="assistant"
-        content=""
-        referenceParts={[part]}
-        referenceContext={{ onOpenDiff }}
-      />,
+  it("draws the tool and the text of a turn and no diff", () => {
+    const parts = parsedParts([
+      { kind: "tool", name: "edit", summary: "src/a.ts", input: "", output: "update: src/a.ts", callId: "c1" },
+      {
+        kind: "diff",
+        id: "d1",
+        patch: { ref: "payload:diff:abc", byteLength: 40, digest: "abc", truncated: false },
+        body: "diff --git a/src/a.ts b/src/a.ts\n+new",
+      },
+      { kind: "text", text: "Done editing." },
+    ]);
+    expect(parts.map((part) => part.kind)).toEqual(["tool", "text"]);
+    const { container } = render(
+      <MobileChatMessage id="m" role="assistant" content="" referenceParts={parts} />,
     );
-    fireEvent.click(screen.getByTestId("reference-open-diff"));
-    expect(onOpenDiff).toHaveBeenCalledWith(part);
+    expect(screen.getByText("Done editing.")).toBeInTheDocument();
+    expect(screen.getAllByTestId("work-row")).toHaveLength(1);
+    expect(container.querySelector('[data-testid^="reference-diff"]')).toBeNull();
+    expect(screen.queryByText(/diff --git/)).toBeNull();
+  });
+
+  it("drops a malformed diff part without throwing", () => {
+    expect(() => parsedParts([{ kind: "diff" }, { kind: "diff", patch: 7, body: 3 }])).not.toThrow();
+    expect(parsedParts([{ kind: "diff" }, { kind: "text", text: "after" }])).toEqual([
+      { kind: "text", text: "after" },
+    ]);
   });
 });

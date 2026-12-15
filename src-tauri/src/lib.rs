@@ -2406,12 +2406,8 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         crate::ipc::worktree_custody::cmd_worktree_restore_retired,
         crate::ipc::worktree_custody::cmd_worktree_preview_purge_retired,
         crate::ipc::worktree_custody::cmd_worktree_purge_retired,
-        crate::ipc::github_pr_write::cmd_github_pr_create,
-        crate::ipc::github_pr_write::cmd_github_pr_merge,
-        crate::ipc::github_pr_write::cmd_worktree_land,
         crate::ipc::summary::cmd_summary_dry_run_estimate,
         crate::ipc::summary::cmd_summary_set_enabled,
-        crate::ipc::worktree::cmd_worktree_turn_sources,
         crate::ipc::agent_history::cmd_agent_history_index_status,
         crate::ipc::agent_history::cmd_agent_history_index_rebuild,
         crate::attribution::cmd_attribution_why,
@@ -2595,12 +2591,6 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         cmd_worktree_delete_destructive,
         cmd_worktree_delete_preview,
         cmd_worktree_status,
-        cmd_worktree_diff,
-        cmd_worktree_changes_status,
-        cmd_worktree_stage,
-        cmd_worktree_unstage,
-        cmd_worktree_commit,
-        cmd_worktree_push,
         ipc::github_issue::cmd_github_issue_preview,
         ipc::github_pr::cmd_github_pr_view,
         cmd_worktree_disk_scan_start,
@@ -3011,6 +3001,16 @@ mod tests {
         ] {
             if is_unshifted_cmd_key(flags, key_code, code) {
                 return Some((event, None));
+            }
+        }
+        // Cmd+Ctrl+1..5 selects an activity mode; it joined the default table after todo 18
+        // (57f27c13d, cbee5e48c), so the legacy chain gains the same predicate in table order.
+        if flags.contains(objc2_app_kit::NSEventModifierFlags::Command) {
+            let ctrl_only = flags.difference(objc2_app_kit::NSEventModifierFlags::Command);
+            if let Some(digit) =
+                ctrl_digit(ctrl_only, chars, key_code).filter(|digit| (1..=5).contains(digit))
+            {
+                return Some(("menu_select_activity_mode", Some(digit)));
             }
         }
         None

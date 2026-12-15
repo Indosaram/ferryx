@@ -9,10 +9,11 @@ intentionally not supported yet.
 Native capabilities: `tauri-plugin-opener` (`=2.7.2`, requires tauri
 `^2.12`), scoped in `src-tauri/capabilities/mobile.json` to `opener:allow-open-url`
 for `https://*` and `mailto:*` (privacy policy, support mail), plus `core:default`; and
-the app command `share_text_file` (`src-tauri/src/share.rs`), which stages text as a file
-and opens the iOS share sheet. The shell has no browser download handler, so this is how
-the supervisor transcript export reaches Files, AirDrop or Mail on the iPhone. Android has
-no such route yet and its export control says so.
+the app command `share_text_file` (`src-tauri/src/share.rs`), the supervisor transcript
+export route (the shell has no browser download handler). On iOS it stages text as a file
+and opens the share sheet (Files, AirDrop, Mail); on Android it opens the system save dialog
+(`ACTION_CREATE_DOCUMENT`, via `android-templates/TranscriptExportBridge.kt`) and writes the
+file where the user chose. A dismissed sheet or cancelled dialog reports that nothing was saved.
 
 ## Identity and versioning
 
@@ -61,7 +62,9 @@ scripts, never by hand. Rerun them after deleting `gen/`; never run raw
 - Release signing from `keystore.properties` (see below); without it Gradle logs
   a `WARNING: Ferryx release signing disabled` line and release outputs are unsigned.
 - `versionCode` from `FERRYX_ANDROID_VERSION_CODE`.
-- Window/splash/system bar background `#0a0a0a`, edge-to-edge `MainActivity` with keyboard padding.
+- Window/splash/system bar background `#0a0a0a`, edge-to-edge `MainActivity` with keyboard padding;
+  it registers the transcript export save dialog
+  (`TranscriptExportBridge.kt`, copied with its R8 keep rule).
 - Committed launcher icons (`src-tauri/icons/android`, incl. adaptive icon on `#0a0a0a`) copied into `res/`.
 
 `bun run ios:init` (`scripts/init-ios.mjs`, transforms in `ios-patches.mjs`) runs

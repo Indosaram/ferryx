@@ -531,7 +531,13 @@ fn test_parked_loop_resumes_heartbeats_when_a_window_shows() {
     let (dispatched_tx, dispatched_rx) = std::sync::mpsc::channel();
     let thread_shared = Arc::clone(&shared);
     let thread = std::thread::spawn(move || {
-        let mut engine = WatchdogEngine::new(WatchdogConfig::default());
+        // The first tick still waits one cadence after the loop starts. At the default 1 s that
+        // wait plus thread scheduling under a loaded full-suite run outlasted the old 10 s bound,
+        // so the cadence is 1 ms here: what remains to wait for is the wake itself.
+        let mut engine = WatchdogEngine::new(WatchdogConfig {
+            heartbeat_interval: Duration::from_millis(1),
+            ..WatchdogConfig::default()
+        });
         let dispatcher = SignalingDispatcher(Mutex::new(dispatched_tx));
         run_heartbeat_loop(
             &thread_shared,
@@ -542,10 +548,11 @@ fn test_parked_loop_resumes_heartbeats_when_a_window_shows() {
         );
     });
 
-    // Hidden at start: the loop parks with no deadline, so only this wakes it.
+    // Hidden at start: the loop parks with no deadline, so only this wakes it. The bound only
+    // caps a broken wake; a working one answers within the 1 ms cadence plus scheduling.
     shared.update_presence(true, true, Instant::now());
     dispatched_rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(60))
         .expect("a shown, focused window resumes heartbeats");
 
     handle.stop();

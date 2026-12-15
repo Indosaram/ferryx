@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Bell, Eye, GitBranch, GitMerge, GitPullRequest, Globe, LogOut, Mail, Plus, Server } from "lucide-react";
-import { GIT_ACTION_LABEL, type WriteAction } from "../../components/GitLandingConfirmModal";
+import { GIT_ACTION_LABEL, type WriteAction } from "../../lib/gitWriteTypes";
 import { MobileSheet, MobileSheetItem } from "./MobileSheet";
 import { formatMailUnread, remoteMailLabels } from "../RemoteMailSurface";
 

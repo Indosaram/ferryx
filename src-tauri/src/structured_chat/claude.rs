@@ -577,39 +577,12 @@ fn joined_text(content: &[Value]) -> String {
         .join("\n")
 }
 
-/// The `+`/`-` diff text a file-editing tool asked for, from its own input.
-fn tool_diff(tool: &str, input: &Value) -> String {
-    let edit = |edit: &Value| {
-        format!(
-            "- {}\n+ {}",
-            as_str(edit, "old_string").unwrap_or_default(),
-            as_str(edit, "new_string").unwrap_or_default()
-        )
-    };
-    match tool {
-        "Edit" => edit(input),
-        "Write" => as_str(input, "content")
-            .unwrap_or_default()
-            .lines()
-            .map(|line| format!("+ {line}"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        "MultiEdit" => input
-            .get("edits")
-            .and_then(Value::as_array)
-            .map(|edits| edits.iter().map(edit).collect::<Vec<_>>().join("\n"))
-            .unwrap_or_default(),
-        _ => String::new(),
-    }
-}
-
 /// The file change one file-editing `tool_use` block makes, if it edits a file.
 fn file_change_entry(tool: &str, input: &Value) -> Option<FileChangeEntry> {
     let path = as_str(input, "file_path")?.to_owned();
     Some(FileChangeEntry {
         path,
         kind: if tool == "Write" { "add" } else { "update" }.to_owned(),
-        diff: tool_diff(tool, input),
     })
 }
 
@@ -2146,8 +2119,12 @@ mod tests {
                 ..
             }) if changes[0].path == "/tmp/a.rs"
                 && changes[0].kind == "update"
-                && changes[0].diff == "- a\n+ b"
         ));
+        let wire = match &events[1] {
+            ProviderEvent::Part(PartDraft { payload, .. }) => serde_json::to_string(payload).unwrap(),
+            _ => unreachable!(),
+        };
+        assert!(!wire.contains("\"diff\""), "an edit carries no diff text: {wire}");
 
         let events = message_parts(
             &json!({"type": "user", "message": {"role": "user", "content": [
@@ -2211,12 +2188,12 @@ mod tests {
             &events[1],
             ProviderEvent::Part(PartDraft {
                 payload: PartKind::FileChange { changes, .. }, ..
-            }) if changes[0].kind == "add" && changes[0].diff == "+ fn main() {}"
+            }) if changes.len() == 1 && changes[0].kind == "add" && changes[0].path == "/tmp/new.rs"
         ));
     }
 
     #[tokio::test]
-    async fn multi_edit_reports_every_edit() {
+    async fn multi_edit_reports_its_file_once() {
         let mut state = StreamState::default();
         let events = message_parts(
             &json!({"type": "assistant", "message": {"id": "m1", "content": [
@@ -2232,7 +2209,7 @@ mod tests {
             &events[1],
             ProviderEvent::Part(PartDraft {
                 payload: PartKind::FileChange { changes, .. }, ..
-            }) if changes[0].diff == "- a\n+ b\n- c\n+ d"
+            }) if changes.len() == 1 && changes[0].path == "/tmp/a.rs" && changes[0].kind == "update"
         ));
     }
 

@@ -12,6 +12,7 @@ import {
   undoSupervisorAction,
 } from "../tauri";
 import { setSupervisorLanePaused } from "../supervisor";
+import { supervisorErrorMessage } from "../ipcErrors";
 import { extractIpcErrorMessage } from "../sshHosts";
 import { parseConverseReply, STALE_DECISION_MESSAGE, type PanelActionResult, type PanelActions } from "./actions";
 import { HAND_OFF_AGENT } from "./prLane";
@@ -30,8 +31,11 @@ export function failure(error: unknown, fallback: string): PanelActionResult {
   if (isStructuredIpcError(error) && error.code === "REQUEST_CONFLICT") {
     return { ok: false, stale: true, message: STALE_DECISION_MESSAGE };
   }
-  const message = extractIpcErrorMessage(error, fallback);
-  return isStructuredIpcError(error) ? { ok: false, stale: false, message, code: error.code } : { ok: false, stale: false, message };
+  if (isStructuredIpcError(error)) {
+    const message = supervisorErrorMessage(error).trim() || fallback;
+    return { ok: false, stale: false, message, code: error.code };
+  }
+  return { ok: false, stale: false, message: extractIpcErrorMessage(error, fallback) };
 }
 
 async function run(call: () => Promise<unknown>, fallback: string): Promise<PanelActionResult> {

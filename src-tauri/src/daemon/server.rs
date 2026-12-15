@@ -4249,17 +4249,13 @@ mod live_inventory_paired_tests {
             Some(crate::daemon::handover_transaction::HandoverState::Retired),
             "the durable decision stays Retired while the process drains"
         );
+        assert!(!daemon.handover_manager.accept_gate_open(), "public listeners accept nothing after commit");
         assert!(
-            !daemon.handover_manager.accept_gate_open(),
-            "public listeners accept nothing after commit"
+            *daemon.session_service.workspace_service.machine_events.retirement().borrow(),
+            "the commit retires open events sockets so paired holders reconnect to the successor"
         );
-        let manifest = crate::daemon::manifest::HandoverManifest::load_from_path(
-            &root.path().join("handover_routes.json"),
-        );
-        assert!(manifest
-            .routes
-            .iter()
-            .any(|r| r.legacy_socket_path == legacy && r.sessions.contains(&id)));
+        let manifest = crate::daemon::manifest::HandoverManifest::load_from_path(&root.path().join("handover_routes.json"));
+        assert!(manifest.routes.iter().any(|r| r.legacy_socket_path == legacy && r.sessions.contains(&id)));
 
         // The successor adopts the route and restores nothing for the retained session.
         let successor = Arc::new(DaemonServer::new_with_paths(
@@ -6248,12 +6244,16 @@ impl DaemonServer {
         {
             let remote_state_cb = Arc::clone(&remote_state);
             let remote_handle_cb = Arc::clone(&remote_handle_for_handover);
+            let machine_events_cb = Arc::clone(&session_service.workspace_service.machine_events);
             handover_manager.on_commit(move || {
                 tracing::info!("Handover committed: tearing down legacy Remote Gateway listener and clearing active selection");
                 let prev_handle = remote_handle_cb.lock().take();
                 if let Some(handle) = prev_handle {
                     handle.stop();
                 }
+                // stop() ends the listener, not sockets it already upgraded: close the events
+                // streams so paired holders reconnect to the successor.
+                machine_events_cb.retire();
                 remote_state_cb.clear_active_selection();
                 *remote_state_cb.is_running.write() = false;
                 *remote_state_cb.bound_address.write() = None;
@@ -7083,7 +7083,6 @@ impl DaemonServer {
         report: AgentStateIngressReport,
         line: Option<AgentStateReportLine>,
     ) {
-        let (session_id, hook_state) = (report.0.clone(), report.1.clone());
         if let Some((_, state)) = self
             .resolve_agent_state_report(
                 sessions,
@@ -7104,9 +7103,6 @@ impl DaemonServer {
                 })
                 .and_then(|observation| observation.last_action);
             states.publish_canonical_with_action(state, last_action);
-            sessions
-                .record_turn_boundary(&session_id, &hook_state)
-                .await;
             if let Some(line) = line {
                 let store_path =
                     crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
@@ -10188,11 +10184,9 @@ impl DaemonServer {
                         Err(error) => daemon_error(format!("Resource sampling failed: {error}")),
                     }
                 }
-                Ok(DaemonRequest::TurnSources { worktree_path, session_id }) => DaemonResponse::TurnSourcesOk {
-                    sources: self
-                        .session_service
-                        .turn_sources(Path::new(&worktree_path), session_id.as_deref()),
-                },
+                // Compat for GUIs before mobile-standalone-diff-removal; remove at the next
+                // DAEMON_PROTOCOL_VERSION bump. Terminal turns are no longer snapshotted.
+                Ok(DaemonRequest::TurnSources { .. }) => DaemonResponse::TurnSourcesOk { sources: Vec::new() },
                 Ok(DaemonRequest::AgentPromptGet { session_id, registry_id }) => {
                     match crate::remote::server::agent_control_service::prompt_get(&self.remote_state, &session_id, registry_id).await {
                         Ok(prompt) => DaemonResponse::AgentPromptGetOk { prompt },

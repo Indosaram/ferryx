@@ -738,9 +738,12 @@ ReferencePayloadRef { ref: string, byteLength: number, digest: string, truncated
 ```
 
 `ref` is opaque. It is not a host path. Tool `outputRef` / `outputSize` stay the rev2
-fields. Rev3 may also set `outputPayload` to a `ReferencePayloadRef`. Readers that see
-a native patch body emit a `diff` part. They do not set `outputPayload`. The payload
-route is not registered (§11).
+fields. Rev3 may also set `outputPayload` to a `ReferencePayloadRef`.
+
+The `diff` part is retired. No reader emits it any more; a native patch tool stays a
+tool part without a diff body. The part type is still parsed so a page from an older
+host loads, and clients ignore it on read. A payload ref of the diff kind that an older
+page issued is answered with 404 `PAYLOAD_RETIRED`.
 
 ### 10.6 Continuation startup
 
@@ -922,10 +925,10 @@ open call to `completed` or `failed` and does not overwrite `cancelled`.
 Turn `meta.model` and `meta.usage` are attached only from provider fields the reader
 found. Absent counts stay absent. Page assembly does not add `meta`.
 
-A native patch body becomes a `diff` part. The ref is `payload:diff:{sha256}` with
-`byteLength` and `truncated` (body longer than 8 KiB). The patch text is not inlined
-in the part. A tool name alone is not a diff. An oversized patch tool input is replaced
-with the fixed omission string, not a reconstructed git diff.
+A native patch body no longer becomes a `diff` part (§10.5: diff parts are retired,
+never emitted and ignored on read). The patch tool stays a tool part. An oversized
+patch tool input is replaced with the fixed omission string, not a reconstructed git
+diff.
 
 `parentCallId` is read from OmO and OMP task records (`parent_call_id`,
 `parentCallId`, `parent_tool_use_id`, `parentToolUseId`, `parent_tool_call_id`,
@@ -963,8 +966,8 @@ Machine scope. An unknown create outcome is not retried automatically.
 ### 11.7 Pending
 
 * **Payload route.** No `GET` under `/api/v1/reference-chat/...` serves a payload ref.
-  The relay allowlist has no payload suffix. Diff refs are minted and cannot be
-  fetched. Tool `outputPayload` is never set; `outputRef` remains the rev2 field and
+  The relay allowlist has no payload suffix. Diff refs are retired and no longer
+  minted (§10.5). Tool `outputPayload` is never set; `outputRef` remains the rev2 field and
   is not this route.
 * **Task `running` and `unverifiable`.** Both are legal wire values. No reader emits
   them. OmO and OMP still map an unrecognized task word to `failed`.

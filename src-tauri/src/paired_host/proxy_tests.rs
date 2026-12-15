@@ -283,11 +283,13 @@ async fn socket_fixture(native: bool, drop_connected: bool, spontaneous: Option<
         .unwrap()
         .unwrap();
     shutdown.send(()).unwrap();
+    // `axum::serve` owns the listener, so the server task finishing is what proves the port was
+    // released. Connecting to the old address cannot prove it: another test running in parallel
+    // may already have been handed the same ephemeral port, and that connect then succeeds.
     tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .unwrap()
         .unwrap();
-    assert!(tokio::net::TcpStream::connect(address).await.is_err());
     drop(service);
     root.close().unwrap();
     assert!(!path.exists());

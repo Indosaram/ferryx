@@ -722,11 +722,6 @@ pub(crate) fn notification_events(
                                         .unwrap_or_default()
                                         .to_owned(),
                                     kind: patch_kind(row.get("kind")),
-                                    diff: row
-                                        .get("diff")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_owned(),
                                 })
                                 .collect()
                         })
@@ -2175,7 +2170,7 @@ mod tests {
     }
 
     #[test]
-    fn file_change_part_keeps_paths_kinds_and_diffs() {
+    fn file_change_part_keeps_paths_and_kinds_but_drops_diffs() {
         let mut buffers = DeltaBuffers::new();
         let events = notification_events(
             "item/completed",
@@ -2187,9 +2182,11 @@ mod tests {
             &events[0],
             ProviderEvent::Part(PartDraft { payload: PartKind::FileChange { changes, status, .. }, .. })
                 if changes.len() == 1 && changes[0].path == "a.rs"
-                    && changes[0].kind == "add" && changes[0].diff == "+fn a(){}"
+                    && changes[0].kind == "add"
                     && *status == ToolCallStatus::Completed
         ));
+        let ProviderEvent::Part(PartDraft { payload, .. }) = &events[0] else { unreachable!() };
+        assert!(!serde_json::to_string(payload).unwrap().contains("+fn a(){}"));
     }
 
     #[test]

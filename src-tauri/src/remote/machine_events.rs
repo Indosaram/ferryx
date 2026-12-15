@@ -16,6 +16,9 @@ pub struct MachineEvents {
     socket_slots: tokio::sync::Semaphore,
     /// Retained by refresh workers after socket cancellation until native watches drain.
     watch_slots: Arc<tokio::sync::Semaphore>,
+    /// Set once a daemon hand-over commits: every open events socket closes, so its subscriber
+    /// reconnects to the successor instead of staying on this draining daemon.
+    retired: tokio::sync::watch::Sender<bool>,
 }
 
 #[cfg(test)]
@@ -277,7 +280,19 @@ impl MachineEvents {
             owner_streams: tokio::sync::watch::channel(0).0,
             socket_slots: tokio::sync::Semaphore::new(16),
             watch_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            retired: tokio::sync::watch::channel(false).0,
         }
+    }
+
+    /// Ends every events socket of this daemon with a Close frame, now and for any socket still
+    /// opening. Called by the hand-over commit: the listener stops, but upgraded sockets would
+    /// otherwise keep serving a stream the successor's sessions never reach.
+    pub(crate) fn retire(&self) {
+        self.retired.send_replace(true);
+    }
+
+    pub(crate) fn retirement(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.retired.subscribe()
     }
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
         self.sender.subscribe()
@@ -411,6 +426,7 @@ pub(crate) async fn serve(
     }
     let _subscription = Subscription(events);
     events.subscriptions.send_modify(|count| *count += 1);
+    let mut retirement = events.retirement();
     let mut watcher: Option<crate::daemon::workspace_service::workspace_watcher::WorkspaceWatch> =
         None;
     let mut reason = events.initial_boundary_reason();
@@ -661,6 +677,15 @@ pub(crate) async fn serve(
         }
         loop {
             tokio::select! {
+                () = async { let _retired = retirement.wait_for(|retired| *retired).await; } => {
+                    // A cut, not a refusal: the subscriber reconnects and lands on the successor.
+                    let _closed = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        socket.send(Message::Close(None)),
+                    )
+                    .await;
+                    return;
+                },
                 incoming = socket.next() => match incoming {
                     None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return,
                     Some(Ok(Message::Text(text))) if is_heartbeat_ping(text.as_str()) => {

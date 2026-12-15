@@ -470,10 +470,12 @@ async fn handle_inbound_frame(
                 },
             }));
 
-            if let Some(diff) = result_val
+            // A result that reports a diff edited a file: name the file, never the diff text.
+            if result_val
                 .and_then(|r| r.get("details"))
                 .and_then(|d| d.get("diff"))
                 .and_then(Value::as_str)
+                .is_some()
             {
                 let path = result_val
                     .and_then(|r| r.get("details"))
@@ -481,7 +483,7 @@ async fn handle_inbound_frame(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                if !path.is_empty() || !diff.is_empty() {
+                if !path.is_empty() {
                     let _ = events.send(ProviderEvent::Part(PartDraft {
                         turn_id: turn_id.clone(),
                         payload: PartKind::FileChange {
@@ -491,11 +493,7 @@ async fn handle_inbound_frame(
                             } else {
                                 ToolCallStatus::Completed
                             },
-                            changes: vec![FileChangeEntry {
-                                path,
-                                kind: name,
-                                diff: diff.to_owned(),
-                            }],
+                            changes: vec![FileChangeEntry { path, kind: name }],
                         },
                     }));
                 }

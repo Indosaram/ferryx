@@ -1144,15 +1144,11 @@ fn dispatch_cloud_secrets(
                 ))
             })?;
             // One read per process, like `cloud.provider_status`: an earlier read already
-            // answered and prompting again for the next key would be a second, pointless gate.
-            let value = if cloud_secrets::cache_is_populated() {
-                cloud_secrets::cached(key)
-            } else {
-                cloud_secrets::reveal_as_internal_principal(broker, presence)
-                    .map_err(cloud_error_to_ipc)?
-                    .get(key)
-                    .cloned()
-            };
+            // answered, and concurrent first reads share a single prompt.
+            let value = cloud_secrets::cached_or_reveal(broker, presence)
+                .map_err(cloud_error_to_ipc)?
+                .get(key)
+                .cloned();
             Ok(match value {
                 Some(value) => json!({ "key": key, "value": value }),
                 None => json!({ "key": key, "value": null }),

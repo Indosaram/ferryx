@@ -153,6 +153,9 @@ pub fn status_for_code(code: &str) -> u16 {
         | "SUPERVISOR_IDENTITY_MISSING"
         | admission::SUPERVISOR_GOAL_LIVE
         | TURN_LIMIT => 409,
+        // The action does not fit the supervisor's current state (a lane goal already ended,
+        // the hub handed over): a conflict the caller can see, never a server fault.
+        "INVALID_STATE" => 409,
         "STORAGE" | "INTERNAL" => 500,
         "SUPERVISOR_UNAVAILABLE" | "JUDGE_UNAVAILABLE" | "INVENTORY_INCOMPLETE" => 503,
         // The fleet or the session tools could not be read right now.

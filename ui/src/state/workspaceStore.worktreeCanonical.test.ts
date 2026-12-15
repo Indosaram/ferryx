@@ -91,16 +91,15 @@ describe("canonical worktree layout ownership", () => {
     expect(workspaceReducer(original, { type: "SELECT_WORKTREE", path: listedPath })).toBe(original);
   });
 
-  it("clears deleted browser, file and changes tabs when the fallback has no layout", () => {
+  it("clears deleted browser and file tabs when the fallback has no layout", () => {
     const tabs: WorkspaceTab[] = [
       ...browserLayout("deleted").tabs,
       { kind: "file", id: "file", label: "file", path: "file.ts", backendSessionId: "backend",
         line: null, col: null, workspaceId: null, previewId: "preview" },
-      { kind: "changes", id: "changes", label: "Changes", workspaceId: "ws", worktreePath: storedPath, worktree: null },
     ];
     const next = workspaceReducer(state({
       activeWorktreePath: storedPath, layout: { ...createLayoutState(), tabs },
-      unreadTabIds: { file: true, changes: true },
+      unreadTabIds: { file: true },
     }), { type: "SET_WORKTREES", worktrees: [main] });
 
     expect(next.activeWorktreePath).toBe(main.path);

@@ -1,17 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import { ChevronRight, SquarePen } from "lucide-react";
+import { ChevronRight } from "lucide-react";
 import { cn } from "../../lib/cn";
-import { DiffStatLabel } from "./messages/diffStatLabel";
 import type { ReferencePart, ReferencePayloadRef, ReferenceTaskResult, ReferenceTurnMeta } from "./referenceTypes";
-
-/**
- * A native patch longer than this is not drawn inline. Matches the host's
- * `REFERENCE_NATIVE_DIFF_LIMIT` (8 KiB). Counts may still be shown.
- */
-export const REFERENCE_DIFF_INLINE_LIMIT = 8 * 1024;
-
-/** File rows in a diff summary. The rest are a count, not a dumped list. */
-export const REFERENCE_DIFF_FILE_CAP = 6;
 
 export interface ReferenceWorkMember {
   readonly part: ReferencePart;
@@ -22,18 +12,6 @@ export type ReferenceWorkSegment =
   | { readonly kind: "part"; readonly part: ReferencePart; readonly index: number }
   | { readonly kind: "group"; readonly key: string; readonly members: readonly ReferenceWorkMember[] };
 
-export interface ReferenceDiffFileSummary {
-  readonly path: string;
-  readonly additions: number;
-  readonly deletions: number;
-}
-
-export interface ReferenceDiffSummary {
-  readonly files: readonly ReferenceDiffFileSummary[];
-  readonly additions: number;
-  readonly deletions: number;
-}
-
 export interface ReferenceWorkNesting {
   readonly tasksByCallId: ReadonlyMap<string, readonly ReferenceTaskResult[]>;
   readonly localTasks: ReadonlyMap<number, readonly ReferenceTaskResult[]>;
@@ -43,12 +21,7 @@ export interface ReferenceWorkNesting {
 export interface ReferencePayloadLoadContext {
   onLoadPayload?: (payload: ReferencePayloadRef) => void;
   loadingPayloadRef?: string | null;
-  /** Open a recorded file change as a reviewable diff. */
-  onOpenDiff?: (part: Extract<ReferencePart, { kind: "diff" }>) => void;
 }
-
-const CODEX_FILE = /^\*\*\* (?:Update|Add|Delete) File: (.+)$/;
-const GIT_FILE = /^diff --git a\/(.+?) b\/(.+)$/;
 
 export function referencePartId(part: { readonly id?: string | null }): string | null {
   const id = part.id;
@@ -80,10 +53,10 @@ export function referenceWorkGroupKey(members: readonly ReferenceWorkMember[]): 
 }
 
 export function isReferenceWorkPart(part: ReferencePart): boolean {
-  return part.kind === "tool" || part.kind === "taskResult" || part.kind === "diff";
+  return part.kind === "tool" || part.kind === "taskResult";
 }
 
-/** Consecutive tool, task, and diff parts. Anything else splits the group. */
+/** Consecutive tool and task parts. Anything else splits the group. */
 export function groupReferenceWorkParts(parts: readonly ReferencePart[]): ReferenceWorkSegment[] {
   const segments: ReferenceWorkSegment[] = [];
   let members: ReferenceWorkMember[] = [];
@@ -174,13 +147,12 @@ export function referenceWorkGroupCompleted(members: readonly ReferenceWorkMembe
 
 /**
  * Chrome (the collapse control) is for rev3 evidence: ids, lifecycle, payload
- * refs, diffs, or a parent call id. A rev2 run of tools has none of these and
+ * refs, or a parent call id. A rev2 run of tools has none of these and
  * keeps today's rows.
  */
 export function referenceWorkGroupNeedsChrome(members: readonly ReferenceWorkMember[]): boolean {
   for (const { part } of members) {
     if (referencePartId(part) !== null) return true;
-    if (part.kind === "diff") return true;
     if (part.kind === "tool") {
       if (part.status != null) return true;
       if (part.outputPayload != null) return true;
@@ -260,8 +232,6 @@ export function referenceWorkActivitySummary(
   for (const { part, index } of members) {
     if (part.kind === "tool") {
       bump(referenceActionCategoryOfTool(part.name), 1);
-    } else if (part.kind === "diff") {
-      bump("fileChanges", 1);
     } else if (part.kind === "taskResult") {
       bump("orchestration", (nesting.localTasks.get(index) ?? part.tasks).length);
     }
@@ -286,16 +256,13 @@ export function referenceWorkGroupLabel(
 ): string {
   let tools = 0;
   let tasks = 0;
-  let diffs = 0;
   for (const { part, index } of members) {
     if (part.kind === "tool") tools += 1;
-    else if (part.kind === "diff") diffs += 1;
     else if (part.kind === "taskResult") tasks += (nesting.localTasks.get(index) ?? part.tasks).length;
   }
   const bits = ["Work"];
   if (tools > 0) bits.push(`${tools} ${tools === 1 ? "tool" : "tools"}`);
   if (tasks > 0) bits.push(`${tasks} ${tasks === 1 ? "task" : "tasks"}`);
-  if (diffs > 0) bits.push(`${diffs} ${diffs === 1 ? "diff" : "diffs"}`);
   return bits.join(" · ");
 }
 
@@ -314,94 +281,6 @@ export function referenceTurnUsageText(meta: ReferenceTurnMeta | null | undefine
     push(usage.cacheWriteTokens, "cache write");
   }
   return bits.length === 0 ? null : bits.join(" · ");
-}
-
-export function formatPayloadBytes(byteLength: number): string {
-  if (!Number.isFinite(byteLength) || byteLength < 0) return "";
-  if (byteLength < 1024) return `${byteLength} B`;
-  const kb = byteLength / 1024;
-  if (kb < 1024) {
-    const rounded = Math.round(kb * 10) / 10;
-    return `${rounded} KB`;
-  }
-  return `${Math.round((kb / 1024) * 10) / 10} MB`;
-}
-
-function utf8Length(text: string): number {
-  return new TextEncoder().encode(text).length;
-}
-
-export function referenceDiffBodyInline(body: string): boolean {
-  return utf8Length(body) <= REFERENCE_DIFF_INLINE_LIMIT;
-}
-
-/**
- * Inline patch text, if a reader put it on the part. The rev3 wire type omits it;
- * current readers keep a payload ref only. An empty string is not a patch.
- */
-export function referenceDiffInlineBody(part: Extract<ReferencePart, { kind: "diff" }>): string | null {
-  const body = (part as { readonly body?: unknown }).body;
-  if (typeof body !== "string" || body.trim().length === 0) return null;
-  return body;
-}
-
-export function summarizeReferenceDiff(body: string): ReferenceDiffSummary {
-  const files = new Map<string, { additions: number; deletions: number }>();
-  let current = "";
-  const ensure = (path: string) => {
-    if (!files.has(path)) files.set(path, { additions: 0, deletions: 0 });
-    current = path;
-  };
-  const add = (kind: "additions" | "deletions") => {
-    if (!files.has(current)) ensure(current);
-    files.get(current)![kind] += 1;
-  };
-  for (const line of body.split("\n")) {
-    const codex = CODEX_FILE.exec(line);
-    if (codex) {
-      ensure(codex[1].trim());
-      continue;
-    }
-    const git = GIT_FILE.exec(line);
-    if (git) {
-      ensure(git[2].trim());
-      continue;
-    }
-    if (line.startsWith("+++ ") && !line.startsWith("+++ /dev/null")) {
-      const path = line.slice(4).trim().replace(/^b\//, "");
-      if (path.length > 0) ensure(path);
-      continue;
-    }
-    if (line.startsWith("--- ") || line.startsWith("@@") || line.startsWith("*** ")) continue;
-    if (line.startsWith("+")) {
-      add("additions");
-      continue;
-    }
-    if (line.startsWith("-")) add("deletions");
-  }
-  const list = [...files.entries()]
-    .filter(([path, counts]) => path.length > 0 || counts.additions > 0 || counts.deletions > 0)
-    .map(([path, counts]) => ({ path, additions: counts.additions, deletions: counts.deletions }));
-  return {
-    files: list,
-    additions: list.reduce((sum, file) => sum + file.additions, 0),
-    deletions: list.reduce((sum, file) => sum + file.deletions, 0),
-  };
-}
-
-export function referenceDiffSummaryText(
-  part: Extract<ReferencePart, { kind: "diff" }>,
-  body: string | null,
-): string {
-  if (body !== null) {
-    const summary = summarizeReferenceDiff(body);
-    const named = summary.files.filter((file) => file.path.length > 0);
-    // The counts are DiffStatLabel's own labelled group; this text names what changed.
-    return named.length === 1 ? named[0]!.path : named.length > 1 ? `${named.length} files` : "Diff";
-  }
-  const bits = ["Diff", formatPayloadBytes(part.patch.byteLength)].filter((bit) => bit.length > 0);
-  if (part.patch.truncated) bits.push("truncated");
-  return bits.join(" · ");
 }
 
 export function ReferenceStatusBadge({ status }: { status: string }) {
@@ -440,7 +319,6 @@ export function ReferenceWorkGroup({
   running,
   completed,
   status,
-  pinned,
   children,
 }: {
   groupKey: string;
@@ -450,8 +328,6 @@ export function ReferenceWorkGroup({
   running: boolean;
   completed: boolean;
   status?: string | null;
-  /** Diff summaries stay visible when the tool rows are collapsed, so an append does not hide them. */
-  pinned?: React.ReactNode;
   children: React.ReactNode;
 }) {
   const [expanded, setExpanded] = useState(() => running || !completed);
@@ -497,87 +373,9 @@ export function ReferenceWorkGroup({
         {running && <span className="sr-only">Running</span>}
         {status ? <ReferenceStatusBadge status={status} /> : null}
       </button>
-      {pinned}
       <div id={bodyId} hidden={!expanded} data-testid="reference-work-group-body" className="flex flex-col gap-1.5">
         {children}
       </div>
     </div>
   );
 }
-
-export function ReferenceDiffPart({
-  part,
-  context,
-  partKey,
-  className,
-}: {
-  part: Extract<ReferencePart, { kind: "diff" }>;
-  context?: ReferencePayloadLoadContext;
-  partKey?: string;
-  className?: string;
-}) {
-  const body = referenceDiffInlineBody(part);
-  const summary = body === null ? null : summarizeReferenceDiff(body);
-  const showBody = body !== null && referenceDiffBodyInline(body);
-  const named = summary?.files.filter((file) => file.path.length > 0) ?? [];
-  const extraFiles = Math.max(0, named.length - REFERENCE_DIFF_FILE_CAP);
-  const onLoadPayload = context?.onLoadPayload;
-  const canLoad = body === null && onLoadPayload !== undefined;
-  const loading = context?.loadingPayloadRef === part.patch.ref;
-  return (
-    <div data-testid="reference-diff-part" data-part-key={partKey} className={cn("w-full", className)}>
-      <div className="flex min-h-11 w-full items-center gap-2 px-1 text-sm text-chat-foreground-secondary">
-        <SquarePen aria-hidden="true" className="size-3.5 shrink-0" />
-        <span data-testid="reference-diff-summary" className="min-w-0 flex-1 truncate">
-          {referenceDiffSummaryText(part, body)}
-        </span>
-        {summary !== null && (
-          <DiffStatLabel additions={summary.additions} deletions={summary.deletions} layout="inline" />
-        )}
-        {canLoad && (
-          <button
-            type="button"
-            data-testid="reference-load-payload"
-            aria-busy={loading || undefined}
-            disabled={loading}
-            onClick={() => onLoadPayload(part.patch)}
-            className="min-h-11 shrink-0 rounded-md border border-chat-border bg-chat-surface-raised px-3 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            {loading ? "Loading details…" : "Load details"}
-          </button>
-        )}
-        {context?.onOpenDiff && (
-          <button
-            type="button"
-            data-testid="reference-open-diff"
-            onClick={() => context.onOpenDiff?.(part)}
-            className="min-h-11 shrink-0 rounded-md border border-chat-border bg-chat-surface-raised px-3 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            Open diff
-          </button>
-        )}
-      </div>
-      {named.length > 1 && (
-        <ul data-testid="reference-diff-files" className="ml-7 space-y-0.5 text-xs text-chat-foreground-secondary">
-          {named.slice(0, REFERENCE_DIFF_FILE_CAP).map((file) => (
-            <li key={file.path} className="flex items-center gap-2">
-              <span className="min-w-0 flex-1 truncate font-mono">{file.path}</span>
-              <DiffStatLabel additions={file.additions} deletions={file.deletions} layout="inline" />
-            </li>
-          ))}
-          {extraFiles > 0 && <li>{extraFiles} more files</li>}
-        </ul>
-      )}
-      {showBody && body !== null && (
-        <pre
-          data-testid="reference-diff-body"
-          tabIndex={0}
-          className="ml-7 max-h-40 overflow-auto whitespace-pre-wrap break-words border-l border-chat-border pl-3 py-1 font-mono text-[0.8125rem] leading-relaxed text-chat-foreground"
-        >
-          {body}
-        </pre>
-      )}
-    </div>
-  );
-}
-

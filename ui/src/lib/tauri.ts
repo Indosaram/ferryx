@@ -1,6 +1,5 @@
 import { isDesktopShell } from "./clientRuntime";
 import type { SidebarModel } from "../components/sidebar/sidebarModel";
-import type { TurnDiffSource } from "../components/ChangesPanel";
 import type { DagRunSnapshot } from "./dagTypes";
 import type { DeliveryReceipt, RunTarget } from "./scopedContracts";
 import type { PanelEvent, PanelSnapshot, PrLane } from "./supervisorPanel/contract";
@@ -560,36 +559,6 @@ export async function getWorktreeStatus(request: WorktreeStatusRequest) {
   return invokeCommand<DirtyState>("cmd_worktree_status", { request });
 }
 
-/** What a worktree diff compares: unstaged edits, the index, or one commit. */
-export type GitDiffScope =
-  | { kind: "workingTree" }
-  | { kind: "staged" }
-  | { kind: "commit"; sha: string };
-
-export type GitPushResult = { remote: string; branch: string; setUpstream: boolean };
-
-/**
- * Optional fence of a git write: the caller's request id, the head and branch it expects, and the
- * session the write is attributed to. Only the fields a caller sets are sent.
- */
-export type WorktreeWriteFence = {
-  requestId?: string;
-  expectedHead?: string;
-  expectedBranch?: string;
-  attributeSessionId?: string;
-};
-export type WorktreeCommitRequest = ChangesTarget & WorktreeWriteFence & { message: string };
-export type WorktreePushRequest = ChangesTarget & WorktreeWriteFence;
-
-function worktreeWriteFence(request: WorktreeWriteFence): WorktreeWriteFence {
-  return {
-    ...(request.requestId === undefined ? {} : { requestId: request.requestId }),
-    ...(request.expectedHead === undefined ? {} : { expectedHead: request.expectedHead }),
-    ...(request.expectedBranch === undefined ? {} : { expectedBranch: request.expectedBranch }),
-    ...(request.attributeSessionId === undefined ? {} : { attributeSessionId: request.attributeSessionId }),
-  };
-}
-
 /** `cmd_remote_open_in_browser`: the sign-in ticket itself never reaches the renderer. */
 export type RemoteOpenInBrowserResult = { expiresAtMs: number };
 /** `attribution::WhyReport`; the Rust DTO serializes its field names unchanged (snake_case). */
@@ -628,65 +597,11 @@ export type AgentHistoryIndexStatus = {
 };
 
 /**
- * Which checkout a Changes command targets: a managed worktree by identity, or (with no
- * identity) the main checkout or an unmanaged worktree by its path inside the project root.
- */
-export type ChangesTarget = { workspaceId: string; worktree: WorktreeIdentity } | { workspaceId: string; worktreePath: string };
-
-function changesTarget(request: ChangesTarget) {
-  return "worktree" in request
-    ? { workspaceId: request.workspaceId, worktree: request.worktree }
-    : { workspaceId: request.workspaceId, worktreePath: request.worktreePath };
-}
-
-/** Status of a Changes target; managed worktrees go through the dirty-state tracking path. */
-export async function getChangesStatus(request: ChangesTarget) {
-  return invokeCommand<DirtyState>("cmd_worktree_changes_status", { request: changesTarget(request) });
-}
-
-/** Unified patch text; `file` is relative to the worktree root. */
-export async function getWorktreeDiff(request: ChangesTarget & { scope: GitDiffScope; file?: string | null }) {
-  return invokeCommand<string>("cmd_worktree_diff", {
-    request: { ...changesTarget(request), scope: request.scope, file: request.file ?? null },
-  });
-}
-
-export async function stageWorktreePaths(request: ChangesTarget & { paths: string[] }) {
-  await invokeCommand<void>("cmd_worktree_stage", { request: { ...changesTarget(request), paths: request.paths } });
-}
-
-export async function unstageWorktreePaths(request: ChangesTarget & { paths: string[] }) {
-  await invokeCommand<void>("cmd_worktree_unstage", { request: { ...changesTarget(request), paths: request.paths } });
-}
-
-/** Commits the staged changes; resolves to the new sha. Rejects with `GIT_NOTHING_TO_COMMIT`. */
-export async function commitWorktree(request: WorktreeCommitRequest) {
-  return invokeCommand<string>("cmd_worktree_commit", {
-    request: { ...changesTarget(request), message: request.message, ...worktreeWriteFence(request) },
-  });
-}
-
-/** Pushes without force; rejects with `GIT_PUSH_REJECTED` or `GIT_NO_REMOTE`. */
-export async function pushWorktree(request: WorktreePushRequest) {
-  return invokeCommand<GitPushResult>("cmd_worktree_push", {
-    request: { ...changesTarget(request), ...worktreeWriteFence(request) },
-  });
-}
-
-/**
  * Opens this machine's remote web client in the system browser, signed in through a one-time
  * ticket. Rejects when the remote gateway is not serving on loopback.
  */
 export async function openRemoteInBrowser() {
   return invokeCommand<RemoteOpenInBrowserResult>("cmd_remote_open_in_browser");
-}
-
-/**
- * The turn snapshots of the sessions in a worktree (`cmd_worktree_turn_sources`): the structured
- * chat's and each terminal agent's, for the Changes panel's Turn scope.
- */
-export async function getWorktreeTurnSources(worktreePath: string, sessionId?: string | null): Promise<TurnDiffSource[]> {
-  return invokeCommand<TurnDiffSource[]>("cmd_worktree_turn_sources", { worktreePath, sessionId: sessionId ?? null });
 }
 
 /** Mirrors `DryRunEstimate` (`ferryx-hub` `sessions/summary.rs`): what a live pass would do and cost. */
@@ -914,9 +829,11 @@ export async function saveSupervisorTranscriptFile(fileName: string, text: strin
 }
 
 /**
- * The native iPhone/iPad companion: stages the transcript as a file and opens the system share
- * sheet (`share_text_file` in `mobile/src-tauri`). Resolves true when the user completed a share
- * or save, false when the sheet was dismissed; rejects when the file could not be staged.
+ * The native mobile companion's export (`share_text_file` in `mobile/src-tauri`): on iPhone/iPad it
+ * stages the transcript as a file and opens the system share sheet; on Android it opens the system
+ * save dialog and writes the file where the user chose. Resolves true when the user completed a
+ * share or save, false when the sheet was dismissed or the dialog cancelled; rejects when the file
+ * could not be staged or written.
  */
 export async function shareSupervisorTranscriptFile(fileName: string, text: string): Promise<boolean> {
   return invokeCommand<boolean>("share_text_file", { fileName, text });

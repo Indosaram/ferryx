@@ -504,7 +504,8 @@ pub enum ReferencePart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
-    /// A native patch. The payload ref is opaque; it is not a host path.
+    /// A native patch. Retired: no host emits it any more, and it is still parsed so a page from
+    /// an older host loads. The payload ref is opaque; it is not a host path.
     Diff {
         patch: ReferencePayloadRef,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -739,16 +739,32 @@ Install safety rules enforced by the script:
 - The live bundle is renamed (never deleted) into
   `/Applications/.ferryx-previous-<ts>/` so draining daemons keep executing
   their inode and their PTY sessions.
-- After installing, trigger the UDS handover
+- After installing, launch the GUI (`open -a Ferryx`) directly and confirm
+  `initial.ok` in `/tmp/ferryx-<uid>/boot-trace.log`. On startup the GUI stages
+  `Contents/Helpers/Ferryx Daemon.app` into
+  `~/Library/Application Support/Ferryx/daemon-runtime/<key>/Ferryx Daemon.app`
+  and sends `control-v1` `RequestUpgrade` over `/tmp/ferryx-<uid>/control.sock`
+  so launchd starts `com.ferryx.daemon.<key>` (`com.ferryx.app.daemon`) as the
+  handover successor.
+- **Do not** trigger legacy protocol-5
   `{"type":"upgradeBinary","newBinaryPath":"/Applications/Ferryx.app/Contents/MacOS/ferryx"}`
-  before launching the GUI, then confirm `initial.ok` in
-  `/tmp/rorca-<uid>/boot-trace.log`.
-- Confirm the handover moved every session: the predecessor logs
+  on macOS: that spawns the daemon from the GUI bundle (`com.ferryx.app`)
+  outside launchd, makes the newly launched GUI skip `RequestUpgrade` because
+  the version already matches, and drops macOS TCC permissions granted to
+  `com.ferryx.app.daemon` (for example Accessibility for Remote Desktop input).
+  If a manual handover is needed after `Ferryx Daemon.app` is staged (such as
+  recovering a daemon stuck on `/Applications/Ferryx.app/Contents/MacOS/ferryx`),
+  send `control-v1` `RequestUpgrade` to `/tmp/ferryx-<uid>/control.sock` instead:
+  `{"control":1,"op":"RequestUpgrade","staged_executable":"$HOME/Library/Application Support/Ferryx/daemon-runtime/<key>/Ferryx Daemon.app/Contents/MacOS/ferryx","generation_key":"<key>"}`.
+- Confirm the handover moved every session and landed on `Ferryx Daemon.app`:
+  the predecessor logs
   `Transferred sessions to the successor over the handover socket` with `requested=<N>
   transferred=<M>` (`transfer_sessions_reply` in `src-tauri/src/daemon/server.rs`) in
-  `~/.ferryx/logs/daemon.log`. Require `requested == transferred`. A shortfall (for example
-  `requested=20 transferred=18`) means sessions were lost in the handover: stop and record it
-  before launching the GUI.
+  `~/.ferryx/logs/daemon.log`, and the live daemon process runs from
+  `daemon-runtime/<key>/Ferryx Daemon.app/Contents/MacOS/ferryx` under launchd
+  (`com.ferryx.daemon.<key>`). Require `requested == transferred`. A shortfall
+  (for example `requested=20 transferred=18`) means sessions were lost in the
+  handover: stop and record it before continuing.
 - Never `kill` a draining daemon: it retires itself when its sessions end.
   The first launch after a notarized install may take several extra seconds
   (Gatekeeper validation) - the readiness budget widening on main covers this.

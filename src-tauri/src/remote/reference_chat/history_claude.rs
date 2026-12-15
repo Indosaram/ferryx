@@ -34,10 +34,10 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 use super::history_parse::{
-    reference_apply_native_tool_status, reference_diff_part, reference_finalize_work_status,
-    reference_native_model, reference_native_patch_body, reference_note_turn_meta,
-    reference_push_orphan_result, reference_stamp_tool_call, reference_stamp_tool_result,
-    reference_usage_from_object,
+    reference_apply_native_tool_status,
+    reference_finalize_work_status, reference_native_model,
+    reference_note_turn_meta, reference_push_orphan_result, reference_stamp_tool_call,
+    reference_stamp_tool_result, reference_usage_from_object,
 };
 use super::types::{
     ReferenceHistoryParser, ReferenceNativeHistoryKind, ReferencePart, ReferenceSkillActivity,
@@ -137,9 +137,7 @@ pub fn parse_claude_transcript_with_limit(text: &str, max_turns: usize) -> Vec<R
             continue;
         }
 
-        let content = entry
-            .get("message")
-            .and_then(|message| message.get("content"));
+        let content = entry.get("message").and_then(|message| message.get("content"));
 
         if truthy(entry.get("isCompactSummary")) {
             let summary = match content {
@@ -162,10 +160,7 @@ pub fn parse_claude_transcript_with_limit(text: &str, max_turns: usize) -> Vec<R
                 started_at: timestamp,
                 ended_at: None,
                 source: None,
-                parts: vec![ReferencePart::Compact {
-                    text: summary,
-                    id: None,
-                }],
+                parts: vec![ReferencePart::Compact { text: summary, id: None }],
                 abandoned: None,
                 id: None,
                 meta: None,
@@ -248,13 +243,12 @@ pub fn parse_claude_transcript_with_limit(text: &str, max_turns: usize) -> Vec<R
                         else {
                             continue;
                         };
-                        let Some(index) =
-                            pending.iter().rposition(|(key, _, _)| key == tool_use_id)
+                        let Some(index) = pending
+                            .iter()
+                            .rposition(|(key, _, _)| key == tool_use_id)
                         else {
-                            let output =
-                                claude_result_text(block.get("content").unwrap_or(&Value::Null));
-                            let is_error =
-                                block.get("is_error").and_then(Value::as_bool) == Some(true);
+                            let output = claude_result_text(block.get("content").unwrap_or(&Value::Null));
+                            let is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
                             reference_push_orphan_result(
                                 &mut turns,
                                 timestamp.as_deref(),
@@ -265,9 +259,11 @@ pub fn parse_claude_transcript_with_limit(text: &str, max_turns: usize) -> Vec<R
                             continue;
                         };
                         let (_, turn_index, part_index) = pending.remove(index);
-                        let is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
-                        let output =
-                            claude_result_text(block.get("content").unwrap_or(&Value::Null));
+                        let is_error =
+                            block.get("is_error").and_then(Value::as_bool) == Some(true);
+                        let output = claude_result_text(
+                            block.get("content").unwrap_or(&Value::Null),
+                        );
                         if let Some(part) = turns
                             .get_mut(turn_index)
                             .and_then(|turn| turn.parts.get_mut(part_index))
@@ -280,7 +276,9 @@ pub fn parse_claude_transcript_with_limit(text: &str, max_turns: usize) -> Vec<R
                         }
                     }
 
-                    let images: Vec<ReferencePart> = match entry.get("uuid").and_then(Value::as_str)
+                    let images: Vec<ReferencePart> = match entry
+                        .get("uuid")
+                        .and_then(Value::as_str)
                     {
                         None => Vec::new(),
                         Some(uuid) => blocks
@@ -345,9 +343,7 @@ pub fn parse_claude_transcript_with_limit(text: &str, max_turns: usize) -> Vec<R
                     turn,
                     ReferenceNativeHistoryKind::Claude,
                     reference_native_model(message.and_then(|message| message.get("model"))),
-                    message
-                        .and_then(|message| message.get("usage"))
-                        .and_then(reference_usage_from_object),
+                    message.and_then(|message| message.get("usage")).and_then(reference_usage_from_object),
                 );
             }
             for block in blocks {
@@ -429,10 +425,6 @@ pub fn parse_claude_transcript_with_limit(text: &str, max_turns: usize) -> Vec<R
                             .get(turn_index)
                             .map(|turn| turn.parts.len().saturating_sub(1))
                             .unwrap_or(0);
-                        let patch_body = reference_native_patch_body(name, &raw_input);
-                        if let Some(body) = patch_body {
-                            push_part(&mut turns, turn_index, reference_diff_part(&body));
-                        }
                         pending.push((call_key, turn_index, part_index));
                     }
                     _ => {}
@@ -485,9 +477,7 @@ pub fn opens_claude_turn(line: &str) -> bool {
 
 /// Slash-command and bookkeeping entries Claude logs as user turns — not conversations.
 pub fn is_claude_command_entry(text: &str) -> bool {
-    text.starts_with("<command-")
-        || text.starts_with("<local-command")
-        || text.starts_with("<task-")
+    text.starts_with("<command-") || text.starts_with("<local-command") || text.starts_with("<task-")
 }
 
 /// Upstream `unwrapPastes`: Claude wraps a long paste in `<pasted_content id="…">` tags so the
@@ -719,10 +709,7 @@ fn plain_label(value: Option<&Value>) -> Option<String> {
 /// bracket is refused rather than shown as a skill.
 fn skill_label(value: Option<&Value>) -> Option<String> {
     let trimmed = value?.as_str()?.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().count() > 200
-        || trimmed.contains(['\r', '\n', '<', '>'])
-    {
+    if trimmed.is_empty() || trimmed.chars().count() > 200 || trimmed.contains(['\r', '\n', '<', '>']) {
         return None;
     }
     Some(trimmed.to_string())
@@ -880,8 +867,8 @@ fn write_json_string(text: &str, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::types::{ReferenceToolStatus, ReferenceTurnMeta};
     use super::*;
+    use super::super::types::{ReferenceToolStatus, ReferenceTurnMeta};
     use serde_json::json;
 
     const NORMAL: &str = include_str!("fixtures/claude/normal.jsonl");
@@ -1202,7 +1189,11 @@ mod tests {
         assert_eq!(
             turns,
             vec![
-                assistant_turn_of(None, None, vec![text("No timestamps on this record.")]),
+                assistant_turn_of(
+                    None,
+                    None,
+                    vec![text("No timestamps on this record.")]
+                ),
                 user_turn_of(None, vec![text("")]),
                 assistant_turn_of(
                     None,
@@ -1232,13 +1223,8 @@ mod tests {
                         ReferenceToolStatus::Unverifiable,
                     )],
                 ),
-                user_turn_of(
-                    None,
-                    vec![ReferencePart::Compact {
-                        text: String::new(),
-                        id: None,
-                    }]
-                ),
+                user_turn_of(None, vec![ReferencePart::Compact { text: String::new(),
+ id: None, }]),
             ]
         );
     }
@@ -1260,32 +1246,20 @@ mod tests {
                 Some("2026-10-06T10:00:13.000Z"),
                 vec![
                     thinking("Thinking via the text field."),
-                    plain_tool(
-                        "Bash",
-                        "Bash",
-                        "{}",
-                        "ok",
-                        Some("toolu_50"),
-                        ReferenceToolStatus::Completed
+                    plain_tool("Bash", "Bash", "{}", "ok", Some("toolu_50"), ReferenceToolStatus::Completed),
+                    plain_tool("Write", "Write", "{}", "empty-key result", None, ReferenceToolStatus::Completed),
+                    tool(
+                        ExpectedTool {
+                            name: "Skill",
+                            summary: "padded",
+                            input: "{\n  \"skill\": \"   padded   \"\n}",
+                            output: "part one part two",
+                            error: Some(true),
+                            skill: Some(failed_skill),
+                            call_id: Some("toolu_51"),
+                            status: ReferenceToolStatus::Failed,
+                        }
                     ),
-                    plain_tool(
-                        "Write",
-                        "Write",
-                        "{}",
-                        "empty-key result",
-                        None,
-                        ReferenceToolStatus::Completed
-                    ),
-                    tool(ExpectedTool {
-                        name: "Skill",
-                        summary: "padded",
-                        input: "{\n  \"skill\": \"   padded   \"\n}",
-                        output: "part one part two",
-                        error: Some(true),
-                        skill: Some(failed_skill),
-                        call_id: Some("toolu_51"),
-                        status: ReferenceToolStatus::Failed,
-                    }),
                     plain_tool(
                         "Skill",
                         "Skill",
@@ -1335,16 +1309,10 @@ mod tests {
         };
         assert_eq!(
             output,
-            &format!(
-                "{}\n… trimmed",
-                cut_chars(&long, REFERENCE_CLAUDE_TOOL_OUTPUT_CHARS)
-            )
+            &format!("{}\n… trimmed", cut_chars(&long, REFERENCE_CLAUDE_TOOL_OUTPUT_CHARS))
         );
         assert_eq!(output_ref.as_deref(), Some("toolu_long"));
-        assert_eq!(
-            *output_size,
-            Some((REFERENCE_CLAUDE_TOOL_OUTPUT_CHARS + 1) as u64)
-        );
+        assert_eq!(*output_size, Some((REFERENCE_CLAUDE_TOOL_OUTPUT_CHARS + 1) as u64));
 
         let exact = "y".repeat(REFERENCE_CLAUDE_TOOL_OUTPUT_CHARS);
         let transcript = format!(
@@ -1407,11 +1375,10 @@ mod tests {
         let error = parse_reference_claude_history(ReferenceNativeHistoryKind::Omp, NORMAL)
             .expect_err("another family's kind is refused");
         assert!(error.contains("claude-transcript"), "{error}");
-        assert!(parse_reference_claude_history(ReferenceNativeHistoryKind::Claude, NORMAL).is_ok());
         assert!(
-            parse_reference_claude_history(ReferenceNativeHistoryKind::Unavailable, NORMAL)
-                .is_err()
+            parse_reference_claude_history(ReferenceNativeHistoryKind::Claude, NORMAL).is_ok()
         );
+        assert!(parse_reference_claude_history(ReferenceNativeHistoryKind::Unavailable, NORMAL).is_err());
     }
 
     /// The family emits the frozen wire shape: camelCase turn fields, `kind`-tagged parts, and no
@@ -1499,8 +1466,7 @@ mod tests {
             "Quoting /clear is not a reset.",
             "<command-name>/clear</command-name> trailing",
         ] {
-            let entry =
-                json!({ "type": "user", "message": { "role": "user", "content": content } });
+            let entry = json!({ "type": "user", "message": { "role": "user", "content": content } });
             assert!(
                 !is_claude_context_clear(entry.as_object().unwrap()),
                 "{content} is not a whole clear envelope"
@@ -1517,15 +1483,9 @@ mod tests {
         });
         assert!(!is_claude_context_clear(assistant.as_object().unwrap()));
 
-        assert!(is_claude_command_entry(
-            "<command-name>/help</command-name>"
-        ));
-        assert!(is_claude_command_entry(
-            "<local-command-stdout>clear</local-command-stdout>"
-        ));
-        assert!(is_claude_command_entry(
-            "<task-notification>x</task-notification>"
-        ));
+        assert!(is_claude_command_entry("<command-name>/help</command-name>"));
+        assert!(is_claude_command_entry("<local-command-stdout>clear</local-command-stdout>"));
+        assert!(is_claude_command_entry("<task-notification>x</task-notification>"));
         assert!(!is_claude_command_entry("task-notification without a tag"));
     }
 
@@ -1544,9 +1504,7 @@ mod tests {
             "body"
         );
         assert_eq!(
-            unwrap_claude_pastes(
-                "before <pasted_content id=\"p1\">\nbody\n</pasted_content id=\"p1\"> after"
-            ),
+            unwrap_claude_pastes("before <pasted_content id=\"p1\">\nbody\n</pasted_content id=\"p1\"> after"),
             "before body after"
         );
         let mismatched = "<pasted_content id=\"p1\">\nbody\n</pasted_content id=\"p2\">";
@@ -1569,27 +1527,18 @@ mod tests {
         let object = |value: serde_json::Value| value.as_object().cloned().unwrap_or_default();
 
         assert_eq!(
-            claude_tool_summary(
-                "task",
-                &object(json!({ "tasks": [
+            claude_tool_summary("task", &object(json!({ "tasks": [
                 { "description": "Port omp history" },
                 { "task_summary": "Port claude history" },
-            ] }))
-            ),
+            ] }))),
             "Port omp history · Port claude history"
         );
         assert_eq!(
-            claude_tool_summary(
-                "task",
-                &object(json!({ "task_summary": "  Port claude  " }))
-            ),
+            claude_tool_summary("task", &object(json!({ "task_summary": "  Port claude  " }))),
             "Port claude"
         );
         assert_eq!(
-            claude_tool_summary(
-                "Bash",
-                &object(json!({ "command": "cargo test", "description": "run" }))
-            ),
+            claude_tool_summary("Bash", &object(json!({ "command": "cargo test", "description": "run" }))),
             "cargo test"
         );
         assert_eq!(
@@ -1610,9 +1559,7 @@ mod tests {
         );
         assert_eq!(claude_tool_summary("Write", &object(json!({}))), "Write");
         assert_eq!(
-            claude_tool_summary("Bash", &object(json!({ "command": "x".repeat(200) })))
-                .chars()
-                .count(),
+            claude_tool_summary("Bash", &object(json!({ "command": "x".repeat(200) }))).chars().count(),
             120
         );
         assert_eq!(
@@ -1643,12 +1590,8 @@ mod tests {
     /// is `notStarted`, which the resolver (task 3) labels, not this lane.
     #[test]
     fn an_empty_transcript_is_an_empty_conversation() {
-        assert!(parse_claude_transcript("")
-            .expect("empty parses")
-            .is_empty());
-        assert!(parse_claude_transcript("\n\n   \n")
-            .expect("blank parses")
-            .is_empty());
+        assert!(parse_claude_transcript("").expect("empty parses").is_empty());
+        assert!(parse_claude_transcript("\n\n   \n").expect("blank parses").is_empty());
     }
 
     #[test]
@@ -1664,29 +1607,16 @@ mod tests {
             "\n",
         );
         let turns = parse_claude_transcript(text).expect("parses");
-        assert!(
-            turns[0].meta.is_none(),
-            "prose does not create usage or a model"
-        );
+        assert!(turns[0].meta.is_none(), "prose does not create usage or a model");
         let meta = turns[1].meta.as_ref().expect("assistant meta");
         assert_eq!(meta.model.as_deref(), Some("claude-opus"));
         assert_eq!(meta.usage.as_ref().unwrap().input_tokens, Some(7));
         assert_eq!(meta.usage.as_ref().unwrap().output_tokens, Some(9));
         assert_eq!(meta.usage.as_ref().unwrap().cache_read_tokens, Some(4));
         assert_eq!(meta.usage.as_ref().unwrap().cache_write_tokens, Some(1));
-        let ReferencePart::Tool { status, .. } = turns[1]
-            .parts
-            .iter()
-            .find(|part| matches!(part, ReferencePart::Tool { name, .. } if name == "Edit"))
-            .unwrap()
-        else {
-            unreachable!()
-        };
+        let ReferencePart::Tool { status, .. } = turns[1].parts.iter().find(|part| matches!(part, ReferencePart::Tool { name, .. } if name == "Edit")).unwrap() else { unreachable!() };
         assert_eq!(*status, Some(ReferenceToolStatus::Cancelled));
-        assert!(turns[1]
-            .parts
-            .iter()
-            .any(|part| matches!(part, ReferencePart::Diff { patch, .. } if !patch.truncated)));
+        assert!(!turns[1].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })), "diff parts are retired");
     }
 
     fn claude_tool_line(status: &str) -> String {
@@ -1711,15 +1641,12 @@ mod tests {
 
     fn claude_tool_status(text: &str) -> Option<ReferenceToolStatus> {
         let turns = parse_claude_transcript(text).expect("claude");
-        turns
-            .into_iter()
-            .find_map(|turn| {
-                turn.parts.into_iter().find_map(|part| match part {
-                    ReferencePart::Tool { status, .. } => Some(status),
-                    _ => None,
-                })
+        turns.into_iter().find_map(|turn| {
+            turn.parts.into_iter().find_map(|part| match part {
+                ReferencePart::Tool { status, .. } => Some(status),
+                _ => None,
             })
-            .flatten()
+        }).flatten()
     }
 
     #[test]
@@ -1737,40 +1664,26 @@ mod tests {
                 "message": { "role": "user", "content": "later" }
             })
         );
-        assert_eq!(
-            claude_tool_status(&later),
-            Some(ReferenceToolStatus::Unverifiable)
-        );
+        assert_eq!(claude_tool_status(&later), Some(ReferenceToolStatus::Unverifiable));
     }
 
     #[test]
     fn claude_open_tail_tool_is_running_only_on_a_live_owning_tail() {
         let text = claude_tool_line("running");
-        assert_eq!(
-            claude_tool_status(&text),
-            Some(ReferenceToolStatus::Unverifiable)
-        );
+        assert_eq!(claude_tool_status(&text), Some(ReferenceToolStatus::Unverifiable));
         let mut turns = parse_claude_transcript(&text).expect("claude");
         reference_finalize_work_status(&mut turns, true);
-        let ReferencePart::Tool { status, .. } = &turns[0].parts[0] else {
-            panic!("{:?}", turns)
-        };
+        let ReferencePart::Tool { status, .. } = &turns[0].parts[0] else { panic!("{:?}", turns) };
         assert_eq!(*status, Some(ReferenceToolStatus::Running));
     }
 
     #[test]
     fn claude_recorded_failure_stays_failed() {
-        assert_eq!(
-            claude_tool_status(&claude_tool_line("failed")),
-            Some(ReferenceToolStatus::Failed)
-        );
+        assert_eq!(claude_tool_status(&claude_tool_line("failed")), Some(ReferenceToolStatus::Failed));
     }
 
     #[test]
     fn claude_recorded_cancel_stays_cancelled() {
-        assert_eq!(
-            claude_tool_status(&claude_tool_line("cancelled")),
-            Some(ReferenceToolStatus::Cancelled)
-        );
+        assert_eq!(claude_tool_status(&claude_tool_line("cancelled")), Some(ReferenceToolStatus::Cancelled));
     }
 }

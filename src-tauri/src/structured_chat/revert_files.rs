@@ -161,7 +161,7 @@ pub async fn restore_snapshot(
 }
 
 /// A git object id: 40 (SHA-1) or 64 (SHA-256) hex characters. Anything else is refused before
-/// it can reach a `git` argv. Shared with the Changes panel's tree diffs (`worktree::changes`).
+/// it can reach a `git` argv. Shared with worktree checkpoints (`worktree::checkpoint`).
 pub(crate) fn is_tree_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }

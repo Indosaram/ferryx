@@ -48,6 +48,52 @@ async fn layout_store_starts_empty_at_revision_zero() {
     assert_eq!(stored.revision, 1);
 }
 
+fn changes_leaf(leaf_id: &str) -> SharedPane {
+    SharedPane::Leaf {
+        leaf_id: leaf_id.into(),
+        backend_session_id: String::new(),
+        pane_kind: Some("changes".into()),
+        browser_id: None,
+        url: None,
+        file_rel_path: None,
+        dag_run_id: None,
+        host_id: None,
+        agent_type: None,
+        provider_session: None,
+    }
+}
+
+// DaemonServer starts background tasks, so it needs a Tokio runtime.
+#[tokio::test]
+async fn layout_store_drops_retired_changes_panes_instead_of_rejecting_them() {
+    use super::validate_layout_tabs;
+    let service = service().session_service;
+    let mut mixed = split_tab("t1");
+    if let Some(SharedPane::Split { second, .. }) = mixed.pane_tree.as_mut() {
+        **second = changes_leaf("leaf-changes");
+    }
+    let only_changes = SharedTab {
+        pane_tree: Some(changes_leaf("leaf-only")),
+        ..tab("t2", "")
+    };
+    let changes_tab = SharedTab {
+        kind: "changes".into(),
+        pane_tree: None,
+        ..tab("t3", "")
+    };
+    let tabs = vec![mixed, only_changes, changes_tab, tab("t4", "s4")];
+    // An older publisher's document is still valid input.
+    assert!(validate_layout_tabs(&tabs));
+    let stored = service.put_layout("ws", 0, tabs).expect("a changes pane is not a refusal");
+    assert_eq!(stored.revision, 1);
+    let ids: Vec<&str> = stored.tabs.iter().map(|tab| tab.id.as_str()).collect();
+    assert_eq!(ids, ["t1", "t4"], "the Changes tab and the tab left empty are dropped");
+    // The split collapses to the sibling of the cut Changes leaf.
+    assert_eq!(stored.tabs[0].pane_tree, Some(SharedPane::leaf("leaf-t1-a", "session-a")));
+    assert_eq!(stored.tabs[1], tab("t4", "s4"));
+    assert_eq!(service.layout("ws"), stored);
+}
+
 // DaemonServer starts background tasks, so it needs a Tokio runtime.
 #[tokio::test]
 async fn layout_store_put_bumps_revision() {

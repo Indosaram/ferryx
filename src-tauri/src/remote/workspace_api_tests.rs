@@ -499,9 +499,15 @@ async fn r12_unreadable_root() {
     root.close().unwrap();
     eprintln!("R12 cleanup removed={}", !receipt.exists());
     let inventory: super::machine_protocol::Projects = serde_json::from_slice(&bytes).unwrap();
+    // A process that is not held to file modes (root) can still open the 0o000 root, so it is
+    // genuinely available there.
     assert_eq!(
         inventory.projects[0].availability,
-        super::machine_protocol::Availability::PermissionDenied
+        if crate::test_support::file_modes_are_enforced() {
+            super::machine_protocol::Availability::PermissionDenied
+        } else {
+            super::machine_protocol::Availability::Ready
+        }
     );
     let replaced: super::machine_protocol::Projects = serde_json::from_slice(&replaced).unwrap();
     assert_eq!(

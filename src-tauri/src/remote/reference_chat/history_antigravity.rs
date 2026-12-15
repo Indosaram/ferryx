@@ -20,12 +20,11 @@
 use serde_json::Value;
 
 use super::history_parse::{
-    reference_bounded_tool_input, reference_field_u64, reference_native_patch_body,
-    reference_tool_input, reference_tool_summary, reference_usage_counts, ReferenceTurnLog,
+    reference_bounded_tool_input, reference_field_u64, reference_tool_input,
+    reference_tool_summary, reference_usage_counts, ReferenceTurnLog,
 };
 use super::types::{
-    ReferenceHistoryParser, ReferenceNativeHistoryKind, ReferencePart, ReferenceTurn,
-    ReferenceTurnSource,
+    ReferenceHistoryParser, ReferenceNativeHistoryKind, ReferencePart, ReferenceTurn, ReferenceTurnSource,
 };
 
 /// The lane's parser: antigravity-transcript only; any other kind is refused.
@@ -49,10 +48,7 @@ const _: ReferenceHistoryParser = parse_reference_antigravity_history;
 pub fn antigravity_line_opens_turn(line: &str) -> bool {
     (line.contains("USER_INPUT") || line.contains("SYSTEM_MESSAGE"))
         && serde_json::from_str::<Value>(line).is_ok_and(|entry| {
-            matches!(
-                entry.get("type").and_then(Value::as_str),
-                Some("USER_INPUT" | "SYSTEM_MESSAGE")
-            )
+            matches!(entry.get("type").and_then(Value::as_str), Some("USER_INPUT" | "SYSTEM_MESSAGE"))
         })
 }
 
@@ -71,15 +67,7 @@ pub fn parse_antigravity_transcript(text: &str) -> Vec<ReferenceTurn> {
                 if prompt.is_empty() {
                     continue;
                 }
-                log.user(
-                    at.map(str::to_string),
-                    None,
-                    vec![ReferencePart::Text {
-                        text: prompt,
-                        phase: None,
-                        id: None,
-                    }],
-                );
+                log.user(at.map(str::to_string), None, vec![ReferencePart::Text { text: prompt, phase: None, id: None }]);
             }
             Some("SYSTEM_MESSAGE") => {
                 let message = system_message(content);
@@ -89,36 +77,15 @@ pub fn parse_antigravity_transcript(text: &str) -> Vec<ReferenceTurn> {
                 log.user(
                     at.map(str::to_string),
                     Some(ReferenceTurnSource::Runtime),
-                    vec![ReferencePart::Notice {
-                        text: message,
-                        source: Some("SYSTEM_MESSAGE".to_string()),
-                        id: None,
-                    }],
+                    vec![ReferencePart::Notice { text: message, source: Some("SYSTEM_MESSAGE".to_string()), id: None }],
                 );
             }
             Some("PLANNER_RESPONSE") => {
-                if let Some(thinking) = entry
-                    .get("thinking")
-                    .and_then(Value::as_str)
-                    .filter(|text| !text.is_empty())
-                {
-                    log.part(
-                        at,
-                        ReferencePart::Thinking {
-                            text: thinking.to_string(),
-                            id: None,
-                        },
-                    );
+                if let Some(thinking) = entry.get("thinking").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+                    log.part(at, ReferencePart::Thinking { text: thinking.to_string(), id: None });
                 }
                 if !content.is_empty() {
-                    log.part(
-                        at,
-                        ReferencePart::Text {
-                            text: content.to_string(),
-                            phase: None,
-                            id: None,
-                        },
-                    );
+                    log.part(at, ReferencePart::Text { text: content.to_string(), phase: None, id: None });
                 }
                 let calls = entry.get("tool_calls").and_then(Value::as_array);
                 for call in calls.into_iter().flatten() {
@@ -134,9 +101,6 @@ pub fn parse_antigravity_transcript(text: &str) -> Vec<ReferenceTurn> {
                         reference_tool_summary(args),
                         reference_bounded_tool_input(name, &payload, reference_tool_input(args)),
                     );
-                    if let Some(body) = reference_native_patch_body(name, &payload) {
-                        log.push_diff(at, &body);
-                    }
                 }
                 log.annotate(
                     ReferenceNativeHistoryKind::Antigravity,
@@ -151,30 +115,12 @@ pub fn parse_antigravity_transcript(text: &str) -> Vec<ReferenceTurn> {
             }
             Some("GENERIC") => {
                 if !content.is_empty() {
-                    log.part(
-                        at,
-                        ReferencePart::Notice {
-                            text: content.to_string(),
-                            source: Some("GENERIC".to_string()),
-                            id: None,
-                        },
-                    );
+                    log.part(at, ReferencePart::Notice { text: content.to_string(), source: Some("GENERIC".to_string()), id: None });
                 }
             }
             Some("ERROR_MESSAGE") => {
-                if let Some(error) = entry
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .filter(|text| !text.is_empty())
-                {
-                    log.part(
-                        at,
-                        ReferencePart::Notice {
-                            text: error.to_string(),
-                            source: Some("ERROR_MESSAGE".to_string()),
-                            id: None,
-                        },
-                    );
+                if let Some(error) = entry.get("error").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+                    log.part(at, ReferencePart::Notice { text: error.to_string(), source: Some("ERROR_MESSAGE".to_string()), id: None });
                 }
             }
             _ => {}
@@ -187,10 +133,7 @@ pub fn parse_antigravity_transcript(text: &str) -> Vec<ReferenceTurn> {
 /// the user's words. A record with no envelope is the prompt as written.
 fn user_request(content: &str) -> String {
     match content.split_once("<USER_REQUEST>\n") {
-        Some((_, rest)) => rest
-            .split_once("\n</USER_REQUEST>")
-            .map_or(rest, |(request, _)| request)
-            .to_string(),
+        Some((_, rest)) => rest.split_once("\n</USER_REQUEST>").map_or(rest, |(request, _)| request).to_string(),
         None => content.trim().to_string(),
     }
 }
@@ -199,10 +142,7 @@ fn user_request(content: &str) -> String {
 /// once in prose before the envelope opens).
 fn system_message(content: &str) -> String {
     match content.rsplit_once("<SYSTEM_MESSAGE>\n") {
-        Some((_, rest)) => rest
-            .split_once("\n</SYSTEM_MESSAGE>")
-            .map_or(rest, |(body, _)| body)
-            .to_string(),
+        Some((_, rest)) => rest.split_once("\n</SYSTEM_MESSAGE>").map_or(rest, |(body, _)| body).to_string(),
         None => content.trim().to_string(),
     }
 }
@@ -214,8 +154,7 @@ mod tests {
 
     /// Redacted copies of real `brain/<id>/.system_generated/logs/transcript_full.jsonl` files.
     const TOOL_SESSION: &str = include_str!("fixtures/antigravity/history/tool-session.jsonl");
-    const SUBAGENT_SESSION: &str =
-        include_str!("fixtures/antigravity/history/subagent-session.jsonl");
+    const SUBAGENT_SESSION: &str = include_str!("fixtures/antigravity/history/subagent-session.jsonl");
     const QUOTA_ERROR: &str = include_str!("fixtures/antigravity/history/quota-error.jsonl");
 
     fn parse(text: &str) -> Vec<ReferenceTurn> {
@@ -231,28 +170,17 @@ mod tests {
         let ReferencePart::Text { text: prompt, .. } = &turns[0].parts[0] else {
             panic!("the prompt is text: {:?}", turns[0].parts);
         };
-        assert!(
-            prompt.starts_with("Use your generate_image tool"),
-            "{prompt}"
-        );
+        assert!(prompt.starts_with("Use your generate_image tool"), "{prompt}");
         assert!(!prompt.contains("ADDITIONAL_METADATA"), "{prompt}");
         let assistant = &turns[1];
         assert_eq!(assistant.role, ReferenceTurnRole::Assistant);
-        assert_eq!(
-            assistant.started_at.as_deref(),
-            Some("2026-09-26T05:55:48Z")
-        );
+        assert_eq!(assistant.started_at.as_deref(), Some("2026-09-26T05:55:48Z"));
         assert_eq!(assistant.ended_at.as_deref(), Some("2026-09-26T05:56:19Z"));
         let tools: Vec<&str> = assistant
             .parts
             .iter()
             .filter_map(|part| match part {
-                ReferencePart::Tool {
-                    name,
-                    output,
-                    call_id,
-                    ..
-                } => {
+                ReferencePart::Tool { name, output, call_id, .. } => {
                     assert!(output.is_empty(), "a result is not folded by position");
                     assert!(call_id.is_none(), "agy records no native call id");
                     Some(name.as_str())
@@ -266,10 +194,7 @@ mod tests {
             ReferencePart::Notice { text, source: Some(source), .. }
                 if source == "GENERIC" && text.contains("Using prompt:")
         )));
-        assert!(matches!(
-            assistant.parts.first(),
-            Some(ReferencePart::Thinking { .. })
-        ));
+        assert!(matches!(assistant.parts.first(), Some(ReferencePart::Thinking { .. })));
         assert!(matches!(
             assistant.parts.last(),
             Some(ReferencePart::Text { text, .. }) if text.starts_with("SAVED ")
@@ -306,66 +231,29 @@ mod tests {
 
     #[test]
     fn antigravity_turns_open_on_prompts_and_system_messages() {
-        assert_eq!(
-            TOOL_SESSION
-                .lines()
-                .filter(|line| antigravity_line_opens_turn(line))
-                .count(),
-            1
-        );
-        assert_eq!(
-            SUBAGENT_SESSION
-                .lines()
-                .filter(|line| antigravity_line_opens_turn(line))
-                .count(),
-            1
-        );
-        assert!(!antigravity_line_opens_turn(
-            r#"{"type":"PLANNER_RESPONSE","content":"USER_INPUT"}"#
-        ));
+        assert_eq!(TOOL_SESSION.lines().filter(|line| antigravity_line_opens_turn(line)).count(), 1);
+        assert_eq!(SUBAGENT_SESSION.lines().filter(|line| antigravity_line_opens_turn(line)).count(), 1);
+        assert!(!antigravity_line_opens_turn(r#"{"type":"PLANNER_RESPONSE","content":"USER_INPUT"}"#));
     }
 
     #[test]
     fn antigravity_parser_refuses_another_family() {
-        assert!(parse_reference_antigravity_history(
-            ReferenceNativeHistoryKind::Copilot,
-            TOOL_SESSION
-        )
-        .is_err());
-        assert!(
-            parse_reference_antigravity_history(ReferenceNativeHistoryKind::Unavailable, "")
-                .is_err()
-        );
+        assert!(parse_reference_antigravity_history(ReferenceNativeHistoryKind::Copilot, TOOL_SESSION).is_err());
+        assert!(parse_reference_antigravity_history(ReferenceNativeHistoryKind::Unavailable, "").is_err());
     }
 
     #[test]
     fn native_work_antigravity_sums_recorded_tokens_and_ignores_prose() {
         let turns = parse(SUBAGENT_SESSION);
-        let meta = turns[1]
-            .meta
-            .as_ref()
-            .expect("planner records carry token fields");
-        assert_eq!(
-            meta.usage.as_ref().unwrap().input_tokens,
-            Some(3337 + 6137 + 7312)
-        );
-        assert_eq!(
-            meta.usage.as_ref().unwrap().output_tokens,
-            Some(1561 + 1067 + 30)
-        );
+        let meta = turns[1].meta.as_ref().expect("planner records carry token fields");
+        assert_eq!(meta.usage.as_ref().unwrap().input_tokens, Some(3337 + 6137 + 7312));
+        assert_eq!(meta.usage.as_ref().unwrap().output_tokens, Some(1561 + 1067 + 30));
         assert_eq!(meta.usage.as_ref().unwrap().cache_read_tokens, Some(0));
         assert!(meta.usage.as_ref().unwrap().cache_write_tokens.is_none());
-        assert!(
-            turns[1].parts.iter().all(|part| match part {
-                ReferencePart::Tool { status, .. } => !matches!(
-                    status,
-                    Some(crate::remote::reference_chat::types::ReferenceToolStatus::Completed)
-                        | Some(crate::remote::reference_chat::types::ReferenceToolStatus::Failed)
-                ),
-                _ => true,
-            }),
-            "a step status of DONE is not a tool completion"
-        );
+        assert!(turns[1].parts.iter().all(|part| match part {
+            ReferencePart::Tool { status, .. } => !matches!(status, Some(crate::remote::reference_chat::types::ReferenceToolStatus::Completed) | Some(crate::remote::reference_chat::types::ReferenceToolStatus::Failed)),
+            _ => true,
+        }), "a step status of DONE is not a tool completion");
         let prose = r#"{"type":"PLANNER_RESPONSE","content":"usage input_tokens 9 status failed","created_at":"2026-10-14T14:00:00Z"}"#;
         let turns = parse(prose);
         assert!(turns[0].meta.is_none());

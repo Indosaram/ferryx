@@ -60,7 +60,6 @@ import {
 } from "../state/paneTree";
 import { BrowserPane } from "./BrowserPane";
 import { FilePreviewPane } from "./FilePreviewPane";
-import { ChangesPanel, useWorktreeTurnSources } from "./ChangesPanel";
 import { RemoteDesktopPane } from "./RemoteDesktopPane";
 import { MailPane } from "./MailPane";
 import { DagGraphView } from "./dag/DagGraphView";
@@ -1359,14 +1358,6 @@ function paneContentEqual(a: PaneContent, b: PaneContent): boolean {
       return b.kind === "mail";
     case "dag":
       return b.kind === "dag" && a.runId === b.runId && a.dag?.runId === b.dag?.runId;
-    case "changes":
-      return (
-        b.kind === "changes" &&
-        a.workspaceId === b.workspaceId &&
-        a.worktreePath === b.worktreePath &&
-        a.worktree?.wsId === b.worktree?.wsId &&
-        a.worktree?.slug === b.worktree?.slug
-      );
     case "file":
       return (
         b.kind === "file" &&
@@ -2372,15 +2363,6 @@ const PaneLeafView = React.memo(function PaneLeafView({
                   visible={tabVisible}
                 />
               );
-            case "changes":
-              return (
-                <ChangesPaneContent
-                  workspaceId={content.workspaceId}
-                  worktree={content.worktree}
-                  worktreePath={content.worktreePath}
-                  active={tabVisible && !hiddenByZoom}
-                />
-              );
             case "remoteDesktop":
               return (
                 <RemoteDesktopPane
@@ -2402,30 +2384,6 @@ const PaneLeafView = React.memo(function PaneLeafView({
     </NativeTerminalVisibilityProvider>
   );
 }, arePaneLeafPropsEqual);
-
-/** A Changes pane with the turn snapshots of every session in its worktree. */
-export function ChangesPaneContent({
-  workspaceId,
-  worktree,
-  worktreePath,
-  active,
-  loadTurnSources,
-}: Pick<React.ComponentProps<typeof ChangesPanel>, "workspaceId" | "worktree" | "worktreePath"> & {
-  active: boolean;
-  loadTurnSources?: Parameters<typeof useWorktreeTurnSources>[3];
-}) {
-  // The pane belongs to the worktree, not to one session, so every session there is a source.
-  const turnSources = useWorktreeTurnSources(worktreePath, null, active, loadTurnSources);
-  return (
-    <ChangesPanel
-      workspaceId={workspaceId}
-      worktree={worktree}
-      worktreePath={worktreePath}
-      active={active}
-      turnSources={turnSources}
-    />
-  );
-}
 
 type PaneResizeDividerProps = {
   direction: PaneDirection;

@@ -7377,30 +7377,6 @@ impl DaemonClient {
         }
     }
 
-    /// The terminal turn-diff sources the daemon recorded for the checkout at `worktree_path`
-    /// (see `DaemonRequest::TurnSources`). `None` when the daemon refused the request: only a
-    /// daemon from before turn sources does, and it recorded none.
-    pub async fn turn_sources(
-        &self,
-        worktree_path: String,
-        session_id: Option<String>,
-    ) -> Result<Option<Vec<crate::worktree::turn_snapshots::TurnDiffSourceDto>>, IpcError> {
-        match self
-            .send_request(DaemonRequest::TurnSources {
-                worktree_path,
-                session_id,
-            })
-            .await?
-        {
-            DaemonResponse::TurnSourcesOk { sources } => Ok(Some(sources)),
-            DaemonResponse::Error { message, .. } => {
-                tracing::debug!(%message, "The daemon records no turn sources");
-                Ok(None)
-            }
-            _ => Err(IpcError::internal("Unexpected daemon response")),
-        }
-    }
-
     /// The prompt an agent pane is asking now, or `None` when its screen holds none.
     pub async fn agent_prompt_get(
         &self,

@@ -620,10 +620,8 @@ impl CheckpointClock {
         } else {
             CHECKPOINT_FAILURES_BEFORE_QUIET
         };
-        self.retry_after = now.checked_add(checkpoint_retry_delay(
-            self.consecutive_failures,
-            self.cadence,
-        ));
+        self.retry_after =
+            now.checked_add(checkpoint_retry_delay(self.consecutive_failures, self.cadence));
     }
 
     /// Whether the wall-clock half of the cadence has elapsed since the last commit or skip.
@@ -633,7 +631,8 @@ impl CheckpointClock {
     /// or payload was only partly read, and reframing from the middle of a frame desynchronizes the
     /// protocol permanently.
     pub fn interval_elapsed(&self, now: Instant) -> bool {
-        self.ready(now) && now.saturating_duration_since(self.last_at) >= self.cadence.max_interval
+        self.ready(now)
+            && now.saturating_duration_since(self.last_at) >= self.cadence.max_interval
     }
 
     /// The first instant at which [`Self::interval_elapsed`] holds: the interval after the last
@@ -739,9 +738,7 @@ impl PumpSink {
 
     /// Queues the first chunk without waiting. `false` means the receiver is gone.
     fn try_bytes(&self, offset: u64, data: Vec<u8>) -> bool {
-        self.0
-            .try_send(KeeperOutput::Bytes { offset, data })
-            .is_ok()
+        self.0.try_send(KeeperOutput::Bytes { offset, data }).is_ok()
     }
 
     /// Queues the seam, blocking on a full channel: the pump must not run ahead of its reader's
@@ -752,9 +749,7 @@ impl PumpSink {
 
     /// Queues bytes, blocking on a full channel. `false` means the receiver is gone.
     fn blocking_bytes(&self, offset: u64, data: Vec<u8>) -> bool {
-        self.0
-            .blocking_send(KeeperOutput::Bytes { offset, data })
-            .is_ok()
+        self.0.blocking_send(KeeperOutput::Bytes { offset, data }).is_ok()
     }
 }
 
@@ -788,11 +783,7 @@ impl std::fmt::Display for KeeperSessionError {
             Self::NotKeeperOwned { session_id } => {
                 write!(f, "session {session_id} is not owned by the keeper")
             }
-            Self::ShortWrite {
-                session_id,
-                accepted,
-                offered,
-            } => write!(
+            Self::ShortWrite { session_id, accepted, offered } => write!(
                 f,
                 "session {session_id}: the keeper accepted {accepted} of {offered} input bytes"
             ),
@@ -952,9 +943,7 @@ impl KeeperSessionHost {
         &self,
         verb: impl FnOnce(&mut KeeperClient) -> Result<T, KeeperClientError>,
     ) -> Result<T, KeeperSessionError> {
-        self.pool
-            .with_client(verb)
-            .map_err(KeeperSessionError::Keeper)
+        self.pool.with_client(verb).map_err(KeeperSessionError::Keeper)
     }
 
     /// Spawns a keeper-owned session and records its ownership durably. The spawn is idempotent on
@@ -1114,8 +1103,9 @@ impl KeeperSessionHost {
         after_sequence: u64,
         tail_bytes: Option<u64>,
     ) -> Result<RecoveredSession, KeeperSessionError> {
-        let (reply, replayed, delivered) =
-            self.with_client(|client| client.attach_recovering(session_id, epoch, after_sequence))?;
+        let (reply, replayed, delivered) = self.with_client(|client| {
+            client.attach_recovering(session_id, epoch, after_sequence)
+        })?;
         let checkpoint_bytes = self.fetch_checkpoint(session_id, epoch, &reply)?;
         let gap = reply.gap.map(|gap| ReplayGapKind {
             requested_after_sequence: gap.requested_after_sequence,
@@ -1135,8 +1125,7 @@ impl KeeperSessionHost {
         // mid-stream rather than a corrupted one.
         if gap.is_none() && checkpoint_bytes.is_none() {
             if let Some(tail) = tail_bytes {
-                let (start, skipped) =
-                    recovery_read_start(after_sequence, reply.sequence_offset, tail);
+                let (start, skipped) = recovery_read_start(after_sequence, reply.sequence_offset, tail);
                 if skipped {
                     let tail = self.read_tail(session_id, epoch, start, reply.sequence_offset)?;
                     return Ok(RecoveredSession {
@@ -1204,11 +1193,7 @@ impl KeeperSessionHost {
             // No progress and nothing past this point: the keeper has no more retained output, so
             // the tail is what has been read.
             if forwarded == 0 || !page.more || offset >= head {
-                return Ok(TailRead {
-                    bytes,
-                    end: offset,
-                    gap: None,
-                });
+                return Ok(TailRead { bytes, end: offset, gap: None });
             }
         }
     }
@@ -1301,7 +1286,8 @@ impl KeeperSessionHost {
                 )?;
                 stored = reply.stored_bytes;
             }
-            let committed = client.checkpoint_commit(session_id, epoch, checkpoint_id, offset)?;
+            let committed =
+                client.checkpoint_commit(session_id, epoch, checkpoint_id, offset)?;
             Ok(committed.stored_bytes.max(stored))
         })
     }
@@ -1587,10 +1573,7 @@ fn run_checkpoint(
     }
     let checkpoint_id = checkpoint_id_for(epoch, offset);
     finish_checkpoint(
-        ownership,
-        session_id,
-        offset,
-        now,
+        ownership, session_id, offset, now,
         host.install_checkpoint(session_id, epoch, &checkpoint_id, offset, &snapshot.bytes),
     );
 }
@@ -1606,12 +1589,7 @@ fn finish_checkpoint(
     if let Err(KeeperSessionError::Keeper(error)) = &result {
         if let Some(committed_offset) = error.already_committed_offset(offset) {
             ownership.checkpoint_committed(session_id, committed_offset, now);
-            tracing::debug!(
-                session_id,
-                offset,
-                committed_offset,
-                "keeper checkpoint already committed"
-            );
+            tracing::debug!(session_id, offset, committed_offset, "keeper checkpoint already committed");
             return;
         }
     }
@@ -2012,10 +1990,7 @@ struct PtyHandoff {
     /// Cleared by a handover: readers give their PTYs back and no new acquire starts.
     enabled: std::sync::atomic::AtomicBool,
     /// Becomes readable when `release_all` runs; every direct reader polls it with the master.
-    stop: Option<(
-        std::os::unix::net::UnixStream,
-        std::os::unix::net::UnixStream,
-    )>,
+    stop: Option<(std::os::unix::net::UnixStream, std::os::unix::net::UnixStream)>,
     active: parking_lot::Mutex<usize>,
     released: parking_lot::Condvar,
     /// Input writers for the PTYs held right now, so keystrokes go straight to the master instead
@@ -2059,11 +2034,7 @@ impl PtyHandoff {
     }
 
     /// Acquires the session's PTY, or `None` when this session must keep being paged for now.
-    fn acquire(
-        &self,
-        session_id: &str,
-        epoch: u64,
-    ) -> Option<ferryx_ptykeeper::handoff::DirectPty> {
+    fn acquire(&self, session_id: &str, epoch: u64) -> Option<ferryx_ptykeeper::handoff::DirectPty> {
         use ferryx_ptykeeper::handoff::HandoffClient;
         let mut connection = self.client.lock();
         // Checked under the connection lock, which `release_all` takes to clear it, so no acquire
@@ -2089,9 +2060,7 @@ impl PtyHandoff {
                 *self.active.lock() += 1;
                 match pty.input() {
                     Ok(input) => {
-                        self.inputs
-                            .lock()
-                            .insert(session_id.to_string(), Arc::new(input));
+                        self.inputs.lock().insert(session_id.to_string(), Arc::new(input));
                     }
                     Err(error) => {
                         tracing::debug!(session_id, %error, "no direct input; keystrokes go through the keeper");
@@ -2256,8 +2225,8 @@ struct KeeperPump {
     /// timer only while it is set, so a quiet session sleeps without one.
     checkpoint_armed: bool,
     /// Set when the pump ended because the keeper answered `UNKNOWN_SESSION`: the child exited and
-    /// the keeper retired it, so this runtime must stop serving the session (see
-    /// [`forget_ended_session`]).
+    /// every byte it wrote was delivered. The pump thread then retires the session
+    /// ([`retire_ended_pump`]) instead of leaving it listed as running.
     session_gone: bool,
 }
 
@@ -2281,10 +2250,7 @@ impl KeeperPump {
             if Instant::now() >= acquire_at {
                 match handoff.acquire(&self.session_id, self.epoch) {
                     Some(pty) => {
-                        if matches!(
-                            self.read_direct(pty, handoff, wake_rx, closed),
-                            DirectEnd::Closed
-                        ) {
+                        if matches!(self.read_direct(pty, handoff, wake_rx, closed), DirectEnd::Closed) {
                             return;
                         }
                         acquire_backoff = ACQUIRE_RETRY_FIRST;
@@ -2311,13 +2277,7 @@ impl KeeperPump {
             if backlog && forwarded {
                 continue;
             }
-            match wake_rx.recv_timeout(
-                wait.min(
-                    acquire_at
-                        .saturating_duration_since(Instant::now())
-                        .max(KEEPER_POLL_BUSY),
-                ),
-            ) {
+            match wake_rx.recv_timeout(wait.min(acquire_at.saturating_duration_since(Instant::now()).max(KEEPER_POLL_BUSY))) {
                 Ok(()) | Err(RecvTimeoutError::Timeout) => {}
                 // The runtime dropped this session's nudge, which happens exactly when the session
                 // was closed: nothing left to pump.
@@ -2359,21 +2319,11 @@ impl KeeperPump {
                 return DirectEnd::Closed;
             }
         }
-        let stops: Vec<std::os::fd::RawFd> = handoff
-            .stop_fd()
-            .into_iter()
-            .chain([closed.as_raw_fd()])
-            .collect();
+        let stops: Vec<std::os::fd::RawFd> = handoff.stop_fd().into_iter().chain([closed.as_raw_fd()]).collect();
         loop {
             let (fenced, end) = match pty.read_once(&stops, self.checkpoint_wait()) {
                 Ok(DirectRead::Data { offset, bytes }) => {
-                    if self
-                        .apply(AttachedEvent::Output {
-                            sequence_offset: offset,
-                            data: bytes,
-                        })
-                        .is_none()
-                    {
+                    if self.apply(AttachedEvent::Output { sequence_offset: offset, data: bytes }).is_none() {
                         (false, DirectEnd::Closed)
                     } else {
                         continue;
@@ -2394,14 +2344,7 @@ impl KeeperPump {
                             Err(std::sync::mpsc::TryRecvError::Disconnected) => break true,
                         }
                     };
-                    (
-                        false,
-                        if closed {
-                            DirectEnd::Closed
-                        } else {
-                            DirectEnd::Paged
-                        },
-                    )
+                    (false, if closed { DirectEnd::Closed } else { DirectEnd::Paged })
                 }
                 Ok(DirectRead::Eof) => (false, DirectEnd::Paged),
                 Ok(DirectRead::Fenced) => (true, DirectEnd::Paged),
@@ -2418,10 +2361,7 @@ impl KeeperPump {
     /// One fenced `REPLAY` page. `None` ends the pump; otherwise whether bytes were forwarded and
     /// whether the keeper holds more.
     fn poll_once(&mut self, consecutive_failures: &mut u32) -> Option<(bool, bool)> {
-        match self
-            .host
-            .replay_page(&self.session_id, self.epoch, self.offset)
-        {
+        match self.host.replay_page(&self.session_id, self.epoch, self.offset) {
             Ok(reply) => {
                 *consecutive_failures = 0;
                 // `more` says the keeper still holds bytes past this page, so a page that arrives
@@ -2612,42 +2552,13 @@ const KEEPER_CODE_UNKNOWN_SESSION: &str = "UNKNOWN_SESSION";
 /// Separated from [`KeeperRuntime::fetch_checkpoint`] so the *decision* is testable without a keeper
 /// socket: `Some` means a fetch that must succeed (its failure fails the attach), `None` means the
 /// session genuinely has no checkpoint and the suffix plus a gap cover it.
-fn checkpoint_to_fetch(reply: &crate::daemon::keeper_client::AttachReply) -> Option<(&str, u64)> {
+fn checkpoint_to_fetch(
+    reply: &crate::daemon::keeper_client::AttachReply,
+) -> Option<(&str, u64)> {
     reply
         .checkpoint_id
         .as_deref()
         .map(|checkpoint_id| (checkpoint_id, reply.checkpoint_sequence_offset))
-}
-
-/// Drops the runtime entries of a session whose pump ended on the keeper's `UNKNOWN_SESSION`, the
-/// same entries a confirmed `close` drops, or whose pump thread never started. Without this an exited shell stayed in `statuses`, so
-/// `owns` kept routing to it, `list_sessions` kept listing it and `describe_live_sessions` kept
-/// reporting a live local terminal, which held a predecessor generation alive until the tab was
-/// closed by hand. Entries a newer pump installed for the same id (a reattach at a later epoch)
-/// are left alone.
-fn forget_ended_session(
-    pump_epochs: &parking_lot::Mutex<BTreeMap<String, u64>>,
-    wakes: &parking_lot::Mutex<BTreeMap<String, PumpWake>>,
-    statuses: &parking_lot::Mutex<BTreeMap<String, KeeperSessionStatus>>,
-    session_id: &str,
-    epoch: u64,
-) {
-    let mut epochs = pump_epochs.lock();
-    if epochs
-        .get(session_id)
-        .is_some_and(|current| *current != epoch)
-    {
-        return;
-    }
-    epochs.remove(session_id);
-    wakes.lock().remove(session_id);
-    let mut statuses = statuses.lock();
-    if statuses
-        .get(session_id)
-        .is_some_and(|status| status.epoch == epoch)
-    {
-        statuses.remove(session_id);
-    }
 }
 
 /// Whether a close may drop the runtime's entries for a session.
@@ -2659,6 +2570,47 @@ fn close_clears_runtime(result: &Result<(), KeeperSessionError>) -> bool {
     match result {
         Ok(()) => true,
         Err(error) => keeper_reports_session_gone(error),
+    }
+}
+
+/// Drops what a runtime holds for a session whose pump ended on `UNKNOWN_SESSION`, then retires the
+/// keeper's entry for it.
+///
+/// The keeper keeps an exited child's session (and its log) until a `KILL`, and answers a reader
+/// that has caught up with `UNKNOWN_SESSION` precisely so the pane stops reporting `running: true`.
+/// The runtime entries are what `owns`, `owned_sessions` and every listing read, so a pump that
+/// ended without dropping them left the pane listed as running for the life of the process (live
+/// fleet QA 2026.1215.90, O1). The entries go only while they are still this pump's: a newer
+/// attach at a higher epoch replaced them, and that pump owns the session now.
+///
+/// The durable ownership record is kept here: it still names the pane's vault principal, which the
+/// receiver revokes when the output ends, and only then drops the record
+/// ([`KeeperRuntime::forget_ended_session`]).
+fn retire_ended_pump(
+    host: &KeeperSessionHost,
+    statuses: &parking_lot::Mutex<BTreeMap<String, KeeperSessionStatus>>,
+    pump_epochs: &parking_lot::Mutex<BTreeMap<String, u64>>,
+    wakes: &parking_lot::Mutex<BTreeMap<String, PumpWake>>,
+    session_id: &str,
+    epoch: u64,
+) {
+    {
+        let mut epochs = pump_epochs.lock();
+        if epochs.get(session_id) != Some(&epoch) {
+            return;
+        }
+        epochs.remove(session_id);
+        wakes.lock().remove(session_id);
+        statuses.lock().remove(session_id);
+    }
+    match host.with_client(|client| client.kill(session_id, epoch)) {
+        Ok(()) => {}
+        Err(error) if keeper_reports_session_gone(&error) => {}
+        Err(error) => tracing::warn!(
+            session_id,
+            %error,
+            "the keeper kept an exited session; the next close or daemon start retires it"
+        ),
     }
 }
 
@@ -2703,7 +2655,10 @@ fn demand_full_write(
 }
 
 impl KeeperRuntime {
-    pub fn new(host: KeeperSessionHost, ownership: Arc<KeeperOwnership>) -> Self {
+    pub fn new(
+        host: KeeperSessionHost,
+        ownership: Arc<KeeperOwnership>,
+    ) -> Self {
         let handoff = Arc::new(PtyHandoff::new(host.runtime_dir()));
         Self {
             host,
@@ -2758,11 +2713,7 @@ impl KeeperRuntime {
     /// cannot have its capability retired by a later generation. Failing the spawn instead would
     /// trade a stale capability for a pane the user cannot open.
     pub fn remember_vault_principal(&self, session_id: &str, principal: &str) {
-        if let Err(error) = self
-            .ownership
-            .store()
-            .record_vault_principal(session_id, principal)
-        {
+        if let Err(error) = self.ownership.store().record_vault_principal(session_id, principal) {
             tracing::warn!(
                 session_id,
                 %error,
@@ -2872,8 +2823,7 @@ impl KeeperRuntime {
     /// Routes new sessions to this runtime's keeper once that keeper proves live. The flag is
     /// written through the store `spawn` consults, and the proof is bound to this runtime's socket.
     pub fn activate_new_sessions(&self) -> Result<ActivationOutcome, OwnershipError> {
-        let probe =
-            crate::daemon::crash_supervisor::KeeperSocketProbe::new(self.host.runtime_dir());
+        let probe = crate::daemon::crash_supervisor::KeeperSocketProbe::new(self.host.runtime_dir());
         activate_ownership(self.ownership.store(), &probe)
     }
 
@@ -2887,12 +2837,10 @@ impl KeeperRuntime {
 
     /// Registers a status without a keeper behind it, so `describe_live_sessions` can be driven
     /// through its real keeper loop. Test-only: production inserts a status exactly when
-    /// `start_pump` starts a pump.
+    /// `begin_pump` starts the pump thread.
     #[cfg(test)]
     pub(crate) fn install_status_for_test(&self, status: KeeperSessionStatus) {
-        self.statuses
-            .lock()
-            .insert(status.session_id.clone(), status);
+        self.statuses.lock().insert(status.session_id.clone(), status);
     }
 
     pub fn owned_sessions(&self) -> Vec<String> {
@@ -2905,8 +2853,7 @@ impl KeeperRuntime {
     pub fn spawn(
         &self,
         spec: &KeeperSpawnSpec,
-    ) -> Result<(OwnershipRecord, tokio::sync::mpsc::Receiver<KeeperOutput>), KeeperSessionError>
-    {
+    ) -> Result<(OwnershipRecord, tokio::sync::mpsc::Receiver<KeeperOutput>), KeeperSessionError> {
         let record = self
             .host
             .spawn(self.ownership.store(), spec, self.ownership.next_epoch())?;
@@ -2972,7 +2919,7 @@ impl KeeperRuntime {
         // separates. One ordered channel is what makes that ordering structural rather than a race
         // between the pump thread and the task draining this channel.
         let (tx, rx) = tokio::sync::mpsc::channel::<KeeperOutput>(KEEPER_OUTPUT_CAPACITY);
-        let recovered = self.start_pump(
+        let (recovered, _) = self.start_pump(
             session_id,
             self.resume_offset(session_id, stored.checkpoint_offset),
             stored.pid,
@@ -2985,7 +2932,11 @@ impl KeeperRuntime {
     /// Writes to the PTY and nudges the session's pump, so the echo is drained at once instead of
     /// at the next idle interval. The nudge is sent **after** the write: a pump woken before the
     /// bytes exist would find nothing and fall back to waiting.
-    pub fn write_input(&self, session_id: &str, data: &[u8]) -> Result<(), KeeperSessionError> {
+    pub fn write_input(
+        &self,
+        session_id: &str,
+        data: &[u8],
+    ) -> Result<(), KeeperSessionError> {
         let epoch = self.current_epoch(session_id)?;
         // While this daemon holds the PTY its input goes straight to the master: the keeper is not
         // woken per keystroke. A fenced writer falls back to the keeper, which fences the epoch.
@@ -3021,8 +2972,7 @@ impl KeeperRuntime {
         signal: crate::terminal::TerminalSignal,
     ) -> Result<(), KeeperSessionError> {
         let epoch = self.current_epoch(session_id)?;
-        self.host
-            .signal(session_id, epoch, keeper_signal_name(signal))
+        self.host.signal(session_id, epoch, keeper_signal_name(signal))
     }
 
     /// Nudges the session's pump to poll now. A full channel is not a problem: it means the pump is
@@ -3069,6 +3019,30 @@ impl KeeperRuntime {
         self.statuses.lock().contains_key(session_id)
     }
 
+    /// Drops the durable record of a pane whose output ended because its child exited, once the
+    /// receiver has revoked the pane's vault capability (the record names its principal).
+    ///
+    /// A session this runtime still serves keeps its record: its pump ended for another reason (a
+    /// fence, failed polls), and the child may still be running. Only a pump that ended on
+    /// `UNKNOWN_SESSION` drops the runtime entries ([`retire_ended_pump`]), and a close drops the
+    /// record itself, so this is a no-op for both of those. Returns whether a record was dropped.
+    pub fn forget_ended_session(&self, session_id: &str) -> bool {
+        if self.owns(session_id) || !self.holds_ownership_of(session_id) {
+            return false;
+        }
+        match self.ownership.store().forget(session_id) {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(
+                    session_id,
+                    %error,
+                    "an exited keeper pane's ownership record was not dropped; the next daemon start retries it"
+                );
+                false
+            }
+        }
+    }
+
     /// True when the durable table records `session_id` as keeper-owned, whether or not this
     /// generation has a pump for it.
     ///
@@ -3111,8 +3085,7 @@ impl KeeperRuntime {
     /// The attach is what fences the epoch: the keeper refuses anything at or below the newest one
     /// it has seen, so this single call is what makes this runtime the session's reader. The attach
     /// asks for no live tap, so its connection returns to the shared pool and the pump drains output
-    /// with fenced `REPLAY` pages from then on. The session's status is recorded here, before the
-    /// pump runs, and the pump drops it again if the keeper retires the session.
+    /// with fenced `REPLAY` pages from then on.
     fn start_pump(
         &self,
         session_id: &str,
@@ -3120,7 +3093,7 @@ impl KeeperRuntime {
         pid: u32,
         process_start_time: Option<u64>,
         sink: PumpSink,
-    ) -> Result<RecoveredSession, KeeperSessionError> {
+    ) -> Result<(RecoveredSession, KeeperSessionStatus), KeeperSessionError> {
         let epoch = self.ownership.next_epoch();
         // How much history one recovery may read: the receiver's ring, which is the most a client
         // attach can be handed in one snapshot.
@@ -3154,11 +3127,10 @@ impl KeeperRuntime {
         pid: u32,
         process_start_time: Option<u64>,
         sink: PumpSink,
-    ) -> Result<RecoveredSession, KeeperSessionError> {
+    ) -> Result<(RecoveredSession, KeeperSessionStatus), KeeperSessionError> {
         let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let (closed_tx, closed_rx) = std::os::unix::net::UnixStream::pair().map_err(|error| {
-            KeeperSessionError::Incompatible(format!("no close channel for {session_id}: {error}"))
-        })?;
+        let (closed_tx, closed_rx) = std::os::unix::net::UnixStream::pair()
+            .map_err(|error| KeeperSessionError::Incompatible(format!("no close channel for {session_id}: {error}")))?;
         // Everything the reader must see, in the order it must see it, is queued *before* any
         // runtime entry exists. A failure here therefore needs no unwind: nothing was registered.
         //
@@ -3184,16 +3156,12 @@ impl KeeperRuntime {
         let replayed_len = recovered.replayed.len() as u64;
         // The replay is the log suffix ending at `delivered`, so it starts at this log offset.
         let keeper_base = delivered.saturating_sub(replayed_len);
-        if !recovered.replayed.is_empty()
-            && !sink.try_bytes(keeper_base, recovered.replayed.clone())
-        {
+        if !recovered.replayed.is_empty() && !sink.try_bytes(keeper_base, recovered.replayed.clone()) {
             return Err(KeeperSessionError::Incompatible(format!(
                 "the recovered tail of {session_id} could not be queued for its reader"
             )));
         }
-        self.pump_epochs
-            .lock()
-            .insert(session_id.to_string(), epoch);
+        self.pump_epochs.lock().insert(session_id.to_string(), epoch);
         self.wakes.lock().insert(
             session_id.to_string(),
             PumpWake {
@@ -3212,19 +3180,6 @@ impl KeeperRuntime {
             self.ownership
                 .checkpoint_anchor(session_id, keeper_base, Instant::now());
         }
-        // Installed before the pump thread exists, so a child that exits at once cannot have its
-        // pump forget the session before its status is recorded and leave that status behind.
-        self.statuses.lock().insert(
-            session_id.to_string(),
-            KeeperSessionStatus {
-                session_id: session_id.to_string(),
-                epoch,
-                parser_reset_required: gap.is_some(),
-                sequence_offset: delivered,
-                pid,
-                process_start_time,
-            },
-        );
         let pump = KeeperPump {
             session_id: session_id.to_string(),
             epoch,
@@ -3241,7 +3196,22 @@ impl KeeperRuntime {
             checkpoint_armed: true,
             session_gone: false,
         };
+        let status = KeeperSessionStatus {
+            session_id: session_id.to_string(),
+            epoch,
+            parser_reset_required: gap.is_some(),
+            sequence_offset: delivered,
+            pid,
+            process_start_time,
+        };
+        // Registered before the thread starts: a child that exits at once ends its pump on the first
+        // poll, and the retirement that follows must find the status to drop, not race an insert
+        // that would bring the exited pane back as running.
+        self.statuses
+            .lock()
+            .insert(session_id.to_string(), status.clone());
         let handoff = Arc::clone(&self.handoff);
+        let statuses = Arc::clone(&self.statuses);
         let pump_epochs = Arc::clone(&self.pump_epochs);
         let wakes = Arc::clone(&self.wakes);
         let spawned = std::thread::Builder::new()
@@ -3249,36 +3219,38 @@ impl KeeperRuntime {
             .spawn(move || {
                 let mut pump = pump;
                 pump.run(&wake_rx, &closed_rx, &handoff);
-                if pump.session_gone {
-                    forget_ended_session(
-                        &pump_epochs,
-                        &wakes,
-                        &pump.statuses,
-                        &pump.session_id,
-                        pump.epoch,
-                    );
-                }
                 // This pump is the only publisher for the session, so its end is the seam where the
                 // cadence state can no longer advance: dropping it keeps a later attach from
                 // inheriting a stale backoff or a committed offset belonging to a dead pump.
                 pump.ownership.forget(&pump.session_id);
+                // Before `pump` (and with it the sink) drops: the receiver sees its channel close
+                // only once the runtime no longer reports the exited pane as served.
+                if pump.session_gone {
+                    retire_ended_pump(
+                        &pump.host,
+                        &statuses,
+                        &pump_epochs,
+                        &wakes,
+                        &pump.session_id,
+                        pump.epoch,
+                    );
+                }
             });
         if let Err(error) = spawned {
-            // No pump will ever serve the entries installed above for this epoch.
-            forget_ended_session(
-                &self.pump_epochs,
-                &self.wakes,
-                &self.statuses,
-                session_id,
-                epoch,
-            );
+            self.statuses.lock().remove(session_id);
+            self.pump_epochs.lock().remove(session_id);
+            self.wakes.lock().remove(session_id);
             return Err(KeeperSessionError::Incompatible(error.to_string()));
         }
-        Ok(RecoveredSession {
-            replayed: Vec::new(),
-            ..recovered
-        })
+        Ok((
+            RecoveredSession {
+                replayed: Vec::new(),
+                ..recovered
+            },
+            status,
+        ))
     }
+
 }
 
 #[cfg(test)]
@@ -3369,11 +3341,7 @@ mod tests {
             "an undelivered revocation still reports that a principal was held"
         );
         assert_eq!(
-            runtime
-                .ownership()
-                .store()
-                .vault_principal("retry")
-                .as_deref(),
+            runtime.ownership().store().vault_principal("retry").as_deref(),
             Some("ferryx::retry"),
             "the principal must stay recorded for a later generation to retry"
         );
@@ -3506,7 +3474,10 @@ mod tests {
             .expect("record principal");
 
         let discovery = reconcile_startup(&store, Vec::new()).expect("reconcile");
-        assert_eq!(discovery.vanished_principals, ["ferryx::gone".to_string()]);
+        assert_eq!(
+            discovery.vanished_principals,
+            ["ferryx::gone".to_string()]
+        );
 
         let successor = OwnershipStore::at(dir.path().join(OWNERSHIP_FILE_NAME));
         assert_eq!(
@@ -3699,15 +3670,8 @@ mod tests {
         // The successor daemon's own resume offset is the keeper's committed checkpoint offset,
         // which is 0 when none was ever committed.
         let (start, skipped) = recovery_read_start(0, head, ring);
-        assert!(
-            skipped,
-            "a 720 KiB log does not fit a 512 KiB ring, so a prefix is skipped"
-        );
-        assert_eq!(
-            start,
-            head - ring,
-            "the read begins at the first byte the ring will keep"
-        );
+        assert!(skipped, "a 720 KiB log does not fit a 512 KiB ring, so a prefix is skipped");
+        assert_eq!(start, head - ring, "the read begins at the first byte the ring will keep");
         assert!(
             start > 0 && start + ring == head,
             "the window covers exactly the ring's worth of trailing bytes"
@@ -3715,10 +3679,7 @@ mod tests {
         // The failure this replaces: reading from 0 handed over `[0, 524288)` and left
         // `[524288, 720249)` -- where `READY:` sits, at 720109 -- unread. So the window must begin
         // at or before 524288, or exactly those unread bytes stay unread.
-        assert!(
-            start < 720_109,
-            "READY: falls inside the window that is actually read"
-        );
+        assert!(start < 720_109, "READY: falls inside the window that is actually read");
         assert!(
             start <= 524_288,
             "the window covers [524288, head), which the old first page never read"
@@ -3769,9 +3730,7 @@ mod tests {
         // would still have passed. This drives the hook refusal itself and proves nothing is
         // registered when it fires.
         let (_dir, mut runtime) = runtime_without_a_keeper();
-        runtime.set_restore(Arc::new(|_, _| {
-            Err("the hub refused the snapshot".to_string())
-        }));
+        runtime.set_restore(Arc::new(|_, _| Err("the hub refused the snapshot".to_string())));
         let (tx, _rx) = tokio::sync::mpsc::channel::<KeeperOutput>(8);
         let recovered = RecoveredSession {
             session_id: "refused".into(),
@@ -3845,6 +3804,48 @@ mod tests {
     }
 
     #[test]
+    fn an_ended_session_drops_its_record_only_once_no_pump_serves_it() {
+        // The receiver settles a pane when its output ends. A pump that ended for a reason other
+        // than the child's exit leaves the runtime entry in place, and that pane may still run.
+        let (_dir, runtime) = runtime_without_a_keeper();
+        let store = runtime.ownership().store();
+        store.record(keeper_record("ended")).expect("record");
+        store.record(keeper_record("served")).expect("record");
+        runtime.install_status_for_test(server_status("served", 7));
+
+        assert!(!runtime.forget_ended_session("served"), "a served pane keeps its record");
+        assert!(runtime.holds_ownership_of("served"));
+        assert!(runtime.forget_ended_session("ended"));
+        assert!(!runtime.holds_ownership_of("ended"));
+        assert!(!runtime.forget_ended_session("ended"), "a second end drops nothing");
+    }
+
+    #[test]
+    fn an_ended_pump_leaves_the_entries_of_a_newer_pump_alone() {
+        // A reattach at a higher epoch replaced the pump: the old pump's end must not make the
+        // runtime stop serving the session the new pump reads.
+        let (_dir, runtime) = runtime_without_a_keeper();
+        let (nudge, _woken) = std::sync::mpsc::sync_channel(1);
+        let (closed, _peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+        runtime.wakes.lock().insert("s-1".into(), PumpWake { nudge, _closed: closed });
+        runtime.pump_epochs.lock().insert("s-1".into(), 12);
+        runtime.install_status_for_test(server_status("s-1", 12));
+
+        retire_ended_pump(
+            &runtime.host,
+            &runtime.statuses,
+            &runtime.pump_epochs,
+            &runtime.wakes,
+            "s-1",
+            11,
+        );
+
+        assert!(runtime.owns("s-1"));
+        assert_eq!(runtime.pump_epochs.lock().get("s-1").copied(), Some(12));
+        assert!(runtime.wakes.lock().contains_key("s-1"));
+    }
+
+    #[test]
     fn an_input_write_presents_the_pumps_epoch_not_the_attach_that_started_it() {
         // The keeper fences the epoch on ATTACH and then refuses anything older, so the pump's
         // epoch is the only one a later write may present. Reading the status record instead is
@@ -3862,64 +3863,6 @@ mod tests {
         // still holds; refusing locally would be a guess.
         runtime.pump_epochs.lock().remove("s-1");
         assert!(matches!(runtime.current_epoch("s-1"), Ok(7)));
-    }
-
-    /// An ended pump forgets only the entries of its own epoch: a reattach that installed a newer
-    /// pump for the same id keeps serving it.
-    #[test]
-    fn an_ended_pump_never_erases_the_entries_of_a_newer_pump() {
-        let (_dir, runtime) = runtime_without_a_keeper();
-        let wake = || {
-            let (nudge, _) = std::sync::mpsc::sync_channel::<()>(1);
-            let (closed, _) = std::os::unix::net::UnixStream::pair().expect("pair");
-            PumpWake {
-                nudge,
-                _closed: closed,
-            }
-        };
-        runtime
-            .statuses
-            .lock()
-            .insert("s-1".into(), server_status("s-1", 9));
-        runtime.pump_epochs.lock().insert("s-1".into(), 9);
-        runtime.wakes.lock().insert("s-1".into(), wake());
-
-        forget_ended_session(
-            &runtime.pump_epochs,
-            &runtime.wakes,
-            &runtime.statuses,
-            "s-1",
-            7,
-        );
-        assert!(
-            runtime.owns("s-1"),
-            "a stale pump erased a newer pump's status"
-        );
-        assert_eq!(runtime.pump_epochs.lock().get("s-1"), Some(&9));
-        assert!(runtime.wakes.lock().contains_key("s-1"));
-
-        // With no pump epoch left, the status still names its own epoch and is kept for a stale one.
-        runtime.pump_epochs.lock().remove("s-1");
-        forget_ended_session(
-            &runtime.pump_epochs,
-            &runtime.wakes,
-            &runtime.statuses,
-            "s-1",
-            7,
-        );
-        assert!(runtime.owns("s-1"));
-
-        runtime.pump_epochs.lock().insert("s-1".into(), 9);
-        forget_ended_session(
-            &runtime.pump_epochs,
-            &runtime.wakes,
-            &runtime.statuses,
-            "s-1",
-            9,
-        );
-        assert!(!runtime.owns("s-1"));
-        assert!(runtime.pump_epochs.lock().is_empty());
-        assert!(runtime.wakes.lock().is_empty());
     }
 
     #[test]
@@ -3940,11 +3883,7 @@ mod tests {
         assert!(
             matches!(
                 refused,
-                KeeperSessionError::ShortWrite {
-                    accepted: 3,
-                    offered: 4,
-                    ..
-                }
+                KeeperSessionError::ShortWrite { accepted: 3, offered: 4, .. }
             ),
             "{refused:?}"
         );
@@ -4181,10 +4120,7 @@ mod tests {
         let first = checkpoint_retry_delay(1, cadence);
         let second = checkpoint_retry_delay(2, cadence);
         let third = checkpoint_retry_delay(3, cadence);
-        assert!(
-            first < second && second < third,
-            "{first:?} {second:?} {third:?}"
-        );
+        assert!(first < second && second < third, "{first:?} {second:?} {third:?}");
         // Capped, and the cap is reached no later than the point where the cadence goes quiet.
         assert_eq!(
             checkpoint_retry_delay(CHECKPOINT_FAILURES_BEFORE_QUIET, cadence),
@@ -4228,10 +4164,7 @@ mod tests {
         let cadence = CheckpointCadence::default();
         let mut clock = CheckpointClock::new(cadence, start);
         clock.skipped(start, false);
-        assert_eq!(
-            clock.consecutive_failures(),
-            CHECKPOINT_FAILURES_BEFORE_QUIET
-        );
+        assert_eq!(clock.consecutive_failures(), CHECKPOINT_FAILURES_BEFORE_QUIET);
         // Similarly a commit clears both the counter and the backoff.
         let mut clock = CheckpointClock::new(cadence, start);
         clock.skipped(start, true);
@@ -4284,9 +4217,7 @@ mod tests {
         let start = Instant::now();
         let cadence = CheckpointCadence::default();
         let mut clock = CheckpointClock::new(cadence, start);
-        let due = clock
-            .interval_deadline()
-            .expect("a finite cadence comes due");
+        let due = clock.interval_deadline().expect("a finite cadence comes due");
         assert_eq!(due, at(start, 60));
         assert!(!clock.interval_elapsed(due - Duration::from_millis(1)));
         assert!(clock.interval_elapsed(due));
@@ -4294,10 +4225,7 @@ mod tests {
             clock.skipped(start, true);
         }
         let backoff_end = clock.interval_deadline().expect("a backoff ends");
-        assert_eq!(
-            backoff_end,
-            start + checkpoint_retry_delay(CHECKPOINT_FAILURES_BEFORE_QUIET, cadence)
-        );
+        assert_eq!(backoff_end, start + checkpoint_retry_delay(CHECKPOINT_FAILURES_BEFORE_QUIET, cadence));
         assert!(!clock.interval_elapsed(backoff_end - Duration::from_millis(1)));
         assert!(clock.interval_elapsed(backoff_end));
         let never = CheckpointClock::new(
@@ -4332,27 +4260,15 @@ mod tests {
         let (_dir, store) = temp_store();
         let ownership = KeeperOwnership::new(store, CheckpointCadence::default());
         let now = Instant::now();
-        let refusal = |offset| {
-            Err(KeeperSessionError::Keeper(KeeperClientError::Refused {
-                code: "STALE_CHECKPOINT".into(),
-                message: String::new(),
-                offset,
-            }))
-        };
+        let refusal = |offset| Err(KeeperSessionError::Keeper(KeeperClientError::Refused {
+            code: "STALE_CHECKPOINT".into(), message: String::new(), offset,
+        }));
         finish_checkpoint(&ownership, "s", 100, now, refusal(Some(120)));
         assert_eq!(ownership.committed_offset("s"), 120);
         finish_checkpoint(&ownership, "s", 130, now, refusal(Some(120)));
-        assert_eq!(
-            ownership.committed_offset("s"),
-            120,
-            "a behind refusal is not a commit"
-        );
+        assert_eq!(ownership.committed_offset("s"), 120, "a behind refusal is not a commit");
         finish_checkpoint(&ownership, "s", 140, now, refusal(None));
-        assert_eq!(
-            ownership.committed_offset("s"),
-            120,
-            "a missing wire offset is not proof"
-        );
+        assert_eq!(ownership.committed_offset("s"), 120, "a missing wire offset is not proof");
     }
 
     #[test]
@@ -4377,15 +4293,11 @@ mod tests {
         };
         // A vanished session will not come back, so its pump ends on the code rather than spending
         // the retry budget on a registry that no longer holds it.
-        assert!(keeper_reports_session_gone(&refused(
-            KEEPER_CODE_UNKNOWN_SESSION
-        )));
+        assert!(keeper_reports_session_gone(&refused(KEEPER_CODE_UNKNOWN_SESSION)));
         // Everything else keeps the socket-shadowing behaviour: a busy keeper, an exhausted budget
         // and a dropped connection are all worth another poll, and a fenced epoch is neither gone
         // nor retryable -- it just ends the pump through the non-transient arm.
-        assert!(!keeper_reports_session_gone(&refused(
-            "MEMORY_BUDGET_EXHAUSTED"
-        )));
+        assert!(!keeper_reports_session_gone(&refused("MEMORY_BUDGET_EXHAUSTED")));
         assert!(!keeper_reports_session_gone(&refused("EPOCH_MISMATCH")));
         assert!(!keeper_reports_session_gone(&KeeperSessionError::Keeper(
             KeeperClientError::Io(std::io::Error::new(
@@ -4438,10 +4350,7 @@ mod tests {
     #[test]
     fn a_suppressed_activation_reports_the_keeper_sessions_it_still_serves() {
         let suppressed = ActivationOutcome::Suppressed { keeper_sessions: 3 };
-        assert!(
-            !suppressed.is_active(),
-            "a disable must not report durability for new sessions"
-        );
+        assert!(!suppressed.is_active(), "a disable must not report durability for new sessions");
         assert_eq!(
             suppressed,
             ActivationOutcome::Suppressed { keeper_sessions: 3 }
@@ -4469,9 +4378,9 @@ mod tests {
                 "pool wait expired",
             ))
         ))));
-        assert!(!close_clears_runtime(&Err(
-            KeeperSessionError::Incompatible("no generation".to_string())
-        )));
+        assert!(!close_clears_runtime(&Err(KeeperSessionError::Incompatible(
+            "no generation".to_string()
+        ))));
         assert!(!close_clears_runtime(&Err(KeeperSessionError::Keeper(
             KeeperClientError::Refused {
                 code: "EPOCH_MISMATCH".to_string(),
@@ -4491,24 +4400,9 @@ mod tests {
         assert!(sink.try_gap());
         assert!(sink.try_bytes(90, vec![9]));
         drop(sink);
-        assert_eq!(
-            rx.try_recv().expect("first bytes"),
-            KeeperOutput::Bytes {
-                offset: 40,
-                data: vec![7]
-            }
-        );
-        assert_eq!(
-            rx.try_recv().expect("the seam, in order"),
-            KeeperOutput::Gap
-        );
-        assert_eq!(
-            rx.try_recv().expect("post-gap bytes"),
-            KeeperOutput::Bytes {
-                offset: 90,
-                data: vec![9]
-            }
-        );
+        assert_eq!(rx.try_recv().expect("first bytes"), KeeperOutput::Bytes { offset: 40, data: vec![7] });
+        assert_eq!(rx.try_recv().expect("the seam, in order"), KeeperOutput::Gap);
+        assert_eq!(rx.try_recv().expect("post-gap bytes"), KeeperOutput::Bytes { offset: 90, data: vec![9] });
     }
 
     #[test]
@@ -4541,11 +4435,7 @@ mod tests {
             data_chunked: false,
             live_output: false,
         };
-        assert_eq!(
-            checkpoint_to_fetch(&reply),
-            None,
-            "no checkpoint, nothing to fetch"
-        );
+        assert_eq!(checkpoint_to_fetch(&reply), None, "no checkpoint, nothing to fetch");
         reply.checkpoint_id = Some("cp-1".to_string());
         reply.checkpoint_sequence_offset = 8192;
         assert_eq!(
@@ -4634,9 +4524,7 @@ mod direct_read_tests {
         let uid = unsafe { libc::getuid() };
         let endpoint = ferryx_ptykeeper::endpoint::Endpoint::new(dir, uid).expect("endpoint");
         let listener = endpoint.bind().expect("bind the keeper socket");
-        let keeper = Arc::new(ferryx_ptykeeper::keeper::Keeper::with_default_budget(
-            "direct-read-test",
-        ));
+        let keeper = Arc::new(ferryx_ptykeeper::keeper::Keeper::with_default_budget("direct-read-test"));
         let state = Arc::new(ferryx_ptykeeper::server::ServerState::new(keeper, uid));
         std::thread::spawn(move || ferryx_ptykeeper::server::serve(listener, state, endpoint));
     }
@@ -4646,29 +4534,17 @@ mod direct_read_tests {
     fn take(item: KeeperOutput, seen: &mut Vec<u8>) {
         match item {
             KeeperOutput::Bytes { offset, data } => {
-                assert_eq!(
-                    offset,
-                    seen.len() as u64,
-                    "a chunk carries the log offset of its first byte"
-                );
+                assert_eq!(offset, seen.len() as u64, "a chunk carries the log offset of its first byte");
                 seen.extend(data);
             }
             KeeperOutput::Gap => panic!("no gap was expected"),
         }
     }
 
-    fn await_bytes(
-        rx: &mut tokio::sync::mpsc::Receiver<KeeperOutput>,
-        seen: &mut Vec<u8>,
-        needle: &[u8],
-    ) {
+    fn await_bytes(rx: &mut tokio::sync::mpsc::Receiver<KeeperOutput>, seen: &mut Vec<u8>, needle: &[u8]) {
         let deadline = Instant::now() + WAIT;
         while !seen.windows(needle.len()).any(|window| window == needle) {
-            assert!(
-                Instant::now() < deadline,
-                "{:?} never reached the receiver",
-                String::from_utf8_lossy(needle)
-            );
+            assert!(Instant::now() < deadline, "{:?} never reached the receiver", String::from_utf8_lossy(needle));
             match rx.try_recv() {
                 Ok(item) => take(item, seen),
                 Err(_) => std::thread::yield_now(),
@@ -4679,10 +4555,7 @@ mod direct_read_tests {
     fn await_direct_readers(runtime: &KeeperRuntime, count: usize) {
         let deadline = Instant::now() + WAIT;
         while *runtime.handoff.active.lock() != count {
-            assert!(
-                Instant::now() < deadline,
-                "the pump never held {count} PTY(s)"
-            );
+            assert!(Instant::now() < deadline, "the pump never held {count} PTY(s)");
             std::thread::yield_now();
         }
     }
@@ -4698,11 +4571,7 @@ mod direct_read_tests {
         let runtime = KeeperRuntime::new(KeeperSessionHost::new(dir.path()), ownership);
         let spec = KeeperSpawnSpec {
             session_id: "direct-1".into(),
-            argv: vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                "printf READY; exec cat".into(),
-            ],
+            argv: vec!["/bin/sh".into(), "-c".into(), "printf READY; exec cat".into()],
             env: Vec::new(),
             cwd: None,
             cols: 80,
@@ -4717,22 +4586,13 @@ mod direct_read_tests {
         await_bytes(&mut rx, &mut seen, b"hello");
 
         // Handover: the PTY goes back, and a successor (here a rival connection) can take it.
-        assert!(
-            runtime.release_direct_readers(),
-            "every direct reader stopped"
-        );
+        assert!(runtime.release_direct_readers(), "every direct reader stopped");
         assert_eq!(*runtime.handoff.active.lock(), 0);
         let epoch = runtime.current_epoch("direct-1").expect("epoch");
-        let mut rival =
-            HandoffClient::connect(&KeeperClient::socket_path(dir.path())).expect("connect");
-        let mut taken = rival
-            .acquire("direct-1", epoch)
-            .expect("the released PTY can be acquired");
+        let mut rival = HandoffClient::connect(&KeeperClient::socket_path(dir.path())).expect("connect");
+        let mut taken = rival.acquire("direct-1", epoch).expect("the released PTY can be acquired");
         taken.stop_writing();
-        assert!(
-            !rival.release("direct-1").expect("release"),
-            "a clean handoff writes no gap"
-        );
+        assert!(!rival.release("direct-1").expect("release"), "a clean handoff writes no gap");
         drop(taken);
 
         // The handover did not commit: the pump pages the keeper, then reads directly again.
@@ -4746,10 +4606,7 @@ mod direct_read_tests {
         // Every byte the keeper's log holds reached the receiver once, in order.
         let deadline = Instant::now() + WAIT;
         loop {
-            let reply = runtime
-                .host
-                .replay_page("direct-1", epoch, 0)
-                .expect("replay");
+            let reply = runtime.host.replay_page("direct-1", epoch, 0).expect("replay");
             let logged: Vec<u8> = replay_events(reply)
                 .into_iter()
                 .flat_map(|event| match event {
@@ -4788,11 +4645,7 @@ mod direct_read_tests {
         let runtime = KeeperRuntime::new(KeeperSessionHost::new(dir.path()), ownership);
         let spec = KeeperSpawnSpec {
             session_id: "idle-1".into(),
-            argv: vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                "printf READY; exec cat".into(),
-            ],
+            argv: vec!["/bin/sh".into(), "-c".into(), "printf READY; exec cat".into()],
             env: Vec::new(),
             cwd: None,
             cols: 80,
@@ -4808,11 +4661,12 @@ mod direct_read_tests {
         runtime.close("idle-1").expect("close");
     }
 
-    /// Air 2026-12-14: a shell that exited normally left its runtime entries behind once its pump
-    /// ended on `UNKNOWN_SESSION`, so the daemon kept serving, listing and describing it as a live
-    /// local terminal and a predecessor generation could not retire until the tab was closed.
+    /// Live fleet QA 2026.1215.90 (O1): a keeper pane whose shell exited stayed `running: true` for
+    /// the life of the daemon. The keeper answered `UNKNOWN_SESSION` and the pump ended, but the
+    /// runtime kept its entries for the session, so every listing still reported it served. The
+    /// pump's end must drop them, and retire the session the keeper still held for the exited child.
     #[test]
-    fn a_session_whose_child_exited_is_no_longer_served_once_its_pump_ends() {
+    fn an_exited_keeper_pane_is_no_longer_served_once_its_output_ends() {
         let dir = tempfile::tempdir().expect("runtime dir");
         start_keeper(dir.path());
         let ownership = Arc::new(KeeperOwnership::new(
@@ -4821,52 +4675,45 @@ mod direct_read_tests {
         ));
         let runtime = KeeperRuntime::new(KeeperSessionHost::new(dir.path()), ownership);
         let spec = KeeperSpawnSpec {
-            session_id: "exits-1".into(),
-            argv: vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                "printf READY; read line".into(),
-            ],
+            session_id: "exit-1".into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "printf READY; read line".into()],
             env: Vec::new(),
             cwd: None,
             cols: 80,
             rows: 24,
-            request_id: "exits-1-spawn".into(),
+            request_id: "exit-1-spawn".into(),
         };
         let (_record, mut rx) = runtime.spawn(&spec).expect("spawn");
         let mut seen = Vec::new();
         await_bytes(&mut rx, &mut seen, b"READY");
-        assert!(runtime.owns("exits-1"));
+        let epoch = runtime.current_epoch("exit-1").expect("epoch");
+        runtime.write_input("exit-1", b"\n").expect("the line that ends the shell");
 
-        // The shell reads one line and exits normally.
-        runtime.write_input("exits-1", b"\n").expect("write");
-        // The pump drops its sender only after it forgot the session, so the receiver's end is the
-        // event that proves the cleanup ran.
-        let (ended, ended_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            while rx.blocking_recv().is_some() {}
-            let _ = ended.send(());
-        });
-        ended_rx
-            .recv_timeout(WAIT)
-            .expect("the pump of an exited child never ended");
+        // The sink drops only after the pump has retired the session, so the closed channel is the
+        // signal that the retirement happened.
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match rx.try_recv() {
+                Ok(item) => take(item, &mut seen),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    assert!(Instant::now() < deadline, "the exited pane's output never ended");
+                    std::thread::yield_now();
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
 
-        assert!(
-            !runtime.owns("exits-1"),
-            "an exited child is still served as a live session"
-        );
-        assert!(
-            runtime.statuses().is_empty(),
-            "an exited child is still reported live"
-        );
-        assert!(
-            runtime.owned_sessions().is_empty(),
-            "an exited child is still listed"
-        );
-        assert!(matches!(
-            runtime.current_epoch("exits-1"),
-            Err(KeeperSessionError::NotKeeperOwned { .. })
-        ));
+        assert!(!runtime.owns("exit-1"), "an exited pane is still served");
+        assert!(runtime.status("exit-1").is_none());
+        assert!(!runtime.owned_sessions().iter().any(|id| id == "exit-1"));
+        match runtime.host.replay_page("exit-1", epoch, 0) {
+            Err(error) => assert!(keeper_reports_session_gone(&error), "{error:?}"),
+            Ok(_) => panic!("the keeper still holds the exited pane and its log"),
+        }
+        // The record names the vault principal the receiver revokes; it goes after that.
+        assert!(runtime.holds_ownership_of("exit-1"));
+        assert!(runtime.forget_ended_session("exit-1"));
+        assert!(!runtime.holds_ownership_of("exit-1"));
     }
 
     /// A stand-in keeper on `dir`'s socket: it grants the first `grants` `ACQUIRE_PTY`s and answers
@@ -4874,40 +4721,24 @@ mod direct_read_tests {
     /// call reaches the next one. Hands over a duplicate of its end of the connection once the
     /// daemon connected, so a test can watch for the EOF that makes a real keeper take every PTY on
     /// it back.
-    fn desyncing_keeper(
-        dir: &Path,
-        grants: usize,
-    ) -> std::sync::mpsc::Receiver<std::os::unix::net::UnixStream> {
+    fn desyncing_keeper(dir: &Path, grants: usize) -> std::sync::mpsc::Receiver<std::os::unix::net::UnixStream> {
         use ferryx_ptykeeper::protocol::{self, Frame, Kind};
         use std::os::fd::AsRawFd;
-        let listener =
-            std::os::unix::net::UnixListener::bind(KeeperClient::socket_path(dir)).expect("bind");
+        let listener = std::os::unix::net::UnixListener::bind(KeeperClient::socket_path(dir)).expect("bind");
         let (conn_tx, conn_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept");
-            conn_tx
-                .send(stream.try_clone().expect("dup"))
-                .expect("hand the connection over");
+            conn_tx.send(stream.try_clone().expect("dup")).expect("hand the connection over");
             let fd = stream.as_raw_fd();
             let hello = protocol::recv_frame(fd).expect("hello");
-            let capabilities =
-                serde_json::json!({ "capabilities": [ferryx_ptykeeper::CAPABILITY_FD_HANDOFF] });
-            protocol::send_frame(
-                fd,
-                &Frame::new(Kind::HelloAck, hello.request_id, 0, capabilities),
-            )
-            .expect("hello ack");
+            let capabilities = serde_json::json!({ "capabilities": [ferryx_ptykeeper::CAPABILITY_FD_HANDOFF] });
+            protocol::send_frame(fd, &Frame::new(Kind::HelloAck, hello.request_id, 0, capabilities)).expect("hello ack");
             let mut held = Vec::new();
             while let Ok(request) = protocol::recv_frame(fd) {
                 let reply = if request.kind == Kind::AcquirePty && held.len() < grants {
                     grant_acquire(request, &mut held)
                 } else {
-                    Frame::new(
-                        request.kind,
-                        "late-reply-to-a-timed-out-call",
-                        request.frame_sequence,
-                        serde_json::json!({}),
-                    )
+                    Frame::new(request.kind, "late-reply-to-a-timed-out-call", request.frame_sequence, serde_json::json!({}))
                 };
                 if protocol::send_frame(fd, &reply).is_err() {
                     break;
@@ -4921,33 +4752,17 @@ mod direct_read_tests {
     /// `held` keeps the keeper's ends alive for as long as the stand-in serves.
     fn grant_acquire(
         request: ferryx_ptykeeper::protocol::Frame,
-        held: &mut Vec<(
-            ferryx_ptykeeper::bytelog::ByteLog,
-            std::os::unix::net::UnixStream,
-        )>,
+        held: &mut Vec<(ferryx_ptykeeper::bytelog::ByteLog, std::os::unix::net::UnixStream)>,
     ) -> ferryx_ptykeeper::protocol::Frame {
         use ferryx_ptykeeper::protocol::{Frame, Kind};
         use std::os::fd::OwnedFd;
-        let mut log =
-            ferryx_ptykeeper::bytelog::ByteLog::create(ferryx_ptykeeper::rawlog::MIN_CAPACITY)
-                .expect("log");
-        log.raw_mut()
-            .release_writer()
-            .expect("the daemon claims the writer role");
-        let shared = log
-            .raw()
-            .shm_fd()
-            .expect("shared log")
-            .try_clone_to_owned()
-            .expect("dup log");
+        let mut log = ferryx_ptykeeper::bytelog::ByteLog::create(ferryx_ptykeeper::rawlog::MIN_CAPACITY)
+            .expect("log");
+        log.raw_mut().release_writer().expect("the daemon claims the writer role");
+        let shared = log.raw().shm_fd().expect("shared log").try_clone_to_owned().expect("dup log");
         let (master, peer) = std::os::unix::net::UnixStream::pair().expect("master stand-in");
-        let reply = Frame::new(
-            Kind::AcquirePtyAck,
-            request.request_id,
-            request.frame_sequence,
-            serde_json::json!({}),
-        )
-        .with_fds(vec![OwnedFd::from(master), shared]);
+        let reply = Frame::new(Kind::AcquirePtyAck, request.request_id, request.frame_sequence, serde_json::json!({}))
+            .with_fds(vec![OwnedFd::from(master), shared]);
         held.push((log, peer));
         reply
     }
@@ -4959,23 +4774,15 @@ mod direct_read_tests {
     fn retiring_keeper(dir: &Path) -> std::sync::mpsc::Receiver<std::os::unix::net::UnixStream> {
         use ferryx_ptykeeper::protocol::{self, Frame, Kind};
         use std::os::fd::AsRawFd;
-        let listener =
-            std::os::unix::net::UnixListener::bind(KeeperClient::socket_path(dir)).expect("bind");
+        let listener = std::os::unix::net::UnixListener::bind(KeeperClient::socket_path(dir)).expect("bind");
         let (conn_tx, conn_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept");
-            conn_tx
-                .send(stream.try_clone().expect("dup"))
-                .expect("hand the connection over");
+            conn_tx.send(stream.try_clone().expect("dup")).expect("hand the connection over");
             let fd = stream.as_raw_fd();
             let hello = protocol::recv_frame(fd).expect("hello");
-            let capabilities =
-                serde_json::json!({ "capabilities": [ferryx_ptykeeper::CAPABILITY_FD_HANDOFF] });
-            protocol::send_frame(
-                fd,
-                &Frame::new(Kind::HelloAck, hello.request_id, 0, capabilities),
-            )
-            .expect("hello ack");
+            let capabilities = serde_json::json!({ "capabilities": [ferryx_ptykeeper::CAPABILITY_FD_HANDOFF] });
+            protocol::send_frame(fd, &Frame::new(Kind::HelloAck, hello.request_id, 0, capabilities)).expect("hello ack");
             let mut held = Vec::new();
             while let Ok(request) = protocol::recv_frame(fd) {
                 let reply = if request.kind == Kind::AcquirePty {
@@ -5005,34 +4812,16 @@ mod direct_read_tests {
         use std::os::fd::AsRawFd;
         let fd = stream.as_raw_fd();
         if let Some(wait) = wait {
-            let mut ready = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            assert!(
-                unsafe { libc::poll(&mut ready, 1, wait.as_millis() as i32) } > 0,
-                "the connection never closed"
-            );
+            let mut ready = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            assert!(unsafe { libc::poll(&mut ready, 1, wait.as_millis() as i32) } > 0, "the connection never closed");
         }
         let mut byte = 0u8;
-        let n = unsafe {
-            libc::recv(
-                fd,
-                (&mut byte as *mut u8).cast(),
-                1,
-                libc::MSG_PEEK | libc::MSG_DONTWAIT,
-            )
-        };
+        let n = unsafe { libc::recv(fd, (&mut byte as *mut u8).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
         n == 0
     }
 
     fn stop_requested(handoff: &PtyHandoff) -> bool {
-        let mut ready = libc::pollfd {
-            fd: handoff.stop_fd().expect("stop channel"),
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        let mut ready = libc::pollfd { fd: handoff.stop_fd().expect("stop channel"), events: libc::POLLIN, revents: 0 };
         unsafe { libc::poll(&mut ready, 1, 0) > 0 }
     }
 
@@ -5048,29 +4837,14 @@ mod direct_read_tests {
         let first = handoff.acquire("held-1", 1).expect("first acquire");
         let keeper = keeper.recv_timeout(WAIT).expect("the handoff connected");
         let second = handoff.acquire("held-2", 1).expect("second acquire");
-        assert!(
-            handoff.acquire("third", 1).is_none(),
-            "a late reply fails the acquire"
-        );
-        assert!(
-            !keeper_saw_eof(&keeper, None),
-            "the connection closed under two live direct readers"
-        );
-        assert!(
-            stop_requested(&handoff),
-            "every direct reader is told to give its PTY back"
-        );
+        assert!(handoff.acquire("third", 1).is_none(), "a late reply fails the acquire");
+        assert!(!keeper_saw_eof(&keeper, None), "the connection closed under two live direct readers");
+        assert!(stop_requested(&handoff), "every direct reader is told to give its PTY back");
         handoff.release(first, false);
-        assert!(
-            !keeper_saw_eof(&keeper, None),
-            "the connection closed under a live direct reader"
-        );
+        assert!(!keeper_saw_eof(&keeper, None), "the connection closed under a live direct reader");
         handoff.release(second, false);
         assert!(keeper_saw_eof(&keeper, Some(WAIT)));
-        assert!(
-            !stop_requested(&handoff),
-            "readers acquire again, on a fresh connection"
-        );
+        assert!(!stop_requested(&handoff), "readers acquire again, on a fresh connection");
     }
 
     /// F2 M1: a `RELEASE_PTY` that failed leaves the stream desynchronised; the next call must not
@@ -5084,18 +4858,9 @@ mod direct_read_tests {
         let keeper = keeper.recv_timeout(WAIT).expect("the handoff connected");
         let second = handoff.acquire("held-2", 1).expect("second acquire");
         handoff.release(first, false);
-        assert!(
-            handoff.acquire("third", 1).is_none(),
-            "no acquire on a desynchronised stream"
-        );
-        assert!(
-            !keeper_saw_eof(&keeper, None),
-            "the connection closed under a live direct reader"
-        );
-        assert!(
-            stop_requested(&handoff),
-            "the remaining reader is told to give its PTY back"
-        );
+        assert!(handoff.acquire("third", 1).is_none(), "no acquire on a desynchronised stream");
+        assert!(!keeper_saw_eof(&keeper, None), "the connection closed under a live direct reader");
+        assert!(stop_requested(&handoff), "the remaining reader is told to give its PTY back");
         handoff.release(second, false);
         assert!(keeper_saw_eof(&keeper, Some(WAIT)));
     }
@@ -5113,21 +4878,13 @@ mod direct_read_tests {
         let keeper = keeper.recv_timeout(WAIT).expect("the handoff connected");
         let live = handoff.acquire("live-pane", 1).expect("second acquire");
         handoff.release(closed, false);
-        assert!(
-            !stop_requested(&handoff),
-            "the live pane's reader is not told to give its PTY back"
-        );
-        assert!(
-            !keeper_saw_eof(&keeper, None),
-            "the connection closed under a live direct reader"
-        );
+        assert!(!stop_requested(&handoff), "the live pane's reader is not told to give its PTY back");
+        assert!(!keeper_saw_eof(&keeper, None), "the connection closed under a live direct reader");
         assert!(
             matches!(*handoff.client.lock(), HandoffConnection::Open(_)),
             "the connection is still in step and stays open"
         );
-        let next = handoff
-            .acquire("next-pane", 1)
-            .expect("later acquires still use the connection");
+        let next = handoff.acquire("next-pane", 1).expect("later acquires still use the connection");
         handoff.release(next, false);
         handoff.release(live, false);
         assert!(!stop_requested(&handoff));

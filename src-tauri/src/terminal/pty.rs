@@ -3493,7 +3493,19 @@ mod tests {
     async fn a_child_that_closes_its_terminal_is_reported_on_exit_not_on_eof() {
         let manager = PtyManager::new();
         let release = std::env::temp_dir().join(format!("ferryx-pty-exit-{}", Uuid::new_v4()));
-        let mut cmd = CommandBuilder::new("/bin/sh");
+        // On macOS `/bin/sh` is bash, and bash and zsh open `/dev/tty` at startup. On Darwin a
+        // session that opened its controlling terminal through `/dev/tty` keeps the slave open
+        // after every descriptor is closed, so the master never reads EOF while the child lives.
+        // dash never opens `/dev/tty`, so closing 0-2 really closes its terminal.
+        #[cfg(target_os = "macos")]
+        let shell = "/bin/dash";
+        #[cfg(not(target_os = "macos"))]
+        let shell = "/bin/sh";
+        assert!(
+            std::path::Path::new(shell).exists(),
+            "{shell} is required to run a child that closes its terminal"
+        );
+        let mut cmd = CommandBuilder::new(shell);
         cmd.args([
             "-c",
             "exec 0<&- 1>&- 2>&-; while [ ! -e \"$0\" ]; do sleep 0.02; done; exit 7",

@@ -44,14 +44,14 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use super::history_parse::{
-    reference_assign_result_status, reference_diff_part, reference_native_model,
-    reference_native_patch_body, reference_native_tool_status, reference_note_turn_meta,
+    reference_assign_result_status, reference_native_model,
+    reference_native_tool_status, reference_note_turn_meta,
     reference_push_orphan_result, reference_stamp_tool_call, reference_usage_from_object,
 };
 use super::types::{
-    ReferenceAbandonedBranch, ReferenceHistoryParser, ReferenceImageRef,
-    ReferenceNativeHistoryKind, ReferencePart, ReferenceSkillActivity, ReferenceSkillEvidence,
-    ReferenceSkillStatus, ReferenceTurn, ReferenceTurnRole,
+    ReferenceAbandonedBranch, ReferenceHistoryParser, ReferenceImageRef, ReferenceNativeHistoryKind,
+    ReferencePart, ReferenceSkillActivity, ReferenceSkillEvidence, ReferenceSkillStatus,
+    ReferenceTurn, ReferenceTurnRole,
 };
 
 /// The error a pi reader answers when the session file is an entry tree it cannot project.
@@ -133,7 +133,8 @@ pub fn pi_history_parser() -> ReferenceHistoryParser {
 /// `Err(PI_BRANCH_UNREADABLE)` when the entry tree cannot be projected — a tree the reader cannot
 /// walk is not a conversation, and it is never approximated from the file's other bytes.
 pub fn parse_pi_transcript(bytes: &[u8]) -> Result<Vec<ReferenceTurn>, String> {
-    let segments = pi_transcript_segments(bytes).ok_or_else(|| PI_BRANCH_UNREADABLE.to_string())?;
+    let segments =
+        pi_transcript_segments(bytes).ok_or_else(|| PI_BRANCH_UNREADABLE.to_string())?;
     let text = branch_text(bytes, &segments);
     parse_pi_history(ReferenceNativeHistoryKind::Pi, &text)
 }
@@ -234,10 +235,7 @@ pub fn pi_transcript_image(bytes: &[u8], image_ref: &str) -> Option<PiImage> {
             let Ok(data) = base64::engine::general_purpose::STANDARD.decode(image.data) else {
                 return None;
             };
-            return Some(PiImage {
-                media_type: image.media_type,
-                data,
-            });
+            return Some(PiImage { media_type: image.media_type, data });
         }
     }
     None
@@ -325,13 +323,7 @@ fn parse_pi_records(text: &str) -> Vec<ReferenceTurn> {
                 .and_then(Value::as_str)
                 .filter(|summary| !summary.trim().is_empty())
             {
-                turns.push(user_turn(
-                    timestamp,
-                    vec![ReferencePart::Compact {
-                        text: summary.to_string(),
-                        id: None,
-                    }],
-                ));
+                turns.push(user_turn(timestamp, vec![ReferencePart::Compact { text: summary.to_string() , id: None}]));
             }
             continue;
         }
@@ -361,11 +353,7 @@ fn parse_pi_records(text: &str) -> Vec<ReferenceTurn> {
                     .join(" "),
                 None => prompt,
             };
-            let mut parts = vec![ReferencePart::Text {
-                text: asked,
-                phase: None,
-                id: None,
-            }];
+            let mut parts = vec![ReferencePart::Text { text: asked, phase: None , id: None}];
             if let Some(invocation) = &invocation {
                 parts.extend(
                     invocation
@@ -388,19 +376,15 @@ fn parse_pi_records(text: &str) -> Vec<ReferenceTurn> {
                 &mut turns[turn_index],
                 ReferenceNativeHistoryKind::Pi,
                 reference_native_model(entry.pointer("/message/model")),
-                entry
-                    .pointer("/message/usage")
-                    .and_then(reference_usage_from_object),
+                entry.pointer("/message/usage").and_then(reference_usage_from_object),
             );
             for block in &message.content {
                 if block.get("type").and_then(Value::as_str) == Some("text") {
                     if let Some(body) = block.get("text").and_then(Value::as_str) {
                         if !body.is_empty() {
-                            turns[turn_index].parts.push(ReferencePart::Text {
-                                text: body.to_string(),
-                                phase: None,
-                                id: None,
-                            });
+                            turns[turn_index]
+                                .parts
+                                .push(ReferencePart::Text { text: body.to_string(), phase: None , id: None});
                         }
                     }
                 } else if block.get("type").and_then(Value::as_str) == Some("thinking") {
@@ -410,10 +394,9 @@ fn parse_pi_records(text: &str) -> Vec<ReferenceTurn> {
                         .or_else(|| block.get("text").and_then(Value::as_str))
                         .unwrap_or("");
                     if !thinking.is_empty() {
-                        turns[turn_index].parts.push(ReferencePart::Thinking {
-                            text: thinking.to_string(),
-                            id: None,
-                        });
+                        turns[turn_index]
+                            .parts
+                            .push(ReferencePart::Thinking { text: thinking.to_string() , id: None});
                     }
                 } else if block.get("type").and_then(Value::as_str) == Some("toolCall") {
                     if let Some(name) = block.get("name").and_then(Value::as_str) {
@@ -430,7 +413,6 @@ fn parse_pi_records(text: &str) -> Vec<ReferenceTurn> {
                             Some(intent) => intent.to_string(),
                             None => tool_summary(name, &arguments),
                         };
-                        let patch_body = reference_native_patch_body(name, &arguments);
                         let part_index = turns[turn_index].parts.len();
                         turns[turn_index].parts.push(ReferencePart::Tool {
                             name: name.to_string(),
@@ -442,11 +424,8 @@ fn parse_pi_records(text: &str) -> Vec<ReferenceTurn> {
                             output_ref: None,
                             output_size: None,
                             images: Vec::new(),
-
-                            id: None,
-                            call_id: None,
-                            status: None,
-                            output_payload: Box::new(None),
+                        
+                            id: None, call_id: None, status: None, output_payload: Box::new(None),
                         });
                         if let Some(id) = block.get("id").and_then(Value::as_str) {
                             if let Some(part) = turns[turn_index].parts.last_mut() {
@@ -455,9 +434,6 @@ fn parse_pi_records(text: &str) -> Vec<ReferenceTurn> {
                             pending.insert(id.to_string(), (turn_index, part_index));
                         } else if let Some(part) = turns[turn_index].parts.last_mut() {
                             reference_stamp_tool_call(part, "");
-                        }
-                        if let Some(body) = patch_body {
-                            turns[turn_index].parts.push(reference_diff_part(&body));
                         }
                     }
                 }
@@ -468,16 +444,11 @@ fn parse_pi_records(text: &str) -> Vec<ReferenceTurn> {
             // A failed request (a 401, an overloaded provider) leaves an empty message: without its
             // error the chat showed the prompt with no answer at all.
             if message.stop_reason.as_deref() == Some("error") {
-                if let Some(error) = message
-                    .error_message
-                    .as_deref()
-                    .filter(|text| !text.is_empty())
+                if let Some(error) = message.error_message.as_deref().filter(|text| !text.is_empty())
                 {
-                    turns[turn_index].parts.push(ReferencePart::Text {
-                        text: format!("Error: {error}"),
-                        phase: None,
-                        id: None,
-                    });
+                    turns[turn_index]
+                        .parts
+                        .push(ReferencePart::Text { text: format!("Error: {error}"), phase: None , id: None});
                 }
             }
             settled = message.stop_reason.as_deref() == Some("stop");
@@ -496,9 +467,8 @@ fn user_turn(timestamp: Option<&str>, parts: Vec<ReferencePart>) -> ReferenceTur
         source: None,
         parts,
         abandoned: None,
-
-        id: None,
-        meta: None,
+    
+        id: None, meta: None,
     }
 }
 
@@ -516,9 +486,8 @@ fn assistant_turn(turns: &mut Vec<ReferenceTurn>, settled: bool, timestamp: Opti
         source: None,
         parts: Vec::new(),
         abandoned: None,
-
-        id: None,
-        meta: None,
+    
+        id: None, meta: None,
     });
     turns.len() - 1
 }
@@ -531,38 +500,17 @@ fn apply_results(
 ) {
     for result in pi_results(message) {
         let Some((turn_index, part_index)) = pending.remove(&result.id) else {
-            reference_push_orphan_result(
-                turns,
-                None,
-                &result.id,
-                result.text.clone(),
-                result.error,
-            );
+            reference_push_orphan_result(turns, None, &result.id, result.text.clone(), result.error);
             continue;
         };
-        let Some(ReferencePart::Tool {
-            name,
-            output,
-            error,
-            images,
-            output_ref,
-            output_size,
-            status,
-            ..
-        }) = turns
-            .get_mut(turn_index)
-            .and_then(|turn| turn.parts.get_mut(part_index))
+        let Some(ReferencePart::Tool { name, output, error, images, output_ref, output_size, status, .. }) =
+            turns
+                .get_mut(turn_index)
+                .and_then(|turn| turn.parts.get_mut(part_index))
         else {
             continue;
         };
-        trim_output(
-            name,
-            output,
-            output_ref,
-            output_size,
-            &result.text,
-            &result.id,
-        );
+        trim_output(name, output, output_ref, output_size, &result.text, &result.id);
         if result.error {
             *error = Some(true);
         }
@@ -616,11 +564,7 @@ fn trim_output(
     text: &str,
     reference: &str,
 ) {
-    let limit = if is_whole_output_tool(name) {
-        PI_WHOLE_OUTPUT_CHARS
-    } else {
-        PI_TOOL_OUTPUT_CHARS
-    };
+    let limit = if is_whole_output_tool(name) { PI_WHOLE_OUTPUT_CHARS } else { PI_TOOL_OUTPUT_CHARS };
     let length = text.chars().count();
     if length <= limit {
         *output = text.to_string();
@@ -662,24 +606,12 @@ fn pi_message(entry: &Value) -> Option<PiMessage> {
     };
     let content = raw.iter().map(normalize_block).collect();
     Some(PiMessage {
-        role: message
-            .get("role")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        role: message.get("role").and_then(Value::as_str).map(str::to_string),
         content,
         tool_call_id: first_string(&[message.get("toolCallId"), message.get("callId")]),
-        stop_reason: message
-            .get("stopReason")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        error_message: message
-            .get("errorMessage")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        is_error: message
-            .get("isError")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        stop_reason: message.get("stopReason").and_then(Value::as_str).map(str::to_string),
+        error_message: message.get("errorMessage").and_then(Value::as_str).map(str::to_string),
+        is_error: message.get("isError").and_then(Value::as_bool).unwrap_or(false),
         status: message
             .get("status")
             .and_then(Value::as_str)
@@ -693,21 +625,14 @@ fn normalize_block(value: &Value) -> Value {
     let Value::Object(mut block) = value.clone() else {
         return json!({});
     };
-    let kind = block
-        .get("type")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let kind = block.get("type").and_then(Value::as_str).map(str::to_string);
     match kind.as_deref() {
         Some("toolCall") => {
             let name = first_string(&[block.get("toolName"), block.get("name")]);
             if let Some(name) = name {
                 block.insert("name".to_string(), Value::String(name));
             }
-            let id = first_string(&[
-                block.get("toolCallId"),
-                block.get("id"),
-                block.get("callId"),
-            ]);
+            let id = first_string(&[block.get("toolCallId"), block.get("id"), block.get("callId")]);
             if let Some(id) = id {
                 block.insert("id".to_string(), Value::String(id));
             }
@@ -719,11 +644,7 @@ fn normalize_block(value: &Value) -> Value {
             }
         }
         Some("toolResult") => {
-            let id = first_string(&[
-                block.get("toolCallId"),
-                block.get("callId"),
-                block.get("id"),
-            ]);
+            let id = first_string(&[block.get("toolCallId"), block.get("callId"), block.get("id")]);
             if let Some(id) = id {
                 block.insert("toolCallId".to_string(), Value::String(id));
             }
@@ -749,8 +670,8 @@ fn pi_results(message: &PiMessage) -> Vec<PiToolResult> {
             message.is_error,
             message.status.as_deref(),
         )
-        .into_iter()
-        .collect();
+            .into_iter()
+            .collect();
     }
     message
         .content
@@ -764,10 +685,7 @@ fn pi_results(message: &PiMessage) -> Vec<PiToolResult> {
             result_of(
                 id,
                 &content,
-                block
-                    .get("isError")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                block.get("isError").and_then(Value::as_bool).unwrap_or(false),
                 block.get("status").and_then(Value::as_str),
             )
         })
@@ -783,21 +701,13 @@ fn result_of(
     let id = tool_call_id?.to_string();
     let images = content
         .as_array()
-        .map(|blocks| {
-            blocks
-                .iter()
-                .filter_map(pi_image_of)
-                .map(|image| image.media_type)
-                .collect()
-        })
+        .map(|blocks| blocks.iter().filter_map(pi_image_of).map(|image| image.media_type).collect())
         .unwrap_or_default();
     Some(PiToolResult {
         id,
         text: result_text(content),
         error: is_error,
-        status: status
-            .filter(|status| !status.is_empty())
-            .map(str::to_string),
+        status: status.filter(|status| !status.is_empty()).map(str::to_string),
         images,
     })
 }
@@ -805,10 +715,7 @@ fn result_of(
 /// The `index`th image of the tool result answering `tool_call_id`
 /// (`transcript-records.ts`: `piImageBlock`). `message` must come from [`pi_message`].
 fn pi_image_block(message: &PiMessage, tool_call_id: &str, index: usize) -> Option<PiImageData> {
-    if pi_results(message)
-        .iter()
-        .all(|result| result.id != tool_call_id)
-    {
+    if pi_results(message).iter().all(|result| result.id != tool_call_id) {
         return None;
     }
     let mut images: Vec<PiImageData> = Vec::new();
@@ -854,10 +761,7 @@ fn pi_image_of(value: &Value) -> Option<PiImageData> {
         return None;
     }
     let data = value.get("data").and_then(Value::as_str)?;
-    Some(PiImageData {
-        media_type: media_type.to_string(),
-        data: data.to_string(),
-    })
+    Some(PiImageData { media_type: media_type.to_string(), data: data.to_string() })
 }
 
 /// A tool result's text (`transcript-records.ts`: `resultText`).
@@ -897,11 +801,8 @@ fn pi_notice(entry: &Value) -> Option<ReferencePart> {
     }
     Some(ReferencePart::Notice {
         text: text.to_string(),
-        source: entry
-            .get("customType")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-
+        source: entry.get("customType").and_then(Value::as_str).map(str::to_string),
+    
         id: None,
     })
 }
@@ -927,8 +828,7 @@ fn tool_summary(name: &str, input: &Value) -> String {
         let titles: Vec<String> = items
             .iter()
             .filter_map(|item| {
-                trimmed_label(item.get("task_summary"))
-                    .or_else(|| trimmed_label(item.get("description")))
+                trimmed_label(item.get("task_summary")).or_else(|| trimmed_label(item.get("description")))
             })
             .collect();
         if !titles.is_empty() {
@@ -936,17 +836,9 @@ fn tool_summary(name: &str, input: &Value) -> String {
         }
     }
     // pi names a file `path` where Claude names it `file_path`, and a notebook `notebook_path`
-    let first = [
-        "command",
-        "file_path",
-        "notebook_path",
-        "path",
-        "pattern",
-        "description",
-        "url",
-    ]
-    .iter()
-    .find_map(|key| input.get(*key).and_then(Value::as_str));
+    let first = ["command", "file_path", "notebook_path", "path", "pattern", "description", "url"]
+        .iter()
+        .find_map(|key| input.get(*key).and_then(Value::as_str));
     match first {
         Some(value) => truncate_chars(value, PI_TOOL_SUMMARY_LIMIT),
         None => name.to_string(),
@@ -986,8 +878,7 @@ fn legacy_skill_regex() -> &'static Regex {
 fn pi_image_ref_regex() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
-        Regex::new(r"^pi:([A-Za-z0-9_:.\-]{1,128}):(\d{1,3})$")
-            .expect("static pi image ref pattern")
+        Regex::new(r"^pi:([A-Za-z0-9_:.\-]{1,128}):(\d{1,3})$").expect("static pi image ref pattern")
     })
 }
 
@@ -999,9 +890,8 @@ fn pi_skill_invocation(text: &str) -> Option<PiSkillInvocation> {
     let instruction = skill_instruction_regex();
     let mut skills: Vec<ReferenceSkillActivity> = Vec::new();
     let mut remainder = text.to_string();
-    let mut pending: Option<SkillCaptures> = instruction
-        .captures(&remainder)
-        .map(|found| skill_captures(&found));
+    let mut pending: Option<SkillCaptures> =
+        instruction.captures(&remainder).map(|found| skill_captures(&found));
     while let Some(captures) = pending {
         // the outer and inner names must agree, or this is not the reference's envelope
         if captures.name != captures.declared {
@@ -1018,10 +908,7 @@ fn pi_skill_invocation(text: &str) -> Option<PiSkillInvocation> {
     }
     if !skills.is_empty() {
         if remainder.is_empty() {
-            return Some(PiSkillInvocation {
-                skills,
-                request: String::new(),
-            });
+            return Some(PiSkillInvocation { skills, request: String::new() });
         }
         let request = skill_user_request_regex()
             .captures(&remainder)
@@ -1033,10 +920,7 @@ fn pi_skill_invocation(text: &str) -> Option<PiSkillInvocation> {
         .captures(text)
         .map(|found| legacy_captures(&found))?;
     let skill = pi_loaded_skill(&legacy.name, &legacy.location)?;
-    Some(PiSkillInvocation {
-        skills: vec![skill],
-        request: legacy.request.trim().to_string(),
-    })
+    Some(PiSkillInvocation { skills: vec![skill], request: legacy.request.trim().to_string() })
 }
 
 struct SkillCaptures {
@@ -1048,18 +932,9 @@ struct SkillCaptures {
 
 fn skill_captures(found: &regex::Captures<'_>) -> SkillCaptures {
     SkillCaptures {
-        name: found
-            .get(1)
-            .map(|found| found.as_str().to_string())
-            .unwrap_or_default(),
-        declared: found
-            .get(2)
-            .map(|found| found.as_str().to_string())
-            .unwrap_or_default(),
-        location: found
-            .get(3)
-            .map(|found| found.as_str().to_string())
-            .unwrap_or_default(),
+        name: found.get(1).map(|found| found.as_str().to_string()).unwrap_or_default(),
+        declared: found.get(2).map(|found| found.as_str().to_string()).unwrap_or_default(),
+        location: found.get(3).map(|found| found.as_str().to_string()).unwrap_or_default(),
         whole_len: found.get(0).map(|found| found.as_str().len()).unwrap_or(0),
     }
 }
@@ -1072,18 +947,9 @@ struct LegacyCaptures {
 
 fn legacy_captures(found: &regex::Captures<'_>) -> LegacyCaptures {
     LegacyCaptures {
-        name: found
-            .get(1)
-            .map(|found| found.as_str().to_string())
-            .unwrap_or_default(),
-        location: found
-            .get(2)
-            .map(|found| found.as_str().to_string())
-            .unwrap_or_default(),
-        request: found
-            .get(3)
-            .map(|found| found.as_str().to_string())
-            .unwrap_or_default(),
+        name: found.get(1).map(|found| found.as_str().to_string()).unwrap_or_default(),
+        location: found.get(2).map(|found| found.as_str().to_string()).unwrap_or_default(),
+        request: found.get(3).map(|found| found.as_str().to_string()).unwrap_or_default(),
     }
 }
 
@@ -1111,7 +977,9 @@ fn pi_skill_name(value: &str) -> Option<String> {
 
 /// `skill-activity.ts`: `loadedSkill` — a location pi named, no lookup.
 fn pi_skill_location(location: &str) -> bool {
-    !location.is_empty() && location.chars().count() <= 4096 && !location.contains(['\r', '\n'])
+    !location.is_empty()
+        && location.chars().count() <= 4096
+        && !location.contains(['\r', '\n'])
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1143,10 +1011,7 @@ struct PiIndex {
 /// Appends whole lines from the buffer; a last line still without its newline waits for it, so an
 /// entry never spans a torn tail.
 fn build_index(bytes: &[u8]) -> PiIndex {
-    let mut index = PiIndex {
-        entries: Vec::new(),
-        children: HashMap::new(),
-    };
+    let mut index = PiIndex { entries: Vec::new(), children: HashMap::new() };
     let mut offset = 0usize;
     while let Some(relative) = bytes[offset..].iter().position(|byte| *byte == b'\n') {
         let line_start = offset;
@@ -1173,10 +1038,7 @@ fn index_entry(line: &str, start: usize, end: usize) -> Option<PiEntry> {
     if !entry.is_object() {
         return None;
     }
-    let id = entry
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())?;
+    let id = entry.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())?;
     // type and role are taken here because the line is parsed for this anyway: what counts as a
     // turn is decided later by a reader that must not pay for a second pass over the file
     let parent = entry
@@ -1189,21 +1051,14 @@ fn index_entry(line: &str, start: usize, end: usize) -> Option<PiEntry> {
         parent,
         start,
         end,
-        entry_type: entry
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
+        entry_type: entry.get("type").and_then(Value::as_str).unwrap_or("").to_string(),
         role: entry
             .get("message")
             .and_then(|message| message.get("role"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        summary: entry
-            .get("summary")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        summary: entry.get("summary").and_then(Value::as_str).map(str::to_string),
     })
 }
 
@@ -1258,10 +1113,7 @@ fn branch_segments(
         }
         // a parent that never appears (a foreign id, a torn index) ends the walk short: what it
         // still resolves to is shown, the unreadable head is not invented
-        next = entry
-            .parent
-            .as_deref()
-            .and_then(|parent| by_id.get(parent).copied());
+        next = entry.parent.as_deref().and_then(|parent| by_id.get(parent).copied());
     }
     chain.reverse();
     let mut segments: Vec<PiTranscriptSegment> = Vec::new();
@@ -1269,10 +1121,7 @@ fn branch_segments(
         let entry = &index.entries[current];
         match segments.last_mut() {
             Some(last) if last.end == entry.start => last.end = entry.end,
-            _ => segments.push(PiTranscriptSegment {
-                start: entry.start,
-                end: entry.end,
-            }),
+            _ => segments.push(PiTranscriptSegment { start: entry.start, end: entry.end }),
         }
     }
     Some(segments)
@@ -1289,10 +1138,7 @@ fn abandoned_branch(index: &PiIndex, size: usize) -> Option<ReferenceAbandonedBr
         if !live.insert(entry.id.as_str()) {
             break;
         }
-        next = entry
-            .parent
-            .as_deref()
-            .and_then(|parent| by_id.get(parent).copied());
+        next = entry.parent.as_deref().and_then(|parent| by_id.get(parent).copied());
     }
     // pi's summary of an abandoned path sits on the branch that replaced it, so only one on the
     // live path describes what the chat is hiding here; the newest wins, as a later /tree
@@ -1325,8 +1171,7 @@ fn abandoned_branch(index: &PiIndex, size: usize) -> Option<ReferenceAbandonedBr
         let mut seen_left: HashSet<&str> = HashSet::new();
         for child in index.children.get(entry.id.as_str()).into_iter().flatten() {
             let child_entry = &index.entries[*child];
-            if live.contains(child_entry.id.as_str()) || !seen_left.insert(child_entry.id.as_str())
-            {
+            if live.contains(child_entry.id.as_str()) || !seen_left.insert(child_entry.id.as_str()) {
                 continue;
             }
             left.push(*child);
@@ -1387,11 +1232,7 @@ fn abandoned_branch(index: &PiIndex, size: usize) -> Option<ReferenceAbandonedBr
             count += 1;
         }
     }
-    Some(ReferenceAbandonedBranch {
-        count,
-        branches: branches as u64,
-        summary,
-    })
+    Some(ReferenceAbandonedBranch { count, branches: branches as u64, summary })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1442,8 +1283,8 @@ fn branch_text(bytes: &[u8], segments: &[PiTranscriptSegment]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::types::ReferenceToolStatus;
     use super::*;
+    use super::super::types::ReferenceToolStatus;
     use crate::remote::reference_chat::types::ReferencePartKind;
 
     /// pi's own record shape, written by the pinned runtime: `message` records on an entry tree,
@@ -1459,10 +1300,7 @@ mod tests {
     const BRANCH: &str = include_str!("fixtures/pi/branch.jsonl");
 
     fn parts_of(turn: &ReferenceTurn, kind: ReferencePartKind) -> Vec<&ReferencePart> {
-        turn.parts
-            .iter()
-            .filter(|part| part.kind() == kind)
-            .collect()
+        turn.parts.iter().filter(|part| part.kind() == kind).collect()
     }
 
     fn text_of(turn: &ReferenceTurn) -> String {
@@ -1492,22 +1330,13 @@ mod tests {
             ]
         );
         assert_eq!(text_of(&turns[0]), "Add a /health route to the API.");
-        assert_eq!(
-            turns[0].started_at.as_deref(),
-            Some("2026-10-06T09:00:01.000Z")
-        );
+        assert_eq!(turns[0].started_at.as_deref(), Some("2026-10-06T09:00:01.000Z"));
 
         // the assistant records merge, and the tool result fills the call it answers
         let tools = parts_of(&turns[1], ReferencePartKind::Tool);
         assert_eq!(tools.len(), 1);
         match tools[0] {
-            ReferencePart::Tool {
-                name,
-                output,
-                summary,
-                error,
-                ..
-            } => {
+            ReferencePart::Tool { name, output, summary, error, .. } => {
                 assert_eq!(name, "read");
                 assert_eq!(summary, "/Users/dev/project/src/api.rs");
                 assert!(output.contains("use axum"));
@@ -1516,24 +1345,21 @@ mod tests {
             other => panic!("expected a tool part, got {other:?}"),
         }
         assert_eq!(parts_of(&turns[1], ReferencePartKind::Thinking).len(), 1);
-        assert_eq!(
-            turns[1].ended_at.as_deref(),
-            Some("2026-10-06T09:00:09.000Z")
-        );
+        assert_eq!(turns[1].ended_at.as_deref(), Some("2026-10-06T09:00:09.000Z"));
 
         // the failed request keeps its error, so the prompt is never left with no answer
         assert!(text_of(&turns[3]).contains("Error: 401 unauthorized from provider"));
 
         // a runtime notice and a compaction each open their own turn
         match parts_of(&turns[4], ReferencePartKind::Notice).first() {
-            Some(ReferencePart::Notice { text, source, .. }) => {
+            Some(ReferencePart::Notice { text, source , ..}) => {
                 assert_eq!(text, "background job finished");
                 assert_eq!(source.as_deref(), Some("async-result"));
             }
             other => panic!("expected a notice, got {other:?}"),
         }
         match parts_of(&turns[5], ReferencePartKind::Compact).first() {
-            Some(ReferencePart::Compact { text, .. }) => {
+            Some(ReferencePart::Compact { text , ..}) => {
                 assert_eq!(text, "Folded the earlier API discussion into a summary.");
             }
             other => panic!("expected a compaction, got {other:?}"),
@@ -1561,19 +1387,13 @@ mod tests {
         assert!(!text_of(&turns[0]).contains("# Review"));
         // the skill the runtime loaded rides the request as its own part
         assert_eq!(turns[0].parts.len(), 2, "the request then the chip");
-        let ReferencePart::Skill { skill, id: None } = &turns[0].parts[1] else {
-            panic!(
-                "the second part is the skill chip, got {:?}",
-                turns[0].parts[1].kind()
-            );
+        let ReferencePart::Skill { skill , id: None} = &turns[0].parts[1] else {
+            panic!("the second part is the skill chip, got {:?}", turns[0].parts[1].kind());
         };
         assert_eq!(skill.name, "review");
         assert_eq!(skill.evidence, ReferenceSkillEvidence::Instructions);
         assert_eq!(skill.status, ReferenceSkillStatus::Loaded);
-        assert_eq!(
-            skill.path.as_deref(),
-            Some("/Users/dev/.agents/skills/review/SKILL.md")
-        );
+        assert_eq!(skill.path.as_deref(), Some("/Users/dev/.agents/skills/review/SKILL.md"));
 
         // the reference's own envelope form names the skill twice and carries the request last
         let prompt = r#"The user explicitly invoked the "frontend" skill. Follow the instructions in <skill-instruction> as binding for this request, while respecting higher-priority instructions.
@@ -1592,10 +1412,7 @@ Style the badge.
             invocation.skills[0].path.as_deref(),
             Some("/Users/dev/.agents/skills/frontend/SKILL.md")
         );
-        assert_eq!(
-            invocation.skills[0].evidence,
-            ReferenceSkillEvidence::Instructions
-        );
+        assert_eq!(invocation.skills[0].evidence, ReferenceSkillEvidence::Instructions);
         assert_eq!(invocation.skills[0].status, ReferenceSkillStatus::Loaded);
         assert_eq!(invocation.request, "Style the badge.");
 
@@ -1609,9 +1426,7 @@ Style the badge.
         assert_eq!(turns.len(), 2);
         assert_eq!(text_of(&turns[0]), "After the reset.");
         assert_eq!(text_of(&turns[1]), "Answer after the reset.");
-        assert!(!turns
-            .iter()
-            .any(|turn| text_of(turn).contains("Hidden by the display flag")));
+        assert!(!turns.iter().any(|turn| text_of(turn).contains("Hidden by the display flag")));
     }
 
     #[test]
@@ -1650,34 +1465,25 @@ Style the badge.
     #[test]
     fn branch_fixture_projects_only_the_live_path() {
         let segments = pi_transcript_segments(BRANCH.as_bytes()).expect("the branch is readable");
-        assert_eq!(
-            segments.len(),
-            2,
-            "the abandoned entries split the branch in two"
-        );
+        assert_eq!(segments.len(), 2, "the abandoned entries split the branch in two");
 
         let turns = parse_pi_transcript(BRANCH.as_bytes()).expect("readable");
-        let rendered: String = turns
-            .iter()
-            .map(text_of)
-            .collect::<Vec<String>>()
-            .join("\n");
+        let rendered: String =
+            turns.iter().map(text_of).collect::<Vec<String>>().join("\n");
         assert!(rendered.contains("Second answer (kept)."));
         assert!(rendered.contains("Third answer on the chosen path."));
         assert!(!rendered.contains("Alternative answer (abandoned)."));
         assert!(!rendered.contains("Alternative question (abandoned)."));
 
         // the abandoned path's tool call is not offered either
-        assert_eq!(
-            pi_tool_output(BRANCH.as_bytes(), "call_b1").as_deref(),
-            Some("kept output")
-        );
+        assert_eq!(pi_tool_output(BRANCH.as_bytes(), "call_b1").as_deref(), Some("kept output"));
         assert_eq!(pi_tool_output(BRANCH.as_bytes(), "call_x1"), None);
     }
 
     #[test]
     fn branch_fixture_counts_abandoned_turns_and_its_summary() {
-        let abandoned = pi_abandoned_branch(BRANCH.as_bytes()).expect("the tree can be walked");
+        let abandoned =
+            pi_abandoned_branch(BRANCH.as_bytes()).expect("the tree can be walked");
         // one abandoned path: its user turn and its assistant turn; the tool result is not a turn
         assert_eq!(abandoned.count, 2);
         assert_eq!(abandoned.branches, 1);
@@ -1697,10 +1503,7 @@ Style the badge.
 
     #[test]
     fn a_branch_over_the_limit_is_unreadable() {
-        assert_eq!(
-            pi_transcript_segments_with_limit(BRANCH.as_bytes(), 4),
-            None
-        );
+        assert_eq!(pi_transcript_segments_with_limit(BRANCH.as_bytes(), 4), None);
         assert!(parse_pi_transcript(BRANCH.as_bytes()).is_ok());
     }
 
@@ -1714,17 +1517,13 @@ Style the badge.
 
     #[test]
     fn image_refs_decode_on_the_active_branch() {
-        let image =
-            pi_transcript_image(IMAGE.as_bytes(), "pi:call_img:0").expect("the image decodes");
+        let image = pi_transcript_image(IMAGE.as_bytes(), "pi:call_img:0").expect("the image decodes");
         assert_eq!(image.media_type, "image/png");
         // the fixture holds the PNG signature; a ref the file does not carry answers nothing
         assert_eq!(image.data.len(), 8);
         assert_eq!(image.data[0], 0x89);
         assert_eq!(pi_transcript_image(IMAGE.as_bytes(), "pi:call_img:9"), None);
-        assert_eq!(
-            pi_transcript_image(IMAGE.as_bytes(), "pi:call_other:0"),
-            None
-        );
+        assert_eq!(pi_transcript_image(IMAGE.as_bytes(), "pi:call_other:0"), None);
         assert_eq!(pi_transcript_image(BRANCH.as_bytes(), "pi:call_x1:0"), None);
     }
 
@@ -1742,12 +1541,7 @@ Style the badge.
         );
         let turns = parse_pi_history(ReferenceNativeHistoryKind::Pi, &text).expect("readable");
         match parts_of(&turns[0], ReferencePartKind::Tool)[0] {
-            ReferencePart::Tool {
-                output,
-                output_ref,
-                output_size,
-                ..
-            } => {
+            ReferencePart::Tool { output, output_ref, output_size, .. } => {
                 assert!(output.ends_with("… trimmed"));
                 assert_eq!(output_ref.as_deref(), Some("c"));
                 assert_eq!(*output_size, Some((PI_TOOL_OUTPUT_CHARS + 1) as u64));
@@ -1775,9 +1569,7 @@ Style the badge.
         );
         let turns = parse_pi_history(ReferenceNativeHistoryKind::Pi, &text).expect("readable");
         match parts_of(&turns[0], ReferencePartKind::Tool)[0] {
-            ReferencePart::Tool {
-                output, output_ref, ..
-            } => {
+            ReferencePart::Tool { output, output_ref, .. } => {
                 assert_eq!(output.chars().count(), PI_TOOL_OUTPUT_CHARS + 1);
                 assert_eq!(*output_ref, None);
             }
@@ -1797,12 +1589,7 @@ Style the badge.
     fn the_lane_exposes_the_contract_parser() {
         let parser: ReferenceHistoryParser = pi_history_parser();
         let turns = parser(ReferenceNativeHistoryKind::Pi, NORMAL).expect("readable");
-        assert_eq!(
-            turns.len(),
-            parse_pi_history(ReferenceNativeHistoryKind::Pi, NORMAL)
-                .unwrap()
-                .len()
-        );
+        assert_eq!(turns.len(), parse_pi_history(ReferenceNativeHistoryKind::Pi, NORMAL).unwrap().len());
     }
 
     #[test]
@@ -1817,33 +1604,10 @@ Style the badge.
         );
         let turns = parse_pi_transcript(text.as_bytes()).expect("reads");
         assert!(turns[0].meta.is_none());
-        assert_eq!(
-            turns[1].meta.as_ref().unwrap().model.as_deref(),
-            Some("pi-model")
-        );
-        assert_eq!(
-            turns[1]
-                .meta
-                .as_ref()
-                .unwrap()
-                .usage
-                .as_ref()
-                .unwrap()
-                .cache_read_tokens,
-            Some(3)
-        );
-        let ReferencePart::Tool { status, .. } = turns[1]
-            .parts
-            .iter()
-            .find(|part| matches!(part, ReferencePart::Tool { .. }))
-            .unwrap()
-        else {
-            unreachable!()
-        };
+        assert_eq!(turns[1].meta.as_ref().unwrap().model.as_deref(), Some("pi-model"));
+        assert_eq!(turns[1].meta.as_ref().unwrap().usage.as_ref().unwrap().cache_read_tokens, Some(3));
+        let ReferencePart::Tool { status, .. } = turns[1].parts.iter().find(|part| matches!(part, ReferencePart::Tool { .. })).unwrap() else { unreachable!() };
         assert_eq!(*status, Some(ReferenceToolStatus::Cancelled));
-        assert!(turns[1]
-            .parts
-            .iter()
-            .any(|part| matches!(part, ReferencePart::Diff { .. })));
+        assert!(!turns[1].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })), "diff parts are retired");
     }
 }

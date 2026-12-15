@@ -126,10 +126,10 @@ export interface StructuredCapabilities {
   readonly scopedModels?: boolean;
 }
 
+/** One changed path. Older journals also carry a `diff` body; it is retired and ignored on read. */
 export interface StructuredFileChangeEntry {
   readonly path: string;
   readonly kind: string;
-  readonly diff: string;
 }
 
 export type StructuredPartPayload =
@@ -319,9 +319,8 @@ function decodePayload(record: Json): StructuredPartPayload | null {
         if (!isRecord(row)) return null;
         const path = str(row, "path");
         const kind = str(row, "kind");
-        const diff = str(row, "diff");
-        if (path === undefined || kind === undefined || diff === undefined) return null;
-        changes.push({ path, kind, diff });
+        if (path === undefined || kind === undefined) return null;
+        changes.push({ path, kind });
       }
       return { type, id, status, changes };
     }

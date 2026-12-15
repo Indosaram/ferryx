@@ -605,6 +605,8 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             assert_eq!(response.status().as_u16(), expected, "{query}");
             assert_eq!(response.headers()["cache-control"], "no-store");
         }
+        // A process that is not held to file modes (root) can list the 0o000 directory, and the
+        // browse then truly succeeds.
         #[cfg(unix)]
         assert_eq!(
             client
@@ -615,7 +617,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
                 .await
                 .unwrap()
                 .status(),
-            403
+            if crate::test_support::file_modes_are_enforced() { 403 } else { 200 }
         );
         for (credential, expected) in [("invalid", 401), (mirror.as_str(), 403)] {
             assert_eq!(

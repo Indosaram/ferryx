@@ -168,6 +168,62 @@ pub mod macos {
             .any(|name| name.eq_ignore_ascii_case(requested))
     }
 
+    /// Test builds register the `tests/fixtures/fonts` Noto Sans KR variable-font Hangul subset
+    /// for this process when the machine has no Noto Sans KR installed, so Hangul rasterization
+    /// tests resolve the same variable face on every Mac (as `freetype_raster` does on Linux)
+    /// instead of whatever system Hangul font CoreText's cascade picks. An installed copy wins so
+    /// two faces never share the family name.
+    #[cfg(test)]
+    fn register_fixture_hangul_font() {
+        extern "C" {
+            fn CFURLCreateFromFileSystemRepresentation(
+                allocator: *const c_void,
+                buffer: *const u8,
+                buf_len: isize,
+                is_directory: bool,
+            ) -> *const c_void;
+            fn CTFontManagerRegisterFontsForURL(
+                font_url: *const c_void,
+                scope: u32,
+                error: *mut *const c_void,
+            ) -> bool;
+        }
+        const K_CT_FONT_MANAGER_SCOPE_PROCESS: u32 = 1;
+        const FAMILY: &str = "Noto Sans KR";
+        const PATH: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/fonts/NotoSansKR-Hangul-VF.ttf"
+        );
+        static REGISTERED: std::sync::Once = std::sync::Once::new();
+        REGISTERED.call_once(|| {
+            let probe =
+                unsafe { CTFont::with_name(&CFString::from_str(FAMILY), 13.0, ptr::null()) };
+            if font_matches_requested_name(&probe, FAMILY) {
+                return;
+            }
+            // SAFETY: PATH is a valid byte buffer of the given length for the whole call.
+            let url = unsafe {
+                CFURLCreateFromFileSystemRepresentation(
+                    ptr::null(),
+                    PATH.as_ptr(),
+                    PATH.len() as isize,
+                    false,
+                )
+            };
+            assert!(!url.is_null(), "CFURL for the fixture font {PATH}");
+            // SAFETY: `url` is the live CFURL created above; a null error pointer is allowed.
+            let registered = unsafe {
+                CTFontManagerRegisterFontsForURL(
+                    url,
+                    K_CT_FONT_MANAGER_SCOPE_PROCESS,
+                    ptr::null_mut(),
+                )
+            };
+            unsafe { CFRelease(url) };
+            assert!(registered, "CoreText rejected the fixture font {PATH}");
+        });
+    }
+
     /// Keeps only the configured families CoreText can actually supply on this machine, mapping
     /// generic keywords to [`PLATFORM_MONOSPACE_FAMILY`] and dropping duplicates.
     ///
@@ -464,6 +520,8 @@ pub mod macos {
                 .filter(|name| !name.is_empty())
                 .collect();
 
+            #[cfg(test)]
+            register_fixture_hangul_font();
             let fs = font_size as f64;
             let (primary_name, configured_fallbacks) =
                 resolve_installed_families(&family_names, fs);

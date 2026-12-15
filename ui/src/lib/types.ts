@@ -481,18 +481,6 @@ export type FileTab = {
   pinned?: boolean;
 };
 
-/** Git changes of one checkout: file list, diff, stage, commit and push. A `null` identity
- * (the main checkout or an unmanaged worktree) addresses the checkout by `worktreePath`. */
-export type ChangesTab = {
-  kind: "changes";
-  id: string;
-  label: string;
-  workspaceId: string;
-  worktreePath: string;
-  worktree: WorktreeIdentity | null;
-  pinned?: boolean;
-};
-
 /** Remote desktop viewer of one paired host (`HostView.host_id`). Holds no PTY session. */
 export type RemoteDesktopTab = {
   kind: "remoteDesktop";
@@ -502,7 +490,7 @@ export type RemoteDesktopTab = {
   /**
    * Always "": the viewer owns no frontend terminal session (the same "no PTY" marker that
    * non-terminal leaves use in `sessionIdsByLeafId`). Typed as the literal so code that narrows
-   * away browser/file/changes tabs can still read `sessionId` as a string.
+   * away browser/file tabs can still read `sessionId` as a string.
    */
   sessionId: "";
   pinned?: boolean;
@@ -518,13 +506,12 @@ export type MailTab = {
   pinned?: boolean;
 };
 
-export type WorkspaceTab = TerminalTab | BrowserTab | FileTab | ChangesTab | RemoteDesktopTab | MailTab;
+export type WorkspaceTab = TerminalTab | BrowserTab | FileTab | RemoteDesktopTab | MailTab;
 
 export function isTerminalTab(tab: WorkspaceTab): tab is TerminalTab {
   return (
     tab.kind !== "browser" &&
     tab.kind !== "file" &&
-    tab.kind !== "changes" &&
     tab.kind !== "remoteDesktop" &&
     tab.kind !== "mail"
   );
@@ -680,13 +667,6 @@ export type FilePaneContent = {
   readonly previewId: string;
 };
 
-export type ChangesPaneContent = {
-  readonly kind: "changes";
-  readonly workspaceId: string;
-  readonly worktreePath: string;
-  readonly worktree: WorktreeIdentity | null;
-};
-
 export type RemoteDesktopPaneContent = {
   readonly kind: "remoteDesktop";
   readonly hostId: string;
@@ -701,7 +681,6 @@ export type PaneContent =
   | BrowserPaneContent
   | DagPaneContent
   | FilePaneContent
-  | ChangesPaneContent
   | RemoteDesktopPaneContent
   | MailPaneContent;
 
@@ -711,10 +690,6 @@ export function createMailPaneContent(): MailPaneContent {
 
 export function createRemoteDesktopPaneContent(hostId: string): RemoteDesktopPaneContent {
   return { kind: "remoteDesktop", hostId };
-}
-
-export function createChangesPaneContent(changes: Omit<ChangesPaneContent, "kind">): ChangesPaneContent {
-  return { kind: "changes", workspaceId: changes.workspaceId, worktreePath: changes.worktreePath, worktree: changes.worktree };
 }
 
 export function createFilePaneContent(file: Omit<FilePaneContent, "kind">): FilePaneContent {
@@ -1047,10 +1022,19 @@ export interface PersistedTerminalTabState {
   primarySessionId: string;
   paneTree: PaneNode;
   sessionIdsByLeafId: Record<string, string>;
-  contentsByLeafId?: Record<string, PaneContent>;
+  contentsByLeafId?: Record<string, PersistedPaneContent>;
   activeLeafId: string | null;
   expandedLeafId: string | null;
 }
+
+/**
+ * Compat: a leaf of the retired Changes pane, still found in sessions saved before it was
+ * removed. Restore drops it; nothing writes it.
+ */
+export type RetiredChangesLeaf = { readonly kind: "changes" };
+
+/** A persisted leaf: any live pane, or a retired kind that restore drops. */
+export type PersistedPaneContent = PaneContent | RetiredChangesLeaf;
 
 export interface PersistedBrowserTabState {
   browserId: string;
@@ -1075,10 +1059,12 @@ export interface PersistedBrowserTabState {
 export interface PersistedTab {
   id: string;
   label: string;
+  /** Compat: `changes` is the retired Changes tab; restore drops it and nothing writes it. */
   kind?: "terminal" | "browser" | "file" | "changes" | "remoteDesktop" | "mail";
   remoteDesktop?: {
     hostId: string;
   };
+  /** Compat: the retired Changes tab's target. Read only to recognise and drop that tab. */
   changes?: {
     workspaceId: string;
     worktreePath: string;
@@ -1103,7 +1089,7 @@ export interface PersistedTab {
   worktreePath?: string;
   paneTree?: PaneNode;
   sessionIdsByLeafId?: Record<string, string>;
-  contentsByLeafId?: Record<string, PaneContent>;
+  contentsByLeafId?: Record<string, PersistedPaneContent>;
   activeLeafId?: string | null;
   expandedLeafId?: string | null;
 }
