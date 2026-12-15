@@ -412,7 +412,7 @@ mod tests {
                 .block_on(post_message("C-OWNER-HOME", "[크론 job] 오류: boom"))
                 .expect_err("a post with a live token must fail in a test")
                 .to_string();
-            println!("child: SLACK_BOT_TOKEN set, post attempt error = {error}");
+            eprintln!("child: SLACK_BOT_TOKEN set, post attempt error = {error}");
             assert_eq!(error, "live endpoint in test: slack.com");
             return;
         }
@@ -432,13 +432,13 @@ mod tests {
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        println!("{stdout}");
+        eprintln!("{stdout}{stderr}");
         assert!(output.status.success(), "child failed: {stdout}\n{stderr}");
         // An exact filter that matched nothing also exits 0: the child must have run this test.
         assert!(stdout.contains("test result: ok. 1 passed"), "{stdout}");
         assert!(
-            stdout.contains("post attempt error = live endpoint in test: slack.com"),
-            "{stdout}"
+            stderr.contains("post attempt error = live endpoint in test: slack.com"),
+            "{stderr}"
         );
     }
 
@@ -452,7 +452,7 @@ mod tests {
         .await
         .expect_err("a live base is refused in a test")
         .to_string();
-        println!("forced live base -> {refused}");
+        eprintln!("forced live base -> {refused}");
         assert_eq!(refused, "live endpoint in test: slack.com");
 
         let (base, calls) = mock::serve("B1").await;
@@ -464,7 +464,7 @@ mod tests {
         .await
         .unwrap();
         let calls = calls.lock().unwrap().clone();
-        println!("mock base -> ts {ts}, captured {calls:?}");
+        eprintln!("mock base -> ts {ts}, captured {calls:?}");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "chat.postMessage");
         assert_eq!(

@@ -3618,7 +3618,7 @@ mod tests {
             )
             .await;
             let calls = calls.lock().unwrap().clone();
-            println!("mock slack captured after the boom failure: {calls:?}");
+            eprintln!("mock slack captured after the boom failure: {calls:?}");
             assert!(
                 calls.is_empty(),
                 "no stored home channel, so nothing is posted: {calls:?}"
@@ -4254,7 +4254,7 @@ mod tests {
             .await
             .unwrap();
         let lines = logged(pool.clone()).await;
-        println!("hub_log after the 10-minute sweep: {lines:?}");
+        eprintln!("hub_log after the 10-minute sweep: {lines:?}");
         for line in &lines {
             for word in ["GitHub", "paused", "gone"] {
                 assert!(

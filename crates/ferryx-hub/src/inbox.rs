@@ -3150,7 +3150,7 @@ mod urgent {
         // the digest once it is urgent.
         assert_eq!(swept, 3);
         for id in ["pay", "group", "later"] {
-            println!(
+            eprintln!(
                 "item {id}: gate decision {:?}",
                 gate_decision(&pool, id).await
             );

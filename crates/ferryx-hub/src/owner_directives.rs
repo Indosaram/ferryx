@@ -1598,11 +1598,8 @@ impl DirectiveEffect {
             return Some(Self::MuteSource { sources });
         }
         if let Some((sources, effect)) = notify_policy(text) {
-            return match sources.as_slice() {
-                [source] => Some(Self::NotifyPolicy {
-                    source: *source,
-                    effect,
-                }),
+            return match sources[..] {
+                [source] => Some(Self::NotifyPolicy { source, effect }),
                 _ => None,
             };
         }
@@ -2403,9 +2400,9 @@ INSTRUCTION: Never handle credit card details directly.\n";
         .await
         .unwrap()
         .unwrap();
-        println!("메일 알림 보내지 마: reply {reply}");
+        eprintln!("메일 알림 보내지 마: reply {reply}");
         let rules = source_rules(&pool, "mail").await;
-        println!("mail rules {rules:?}");
+        eprintln!("mail rules {rules:?}");
         assert_eq!(rules, vec![(None, None, None, "mute".to_owned(), false)]);
         assert_eq!(
             crate::report_rules::active_rules(&pool)
@@ -2475,7 +2472,7 @@ INSTRUCTION: Never handle credit card details directly.\n";
             queue(&pool, "owner", &google, false).await.unwrap().0,
             Decision::Sent
         );
-        println!("before: mail rules {:?}", source_rules(&pool, "mail").await);
+        eprintln!("before: mail rules {:?}", source_rules(&pool, "mail").await);
 
         let judge = crate::judge::Judge::scripted(|_, _, _| {
             panic!("a source-wide directive needs no judge")
@@ -2491,9 +2488,9 @@ INSTRUCTION: Never handle credit card details directly.\n";
         .await
         .unwrap()
         .unwrap();
-        println!("reply: {reply}");
+        eprintln!("reply: {reply}");
         let rules = source_rules(&pool, "mail").await;
-        println!("after: mail rules {rules:?}");
+        eprintln!("after: mail rules {rules:?}");
         assert_eq!(rules.len(), 2);
         assert!(rules[0].4, "the narrower sender rule is closed");
         assert_eq!(rules[1], (None, None, None, "mute".to_owned(), false));
@@ -2534,7 +2531,7 @@ INSTRUCTION: Never handle credit card details directly.\n";
                 .await
                 .unwrap()
                 .0;
-            println!("mail report {id} from {sender}: {decision:?}");
+            eprintln!("mail report {id} from {sender}: {decision:?}");
             assert_eq!(decision, Decision::Muted, "{id}");
         }
         crate::locale::scope(crate::locale::OwnerLocale::english_utc(), async {
@@ -2557,14 +2554,14 @@ INSTRUCTION: Never handle credit card details directly.\n";
             )
             .await
             .unwrap();
-            println!("{text}: reply {reply:?}");
+            eprintln!("{text}: reply {reply:?}");
             assert!(reply.is_none(), "{text}");
         }
         let rules: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM owner_report_rules")
             .fetch_one(&pool)
             .await
             .unwrap();
-        println!("owner_report_rules rows: {rules}");
+        eprintln!("owner_report_rules rows: {rules}");
         assert_eq!(rules, 0);
     }
 
@@ -2586,8 +2583,8 @@ INSTRUCTION: Never handle credit card details directly.\n";
             .await
             .unwrap()
             .unwrap();
-        println!("reply: {reply}");
-        println!(
+        eprintln!("reply: {reply}");
+        eprintln!(
             "rules: mail {:?} kakao {:?}",
             source_rules(&pool, "mail").await,
             source_rules(&pool, "kakao").await
@@ -2602,7 +2599,7 @@ INSTRUCTION: Never handle credit card details directly.\n";
         )
         .with_sender("room-42");
         let decision = queue(&pool, "owner", &kakao, false).await.unwrap().0;
-        println!("kakao report k1: {decision:?}");
+        eprintln!("kakao report k1: {decision:?}");
         assert_eq!(decision, Decision::Sent);
         let mail = queue(
             &pool,
@@ -2613,7 +2610,7 @@ INSTRUCTION: Never handle credit card details directly.\n";
         .await
         .unwrap()
         .0;
-        println!("mail report m1: {mail:?}");
+        eprintln!("mail report m1: {mail:?}");
         assert_eq!(mail, Decision::Muted);
     }
 
@@ -2780,7 +2777,7 @@ INSTRUCTION: Never handle credit card details directly.\n";
         ] {
             let reply =
                 with_test_login_config(path.clone(), apply_owner_message(&pool, text)).await;
-            println!("{text}: reply {reply:?}");
+            eprintln!("{text}: reply {reply:?}");
             assert_eq!(reply, None, "{text}");
         }
         assert!(crate::report_rules::active_rules(&pool)
@@ -2839,7 +2836,7 @@ INSTRUCTION: Never handle credit card details directly.\n";
             .await
             .unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
-        println!("reply: {}\nlogin.json: {written}", outcome.reply);
+        eprintln!("reply: {}\nlogin.json: {written}", outcome.reply);
         assert_eq!(
             outcome.effect,
             Some(DirectiveEffect::LoginMethod {
@@ -2888,7 +2885,7 @@ INSTRUCTION: Never handle credit card details directly.\n";
         let outcome = apply_directive_with(&pool, "메일 알림 꺼", None, None)
             .await
             .unwrap();
-        println!("reply: {}", outcome.reply);
+        eprintln!("reply: {}", outcome.reply);
         assert_eq!(
             outcome.effect,
             Some(DirectiveEffect::MuteSource {
@@ -2915,11 +2912,11 @@ INSTRUCTION: Never handle credit card details directly.\n";
         let resumed = apply_directive_with(&pool, "메일 알림 다시 켜", None, None)
             .await
             .unwrap();
-        println!("reply: {}", resumed.reply);
+        eprintln!("reply: {}", resumed.reply);
         let digest = apply_directive_with(&pool, "메일 알림은 요약만 보내줘", None, None)
             .await
             .unwrap();
-        println!("reply: {}", digest.reply);
+        eprintln!("reply: {}", digest.reply);
         assert!(digest.reply.contains("하루 요약에만"), "{}", digest.reply);
         let active = crate::report_rules::active_rules(&pool).await.unwrap();
         assert_eq!(active.len(), 1);
@@ -2933,7 +2930,7 @@ INSTRUCTION: Never handle credit card details directly.\n";
         let pool = crate::storage::memory().await.unwrap();
         let text = "답장은 항상 존댓말로 해줘";
         let outcome = apply_directive_with(&pool, text, None, None).await.unwrap();
-        println!("reply: {}\njson: {}", outcome.reply, outcome.to_json());
+        eprintln!("reply: {}\njson: {}", outcome.reply, outcome.to_json());
         assert!(outcome.note_only());
         assert_eq!(outcome.to_json()["noteOnly"], true);
         assert!(outcome.to_json()["applied"].is_null());
@@ -3000,7 +2997,7 @@ INSTRUCTION: Never handle credit card details directly.\n";
         )
         .await
         .unwrap();
-        println!("reply: {}", outcome.reply);
+        eprintln!("reply: {}", outcome.reply);
         assert!(outcome.reply.contains("digest"), "{}", outcome.reply);
         let payload = || payload_of(&pool);
         let expected = serde_json::json!({"command": "echo hi", "limit": 3,
@@ -3041,7 +3038,7 @@ INSTRUCTION: Never handle credit card details directly.\n";
         let outcome = apply_directive_with(&pool, "기본 프로젝트는 ferryx로 해", None, None)
             .await
             .unwrap();
-        println!("reply: {}", outcome.reply);
+        eprintln!("reply: {}", outcome.reply);
         let stored: String = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
             .bind(DEFAULT_PROJECT_KEY)
             .fetch_one(&pool)

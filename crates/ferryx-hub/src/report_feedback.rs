@@ -969,7 +969,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
-        println!("reply: {reply}\nlogin.json: {written}");
+        eprintln!("reply: {reply}\nlogin.json: {written}");
         assert!(
             reply.contains("크몽 로그인 방식을 카카오로 바꿨습니다"),
             "{reply}"
@@ -1012,7 +1012,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        println!("reply: {reply}");
+        eprintln!("reply: {reply}");
         assert!(reply.contains("하루 요약에만"), "{reply}");
         let rules = report_rules::active_rules(&pool).await.unwrap();
         assert_eq!(rules.len(), 1);
@@ -1029,7 +1029,7 @@ mod tests {
         )
         .with_sender("a@b.test");
         let decision = queue(&pool, "owner", &mail, false).await.unwrap().0;
-        println!("mail report m1: {decision:?}");
+        eprintln!("mail report m1: {decision:?}");
         assert_ne!(decision, Decision::Sent);
         let kakao = Report::new(
             "k1",

@@ -665,7 +665,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .expect("row");
-        println!("outage row after recovery: {row:?}");
+        eprintln!("outage row after recovery: {row:?}");
         assert_eq!(
             row,
             (
@@ -713,7 +713,7 @@ mod tests {
         let due = confirm_due(&pool, &swept, at("2026-12-08T00:10:00Z"))
             .await
             .unwrap();
-        println!("sweep after 10 minutes: {due:?}");
+        eprintln!("sweep after 10 minutes: {due:?}");
         assert_eq!(due.len(), 1, "{due:?}");
         assert_eq!(
             (due[0].0.as_str(), due[0].1.as_str(), due[0].2.state),
@@ -772,7 +772,7 @@ mod tests {
         .fetch_all(&pool)
         .await
         .unwrap();
-        println!("flaky rows after ok, fail(C), ok: {states:?}");
+        eprintln!("flaky rows after ok, fail(C), ok: {states:?}");
         assert!(
             states.contains(&("cause B".into(), "active".into())),
             "{states:?}"
@@ -913,7 +913,7 @@ mod tests {
         })
         .await;
         let posts = calls_named(&calls, "chat.postMessage");
-        println!("QA happy: chat.postMessage bodies captured by the mock Slack: {posts:?}");
+        eprintln!("QA happy: chat.postMessage bodies captured by the mock Slack: {posts:?}");
         assert_eq!(posts.len(), 2, "{posts:?}");
         assert!(
             posts[0]["text"]
@@ -980,8 +980,8 @@ mod tests {
         .await;
         let posts = calls_named(&calls, "chat.postMessage");
         let edits = calls_named(&calls, "chat.update");
-        println!("QA failure: chat.postMessage bodies captured by the mock Slack: {posts:?}");
-        println!("QA failure: chat.update bodies captured by the mock Slack: {edits:?}");
+        eprintln!("QA failure: chat.postMessage bodies captured by the mock Slack: {posts:?}");
+        eprintln!("QA failure: chat.update bodies captured by the mock Slack: {edits:?}");
         assert_eq!(
             posts.len(),
             2,

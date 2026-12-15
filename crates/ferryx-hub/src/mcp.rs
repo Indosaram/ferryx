@@ -1257,6 +1257,7 @@ mod tests {
         assert!(tools.iter().any(|tool| tool["name"] == "agents.stop"));
     }
 
+    #[cfg(feature = "hub-slack")]
     fn message_context_mcp(pool: SqlitePool) -> McpContext {
         McpContext {
             runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
@@ -1269,6 +1270,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "hub-slack")]
     fn message_context_call(channel: &str) -> Value {
         json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"message_context",
             "arguments":{"channel": channel, "ts": "2210.000001",
@@ -1432,7 +1434,7 @@ mod tests {
         let muted = apply_owner_directive(&context, &json!({"text": "메일 알림 꺼"}), false)
             .await
             .unwrap();
-        println!("apply_directive mute: {muted}");
+        eprintln!("apply_directive mute: {muted}");
         assert_eq!(muted["applied"], "mute_source");
         assert_eq!(muted["noteOnly"], false);
         let note = apply_owner_directive(
@@ -1442,7 +1444,7 @@ mod tests {
         )
         .await
         .unwrap();
-        println!("apply_directive note: {note}");
+        eprintln!("apply_directive note: {note}");
         assert_eq!(note["noteOnly"], true);
         assert!(note["reply"].as_str().unwrap().contains("메모로만"));
         let refused = apply_owner_directive(

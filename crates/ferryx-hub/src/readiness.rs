@@ -1138,14 +1138,13 @@ mod tests {
             queued += usize::from(run.await.unwrap());
         }
         assert_eq!(queued, 1);
-        let posts = transport.0.lock().unwrap();
+        let posts = transport.0.lock().unwrap().clone();
         assert_eq!(posts.len(), 1, "{posts:?}");
         assert!(
             posts[0].contains("FERRYX_HUB_TELEGRAM_OWNER"),
             "{}",
             posts[0]
         );
-        drop(posts);
         assert_eq!(queued_lines(&pool).await.len(), 1);
     }
 
