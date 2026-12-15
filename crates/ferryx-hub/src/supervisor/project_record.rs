@@ -295,7 +295,15 @@ pub async fn is_closed_like(
     now: DateTime<Utc>,
 ) -> Result<bool, SupervisorError> {
     let keys: Vec<String> = evidence_key.map(str::to_owned).into_iter().collect();
-    closed_like(&mut *pool.acquire().await?, project_id, kind, text, &keys, now).await
+    closed_like(
+        &mut *pool.acquire().await?,
+        project_id,
+        kind,
+        text,
+        &keys,
+        now,
+    )
+    .await
 }
 
 /// Whether a finding of `kind` with `text`, citing the evidence keys `keys` (each from

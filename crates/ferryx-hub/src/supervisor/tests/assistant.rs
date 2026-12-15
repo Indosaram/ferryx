@@ -422,11 +422,7 @@ async fn s1_a_standing_blocker_is_briefed_once_on_quiet_days() {
         "{}",
         briefs[0]
     );
-    assert!(
-        briefs[0].contains("R1 [blocker|observed|"),
-        "{}",
-        briefs[0]
-    );
+    assert!(briefs[0].contains("R1 [blocker|observed|"), "{}", briefs[0]);
     assert_eq!(tagged(&rig.harness, WAKE_TAG).len(), 2, "no wake either");
     let lines = app_lines(&rig.pool).await;
     assert_eq!(lines.len(), 2, "{lines:?}");
@@ -579,8 +575,14 @@ async fn s3_only_the_owners_own_words_close_a_finding_and_it_is_not_raised_again
             .unwrap(),
         1
     );
-    assert!(open_ids(&rig).await.is_empty(), "the declined blocker is not recorded again");
-    assert_eq!(count(pool, "SELECT COUNT(*) FROM supervisor_project_record").await, 1);
+    assert!(
+        open_ids(&rig).await.is_empty(),
+        "the declined blocker is not recorded again"
+    );
+    assert_eq!(
+        count(pool, "SELECT COUNT(*) FROM supervisor_project_record").await,
+        1
+    );
     // So the 13:00 window has nothing to raise: no Projects prompt, nothing sent.
     rig.brief_tick(&windows_only(), one_pm()).await;
     assert!(tagged(&rig.harness, BRIEF_TAG).is_empty());

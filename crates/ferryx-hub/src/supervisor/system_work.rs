@@ -166,8 +166,10 @@ pub async fn cron_project(
     )
     .fetch_all(pool)
     .await?;
-    Ok(deepest_checkout(&hosts, crate::agent_control::LOCAL_HOST_ID, cwd)
-        .map(|(project, host)| (project.to_owned(), host.to_owned())))
+    Ok(
+        deepest_checkout(&hosts, crate::agent_control::LOCAL_HOST_ID, cwd)
+            .map(|(project, host)| (project.to_owned(), host.to_owned())),
+    )
 }
 
 /// [`cron_project`]'s pick among the checkouts holding `cwd`: the deepest first, then
