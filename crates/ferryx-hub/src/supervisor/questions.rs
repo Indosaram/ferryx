@@ -99,6 +99,16 @@ pub fn render(
     lines.join("\n")
 }
 
+/// Option `option` (1-based) of a question as [`render`] shows it, without the recommendation
+/// mark: `9. project (/path)`.
+pub fn rendered_option(question: &str, option: usize) -> Option<String> {
+    let prefix = format!("{option}. ");
+    question
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .map(|line| line.trim_end_matches(" (recommended)").to_owned())
+}
+
 /// Why a recommendation was refused. The model reads the message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecommendError {
@@ -247,7 +257,14 @@ pub async fn answer_question(
         .map_err(|error| AdmissionError::Store(SupervisorError::Invalid(error.to_string())))?;
     let options: Vec<QuestionOption> = serde_json::from_str(&options_json)
         .map_err(|error| AdmissionError::Store(SupervisorError::Invalid(error.to_string())))?;
-    let answer = answer_text.trim();
+    // The owner is told to answer with the question id and an option, so the id (or a prefix of
+    // it of at least 8 characters) is not part of the answer.
+    let answer = answer_text
+        .split_whitespace()
+        .filter(|token| !(token.len() >= 8 && question_id.starts_with(token.trim_end_matches([':', ','])))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let answer = answer.trim();
     let selected = answer
         .parse::<usize>()
         .ok()

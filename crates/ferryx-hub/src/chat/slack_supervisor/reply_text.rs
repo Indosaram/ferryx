@@ -119,6 +119,7 @@ pub fn render_reply(model: &str, record: &TurnRecord) -> String {
     for code in &record.rejected {
         notes.push(format!("The work submission was refused ({code})."));
     }
+    notes.extend(record.picked.iter().cloned());
     for (goal_id, revision) in &record.corrected {
         notes.push(format!(
             "Sent to goal {goal_id} as a correction (revision {revision})."
