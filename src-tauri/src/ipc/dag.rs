@@ -501,29 +501,27 @@ async fn run_paired_dag_watch<R: tauri::Runtime>(
         // A host-list RPC failure and a listed-but-unauthorized host are both
         // surfaced: retrying them silently left the pane with no badge and no way
         // to learn that the grant or the RPC path itself was broken.
-        let resolved: Result<
-            crate::daemon::protocol::PairedDagBinding,
-            SshWatchFailureKind,
-        > = match current {
-            Ok(hosts) => match hosts.into_iter().find(|candidate| {
-                candidate.host_id == binding_host_id
-                    && candidate.auth_status
-                        == crate::paired_host::inventory::AuthStatus::Paired
-            }) {
-                Some(host) => Ok(crate::daemon::protocol::PairedDagBinding {
-                    host_id: binding_host_id.clone(),
-                    generation: host.generation,
-                    remote_workspace_id: binding_workspace.clone(),
-                }),
-                None => Err(classify_paired_watch_failure(
-                    "PAIRED_HOST_NOT_PAIRED",
-                    &format!(
-                        "Paired host '{binding_host_id}' is listed but not machine-authorized"
-                    ),
-                )),
-            },
-            Err(error) => Err(classify_paired_watch_failure(&error.code, &error.message)),
-        };
+        let resolved: Result<crate::daemon::protocol::PairedDagBinding, SshWatchFailureKind> =
+            match current {
+                Ok(hosts) => match hosts.into_iter().find(|candidate| {
+                    candidate.host_id == binding_host_id
+                        && candidate.auth_status
+                            == crate::paired_host::inventory::AuthStatus::Paired
+                }) {
+                    Some(host) => Ok(crate::daemon::protocol::PairedDagBinding {
+                        host_id: binding_host_id.clone(),
+                        generation: host.generation,
+                        remote_workspace_id: binding_workspace.clone(),
+                    }),
+                    None => Err(classify_paired_watch_failure(
+                        "PAIRED_HOST_NOT_PAIRED",
+                        &format!(
+                            "Paired host '{binding_host_id}' is listed but not machine-authorized"
+                        ),
+                    )),
+                },
+                Err(error) => Err(classify_paired_watch_failure(&error.code, &error.message)),
+            };
 
         let binding = match resolved {
             // A successful lookup is NOT proof of a working stream: it must not

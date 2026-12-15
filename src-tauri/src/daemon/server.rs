@@ -6377,12 +6377,7 @@ impl DaemonServer {
         startup: Option<TerminalStartup>,
     ) -> Result<String, SpawnError> {
         self.session_service
-            .handle_spawn(
-                client_request_id,
-                workspace_id,
-                options,
-                startup,
-            )
+            .handle_spawn(client_request_id, workspace_id, options, startup)
             .await
     }
 

@@ -47,7 +47,9 @@ pub(crate) fn upgrade_required_error(host_id: &str, version: Option<&str>) -> Ip
 /// transport failure: `ferryx-cli remote ssh-grant` answers `HOST_UNAVAILABLE` when nothing
 /// listens on the daemon socket.
 pub(crate) fn is_daemon_absent(error: &IpcError) -> bool {
-    error.message.contains("HOST_UNAVAILABLE: No daemon is running")
+    error
+        .message
+        .contains("HOST_UNAVAILABLE: No daemon is running")
 }
 
 /// `Ok` when the probe found an attach-capable daemon; the typed todo 5 refusals otherwise.

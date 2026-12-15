@@ -4177,7 +4177,9 @@ impl DaemonClient {
         {
             DaemonResponse::PairedHostReadOk { host } => Ok(host),
             DaemonResponse::WorktreeError { error } => Err(error),
-            _ => Err(IpcError::internal("Daemon does not support SSH daemon routing")),
+            _ => Err(IpcError::internal(
+                "Daemon does not support SSH daemon routing",
+            )),
         }
     }
     pub async fn paired_host_pair(

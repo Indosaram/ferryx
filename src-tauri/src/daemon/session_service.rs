@@ -3650,6 +3650,7 @@ impl DaemonSessionService {
         .map_err(|error| error.to_string())
     }
 
+    #[cfg(test)]
     pub(super) fn watch_remote_session(&self, id: &str) -> Result<(), String> {
         self.watch_remote_session_with_baseline(id, None)
     }
@@ -4183,12 +4184,7 @@ impl DaemonSessionService {
         REQUESTED_SESSION_ID
             .scope(
                 requested_session_id,
-                self.handle_spawn(
-                    client_request_id,
-                    workspace_id,
-                    options,
-                    startup,
-                ),
+                self.handle_spawn(client_request_id, workspace_id, options, startup),
             )
             .await
     }
@@ -6593,12 +6589,7 @@ mod tests {
                 let server = Arc::clone(&server);
                 tokio::spawn(async move {
                     server
-                        .handle_spawn(
-                            "admission-duplicate",
-                            "admission-0",
-                            shell_options(),
-                            None,
-                        )
+                        .handle_spawn("admission-duplicate", "admission-0", shell_options(), None)
                         .await
                 })
             })
@@ -6647,12 +6638,7 @@ mod tests {
         });
         let (server, _repos) = spawn_admission_server(1, hook).await;
         let error = server
-            .handle_spawn(
-                "admission-retry",
-                "admission-0",
-                shell_options(),
-                None,
-            )
+            .handle_spawn("admission-retry", "admission-0", shell_options(), None)
             .await
             .expect_err("the injected failure surfaces");
         assert!(
@@ -6670,12 +6656,7 @@ mod tests {
             .sessions_for_request("admission-retry")
             .is_empty());
         let retried = server
-            .handle_spawn(
-                "admission-retry",
-                "admission-0",
-                shell_options(),
-                None,
-            )
+            .handle_spawn("admission-retry", "admission-0", shell_options(), None)
             .await
             .expect("a retry after the failure succeeds");
         assert!(failed.load(std::sync::atomic::Ordering::SeqCst));
