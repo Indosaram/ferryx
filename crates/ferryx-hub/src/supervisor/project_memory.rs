@@ -15,7 +15,7 @@
 use serde::Serialize;
 use sqlx::SqlitePool;
 
-use super::panel_contract::FleetSession;
+use super::panel_contract::{FleetSession, SessionRef};
 use super::project_record;
 use super::system_work::project_of;
 use super::SupervisorError;
@@ -101,9 +101,13 @@ pub async fn any_open_record(pool: &SqlitePool) -> Result<bool, sqlx::Error> {
 /// What follows [`project_record::PICTURE_HEADER`] on the first line of a
 /// [`session_project_picture`], telling the session who wrote it.
 pub const SESSION_PICTURE_SOURCE: &str = "(from the Ferryx supervisor):";
-/// The line a [`session_project_picture`] puts before its session lines.
-pub const SESSION_PICTURE_SESSIONS: &str =
-    "Agent sessions of this project now (yours may be one of them):";
+/// How the line a [`session_project_picture`] puts before its session lines starts; it ends
+/// with [`SESSION_PICTURE_OTHERS`] or [`SESSION_PICTURE_MAYBE_YOURS`].
+pub const SESSION_PICTURE_SESSIONS: &str = "Agent sessions of this project now";
+/// The session lines' heading ending when the asking session was left out.
+pub const SESSION_PICTURE_OTHERS: &str = " (other than yours):";
+/// The session lines' heading ending when the asking session is unknown and may be listed.
+pub const SESSION_PICTURE_MAYBE_YOURS: &str = " (yours may be one of them):";
 /// Most open record entries a session picture carries: the newest ones.
 pub const SESSION_PICTURE_MAX_ENTRIES: usize = 12;
 /// Longest session picture, in characters; lines past it are dropped and the last one is cut.
@@ -118,14 +122,14 @@ const SESSION_LINE_TITLE_CHARS: usize = 80;
 /// project has that repository, the project has no open entry, or the owner explicitly switched
 /// its injection off. At most [`SESSION_PICTURE_MAX_CHARS`] characters.
 ///
-/// The session asking is not excluded from `sessions`: the `AgentMemoryBlock` request it comes
-/// through carries only the session's working directory, and a directory cannot tell the asking
-/// session from another agent in the same checkout, which is the case the list is there to show.
-/// So the list may name the asking session, and its heading says so.
+/// `asking` is the session the picture is for, and its own row is left out of `sessions`. A
+/// request from an older hook names no session; then nothing is left out and the heading says
+/// the list may name the asking session.
 pub async fn session_project_picture(
     pool: &SqlitePool,
     repo_identity: &str,
     sessions: Option<&[FleetSession]>,
+    asking: Option<&SessionRef>,
 ) -> Result<Option<String>, SupervisorError> {
     if injection_switch(pool, repo_identity).await? == Some(false) {
         return Ok(None);
@@ -166,13 +170,19 @@ pub async fn session_project_picture(
             .iter()
             .filter(|session| {
                 !session.stale
+                    && asking != Some(&session.session_ref)
                     && project_of(&hosts, &session.host_id, &session.cwd)
                         .is_some_and(|(project, _)| project == project_id)
             })
             .map(picture_session_line)
             .collect();
         if !own.is_empty() {
-            lines.push(SESSION_PICTURE_SESSIONS.to_owned());
+            let ending = if asking.is_some() {
+                SESSION_PICTURE_OTHERS
+            } else {
+                SESSION_PICTURE_MAYBE_YOURS
+            };
+            lines.push(format!("{SESSION_PICTURE_SESSIONS}{ending}"));
             lines.extend(own);
         }
     }

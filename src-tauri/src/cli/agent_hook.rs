@@ -27,20 +27,31 @@ pub fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> i32 {
                     .ok()
                     .and_then(|dir| dir.to_str().map(str::to_owned))
             })?;
-            daemon_memory_block(cwd)
+            daemon_memory_block(memory_block_request(cwd, &|key: &str| std::env::var(key).ok()))
         },
         guard_decision,
     )
 }
 
-fn daemon_memory_block(cwd: String) -> Option<String> {
-    use crate::daemon::protocol::{DaemonRequest, DaemonResponse, AGENT_MEMORY_BLOCK_CAPABILITY};
+/// The `agentMemoryBlock` request for a session starting in `cwd`, naming the asking pane
+/// (`FERRYX_SESSION_ID` in `env`) so its own row stays out of the project picture.
+fn memory_block_request(
+    cwd: String,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> crate::daemon::protocol::DaemonRequest {
+    crate::daemon::protocol::DaemonRequest::AgentMemoryBlock {
+        cwd,
+        session_id: env("FERRYX_SESSION_ID").filter(|id| !id.is_empty()),
+    }
+}
+
+fn daemon_memory_block(request: crate::daemon::protocol::DaemonRequest) -> Option<String> {
+    use crate::daemon::protocol::{DaemonResponse, AGENT_MEMORY_BLOCK_CAPABILITY};
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .ok()?;
     runtime.block_on(async {
-        let request = DaemonRequest::AgentMemoryBlock { cwd };
         let exchange = crate::cli::supervisor_goal::exchange_once(
             AGENT_MEMORY_BLOCK_CAPABILITY,
             request,
@@ -679,14 +690,34 @@ mod tests {
     #[test]
     fn agent_hook_memory_block_wire_is_additive() {
         use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
-        let request = DaemonRequest::AgentMemoryBlock {
-            cwd: "/repo".into(),
-        };
+        // Outside a pane (or from an older hook) the request names no session, and a daemon
+        // reading such a request sees none.
+        let request = memory_block_request("/repo".into(), &|_: &str| None);
         let wire = serde_json::to_value(&request).unwrap();
         assert_eq!(
             wire,
             serde_json::json!({"type": "agentMemoryBlock", "cwd": "/repo"})
         );
+        assert!(matches!(
+            serde_json::from_value::<DaemonRequest>(wire).unwrap(),
+            DaemonRequest::AgentMemoryBlock { session_id: None, .. }
+        ));
+        let empty_id = |key: &str| (key == "FERRYX_SESSION_ID").then(String::new);
+        assert!(matches!(
+            memory_block_request("/repo".into(), &empty_id),
+            DaemonRequest::AgentMemoryBlock { session_id: None, .. }
+        ));
+        // Inside a pane it names the pane, and the daemon reads it back.
+        let in_pane = |key: &str| (key == "FERRYX_SESSION_ID").then(|| "pane-1".to_owned());
+        let wire = serde_json::to_value(memory_block_request("/repo".into(), &in_pane)).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"type": "agentMemoryBlock", "cwd": "/repo", "sessionId": "pane-1"})
+        );
+        assert!(matches!(
+            serde_json::from_value::<DaemonRequest>(wire).unwrap(),
+            DaemonRequest::AgentMemoryBlock { session_id: Some(id), .. } if id == "pane-1"
+        ));
         // An empty answer carries no block member, and decodes back to none.
         let empty =
             serde_json::to_value(DaemonResponse::AgentMemoryBlockOk { block: None }).unwrap();
