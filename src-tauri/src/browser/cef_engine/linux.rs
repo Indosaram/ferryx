@@ -25,7 +25,7 @@ pub const WAYLAND_FALLBACK_MESSAGE: &str =
 
 pub fn configure(command: &mut std::process::Command, parent: isize) {
     if parent == OFFSCREEN_PARENT {
-        command.arg("--ferryx-osr");
+        command.arg(super::OSR_SWITCH);
     } else {
         command.arg(format!("--ferryx-parent-xid={parent}"));
     }

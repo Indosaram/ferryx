@@ -1663,6 +1663,7 @@ impl ClientSession {
                             break;
                         }
                         let pairing = pairing.expect("eligible stored pairing");
+                        tracing::warn!(%error, ?error, "remote desktop session lost; reconnecting");
                         worker_reconnecting.store(true, Ordering::SeqCst);
                         let deadline = std::time::Instant::now() + Duration::from_secs(60);
                         let mut attempt = 0;
@@ -1711,11 +1712,22 @@ impl ClientSession {
                                         break true;
                                     }
                                     Err(error) => {
+                                        tracing::warn!(
+                                            attempt,
+                                            %error,
+                                            "remote desktop reconnect could not start the TCP runtime"
+                                        );
                                         reason = error.to_string();
                                         break false;
                                     }
                                 },
                                 Err(error) => {
+                                    tracing::warn!(
+                                        attempt,
+                                        %error,
+                                        ?error,
+                                        "remote desktop reconnect attempt failed"
+                                    );
                                     reason = error.to_string();
                                     if !should_reconnect(&error) {
                                         break false;
@@ -1734,9 +1746,11 @@ impl ClientSession {
                             };
                         }
                         if !recovered {
+                            tracing::warn!(%reason, "remote desktop reconnect gave up");
                             output.push(Err(error));
                             break;
                         }
+                        tracing::info!("remote desktop session reconnected");
                         next_probe = std::time::Instant::now();
                     }
                 }

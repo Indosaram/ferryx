@@ -7,11 +7,14 @@ prune_target=$(cat "$HERE/lib/prune-shared-target.sh") || { echo "build-remote: 
 
 usage() {
   cat >&2 <<'MSG'
-usage: scripts/build-remote.sh [--os <linux|darwin|win32>] <slug> -- <command...>
-  --os      pick only a host of that OS (forwarded to the picker; FERRYX_BUILD_OS
-            in the environment reaches the picker as well)
+usage: scripts/build-remote.sh [--os <linux|darwin|windows>] <slug> -- <command...>
+  --os      pick only a host of that OS (forwarded to the picker; same filter as
+            FERRYX_BUILD_OS, win32 is accepted for windows)
   <slug>    short name for this run, used in the log path (lowercase, - only)
   command   executed on the picked host, via that host's transport
+env (passed to scripts/pick-build-host.sh):
+  FERRYX_BUILD_OS=linux|darwin|windows   pick only a host running that OS
+  FERRYX_BUILD_NO_CLOUD=1                never fall back to a cloud sandbox
 exit: remote status; 2 usage, 3 no idle host, 4 no roster, 5 claim not ours, 1 untrusted status
 MSG
   exit 2
@@ -37,6 +40,7 @@ PICK=$HERE/pick-build-host.sh
 # moment the picker exits. The picker has always honoured this variable.
 owner=$$
 export FERRYX_BUILD_OWNER_PID=$owner
+# FERRYX_BUILD_OS / FERRYX_BUILD_NO_CLOUD reach the picker through the inherited environment.
 if [ -n "$pick_os" ]; then host=$("$PICK" --os "$pick_os"); else host=$("$PICK"); fi
 rc=$?
 case "$rc" in

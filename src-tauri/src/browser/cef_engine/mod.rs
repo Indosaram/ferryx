@@ -7,6 +7,8 @@
 //! engine's stdin, events on its stdout. Each tab is a Chrome-style window the engine keeps
 //! over the tab's pane: a child window of the Ferryx window on Windows, a borderless window
 //! ordered directly above it on macOS, a child X window of the Ferryx toplevel on Linux.
+//! A headless engine ([`HEADLESS_PARENT`], any OS) has no window: its tabs paint off screen
+//! and [`headless_osr`] keeps their latest frames.
 //! Closing stdin ends the engine.
 
 use crate::browser::{BrowserAppearance, BrowserError, LogicalRect};
@@ -37,6 +39,7 @@ use linux as platform;
 pub mod wayland_osr;
 
 pub mod challenges;
+pub mod headless_osr;
 pub mod system;
 
 pub use platform::ENGINE_EXE;
@@ -49,6 +52,13 @@ pub use linux::{
     engine_parent, parent_xid, take_x_focus, OffscreenUnavailable, OFFSCREEN_PARENT, WAYLAND_FALLBACK_MESSAGE,
     WAYLAND_REASON,
 };
+
+/// The engine "parent" of a headless engine, on any OS: no Ferryx window, every tab paints off
+/// screen into shared memory and [`headless_osr`] reads the frames.
+pub const HEADLESS_PARENT: isize = -1;
+
+/// The engine switch that makes every tab windowless (off screen).
+const OSR_SWITCH: &str = "--ferryx-osr";
 
 /// A pane rectangle in the units the engine places windows in: pixels relative to the Ferryx
 /// window on Windows, screen points from the top-left on macOS.
@@ -795,7 +805,11 @@ pub fn ensure_running(launch: &EngineLaunch<'_>, profile: &str, sink: EventSink)
                 std::fs::create_dir_all(cache_dir).map_err(failed)?;
                 command.env("FERRYX_CEF_CACHE", cache_dir);
             }
-            platform::configure(&mut command, launch.parent);
+            if launch.parent == HEADLESS_PARENT {
+                command.arg(OSR_SWITCH);
+            } else {
+                platform::configure(&mut command, launch.parent);
+            }
             command.args(ENGINE_SWITCHES);
             if cfg!(debug_assertions) {
                 command.args(debug_engine_args(std::env::var(DEBUG_ENGINE_ARGS_ENV).ok().as_deref()));
@@ -994,11 +1008,12 @@ fn start(
     // last events were delivered.
     let (reader_done, reader_finished) = std::sync::mpsc::channel::<()>();
     let reader_profile = profile.to_string();
+    let headless = parent == HEADLESS_PARENT;
     if let Err(error) = std::thread::Builder::new()
         .name(format!("cef-engine-{reader_profile}"))
         .spawn(move || {
             let _reader_done = reader_done;
-            read_events(stdout, &reader_profile, pid, &sink);
+            read_events(stdout, &reader_profile, pid, headless, &sink);
         })
     {
         let mut engines = ENGINES.lock();
@@ -1062,7 +1077,9 @@ fn finish_engine_watch(
     engine_gone(profile, pid);
 }
 
-fn read_events(stdout: std::process::ChildStdout, profile: &str, pid: u32, sink: &EventSink) {
+/// Reads the engine's events until its stdout ends. `headless`: the engine has no Ferryx window
+/// ([`HEADLESS_PARENT`]), so its off-screen frames go to [`headless_osr`] on every OS.
+fn read_events(stdout: std::process::ChildStdout, profile: &str, pid: u32, headless: bool, sink: &EventSink) {
     for line in BufReader::new(stdout).lines() {
         let Ok(line) = line else { break };
         let Some(event) = Event::parse(&line) else { continue };
@@ -1124,6 +1141,12 @@ fn read_events(stdout: std::process::ChildStdout, profile: &str, pid: u32, sink:
                 continue;
             }
             // Frames of an off-screen tab go to its surface, never through the sink.
+            Event::OsrBuffer { tab, generation, width, height, stride, slots, path } if headless => {
+                if let Err(error) = headless_osr::set_buffer(tab, *generation, *width, *height, *stride, *slots, path) {
+                    tracing::warn!(%tab, %error, "could not open a headless tab's frame buffer");
+                }
+                continue;
+            }
             Event::OsrBuffer { tab, generation, width, height, stride, slots, path } => {
                 #[cfg(target_os = "linux")]
                 match ferryx_browser_engine_protocol::osr::BufferLayout::checked(*width, *height, *stride, *slots) {
@@ -1135,6 +1158,12 @@ fn read_events(stdout: std::process::ChildStdout, profile: &str, pid: u32, sink:
                 #[cfg(not(target_os = "linux"))]
                 let _ = (tab, generation, width, height, stride, slots, path);
                 continue;
+            }
+            // A headless tab's frame is copied out and its slot handed straight back; the sink
+            // then hears of it, so whoever started the engine takes the new frame.
+            Event::OsrFrame { tab, generation, slot, damage } if headless => {
+                headless_osr::present(tab, *generation, *slot, damage);
+                release_offscreen_slot(tab, *generation, *slot);
             }
             Event::OsrFrame { tab, generation, slot, damage } => {
                 #[cfg(target_os = "linux")]
@@ -1273,31 +1302,31 @@ pub fn set_visible(browser_id: &str, visible: bool) -> bool {
     send_to_tab(browser_id, command).is_ok()
 }
 
-/// Removes an off-screen tab's surface, if it has one.
+/// Removes an off-screen tab's surface or headless frame copy, if it has one.
 fn drop_surface(browser_id: &str) {
     #[cfg(target_os = "linux")]
     wayland_osr::forget(browser_id);
-    let _ = browser_id;
+    headless_osr::forget(browser_id);
 }
 
-/// Whether `browser_id` is a tab of an engine painting off screen (a native Wayland session).
+/// Whether `browser_id` is a tab of an engine painting off screen: a headless engine (any OS)
+/// or a native Wayland session.
 pub fn is_offscreen(browser_id: &str) -> bool {
+    let Some(profile) = TABS.lock().get(browser_id).map(|tab| tab.profile.clone()) else {
+        return false;
+    };
+    ENGINES.lock().get(&profile).is_some_and(|engine| is_offscreen_parent(engine.parent))
+}
+
+fn is_offscreen_parent(parent: isize) -> bool {
     #[cfg(target_os = "linux")]
-    {
-        let Some(profile) = TABS.lock().get(browser_id).map(|tab| tab.profile.clone()) else {
-            return false;
-        };
-        ENGINES.lock().get(&profile).is_some_and(|engine| engine.parent == OFFSCREEN_PARENT)
+    if parent == OFFSCREEN_PARENT {
+        return true;
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = browser_id;
-        false
-    }
+    parent == HEADLESS_PARENT
 }
 
 /// Hands slot `slot` of an off-screen tab's buffer `generation` back to its engine.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn release_offscreen_slot(browser_id: &str, generation: u32, slot: u32) {
     let _ = send_to_tab(browser_id, EngineCommand::OsrRelease { tab: browser_id.to_string(), generation, slot });
 }
@@ -1992,6 +2021,47 @@ mod tests {
         // The restarted stand-in exits 0: an ordinary end closes the tab.
         assert_eq!(next().0, Event::Closed { tab: "crash-tab".into(), reason: ClosedReason::EngineExited });
         assert!(wait_forgotten("crash-tab"));
+    }
+
+    /// A headless engine's frames go through `read_events` end to end: the announced buffer is
+    /// opened, the frame is read into the tab's page copy before the sink hears of it, and the
+    /// slot goes back to the engine as `osr-release`. The stand-in echoes that line as a title,
+    /// then exits cleanly, which closes the tab.
+    #[cfg(unix)]
+    #[test]
+    fn a_headless_engines_frame_is_read_and_its_slot_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let buffer = dir.path().join("ferryx-osr-headless-e2e");
+        // One 2x2 slot, every byte 0x7f.
+        std::fs::write(&buffer, [0x7fu8; 2 * 2 * 4]).unwrap();
+        let profile = "headless-profile";
+        let tab = "headless-tab";
+        let (sender, receiver) = mpsc::channel();
+        let sender = Mutex::new(sender);
+        let sink: EventSink = Arc::new(move |_: &str, event: Event| {
+            let frame = matches!(event, Event::OsrFrame { .. }).then(|| headless_osr::frame("headless-tab")).flatten();
+            let _ = sender.lock().send((event, frame));
+        });
+        TABS.lock().insert(tab.into(), Tab { url: "https://a.test/".into(), ..Tab::new(profile) });
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            r#"printf '@ferryx osr-buffer headless-tab 1 2 2 8 1 %s\n@ferryx osr-frame headless-tab 1 0 0,0,2,2\n' "$0"; while read line; do case "$line" in osr-release*) echo "@ferryx title headless-tab $line"; exit 0;; esac; done"#,
+            buffer.to_str().unwrap(),
+        ]);
+        start(command, profile, HEADLESS_PARENT, sink, None).expect("stand-in engine starts");
+
+        let next = || receiver.recv_timeout(Duration::from_secs(15)).expect("engine event");
+        let (event, frame) = next();
+        assert_eq!(event, Event::OsrFrame { tab: tab.into(), generation: 1, slot: 0, damage: vec![Rect { x: 0, y: 0, width: 2, height: 2 }] });
+        let frame = frame.expect("the frame was read before the sink heard of it");
+        assert_eq!((frame.width, frame.height, frame.sequence), (2, 2, 1));
+        assert!(frame.bgra.iter().all(|byte| *byte == 0x7f));
+        let release = EngineCommand::OsrRelease { tab: tab.into(), generation: 1, slot: 0 }.to_line();
+        assert_eq!(next().0, Event::Title { tab: tab.into(), title: release });
+        assert_eq!(next().0, Event::Closed { tab: tab.into(), reason: ClosedReason::EngineExited });
+        assert!(wait_forgotten(tab));
+        headless_osr::forget(tab);
     }
 
     /// A crashed engine with no way to restart (or past its budget) reports the crash once,

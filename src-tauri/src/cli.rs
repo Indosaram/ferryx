@@ -14,6 +14,7 @@ pub mod mail;
 pub mod calendar;
 use host_ref::HostRefusal;
 pub mod billing;
+pub mod direct;
 pub mod direct_trust;
 pub mod join_link;
 pub mod run_window;

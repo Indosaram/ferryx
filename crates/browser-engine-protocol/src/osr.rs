@@ -1,12 +1,15 @@
 //! Off-screen (windowless) Chromium tabs, used where Ferryx's window cannot hold the engine's
-//! own windows (a native Wayland session on Linux).
+//! own windows (a native Wayland session on Linux) and by a headless engine with no Ferryx
+//! window at all (any OS).
 //!
-//! The engine paints each tab into a shared-memory file it creates under the user's runtime
-//! directory and announces with [`crate::Event::OsrBuffer`]. Ferryx opens that file, unlinks
-//! it, and shows its slots on a `wl_subsurface` over the pane straight from the shared pages
-//! (`wl_shm`), so no pixel crosses the pipe. Each painted frame is one
+//! The engine paints each tab into a shared-memory file it creates in a directory private to
+//! the user (Linux: the runtime directory; macOS and Windows: the user's temporary directory)
+//! and announces with [`crate::Event::OsrBuffer`]. Ferryx opens that file and unlinks it. On
+//! Wayland it shows the slots on a `wl_subsurface` over the pane straight from the shared pages
+//! (`wl_shm`); a headless engine's frames are read out of the file. No pixel crosses the pipe.
+//! Each painted frame is one
 //! [`crate::Event::OsrFrame`] line naming the slot and its damage rectangles; Ferryx hands a
-//! slot back with [`crate::Command::OsrRelease`] once the compositor released it.
+//! slot back with [`crate::Command::OsrRelease`] once it is done with it.
 //!
 //! Pixels are 32-bit BGRA in memory (CEF's `OnPaint` format), which is `WL_SHM_FORMAT_XRGB8888`
 //! on a little-endian machine.

@@ -1,10 +1,11 @@
-//! Windowless (off-screen) tabs for a native Wayland Ferryx window.
+//! Windowless (off-screen) tabs: a native Wayland Ferryx window, or a headless engine.
 //!
-//! A Wayland window cannot hold another process's surface, so the engine started with
-//! `--ferryx-osr` makes every tab a windowless browser: CEF paints the page into memory
-//! (`OnPaint`, BGRA with dirty rectangles) and this module copies the changed parts into a
-//! shared-memory buffer Ferryx shows on a `wl_subsurface` over the pane (see the protocol's
-//! `osr` module for the buffer and its slots). Only the damage of each frame is copied, and no
+//! A Wayland window cannot hold another process's surface, and a headless engine (any OS) has
+//! no Ferryx window at all, so the engine started with `--ferryx-osr` makes every tab a
+//! windowless browser: CEF paints the page into memory (`OnPaint`, BGRA with dirty rectangles)
+//! and this module copies the changed parts into a shared-memory buffer Ferryx reads (Wayland:
+//! shown on a `wl_subsurface` over the pane; headless: copied out per frame). See the
+//! protocol's `osr` module for the buffer and its slots. Only the damage of each frame is copied, and no
 //! pixel crosses the pipe: a frame is one `osr-frame` line.
 //!
 //! A `<select>` list or other popup widget arrives as its own paint (`PET_POPUP`); it is
@@ -26,7 +27,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The switch Ferryx starts the engine with in a native Wayland session.
+/// The switch Ferryx starts the engine with in a native Wayland session, or headless.
 pub const SWITCH: &str = "ferryx-osr";
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -46,6 +47,7 @@ pub fn configure(cmd_line: &CommandLine) -> bool {
 /// Frames per second CEF paints a windowless browser at.
 const FRAME_RATE: i32 = 60;
 
+#[cfg(target_os = "linux")]
 /// The Ozone platform of an off-screen engine: X11 when an X server (XWayland) is there, so
 /// the clipboard and Chromium's own windows (DevTools) work, otherwise headless.
 pub fn ozone_platform() -> &'static str {
@@ -57,19 +59,14 @@ struct SharedBuffer {
     layout: BufferLayout,
     generation: u32,
     slots: SlotDamage,
-    map: *mut u8,
+    map: mapping::Mapping,
     path: std::path::PathBuf,
 }
 
 impl SharedBuffer {
-    /// Creates a buffer file of `layout` under the user's runtime dir (private to the user,
-    /// on tmpfs) and maps it. Ferryx opens and unlinks it after the announcement.
+    /// Creates a buffer file of `layout` in a directory private to the user and maps it.
+    /// Ferryx opens and unlinks it after the announcement.
     fn create(layout: BufferLayout, generation: u32) -> std::io::Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let dir = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(std::path::PathBuf::from)
-            .filter(|dir| dir.is_dir())
-            .unwrap_or_else(|| std::path::PathBuf::from("/dev/shm"));
         let mut nonce = [0u8; 8];
         getrandom::fill(&mut nonce).map_err(|error| std::io::Error::other(error.to_string()))?;
         let name = format!(
@@ -77,54 +74,194 @@ impl SharedBuffer {
             std::process::id(),
             nonce.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
         );
-        let path = dir.join(name);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_CLOEXEC)
-            .open(&path)?;
+        let path = mapping::buffer_dir().join(name);
+        let file = mapping::create_file(&path)?;
         let len = layout.total_len();
-        if let Err(error) = file.set_len(len as u64) {
-            let _ = std::fs::remove_file(&path);
-            return Err(error);
-        }
-        use std::os::fd::AsRawFd;
-        // SAFETY: maps `len` bytes of a file this process just sized to `len`; the mapping is
-        // unmapped exactly once in `Drop` and outlives the file descriptor, which is fine.
-        let map = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
+        let map = match file.set_len(len as u64) {
+            Ok(()) => mapping::Mapping::new(file, len),
+            Err(error) => Err(error),
         };
-        if map == libc::MAP_FAILED {
-            let error = std::io::Error::last_os_error();
-            let _ = std::fs::remove_file(&path);
-            return Err(error);
+        match map {
+            Ok(map) => Ok(Self { slots: SlotDamage::new(&layout), layout, generation, map, path }),
+            Err(error) => {
+                let _ = std::fs::remove_file(&path);
+                Err(error)
+            }
         }
-        Ok(Self { slots: SlotDamage::new(&layout), layout, generation, map: map.cast(), path })
     }
 
     fn slot_mut(&mut self, slot: u32) -> Option<&mut [u8]> {
         let offset = self.layout.slot_offset(slot)?;
         // SAFETY: the slot lies inside the mapping (`slot_offset` checked the index) and only
         // this thread writes to it while Ferryx does not hold it.
-        Some(unsafe { std::slice::from_raw_parts_mut(self.map.add(offset), self.layout.slot_len()) })
+        Some(unsafe { std::slice::from_raw_parts_mut(self.map.ptr().add(offset), self.layout.slot_len()) })
     }
 }
 
 impl Drop for SharedBuffer {
     fn drop(&mut self) {
-        // SAFETY: `map` is the mapping `create` made, of exactly this length.
-        unsafe { libc::munmap(self.map.cast(), self.layout.total_len()) };
-        // Ferryx normally unlinked it already.
+        // The mapping goes first (Windows cannot delete a file with a mapped view); Ferryx
+        // normally unlinked it already.
+        self.map.unmap();
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The shared file and its mapping, per OS. Ferryx reads the same file (Linux: `wl_shm` of
+/// its fd; elsewhere positioned reads, which see a shared mapping's writes on every OS).
+#[cfg(unix)]
+mod mapping {
+    use std::os::fd::AsRawFd;
+
+    /// Linux: the user's runtime dir (tmpfs, 0700), else `/dev/shm`. macOS: the per-user
+    /// temporary directory (`$TMPDIR`, 0700).
+    pub fn buffer_dir() -> std::path::PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .map(std::path::PathBuf::from)
+                .filter(|dir| dir.is_dir())
+                .unwrap_or_else(|| std::path::PathBuf::from("/dev/shm"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::env::temp_dir()
+        }
+    }
+
+    pub fn create_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(path)
+    }
+
+    pub struct Mapping {
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    impl Mapping {
+        /// Maps `len` bytes of `file`, which is at least that long. The descriptor closes on
+        /// return; the mapping keeps the file.
+        pub fn new(file: std::fs::File, len: usize) -> std::io::Result<Self> {
+            // SAFETY: maps `len` bytes of a file sized to `len`; the mapping is unmapped
+            // exactly once (`unmap`) and outlives the file descriptor, which is fine.
+            let map = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if map == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Self { ptr: map.cast(), len })
+        }
+
+        pub fn ptr(&self) -> *mut u8 {
+            self.ptr
+        }
+
+        pub fn unmap(&mut self) {
+            if !self.ptr.is_null() {
+                // SAFETY: `ptr` is the mapping `new` made, of exactly this length.
+                unsafe { libc::munmap(self.ptr.cast(), self.len) };
+                self.ptr = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod mapping {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+    };
+
+    /// The per-user temporary directory (`%TEMP%`, under the user's profile).
+    pub fn buffer_dir() -> std::path::PathBuf {
+        std::env::temp_dir()
+    }
+
+    /// Opened, like every std file, with read, write and delete sharing (Ferryx opens it while
+    /// the engine holds it, and deletes it), and deleted on close: Windows removes the file once
+    /// the last handle goes, so an engine that crashes leaves no `ferryx-osr-*` file behind.
+    pub fn create_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(path)
+    }
+
+    pub struct Mapping {
+        section: HANDLE,
+        view: *mut u8,
+        /// Held while the buffer lives: closing the last handle of a delete-on-close file
+        /// deletes it, and a mapping alone holds no handle, so Ferryx could not open it.
+        _file: std::fs::File,
+    }
+
+    impl Mapping {
+        /// Maps `len` bytes of `file`, which is at least that long, and keeps `file` open.
+        pub fn new(file: std::fs::File, len: usize) -> std::io::Result<Self> {
+            let size = len as u64;
+            // SAFETY: `file` is a live, writable file handle; the section and view are released
+            // exactly once in `unmap`.
+            unsafe {
+                let section = CreateFileMappingW(
+                    file.as_raw_handle() as HANDLE,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    (size >> 32) as u32,
+                    size as u32,
+                    std::ptr::null(),
+                );
+                if section.is_null() {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len);
+                if view.Value.is_null() {
+                    let error = std::io::Error::last_os_error();
+                    CloseHandle(section);
+                    return Err(error);
+                }
+                Ok(Self { section, view: view.Value.cast(), _file: file })
+            }
+        }
+
+        pub fn ptr(&self) -> *mut u8 {
+            self.view
+        }
+
+        pub fn unmap(&mut self) {
+            // SAFETY: the view and section are the ones `new` made, released once.
+            unsafe {
+                if !self.view.is_null() {
+                    UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.view.cast() });
+                    self.view = std::ptr::null_mut();
+                }
+                if !self.section.is_null() {
+                    CloseHandle(self.section);
+                    self.section = std::ptr::null_mut();
+                }
+            }
+        }
     }
 }
 
@@ -384,13 +521,30 @@ fn settings() -> BrowserSettings {
 }
 
 fn window_info() -> WindowInfo {
-    WindowInfo::default().set_as_windowless(0)
+    WindowInfo::default().set_as_windowless(no_parent())
+}
+
+/// A windowless browser's parent window: none (an X window id on Linux, an `HWND` wrapper on
+/// Windows, an `NSView` pointer on macOS).
+fn no_parent() -> sys::cef_window_handle_t {
+    #[cfg(target_os = "linux")]
+    {
+        0
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Default::default()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::ptr::null_mut()
+    }
 }
 
 /// Makes `window_info` and `settings` of a popup the page opens windowless too.
 pub fn prepare_popup(window_info: Option<&mut WindowInfo>, settings: Option<&mut BrowserSettings>) {
     if let Some(window_info) = window_info {
-        *window_info = window_info.clone().set_as_windowless(0);
+        *window_info = window_info.clone().set_as_windowless(no_parent());
     }
     if let Some(settings) = settings {
         if settings.background_color >> 24 != 0xFF {
@@ -660,7 +814,7 @@ wrap_render_handler! {
             screen_x: Option<&mut ::std::os::raw::c_int>,
             screen_y: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
-            // Wayland gives no window position: the view's own coordinates are the best answer.
+            // No window position (Wayland, headless): the view's own coordinates are the best answer.
             if let (Some(screen_x), Some(screen_y)) = (screen_x, screen_y) {
                 *screen_x = view_x;
                 *screen_y = view_y;
