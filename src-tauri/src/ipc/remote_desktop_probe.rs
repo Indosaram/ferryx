@@ -70,7 +70,12 @@ fn now_unix_ms() -> u64 {
 }
 
 /// Entry point of the desktop binary's rd-probe subcommand: one JSON report, then exit code.
+/// Diagnostics (bridge exits, reconnect causes) go to stderr so stdout stays one JSON report.
 pub fn run_cli(args: &[String]) -> i32 {
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_max_level(tracing::Level::INFO)
+        .try_init();
     let report = ProbeOptions::parse(args).and_then(|options| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()

@@ -1350,10 +1350,20 @@ async fn stream_handler(
         .on_upgrade(move |socket| async move {
             tokio::select! {
                 biased;
-                _ = revocation.wait_for(|revoked| *revoked) => {}
-                result = bridge(socket, tcp, udp, datagrams) => {
-                    if let Err(error) = result {
-                        tracing::debug!(%error, "remote desktop stream ended");
+                _ = revocation.wait_for(|revoked| *revoked) => {
+                    tracing::warn!(
+                        device = %device.id,
+                        "remote desktop stream ended: device revoked"
+                    );
+                }
+                result = bridge(socket, tcp, udp, datagrams) => match result {
+                    Ok(()) => tracing::info!(device = %device.id, "remote desktop stream ended"),
+                    Err(error) => {
+                        tracing::warn!(
+                            device = %device.id,
+                            %error,
+                            "remote desktop stream ended with an error"
+                        );
                     }
                 }
             }
