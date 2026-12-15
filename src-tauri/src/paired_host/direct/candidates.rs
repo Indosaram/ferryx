@@ -51,8 +51,9 @@ pub fn candidate_is_routable(addr: &SocketAddr) -> bool {
 }
 
 /// Whether a local interface address is worth publishing as a host candidate: no loopback,
-/// link-local or multicast (D1.2), and nothing a peer could never route to.
-fn is_host_candidate_ip(ip: IpAddr) -> bool {
+/// link-local or multicast (D1.2), and nothing a peer could never route to. The WebRTC host
+/// (`remote::webrtc_direct`) binds its ICE sockets by the same rule.
+pub fn is_host_candidate_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             !v4.is_loopback()

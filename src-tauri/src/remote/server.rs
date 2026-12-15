@@ -6507,6 +6507,12 @@ async fn get_capabilities(
                 super::direct_api::host_nat_class(),
             ));
         }
+        // The WebRTC direct carrier (D1.3) serves every paired device, browsers included; the
+        // offer route itself still admits only a caller inside an attach session (D1.12).
+        fields.extend(super::webrtc_direct::webrtc_capability_fields(
+            super::webrtc_direct::webrtc_direct_enabled(),
+            &state.webrtc_direct.config().stun_servers,
+        ));
     }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(document)).into_response())
 }
@@ -13315,6 +13321,12 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                 axum::extract::DefaultBodyLimit::max(
                     crate::paired_host::direct_wire::MAX_DIRECT_BODY_BYTES,
                 ),
+            ),
+        )
+        .route(
+            "/api/v1/direct/webrtc/offer",
+            post(super::webrtc_direct::webrtc_offer_handler).layer(
+                axum::extract::DefaultBodyLimit::max(super::webrtc_direct::MAX_WEBRTC_OFFER_BYTES),
             ),
         )
         .route(

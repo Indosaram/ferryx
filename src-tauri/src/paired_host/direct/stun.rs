@@ -257,7 +257,9 @@ pub fn parse_binding_response_addr(
     Err(StunError::AddressNotFound)
 }
 
-fn is_transient_recv_error(err: &std::io::Error) -> bool {
+/// Receive errors a UDP socket survives: an ICMP unreachable reported on a later `recv_from`
+/// (Windows), an interrupted call, or a spurious wakeup.
+pub fn is_transient_recv_error(err: &std::io::Error) -> bool {
     matches!(
         err.kind(),
         std::io::ErrorKind::ConnectionReset

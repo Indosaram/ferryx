@@ -50,7 +50,7 @@ const ALLOCATE_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// attach handshake a peer must finish before the local gateway is touched. The handshake
 /// bound covers the relay's 30s wait for the peer's half plus the handshake itself.
 const DATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const DATA_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(45);
+pub(crate) const DATA_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(45);
 /// Set to `0` to stop advertising [`DAEMON_WS_BRIDGE_CAPABILITY`]; read at every control
 /// connect, so the change applies from the next reconnect.
 const WS_BRIDGE_KILL_SWITCH_ENV: &str = "FERRYX_RELAY_WS_BRIDGE";

@@ -7220,6 +7220,18 @@ mod tests {
         assert!(allowed_http_route(&Method::GET, "capabilities"));
     }
 
+    /// WebRTC signalling rides only inside the attach tunnel (D1.4): the plaintext `/host/` path
+    /// must not reach the offer route, whatever the method or spelling.
+    #[test]
+    fn webrtc_offer_route_not_relay_allowlisted() {
+        for method in [Method::POST, Method::GET, Method::PUT] {
+            assert!(!allowed_http_route(&method, "direct/webrtc/offer"));
+            assert!(!allowed_http_route(&method, "direct/webrtc/offer/"));
+            assert!(!allowed_http_route(&method, "direct/webrtc"));
+        }
+        assert!(allowed_http_route(&Method::POST, "direct/offer"));
+    }
+
     #[test]
     fn test_allowed_http_route_admits_push_registration() {
         assert!(allowed_http_route(&Method::POST, "vault/lease"));

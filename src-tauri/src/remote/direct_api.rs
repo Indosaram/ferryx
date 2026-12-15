@@ -120,7 +120,9 @@ pub struct DirectHostConfig {
 impl Default for DirectHostConfig {
     fn default() -> Self {
         Self {
-            stun_servers: vec!["stun.l.google.com:19302".into(), "stun.cloudflare.com:3478".into()],
+            stun_servers: crate::paired_host::direct_connect::DEFAULT_STUN_SERVERS
+                .map(String::from)
+                .to_vec(),
             stun_deadline: Duration::from_secs(3),
             connect_deadline: Duration::from_secs(3),
             max_sessions: 8,
@@ -255,13 +257,26 @@ pub(crate) fn start_account_lease_gate(
     crate::remote::direct_lease::spawn_lease_cancellation_watch(
         Arc::clone(&state.host_lease),
         Arc::clone(&context.now_fn),
-        Arc::new(move || manager.cancel_account_bridges()),
+        lease_cancel_callback(manager, Arc::clone(&state.webrtc_direct)),
     );
 
     let lease_state = Arc::clone(&state.host_lease);
     tokio::spawn(async move {
         crate::remote::direct_lease::run_host_lease_renewal(lease_state, context).await
     });
+}
+
+/// What the lease cancellation watch runs on a revoke or a real expiry: every account-gated QUIC
+/// bridge and every WebRTC direct session stops (D1.8). The watch is the `Notify`'s only waiter,
+/// so both managers hear it through their own broadcast and nothing else awaits the `Notify`.
+pub(crate) fn lease_cancel_callback(
+    quic: Arc<DirectHostManager>,
+    webrtc: Arc<crate::remote::webrtc_direct::WebRtcDirectManager>,
+) -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(move || {
+        quic.cancel_account_bridges();
+        webrtc.cancel_all();
+    })
 }
 
 pub(super) async fn direct_offer_handler(
@@ -274,7 +289,7 @@ pub(super) async fn direct_offer_handler(
 }
 
 /// Loopback gateway listener the bridge dials; never a remote-supplied address.
-fn local_gateway_addr(state: &RemoteGatewayState) -> Option<SocketAddr> {
+pub(super) fn local_gateway_addr(state: &RemoteGatewayState) -> Option<SocketAddr> {
     let bound = state.bound_address.read().clone()?;
     let addr: SocketAddr = bound.parse().ok()?;
     (addr.ip().is_loopback() && addr.port() != 0).then_some(addr)

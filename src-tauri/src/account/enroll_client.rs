@@ -171,8 +171,12 @@ pub fn enrollment_record_path() -> Option<PathBuf> {
 }
 
 pub fn load_enrollment_record() -> Option<AccountEnrollmentRecord> {
-    let path = enrollment_record_path()?;
-    let bytes = std::fs::read(path).ok()?;
+    load_enrollment_record_in(&canonical_remote_dir()?)
+}
+
+/// The enrollment record kept in `dir`, the remote-state directory a gateway was started with.
+pub fn load_enrollment_record_in(dir: &std::path::Path) -> Option<AccountEnrollmentRecord> {
+    let bytes = std::fs::read(dir.join(ACCOUNT_ENROLLMENT_FILE)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 

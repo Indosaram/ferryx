@@ -243,6 +243,11 @@ quinn = { version = "=0.11.11", default-features = false, features = ["runtime-t
 rustls = { version = "=0.23.43", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "=1.15.1"
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
+# Host WebRTC DataChannel endpoint for browser and mobile direct sessions
+# (src/remote/webrtc_direct.rs). str0m's default aws-lc backend stays off in favour of its
+# RustCrypto backend, but that backend's DTLS crate (dimpl) enables aws-lc-rs through its rcgen
+# feature in every release, so aws-lc-rs is still built.
+str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"] }
 # Direct TLS termination for ferryx-relay (src/remote/relay_tls.rs). Both stay on ring; never
 # enable their aws-lc defaults.
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12", "logging"] }

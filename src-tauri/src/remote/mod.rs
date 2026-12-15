@@ -44,6 +44,7 @@ pub mod relay_server;
 pub mod relay_tls;
 pub mod tcp_forward;
 pub mod web_login;
+pub mod webrtc_direct;
 #[cfg(feature = "remote-desktop")]
 pub mod remote_desktop;
 pub(crate) mod repo_discovery;
