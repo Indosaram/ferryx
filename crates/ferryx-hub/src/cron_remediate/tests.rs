@@ -2350,15 +2350,27 @@ fn every_collector_error_code_maps_to_its_owner_action() {
     ];
     crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
         for (error, class, signal, owner) in cases {
-            let classified = classify_failure(error).unwrap_or_else(|| panic!("{error} is not classified"));
-            assert_eq!((classified.class, classified.signal), (class, signal), "{error}");
+            let classified =
+                classify_failure(error).unwrap_or_else(|| panic!("{error} is not classified"));
+            assert_eq!(
+                (classified.class, classified.signal),
+                (class, signal),
+                "{error}"
+            );
             assert_eq!(classified.retries(), class == BrowserTimeout, "{error}");
             assert_eq!(classified.outcome().owner_text("collect"), owner, "{error}");
-            assert!(classified.cause().contains(signal), "{error}: {}", classified.cause());
+            assert!(
+                classified.cause().contains(signal),
+                "{error}: {}",
+                classified.cause()
+            );
         }
         // A code is a whole token: neither a longer code nor prose matches it.
         assert_eq!(classify_failure("XLOGIN_REQUIRED_Y"), None);
-        assert_eq!(classify_failure("login required, then the browser timed out"), None);
+        assert_eq!(
+            classify_failure("login required, then the browser timed out"),
+            None
+        );
         assert_eq!(classify_failure("connection reset by peer"), None);
     });
 }
@@ -2366,11 +2378,29 @@ fn every_collector_error_code_maps_to_its_owner_action() {
 #[test]
 fn an_unclassified_cause_is_humanized_never_empty() {
     crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
-        assert_eq!(humanize_cause("Error: ENOSPC: no space left on device\n    at write (fs.js:1)", ""), "Error: ENOSPC: no space left on device");
-        assert_eq!(humanize_cause("", "progress 1/3\nError: KeyError 'x'"), "Error: KeyError 'x'");
-        assert_eq!(humanize_cause("  ", ""), "it failed without printing an error");
-        assert_eq!(humanize_cause("freemoa: PASSKEY_REQUIRED", ""), "Freemoa is waiting for a passkey approval (PASSKEY_REQUIRED)");
-        assert_eq!(Outcome::Unclear("Error: ENOSPC".into()).owner_text("job"), "job: the cause of the failure is unclear: Error: ENOSPC");
+        assert_eq!(
+            humanize_cause(
+                "Error: ENOSPC: no space left on device\n    at write (fs.js:1)",
+                ""
+            ),
+            "Error: ENOSPC: no space left on device"
+        );
+        assert_eq!(
+            humanize_cause("", "progress 1/3\nError: KeyError 'x'"),
+            "Error: KeyError 'x'"
+        );
+        assert_eq!(
+            humanize_cause("  ", ""),
+            "it failed without printing an error"
+        );
+        assert_eq!(
+            humanize_cause("freemoa: PASSKEY_REQUIRED", ""),
+            "Freemoa is waiting for a passkey approval (PASSKEY_REQUIRED)"
+        );
+        assert_eq!(
+            Outcome::Unclear("Error: ENOSPC".into()).owner_text("job"),
+            "job: the cause of the failure is unclear: Error: ENOSPC"
+        );
         assert_eq!(Outcome::Unclear(String::new()).label(), "unclear");
     });
 }
@@ -2380,8 +2410,14 @@ fn an_unclassified_cause_is_humanized_never_empty() {
 async fn a_login_code_asks_the_owner_to_log_in_without_the_judge() {
     for (cause, action) in [
         ("freemoa: LOGIN_FAILED", "log in to Freemoa in Aside (u0)"),
-        ("kmong-messages: AMBIGUOUS_IDENTITY: 크몽 카카오 로그인", "choose which Kmong account the job should use"),
-        ("freemoa: PASSKEY_REQUIRED", "approve the Freemoa passkey in Aside (u0)"),
+        (
+            "kmong-messages: AMBIGUOUS_IDENTITY: 크몽 카카오 로그인",
+            "choose which Kmong account the job should use",
+        ),
+        (
+            "freemoa: PASSKEY_REQUIRED",
+            "approve the Freemoa passkey in Aside (u0)",
+        ),
     ] {
         let (pool, id) = seeded("collect", json!({"command":"collect-projects"}), cause).await;
         let fake = Arc::new(RecordingFake::default());
@@ -2390,7 +2426,12 @@ async fn a_login_code_asks_the_owner_to_log_in_without_the_judge() {
             judge: Judge::scripted(|purpose, _, _| panic!("unexpected judgment {purpose:?}")),
             runtime: fake.clone(),
         };
-        crate::locale::scope(crate::locale::OwnerLocale::english_utc(), r.on_problem(id, "meta")).await.unwrap();
+        crate::locale::scope(
+            crate::locale::OwnerLocale::english_utc(),
+            r.on_problem(id, "meta"),
+        )
+        .await
+        .unwrap();
         assert_eq!(status(&pool, id).await.0, "needs_owner", "{cause}");
         assert!(fake.reruns.lock().unwrap().is_empty(), "{cause}");
         assert!(fake.lanes.lock().unwrap().is_empty(), "{cause}");
@@ -2405,33 +2446,67 @@ async fn a_login_code_asks_the_owner_to_log_in_without_the_judge() {
 /// browser did not respond, quoting the humanized original cause.
 #[tokio::test]
 async fn a_cdp_timeout_is_rerun_and_a_repeat_says_the_browser_did_not_respond() {
-    let judge = || Judge::scripted(|purpose, _, _| match purpose {
-        Purpose::CronOutcome => "completed".into(),
-        _ => panic!("unexpected judgment {purpose:?}"),
-    });
-    let (pool, id) = seeded("collect", json!({"command":"collect-projects"}), "Error: CDP command timeout: Page.navigate").await;
+    let judge = || {
+        Judge::scripted(|purpose, _, _| match purpose {
+            Purpose::CronOutcome => "completed".into(),
+            _ => panic!("unexpected judgment {purpose:?}"),
+        })
+    };
+    let (pool, id) = seeded(
+        "collect",
+        json!({"command":"collect-projects"}),
+        "Error: CDP command timeout: Page.navigate",
+    )
+    .await;
     let fake = Arc::new(RecordingFake::default());
-    fake.receipts.lock().unwrap().push(receipt("succeeded", "saved items: 3 (ids 11, 12, 13)"));
-    let r = Remediator { pool: pool.clone(), judge: judge(), runtime: fake.clone() };
+    fake.receipts
+        .lock()
+        .unwrap()
+        .push(receipt("succeeded", "saved items: 3 (ids 11, 12, 13)"));
+    let r = Remediator {
+        pool: pool.clone(),
+        judge: judge(),
+        runtime: fake.clone(),
+    };
     r.on_problem(id, "meta").await.unwrap();
     assert_eq!(fake.reruns.lock().unwrap().len(), 1);
     assert_eq!(status(&pool, id).await.0, "fixed");
 
-    let (pool, id) = seeded("collect", json!({"command":"collect-projects"}), "Error: CDP command timeout: Page.navigate").await;
+    let (pool, id) = seeded(
+        "collect",
+        json!({"command":"collect-projects"}),
+        "Error: CDP command timeout: Page.navigate",
+    )
+    .await;
     let fake = Arc::new(RecordingFake::default());
     let mut timeout = receipt("failed", "");
     timeout.error = Some("Error: CDP command timeout: Runtime.evaluate".into());
     fake.receipts.lock().unwrap().push(timeout);
-    let r = Remediator { pool: pool.clone(), judge: judge(), runtime: fake.clone() };
-    crate::locale::scope(crate::locale::OwnerLocale::english_utc(), r.on_problem(id, "meta")).await.unwrap();
+    let r = Remediator {
+        pool: pool.clone(),
+        judge: judge(),
+        runtime: fake.clone(),
+    };
+    crate::locale::scope(
+        crate::locale::OwnerLocale::english_utc(),
+        r.on_problem(id, "meta"),
+    )
+    .await
+    .unwrap();
     assert_eq!(fake.reruns.lock().unwrap().len(), 1);
     let (state, detail) = status(&pool, id).await;
     assert_eq!(state, "needs_owner");
     assert_eq!(detail.outcome.as_deref(), Some("failed"));
     let notices = fake.outcomes.lock().unwrap().clone();
     assert_eq!(notices.len(), 1, "{notices:?}");
-    assert!(notices[0].starts_with("collect: the rerun failed too: browser did not respond"), "{notices:?}");
-    assert!(notices[0].contains("original error: the browser did not respond (CDP timeout)"), "{notices:?}");
+    assert!(
+        notices[0].starts_with("collect: the rerun failed too: browser did not respond"),
+        "{notices:?}"
+    );
+    assert!(
+        notices[0].contains("original error: the browser did not respond (CDP timeout)"),
+        "{notices:?}"
+    );
 }
 
 /// The judge's "unknown" quotes the humanized cause, never a bare "cause unclear" with an empty
@@ -2439,13 +2514,24 @@ async fn a_cdp_timeout_is_rerun_and_a_repeat_says_the_browser_did_not_respond() 
 #[tokio::test]
 async fn an_unknown_cause_quotes_the_humanized_cause() {
     for (cause, expected) in [
-        ("Error: ENOSPC: no space left on device\n    at write", "collect: the cause of the failure is unclear: Error: ENOSPC: no space left on device"),
-        ("", "collect: the cause of the failure is unclear: it failed without printing an error"),
+        (
+            "Error: ENOSPC: no space left on device\n    at write",
+            "collect: the cause of the failure is unclear: Error: ENOSPC: no space left on device",
+        ),
+        (
+            "",
+            "collect: the cause of the failure is unclear: it failed without printing an error",
+        ),
     ] {
         let (pool, id) = seeded("collect", json!({"command":"true"}), cause).await;
         let fake = Arc::new(RecordingFake::default());
         let r = remediator(&pool, "unknown", fake.clone());
-        crate::locale::scope(crate::locale::OwnerLocale::english_utc(), r.on_problem(id, "meta")).await.unwrap();
+        crate::locale::scope(
+            crate::locale::OwnerLocale::english_utc(),
+            r.on_problem(id, "meta"),
+        )
+        .await
+        .unwrap();
         assert_eq!(status(&pool, id).await.0, "needs_owner");
         assert!(fake.reruns.lock().unwrap().is_empty());
         let notices = fake.outcomes.lock().unwrap().clone();
@@ -2456,8 +2542,16 @@ async fn an_unknown_cause_quotes_the_humanized_cause() {
     let fake = Arc::new(RecordingFake::default());
     fake.receipts.lock().unwrap().push(receipt("failed", ""));
     let r = remediator(&pool, "transient_retry_once", fake.clone());
-    crate::locale::scope(crate::locale::OwnerLocale::english_utc(), r.on_problem(id, "meta")).await.unwrap();
+    crate::locale::scope(
+        crate::locale::OwnerLocale::english_utc(),
+        r.on_problem(id, "meta"),
+    )
+    .await
+    .unwrap();
     let notices = fake.outcomes.lock().unwrap().clone();
     assert_eq!(notices.len(), 1, "{notices:?}");
-    assert!(notices[0].contains("original error: it failed without printing an error"), "{notices:?}");
+    assert!(
+        notices[0].contains("original error: it failed without printing an error"),
+        "{notices:?}"
+    );
 }

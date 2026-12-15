@@ -334,10 +334,22 @@ enum Signal {
 /// failure decides even when a browser timeout is reported with it (2026-10-29: the same
 /// freemoa login failure arrived plain and wrapped in a CDP timeout).
 const FAILURE_TABLE: [(Signal, FailureClass); 7] = [
-    (Signal::Code("AMBIGUOUS_IDENTITY"), FailureClass::AmbiguousIdentity),
-    (Signal::Code("PASSKEY_REQUIRED"), FailureClass::PasskeyRequired),
-    (Signal::Code("FIVERR_LOGIN_REQUIRED"), FailureClass::LoginRequired),
-    (Signal::Code("ACCOUNT_LOGIN_REQUIRED"), FailureClass::LoginRequired),
+    (
+        Signal::Code("AMBIGUOUS_IDENTITY"),
+        FailureClass::AmbiguousIdentity,
+    ),
+    (
+        Signal::Code("PASSKEY_REQUIRED"),
+        FailureClass::PasskeyRequired,
+    ),
+    (
+        Signal::Code("FIVERR_LOGIN_REQUIRED"),
+        FailureClass::LoginRequired,
+    ),
+    (
+        Signal::Code("ACCOUNT_LOGIN_REQUIRED"),
+        FailureClass::LoginRequired,
+    ),
     (Signal::Code("LOGIN_REQUIRED"), FailureClass::LoginRequired),
     (Signal::Code("LOGIN_FAILED"), FailureClass::LoginRequired),
     (Signal::CdpTimeout, FailureClass::BrowserTimeout),
@@ -401,7 +413,11 @@ pub fn classify_failure(text: &str) -> Option<Classified> {
             Signal::Code(code) => (code_at(text, code)?, code),
             Signal::CdpTimeout => (cdp_timeout_at(text)?, "CDP timeout"),
         };
-        Some(Classified { class, signal: name, site: failure_site(text, at) })
+        Some(Classified {
+            class,
+            signal: name,
+            site: failure_site(text, at),
+        })
     })
 }
 
@@ -432,9 +448,10 @@ impl Classified {
                 &format!("Aside(u0)에서 {site}에 다시 로그인"),
                 &format!("log in to {site} in Aside (u0)"),
             )),
-            FailureClass::BrowserTimeout => {
-                Outcome::Failed(text("브라우저가 응답하지 않았습니다", "browser did not respond"))
-            }
+            FailureClass::BrowserTimeout => Outcome::Failed(text(
+                "브라우저가 응답하지 않았습니다",
+                "browser did not respond",
+            )),
         }
     }
 
@@ -482,7 +499,10 @@ pub fn humanize_cause(cause: &str, output: &str) -> String {
     if !line.is_empty() {
         return line;
     }
-    text("오류 메시지 없이 실패했습니다", "it failed without printing an error")
+    text(
+        "오류 메시지 없이 실패했습니다",
+        "it failed without printing an error",
+    )
 }
 
 /// A published item's URL or id in a publishing job's output.
@@ -1383,8 +1403,12 @@ impl Remediator {
         let output_text = output.as_deref().unwrap_or("");
         let publishes = publishing(&problem.job_id, &payload);
         // A collector error code decides the cause by table: no judge call, no repair lane.
-        if let Some(classified) = classify_failure(&scrub(&detail.cause)).or_else(|| classify_failure(&scrub(output_text))) {
-            return self.escalate_classified(problem, &detail, classified, publishes).await;
+        if let Some(classified) = classify_failure(&scrub(&detail.cause))
+            .or_else(|| classify_failure(&scrub(output_text)))
+        {
+            return self
+                .escalate_classified(problem, &detail, classified, publishes)
+                .await;
         }
         let state = format!("{}\n{}", detail.cause, output_text);
         let choice = self
@@ -1566,7 +1590,8 @@ impl Remediator {
         } else {
             classified.outcome()
         };
-        self.needs_owner(&problem, &outcome, Some(&classified.cause())).await
+        self.needs_owner(&problem, &outcome, Some(&classified.cause()))
+            .await
     }
 
     /// Escalates a host/environment fault: the problem waits for the owner without a rerun or a
