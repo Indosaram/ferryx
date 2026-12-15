@@ -780,8 +780,12 @@ impl Driver {
                 break;
             }
             let now = tokio::time::Instant::now();
-            let mut wake_at =
-                tokio::time::Instant::from_std(wake_at).min(now + MAX_TIMER_SLEEP);
+            // str0m's timers are std instants; only the remaining delay carries over to tokio's
+            // clock, which need not agree with std's (e.g. paused in tests).
+            let mut wake_at = now
+                + wake_at
+                    .saturating_duration_since(Instant::now())
+                    .min(MAX_TIMER_SLEEP);
             if let Some(since) = draining {
                 let drain_deadline = since + CLOSE_DRAIN_BUDGET;
                 if self.drained() || now >= drain_deadline {

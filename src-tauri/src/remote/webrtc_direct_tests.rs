@@ -520,12 +520,7 @@ async fn webrtc_session_limit_refuses_extra_offer() {
 
 #[tokio::test]
 async fn webrtc_lifetime_cap_closes_session() {
-    // Long enough for a loopback connection and attach; the cap then ends the attached session.
-    let config = WebRtcHostConfig {
-        session_lifetime: Duration::from_secs(6),
-        ..loopback_config()
-    };
-    let (host, _gateway) = host_watching(config).await;
+    let (host, _gateway) = host_watching(loopback_config()).await;
     let device = device(&host.state, "phone");
     let client = client_offer().await;
     let (status, reply) = offer_as(&host, &device.token, device.public, &client.sdp).await;
@@ -534,9 +529,22 @@ async fn webrtc_lifetime_cap_closes_session() {
     let (stream, _client) = open_channel(client, &answer).await;
     let mut secure = attach_over(stream, &host, &device, &session_id)
         .await
-        .expect("attached before the cap");
+        .expect("attached well inside the one-hour cap");
+
+    // The cap runs on tokio's clock from the answer; jump that clock past it once attached, then
+    // let real time run again for the teardown over loopback UDP.
+    tokio::time::pause();
+    tokio::time::advance(DIRECT_SESSION_LIFETIME).await;
+    tokio::time::resume();
 
     sessions_end(&host).await;
+    assert_eq!(host.state.webrtc_direct.session_key(&session_id), None);
+    let closed = tokio::time::timeout(LIMIT, secure.recv_frame()).await;
+    assert!(
+        closed.expect("the client sees the close in time").is_err(),
+        "the capped session is closed for the client too"
+    );
+}
     let closed = tokio::time::timeout(LIMIT, secure.recv_frame()).await;
     assert!(
         closed.expect("the client sees the close in time").is_err(),
@@ -629,8 +637,39 @@ async fn webrtc_offer_refused_without_valid_lease() {
     assert_eq!(host.state.webrtc_direct.udp_binds(), 0);
 }
 
+/// The account suspends the host while the offer is gathering candidates (R3 I-F3): the offer is
+/// refused and leaves no session behind.
 #[tokio::test]
-async fn webrtc_offer_refused_when_disabled() {
+async fn webrtc_offer_refused_when_lease_revoked_during_gathering() {
+    let gateway_state = Arc::new(std::sync::OnceLock::<Arc<RemoteGatewayState>>::new());
+    let revoke_on_request = Arc::clone(&gateway_state);
+    let (stun, _request_source, stun_task) = recording_stun(
+        SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 40_000),
+        move || {
+            if let Some(state) = revoke_on_request.get() {
+                state.host_lease.revoke();
+            }
+        },
+    )
+    .await;
+    let config = WebRtcHostConfig {
+        stun_servers: vec![stun.to_string()],
+        ..loopback_config()
+    };
+    let (host, _gateway) = host_watching(config).await;
+    install_lease(&host, 3600);
+    assert!(gateway_state.set(Arc::clone(&host.state)).is_ok());
+    let device = device(&host.state, "phone");
+
+    let (status, refused) =
+        offer_as(&host, &device.token, device.public, &client_offer().await.sdp).await;
+    assert_eq!(status, 402, "{refused}");
+    assert_eq!(refused["error"]["code"], "REMOTE_SUSPENDED");
+    assert!(refused.get("sessionId").is_none());
+    assert!(host.state.webrtc_direct.udp_binds() > 0, "the revoke landed during gathering");
+    assert_eq!(*host.state.webrtc_direct.subscribe_live().borrow(), 0);
+    stun_task.abort();
+}
     let (host, _gateway) = host_watching(loopback_config()).await;
     let device = device(&host.state, "phone");
     let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 40_000));
@@ -642,9 +681,11 @@ async fn webrtc_offer_refused_when_disabled() {
     assert_eq!(host.state.webrtc_direct.udp_binds(), 0);
 }
 
-/// A loopback STUN server that maps every request to `mapped` and reports the first sender.
+/// A loopback STUN server that maps every request to `mapped`, runs `on_request` before answering
+/// and reports the first sender.
 async fn recording_stun(
     mapped: SocketAddrV4,
+    on_request: impl Fn() + Send + 'static,
 ) -> (SocketAddr, oneshot::Receiver<SocketAddr>, tokio::task::JoinHandle<()>) {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = socket.local_addr().unwrap();
@@ -659,6 +700,7 @@ async fn recording_stun(
             if let Some(seen_tx) = seen_tx.take() {
                 let _ = seen_tx.send(from);
             }
+            on_request();
             let _ = socket.send_to(&binding_response(&request[..20], mapped), from).await;
         }
     });
@@ -681,7 +723,7 @@ fn binding_response(request_header: &[u8], mapped: SocketAddrV4) -> [u8; 32] {
 #[tokio::test]
 async fn webrtc_srflx_uses_ice_socket() {
     let mapped = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 40_000);
-    let (stun, request_source, stun_task) = recording_stun(mapped).await;
+    let (stun, request_source, stun_task) = recording_stun(mapped, || {}).await;
     let config = WebRtcHostConfig {
         stun_servers: vec![stun.to_string()],
         ..loopback_config()

@@ -246,7 +246,9 @@ rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", 
 # Host WebRTC DataChannel endpoint for browser and mobile direct sessions
 # (src/remote/webrtc_direct.rs). str0m's default aws-lc backend stays off in favour of its
 # RustCrypto backend, but that backend's DTLS crate (dimpl) enables aws-lc-rs through its rcgen
-# feature in every release, so aws-lc-rs is still built.
+# feature in every release. Feature unification then switches rcgen (above, QUIC direct certs
+# included) from ring to aws-lc-rs; accepted by the owner 2026-12-16, since aws-lc-rs was
+# already compiled through rustls and adds no new toolchain requirement.
 str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"] }
 # Direct TLS termination for ferryx-relay (src/remote/relay_tls.rs). Both stay on ring; never
 # enable their aws-lc defaults.
