@@ -1,5 +1,8 @@
 # Corrections to the acard and BONG-LAB reviews of Ferryx (2026-12-08)
 
+> Superseded 2026-12-15: Ferryx removed the desktop Changes tab, its diff view and diff line notes, the desktop git write buttons (stage, unstage, commit, push) and diff rendering in chat (`.omo/plans/mobile-standalone-diff-removal.md`). The phone keeps worktree commit, push, land, pull request creation and squash merge over the remote gateway, plus worktree delete. Statements below about those desktop features describe the state on the date of this document.
+
+
 Two reviews compared Ferryx with other agent tools on 2026-12-08:
 
 - the public acard page "에이전트 관리 솔루션 7종 한눈에 보기 (봉랩 시각판 261208)"

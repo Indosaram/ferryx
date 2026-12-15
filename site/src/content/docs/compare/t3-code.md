@@ -23,7 +23,7 @@ Facts as of 2026-12-08: checked on 2026-12-08 against the T3 Code [README](https
 
 **Threads or terminals.** T3 Code turns each agent into a chat thread: you can change models mid-thread and have Claude hand a task to Codex. Ferryx keeps each agent's own terminal UI in a pane and detects its status from the output.
 
-**Git workflow.** T3 Code carries a thread from worktree to diff review to commit, push and pull request inside the app, across several forges. Ferryx's focus is isolating each agent in a managed worktree with its own terminal.
+**Git workflow.** T3 Code carries a thread from worktree through reviewing the diff to commit, push and pull request inside the app, across several forges. Ferryx's focus is isolating each agent in a managed worktree with its own terminal. From the next release after v2026.1214.3, the Ferryx desktop app has no diff view or commit buttons: you read an agent's changes in your editor or with `git diff`. The phone client keeps commit, push, land, pull request creation and squash merge for a worktree, each behind a confirmation sheet, without showing the diff.
 
 **Remote.** T3 Code connects over your local network, Tailscale, or T3 Connect, which links devices through an account without port forwarding. Ferryx's remote client goes through an end-to-end encrypted relay or a direct QUIC path between paired machines.
 

@@ -1,5 +1,8 @@
 # Ferryx baseline on the ten comparison axes
 
+> Superseded 2026-12-15: Ferryx removed the desktop Changes tab, its diff view and diff line notes, the desktop git write buttons (stage, unstage, commit, push) and diff rendering in chat (`.omo/plans/mobile-standalone-diff-removal.md`). The phone keeps worktree commit, push, land, pull request creation and squash merge over the remote gateway, plus worktree delete. Statements below about those desktop features describe the state on the date of this document.
+
+
 - Source: committed `origin/main` of `/Volumes/T9-Mac/project/ferryx`, SHA `6c12a7aeac304c8e0a23f7fe3f1379409c9dac16` (cited below as `@6c12a7aeac30`). Read with `git show <sha>:<path>`; nothing below comes from the shared dirty tree.
 - Evidence route: OSS_REPO (own repo, source-available license, see axis j).
 - Citation form: `path:line@sha` followed by a quoted substring of that line; `verify-citations.mjs` re-opens each one.
