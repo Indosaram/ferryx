@@ -412,6 +412,7 @@ const INCIDENT_WORDS: &[&str] = &[
     "payment issue",
     "결제에 실패",
     "결제 오류",
+    "이용 정지",
     "spending limit",
 ];
 
