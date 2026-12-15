@@ -592,7 +592,7 @@ pub fn publishing(id: &str, payload: &Value) -> bool {
 
 /// Finished runs in a row that must all fail with one failure signature before the circuit
 /// breaker pauses the job.
-pub const CRON_BREAKER_THRESHOLD: u32 = 5;
+pub const CRON_BREAKER_THRESHOLD: u32 = 3;
 /// Payload key naming why the breaker paused a job ([`PAUSE_REPEATED_FAILURE`] or
 /// [`PAUSE_UNCERTAIN_PUBLISH`]).
 pub const PAUSED_REASON_KEY: &str = "paused_reason";
@@ -606,6 +606,48 @@ pub const PAUSE_REPEATED_FAILURE: &str = "repeated_failure";
 pub const PAUSE_UNCERTAIN_PUBLISH: &str = "uncertain_publish";
 /// The `cron_incidents.kind` a pause opens.
 pub const PAUSED_INCIDENT_KIND: &str = "paused";
+/// Payload key holding when the breaker tripped for a publishing job whose pause waits for its
+/// owner alert to be delivered (RFC 3339; it names the pause's owner item).
+pub const PAUSE_PENDING_AT_KEY: &str = "pause_pending_at";
+/// Payload key holding the failure signature a pending pause waits on: a failure with another
+/// signature drops the pending pause.
+pub const PAUSE_PENDING_SIGNATURE_KEY: &str = "pause_pending_signature";
+/// Payload key holding when a job that kept skipping outside its window was retired (RFC 3339).
+pub const RETIRED_AT_KEY: &str = "retired_at";
+/// Payload key holding when the owner re-enabled a retired job (RFC 3339): skips before it no
+/// longer count toward retiring it again.
+pub const RETIRE_RESUMED_AT_KEY: &str = "retire_resumed_at";
+/// Finished runs in a row that must all skip outside their window before the job is retired.
+pub const RETIRE_AFTER_SKIPS: u32 = 3;
+
+/// Output of a run that did nothing because its job's active window is over.
+pub fn outside_window_skip(output: &str) -> bool {
+    let output = output.to_lowercase();
+    ["outside", "window", "skipping"]
+        .iter()
+        .all(|word| output.contains(word))
+}
+
+/// True when the job's last [`RETIRE_AFTER_SKIPS`] runs finished after `since` (all of them
+/// when `None`) all skipped outside their window.
+async fn kept_skipping(pool: &SqlitePool, job_id: &str, since: Option<&str>) -> Result<bool> {
+    let outputs: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT output FROM cron_runs
+          WHERE job_id = ? AND status != 'running' AND finished_at IS NOT NULL
+            AND (? IS NULL OR julianday(finished_at) > julianday(?))
+          ORDER BY julianday(finished_at) DESC, rowid DESC LIMIT ?",
+    )
+    .bind(job_id)
+    .bind(since)
+    .bind(since)
+    .bind(i64::from(RETIRE_AFTER_SKIPS))
+    .fetch_all(pool)
+    .await?;
+    Ok(outputs.len() == RETIRE_AFTER_SKIPS as usize
+        && outputs
+            .iter()
+            .all(|output| output.as_deref().is_some_and(outside_window_skip)))
+}
 /// Markers a run prints (or fails with) when it cannot tell whether its external effect
 /// happened. `PUBLISH_UNCERTAIN` is the publishers' own; the other is the generic one.
 pub const UNCERTAIN_MARKERS: [&str; 2] = ["PUBLISH_UNCERTAIN", "FERRYX_CRON_UNCERTAIN"];
@@ -668,33 +710,57 @@ async fn breaker_tripped(pool: &SqlitePool, job_id: &str, signature: &str) -> Re
             .all(|(status, error)| status == "failed" && failure_signature(error.as_deref()) == signature))
 }
 
+/// The hub route that re-enables a paused job (`dashboard_api::resume_cron_job`). A paused job
+/// cannot be run by hand, so a pause alert names this as the one way back.
+pub fn cron_resume_route(job_id: &str) -> String {
+    format!("/api/cron/jobs/{job_id}/resume")
+}
+
 /// The owner item a pause opens: one per pause, so a later pause of the same job is news again.
 fn paused_owner_item_id(job_id: &str, paused_at: &str) -> String {
     format!("cron:paused:{job_id}:{paused_at}")
 }
 
-/// Tells the owner once that the breaker paused `job_id`: one owner item, which the owner alert
-/// sweep posts once and the digest lists until a clean run or a resume closes it.
+/// Tells the owner once that the breaker paused `job_id`, or (`pending`) that a publishing job
+/// will pause on its next same-cause failure: one owner item carrying the cause and the one thing
+/// to do, which the owner alert sweep posts once and the digest lists until a clean run or a
+/// resume closes it. It replaces the job's per-failure item, so a pause is one alert.
 async fn notify_pause(
     pool: &SqlitePool,
     job_id: &str,
     reason: &str,
-    signature: &str,
+    pending: bool,
+    cause: &str,
     paused_at: &str,
 ) -> Result<()> {
-    let excerpt: String = crate::judge::scrub_for_external(signature)
-        .chars()
-        .take(160)
-        .collect();
-    let (why, resume) = if reason == PAUSE_UNCERTAIN_PUBLISH {
+    let cause = crate::judge::scrub_for_external(&crate::cron_remediate::strip_ansi(cause));
+    let cause = cause
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let excerpt: String = cause.chars().take(160).collect();
+    let route = cron_resume_route(job_id);
+    let (why, resume) = if pending {
+        (
+            crate::locale::text(
+                &format!("같은 원인으로 {CRON_BREAKER_THRESHOLD}번 실패했습니다. 다음에 또 같은 원인으로 실패하면 멈춥니다"),
+                &format!("it failed {CRON_BREAKER_THRESHOLD} times with the same cause; it pauses if it fails the same way again"),
+            ),
+            crate::locale::text(
+                "원인을 고쳐 주세요. 작업은 아직 예정대로 실행되며, 다음 실행이 성공하면 멈춤 예정이 취소됩니다",
+                "fix the cause; the job still runs on schedule, and its next successful run cancels the pending pause",
+            ),
+        )
+    } else if reason == PAUSE_UNCERTAIN_PUBLISH {
         (
             crate::locale::text(
                 "게시 결과를 확인할 수 없는 실패라 다시 실행하면 중복 게시될 수 있어 자동으로 멈췄습니다",
                 "its publish outcome is uncertain and a rerun could publish twice, so it was paused",
             ),
             crate::locale::text(
-                "실제로 게시된 항목을 확인·정리한 뒤 작업을 다시 켜면(resume) 재개됩니다",
-                "reconcile what was actually published, then re-enable (resume) the job to run it again",
+                &format!("실제로 게시된 항목을 확인·정리한 뒤 대시보드에서 작업을 다시 켜면(resume, POST {route}) 재개됩니다"),
+                &format!("reconcile what was actually published, then resume the job from the dashboard (POST {route}) to run it again"),
             ),
         )
     } else {
@@ -704,22 +770,33 @@ async fn notify_pause(
                 &format!("it failed {CRON_BREAKER_THRESHOLD} times in a row with the same error, so it was paused"),
             ),
             crate::locale::text(
-                "원인을 해결한 뒤 작업을 다시 켜면(resume) 재개됩니다",
-                "fix the cause, then re-enable (resume) the job to run it again",
+                &format!("원인을 고친 뒤 대시보드에서 작업을 다시 켜(resume, POST {route}) 주세요. 다시 켜면 실패 횟수가 초기화되고 일정이 재개됩니다"),
+                &format!("fix the cause, then resume the job from the dashboard (POST {route}); resuming restarts its failure count and its schedule"),
             ),
         )
     };
     // The digest groups cron items by the text before ": 확인 필요" / ": needs you".
-    let title = crate::locale::text(
-        &format!("{job_id}: 확인 필요 - 일시 중지({reason}): {why}"),
-        &format!("{job_id}: needs you - paused ({reason}): {why}"),
-    );
+    let title = if pending {
+        crate::locale::text(
+            &format!("{job_id}: 확인 필요 - 일시 중지 예정({reason}): {why}"),
+            &format!("{job_id}: needs you - pause pending ({reason}): {why}"),
+        )
+    } else {
+        crate::locale::text(
+            &format!("{job_id}: 확인 필요 - 일시 중지({reason}): {why}"),
+            &format!("{job_id}: needs you - paused ({reason}): {why}"),
+        )
+    };
     let action = crate::locale::text(
         &format!("{why}. 오류 요약: {excerpt}. {resume}."),
-        &format!("{why}. Failure: {excerpt}. To resume, {resume}."),
+        &format!("{why}. Failure: {excerpt}. Next: {resume}."),
     );
     let id = paused_owner_item_id(job_id, paused_at);
     let mut tx = pool.begin_write().await?;
+    sqlx::query("UPDATE inbox_decisions SET status = 'done' WHERE status = 'open' AND item_id = ?")
+        .bind(cron_owner_item_id(job_id))
+        .execute(&mut *tx)
+        .await?;
     upsert_owner_item_with_id(
         &mut tx,
         &id,
@@ -760,7 +837,13 @@ async fn clear_pause(pool: &SqlitePool, job_id: &str, reenable: bool, now: DateT
     let Some(obj) = payload.as_object_mut() else {
         return Ok(());
     };
-    for key in [PAUSED_REASON_KEY, PAUSED_AT_KEY, PAUSED_SIGNATURE_KEY] {
+    for key in [
+        PAUSED_REASON_KEY,
+        PAUSED_AT_KEY,
+        PAUSED_SIGNATURE_KEY,
+        PAUSE_PENDING_AT_KEY,
+        PAUSE_PENDING_SIGNATURE_KEY,
+    ] {
         obj.remove(key);
     }
     let text = serde_json::to_string(&payload).unwrap_or(payload_json);
@@ -822,7 +905,30 @@ pub async fn clear_resumed_pauses(pool: &SqlitePool, now: DateTime<Utc>) -> Resu
     Ok(jobs.len())
 }
 
-/// A clean run finished at `at` clears a pause recorded no later than `at`, and re-enables a
+/// The owner re-enabled a retired job: its retirement mark goes, and the skips it made before
+/// `now` no longer count toward retiring it again. Returns how many jobs were un-retired.
+pub async fn clear_resumed_retirements(pool: &SqlitePool, now: DateTime<Utc>) -> Result<u64> {
+    let cleared = sqlx::query(
+        "UPDATE scheduled_jobs
+            SET payload_json = json_set(json_remove(payload_json, '$.retired_at'), '$.retire_resumed_at', ?)
+          WHERE enabled = 1 AND json_valid(payload_json)
+            AND json_extract(payload_json, '$.retired_at') IS NOT NULL",
+    )
+    .bind(now.to_rfc3339())
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if cleared > 0 {
+        tracing::info!(
+            cleared,
+            "retired cron jobs were re-enabled; retirement cleared"
+        );
+    }
+    Ok(cleared)
+}
+
+/// A clean run finished at `at` (a forced run the owner started by hand included) clears a
+/// pause, or a pause still waiting for its alert, recorded no later than `at`, and re-enables a
 /// job the pause disabled.
 async fn clear_pause_after_success(pool: &SqlitePool, job_id: &str, at: &str) -> Result<()> {
     let payload_json: Option<String> =
@@ -834,12 +940,14 @@ async fn clear_pause_after_success(pool: &SqlitePool, job_id: &str, at: &str) ->
         return Ok(());
     };
     let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
-    if paused_reason(&payload).is_none() {
+    let pending = payload.get(PAUSE_PENDING_AT_KEY).and_then(Value::as_str);
+    if paused_reason(&payload).is_none() && pending.is_none() {
         return Ok(());
     }
     let paused_at = payload
         .get(PAUSED_AT_KEY)
         .and_then(Value::as_str)
+        .or(pending)
         .and_then(parse_instant);
     let at = parse_instant(at).unwrap_or_else(Utc::now);
     if paused_at.is_some_and(|paused| paused > at) {
@@ -1789,6 +1897,7 @@ pub async fn claim_due(
 ) -> Result<Vec<ClaimedJob>> {
     recover_stale_runs(pool, now, process_alive).await?;
     clear_resumed_pauses(pool, now).await?;
+    clear_resumed_retirements(pool, now).await?;
     let now_text = now.to_rfc3339();
     let lease = (now + LEASE).to_rfc3339();
     // Compare parsed UTC instants rather than raw RFC3339 strings so jobs stored with non-UTC
@@ -2014,7 +2123,11 @@ pub async fn finish_run(
     // publish twice); a recurring job whose last CRON_BREAKER_THRESHOLD runs failed the same
     // way pauses instead of retrying forever. An already paused job is not paused again.
     let signature = failure_signature(error);
-    let pause = if ok || paused_reason(&payload).is_some() {
+    let pause_pending = payload
+        .get(PAUSE_PENDING_AT_KEY)
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut pause = if ok || paused_reason(&payload).is_some() {
         None
     } else if uncertain_publish(job_id, &payload, error, output) {
         Some(PAUSE_UNCERTAIN_PUBLISH)
@@ -2026,17 +2139,90 @@ pub async fn finish_run(
     } else {
         None
     };
-    let paused_at = now.to_rfc3339();
+    let mut paused_at = now.to_rfc3339();
+    // The owner hears about a pause once: when it happens, or, for a publishing job, when the
+    // breaker first trips. A publishing job then keeps its schedule (the pause is pending) until
+    // that alert was delivered, so it never stops publishing without the owner knowing; its next
+    // same-cause failure after the delivery pauses it under the same owner item. A failure with
+    // another cause drops the pending pause and is escalated like any first failure.
+    let mut notice = pause.map(|reason| (reason, false));
+    let mut incident = pause;
+    let mut pending_kept = false;
+    if let Some(pending) = pause_pending.as_deref().filter(|_| !ok) {
+        let pending_signature = payload
+            .get(PAUSE_PENDING_SIGNATURE_KEY)
+            .and_then(Value::as_str);
+        let same_cause = pending_signature == Some(signature.as_str());
+        if same_cause && pause == Some(PAUSE_REPEATED_FAILURE) {
+            pending_kept = true;
+            notice = None;
+            let item = paused_owner_item_id(job_id, pending);
+            if crate::owner_alert::delivered(pool, &item).await? {
+                paused_at = pending.to_owned();
+            } else {
+                pause = None;
+                incident = None;
+            }
+        } else {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.remove(PAUSE_PENDING_AT_KEY);
+                obj.remove(PAUSE_PENDING_SIGNATURE_KEY);
+            }
+            sqlx::query(
+                "UPDATE inbox_decisions SET status = 'done' WHERE status = 'open' AND item_id = ?",
+            )
+            .bind(paused_owner_item_id(job_id, pending))
+            .execute(pool)
+            .await?;
+        }
+    } else if pause == Some(PAUSE_REPEATED_FAILURE) && publishing(job_id, &payload) {
+        pause = None;
+        incident = None;
+        notice = Some((PAUSE_REPEATED_FAILURE, true));
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                PAUSE_PENDING_AT_KEY.to_owned(),
+                Value::String(paused_at.clone()),
+            );
+            obj.insert(
+                PAUSE_PENDING_SIGNATURE_KEY.to_owned(),
+                Value::String(signature.clone()),
+            );
+        }
+        tracing::warn!(%job_id, %signature, "breaker tripped; pause waits for its alert");
+    }
     if let Some(reason) = pause {
         next = None;
         enabled = 0;
         if let Some(obj) = payload.as_object_mut() {
             obj.remove("retry_at");
+            obj.remove(PAUSE_PENDING_AT_KEY);
+            obj.remove(PAUSE_PENDING_SIGNATURE_KEY);
             obj.insert(PAUSED_REASON_KEY.to_owned(), Value::String(reason.to_owned()));
             obj.insert(PAUSED_AT_KEY.to_owned(), Value::String(paused_at.clone()));
             obj.insert(PAUSED_SIGNATURE_KEY.to_owned(), Value::String(signature.clone()));
         }
         tracing::warn!(%job_id, %reason, %signature, "cron circuit breaker paused the job");
+    }
+    // A job that keeps skipping because its active window is over is retired: disabled, with
+    // one line in the activity log instead of a skip notice on every run.
+    let retired = pause.is_none()
+        && enabled == 1
+        && outside_window_skip(output)
+        && kept_skipping(
+            pool,
+            job_id,
+            payload.get(RETIRE_RESUMED_AT_KEY).and_then(Value::as_str),
+        )
+        .await?;
+    if retired {
+        next = None;
+        enabled = 0;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("retry_at");
+            obj.remove(RETIRE_RESUMED_AT_KEY);
+            obj.insert(RETIRED_AT_KEY.to_owned(), Value::String(now.to_rfc3339()));
+        }
     }
     if !ok {
         if let Some(next) = next {
@@ -2069,13 +2255,18 @@ pub async fn finish_run(
             // With a remediator running, the failure is triaged first: an auto-fix is only
             // reported in the home channel, and the remediator itself escalates to the owner
             // when it cannot fix the job. Without one, the owner is told at once. A failure
-            // that paused the job is told once, by the pause notice below.
-            if crate::cron_remediate::installed().is_none() && pause.is_none() {
+            // that paused the job, or whose pause waits on its alert, is told once, by the pause
+            // notice below.
+            if crate::cron_remediate::installed().is_none()
+                && pause.is_none()
+                && notice.is_none()
+                && !pending_kept
+            {
                 escalate_incident(pool, job_id, kind, &detail, now).await?;
             }
         }
     }
-    if let Some(reason) = pause {
+    if let Some(reason) = incident {
         sqlx::query("INSERT INTO cron_incidents(id, job_id, kind, detail, status, created_at) VALUES(?,?,?,?, 'open', ?)")
             .bind(uuid::Uuid::new_v4().to_string())
             .bind(job_id)
@@ -2084,7 +2275,20 @@ pub async fn finish_run(
             .bind(&paused_at)
             .execute(pool)
             .await?;
-        notify_pause(pool, job_id, reason, &signature, &paused_at).await?;
+    }
+    if let Some((reason, pending)) = notice {
+        let cause = error.unwrap_or(&signature);
+        notify_pause(pool, job_id, reason, pending, cause, &paused_at).await?;
+    }
+    if retired {
+        tracing::info!(%job_id, "cron job kept skipping outside its window; retired");
+        let line = crate::locale::text(
+            &format!("[크론 {job_id}] 실행 기간이 끝난 뒤 {RETIRE_AFTER_SKIPS}회 연속 건너뛰어 은퇴 처리하고 껐습니다."),
+            &format!("[cron {job_id}] skipped outside its window {RETIRE_AFTER_SKIPS} runs in a row, so it was retired and disabled."),
+        );
+        if let Err(error) = crate::http::record_log(pool, "info", &line).await {
+            tracing::warn!(%error, %job_id, "cron retirement was not written to the activity log");
+        }
     }
     Ok(true)
 }
@@ -4953,30 +5157,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn five_identical_failures_pause_the_job_and_four_do_not() {
+    async fn three_identical_failures_pause_the_job_with_one_alert_and_two_do_not() {
         let pool = crate::storage::memory().await.unwrap();
         insert_job(&pool, "job", 1, Some(Utc::now())).await;
         for n in 1..CRON_BREAKER_THRESHOLD {
             fail_run(&pool, "job", &format!("run-{n}"), &same_failure(n)).await;
         }
         let (enabled, next) = job_row(&pool, "job").await;
-        assert_eq!(enabled, 1, "four failures do not pause");
+        assert_eq!(enabled, 1, "two failures do not pause");
         assert!(next.is_some());
         assert!(paused_reason(&job_payload_of(&pool, "job").await).is_none());
         assert_eq!(paused_incidents(&pool, "job", "open").await, 0);
 
-        fail_run(&pool, "job", "run-5", &same_failure(5)).await;
+        fail_run(&pool, "job", "run-3", &same_failure(3)).await;
         assert_eq!(job_row(&pool, "job").await, (0, None));
         let payload = job_payload_of(&pool, "job").await;
         assert_eq!(payload[PAUSED_REASON_KEY], PAUSE_REPEATED_FAILURE);
         assert!(payload[PAUSED_AT_KEY].as_str().is_some());
         assert_eq!(
             payload[PAUSED_SIGNATURE_KEY].as_str(),
-            Some(failure_signature(Some(&same_failure(5))).as_str())
+            Some(failure_signature(Some(&same_failure(3))).as_str())
         );
         assert!(payload.get("retry_at").is_none());
         assert_eq!(paused_incidents(&pool, "job", "open").await, 1);
-        assert_eq!(open_pause_items(&pool, "job").await, 1, "the owner is told once");
+        assert_eq!(
+            open_pause_items(&pool, "job").await,
+            1,
+            "the owner is told once"
+        );
+        // The pause replaces the per-failure item: the alert sweep has exactly one line to post,
+        // and it carries the failure's own first line, not its normalized signature.
+        let alerts = job_alerts(&pool, "job").await;
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert!(
+            alerts[0].item_id.starts_with("cron:paused:job:"),
+            "{alerts:?}"
+        );
+        assert!(
+            alerts[0].snippet.contains("failed after 3.5s"),
+            "{alerts:?}"
+        );
+        // Its next action is the resume route, the one way a paused job comes back.
+        assert!(
+            alerts[0].snippet.contains(&cron_resume_route("job")),
+            "{alerts:?}"
+        );
         // A paused job opens no new remediation: only the first failure's problem was queued.
         let events: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE kind = 'cron_problem'")
@@ -4997,7 +5222,7 @@ mod tests {
         for n in 1..CRON_BREAKER_THRESHOLD {
             fail_run(&pool, "job", &format!("run-{n}"), "disk full").await;
         }
-        fail_run(&pool, "job", "run-5", "network unreachable").await;
+        fail_run(&pool, "job", "run-last", "network unreachable").await;
         assert_eq!(job_row(&pool, "job").await.0, 1);
         assert!(paused_reason(&job_payload_of(&pool, "job").await).is_none());
         assert_eq!(paused_incidents(&pool, "job", "open").await, 0);
@@ -5017,6 +5242,12 @@ mod tests {
         assert_eq!(payload[PAUSED_REASON_KEY], PAUSE_UNCERTAIN_PUBLISH);
         assert_eq!(paused_incidents(&pool, "pub", "open").await, 1);
         assert_eq!(open_pause_items(&pool, "pub").await, 1);
+        let alerts = job_alerts(&pool, "pub").await;
+        assert_eq!(alerts.len(), 1, "one owner alert");
+        assert!(
+            alerts[0].snippet.contains(&cron_resume_route("pub")),
+            "{alerts:?}"
+        );
         let problems: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cron_problems WHERE job_id = 'pub'")
             .fetch_one(&pool)
             .await
@@ -5086,6 +5317,188 @@ mod tests {
         // One more identical failure after the resume does not pause again at once.
         fail_run(&pool, "job", "run-after", &same_failure(8)).await;
         assert_eq!(job_row(&pool, "job").await.0, 1);
+    }
+
+    /// The owner alerts the sweep would post now for `job`.
+    async fn job_alerts(pool: &SqlitePool, job: &str) -> Vec<crate::owner_alert::PendingAlert> {
+        crate::owner_alert::pending_alerts(pool, Utc::now())
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|alert| alert.author.as_deref() == Some(job))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn alternating_causes_never_trip_the_breaker() {
+        let pool = crate::storage::memory().await.unwrap();
+        insert_job(&pool, "job", 1, Some(Utc::now())).await;
+        for n in 1..=3 * CRON_BREAKER_THRESHOLD {
+            let cause = if n % 2 == 0 {
+                "LOGIN_FAILED kmong"
+            } else {
+                "disk full"
+            };
+            fail_run(&pool, "job", &format!("run-{n}"), cause).await;
+            assert_eq!(
+                job_row(&pool, "job").await.0,
+                1,
+                "run {n} keeps the job scheduled"
+            );
+        }
+        assert!(paused_reason(&job_payload_of(&pool, "job").await).is_none());
+        assert_eq!(paused_incidents(&pool, "job", "open").await, 0);
+        assert_eq!(open_pause_items(&pool, "job").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_publishing_job_pauses_only_after_its_pause_alert_was_delivered() {
+        let pool = crate::storage::memory().await.unwrap();
+        sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at, delivery_json) VALUES('pub', 'every 10m', '{\"command\":\"publish\",\"external_effect\":true}', 1, ?, '[]')")
+            .bind(Utc::now().to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        for n in 1..=CRON_BREAKER_THRESHOLD {
+            fail_run(&pool, "pub", &format!("run-{n}"), &same_failure(n)).await;
+        }
+        // The breaker tripped: the owner is told the pause is pending, the job keeps its
+        // schedule, and no pause incident is open while it is still enabled.
+        assert_eq!(
+            job_row(&pool, "pub").await.0,
+            1,
+            "not paused before the alert is out"
+        );
+        let payload = job_payload_of(&pool, "pub").await;
+        assert!(paused_reason(&payload).is_none());
+        let pending = payload[PAUSE_PENDING_AT_KEY].as_str().unwrap().to_owned();
+        let alerts = job_alerts(&pool, "pub").await;
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].item_id, paused_owner_item_id("pub", &pending));
+        // The job is still scheduled, so the pending notice does not send the owner to resume it.
+        assert!(
+            !alerts[0].snippet.contains(&cron_resume_route("pub")),
+            "{alerts:?}"
+        );
+        assert_eq!(paused_incidents(&pool, "pub", "open").await, 0);
+        // Another same-cause failure while the alert is undelivered neither pauses nor re-alerts.
+        fail_run(&pool, "pub", "run-undelivered", &same_failure(7)).await;
+        assert_eq!(job_row(&pool, "pub").await.0, 1);
+        assert_eq!(open_pause_items(&pool, "pub").await, 1);
+        assert_eq!(job_alerts(&pool, "pub").await.len(), 1);
+        assert_eq!(paused_incidents(&pool, "pub", "open").await, 0);
+        // Once the alert is delivered, the next same-cause failure pauses under that alert.
+        sqlx::query("INSERT INTO delivery_obligations(id, state, body, updated_at) VALUES(?, 'delivered', 'sent', ?)")
+            .bind(format!(
+                "{}{}",
+                crate::owner_alert::OBLIGATION_PREFIX,
+                paused_owner_item_id("pub", &pending)
+            ))
+            .bind(Utc::now().to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        fail_run(&pool, "pub", "run-delivered", &same_failure(8)).await;
+        assert_eq!(job_row(&pool, "pub").await, (0, None));
+        let payload = job_payload_of(&pool, "pub").await;
+        assert_eq!(payload[PAUSED_REASON_KEY], PAUSE_REPEATED_FAILURE);
+        assert_eq!(payload[PAUSED_AT_KEY].as_str(), Some(pending.as_str()));
+        assert!(payload.get(PAUSE_PENDING_AT_KEY).is_none());
+        assert!(payload.get(PAUSE_PENDING_SIGNATURE_KEY).is_none());
+        assert_eq!(open_pause_items(&pool, "pub").await, 1, "still one alert");
+        assert_eq!(paused_incidents(&pool, "pub", "open").await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_different_cause_drops_a_pending_pause_and_is_escalated() {
+        let pool = crate::storage::memory().await.unwrap();
+        sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at, delivery_json) VALUES('pub', 'every 10m', '{\"command\":\"publish\",\"external_effect\":true}', 1, ?, '[]')")
+            .bind(Utc::now().to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        for n in 1..=CRON_BREAKER_THRESHOLD {
+            fail_run(&pool, "pub", &format!("run-{n}"), &same_failure(n)).await;
+        }
+        assert!(job_payload_of(&pool, "pub").await[PAUSE_PENDING_AT_KEY].is_string());
+        fail_run(&pool, "pub", "run-other", "LOGIN_FAILED: session expired").await;
+        let payload = job_payload_of(&pool, "pub").await;
+        assert!(payload.get(PAUSE_PENDING_AT_KEY).is_none());
+        assert!(payload.get(PAUSE_PENDING_SIGNATURE_KEY).is_none());
+        assert_eq!(job_row(&pool, "pub").await.0, 1);
+        assert_eq!(
+            open_pause_items(&pool, "pub").await,
+            0,
+            "the pending notice is settled"
+        );
+        assert_eq!(paused_incidents(&pool, "pub", "open").await, 0);
+        // The new cause is escalated like a first failure: one owner item naming it.
+        let alerts = job_alerts(&pool, "pub").await;
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].item_id, "cron:job:pub");
+        assert!(alerts[0].snippet.contains("LOGIN_FAILED"), "{alerts:?}");
+    }
+
+    async fn finish_with_output(pool: &SqlitePool, job: &str, run: &str, output: &str) {
+        insert_running(pool, run, job, 1, Utc::now() + LEASE).await;
+        assert!(finish_run(pool, job, run, true, None, output, None)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_job_that_keeps_skipping_outside_its_window_is_retired() {
+        let pool = crate::storage::memory().await.unwrap();
+        insert_job(&pool, "gtm", 1, Some(Utc::now())).await;
+        let skip = "day 51: Outside the campaign window, skipping.";
+        finish_with_output(&pool, "gtm", "run-1", skip).await;
+        finish_with_output(&pool, "gtm", "run-2", "posted 3 items").await;
+        finish_with_output(&pool, "gtm", "run-3", skip).await;
+        finish_with_output(&pool, "gtm", "run-4", skip).await;
+        assert_eq!(
+            job_row(&pool, "gtm").await.0,
+            1,
+            "a real run breaks the streak"
+        );
+        finish_with_output(&pool, "gtm", "run-5", skip).await;
+        assert_eq!(job_row(&pool, "gtm").await, (0, None));
+        let payload = job_payload_of(&pool, "gtm").await;
+        assert!(payload[RETIRED_AT_KEY].as_str().is_some());
+        let lines: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM hub_log WHERE message LIKE '[크론 gtm]%'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(lines, 1, "retirement is one line");
+        assert!(!outside_window_skip("window resized; skipping nothing"));
+
+        // The owner re-enables it: the mark goes and the skips before the re-enable no longer
+        // count, so it takes three new skips to retire it again.
+        sqlx::query(
+            "UPDATE cron_runs SET finished_at = '2026-01-01T00:00:00Z' WHERE job_id = 'gtm'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE scheduled_jobs SET enabled = 1, next_run_at = ? WHERE id = 'gtm'")
+            .bind((Utc::now() + TimeDelta::hours(1)).to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        claim_due(&pool, Utc::now() - TimeDelta::seconds(1), 1)
+            .await
+            .unwrap();
+        let payload = job_payload_of(&pool, "gtm").await;
+        assert!(payload.get(RETIRED_AT_KEY).is_none());
+        assert!(payload[RETIRE_RESUMED_AT_KEY].is_string());
+        finish_with_output(&pool, "gtm", "run-6", skip).await;
+        finish_with_output(&pool, "gtm", "run-7", skip).await;
+        assert_eq!(job_row(&pool, "gtm").await.0, 1, "old skips do not count");
+        finish_with_output(&pool, "gtm", "run-8", skip).await;
+        assert_eq!(job_row(&pool, "gtm").await.0, 0);
+        let payload = job_payload_of(&pool, "gtm").await;
+        assert!(payload[RETIRED_AT_KEY].is_string());
+        assert!(payload.get(RETIRE_RESUMED_AT_KEY).is_none());
     }
 
     #[test]
