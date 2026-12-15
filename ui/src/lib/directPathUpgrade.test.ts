@@ -12,7 +12,6 @@ import {
   type AccountMachineView,
 } from "../remote/accountSession";
 import { createNoisePrimitives } from "../remote/noisePrimitives";
-import { remoteFetch } from "../remote/relayE2E";
 import { RemoteTerminal } from "../remote/RemoteTerminal";
 import { WEBRTC_OFFER_PATH } from "../remote/webrtcCarrier";
 import { FakeDirectHost, fakePeerFactory, httpJson, type FakePeerConnection } from "../remote/__fixtures__/fakeDirectHost";
