@@ -5911,6 +5911,11 @@ pub fn run_daemon_headless(
                 marker = "handover-probe",
                 "fixture lifecycle record"
             );
+            tracing::info!(
+                target: crate::daemon::logging::HANDOVER_TARGET,
+                marker = "handover-successor-probe",
+                "fixture handover record"
+            );
             if let Some(logging) = logging {
                 logging.finish().await?;
             }
@@ -6041,6 +6046,19 @@ pub fn run_daemon_headless(
                     crate::daemon::supervisor_linux::notify_ready();
                     result = Ok(());
                 }
+            }
+        }
+        // The process's stderr is a pipe nobody reads, so this record is the only trace of why it
+        // ended. A successor's goes to its handover log too.
+        if let Err(error) = &result {
+            if crate::daemon::logging::is_handover_successor() {
+                tracing::error!(
+                    target: crate::daemon::logging::HANDOVER_TARGET,
+                    %error,
+                    "Handover successor daemon exited with an error"
+                );
+            } else {
+                tracing::error!(%error, "Daemon exited with an error");
             }
         }
         if let Some(logging) = logging {
@@ -6985,6 +7003,40 @@ mod tests {
         );
         assert!(!String::from_utf8_lossy(&output.stdout).contains("reason="));
         assert!(!String::from_utf8_lossy(&output.stderr).contains("reason="));
+        // And: handover lifecycle records also reach the runtime dir's handover log, which before
+        // only received a successor's stdout and so stayed empty; other targets stay out of it.
+        assert!(
+            text.contains("marker=\"handover-successor-probe\""),
+            "daemon.log must keep the handover records too: {text}"
+        );
+        let handover_path = fixture
+            .path()
+            .join(crate::daemon::logging::HANDOVER_LOG_FILE);
+        let handover =
+            std::fs::read_to_string(&handover_path).expect("the handover log must exist");
+        assert!(
+            handover.lines().any(
+                |line| line.contains(crate::daemon::logging::HANDOVER_TARGET)
+                    && line.contains("marker=\"handover-successor-probe\"")
+            ),
+            "handover record missing from the handover log: {handover}"
+        );
+        assert!(
+            !handover.contains("marker=\"handover-probe\"") && !handover.contains("reason="),
+            "records of other targets leaked into the handover log: {handover}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&handover_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

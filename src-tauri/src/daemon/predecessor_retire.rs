@@ -257,7 +257,10 @@ async fn inspect_blocking(pid: u32) -> Result<ProcessView, ProcError> {
 }
 
 #[cfg(unix)]
-async fn pids_running_blocking(signal: &Arc<dyn PredecessorSignal>, executable: &Path) -> HashSet<u32> {
+async fn pids_running_blocking(
+    signal: &Arc<dyn PredecessorSignal>,
+    executable: &Path,
+) -> HashSet<u32> {
     let signal = Arc::clone(signal);
     let executable = executable.to_path_buf();
     crate::ipc::run_blocking(move || Ok(signal.pids_running(&executable)))
@@ -294,7 +297,9 @@ fn executable_path(pid: u32) -> Option<PathBuf> {
     let capacity = u32::try_from(buffer.len()).ok()?;
     // SAFETY: proc_pidpath writes at most `capacity` bytes into `buffer`.
     let written = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), capacity) };
-    let written = usize::try_from(written).ok().filter(|written| *written > 0)?;
+    let written = usize::try_from(written)
+        .ok()
+        .filter(|written| *written > 0)?;
     buffer.truncate(written);
     Some(PathBuf::from(std::ffi::OsString::from_vec(buffer)))
 }
@@ -320,7 +325,13 @@ fn resident_bytes(pid: u32) -> Option<u64> {
     let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
     // SAFETY: the buffer is exactly one proc_taskinfo, which is what PROC_PIDTASKINFO writes.
     let written = unsafe {
-        libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, info.as_mut_ptr().cast(), size)
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
     };
     // SAFETY: the struct was zero-initialised, and a full-size answer overwrote all of it.
     (written == size).then(|| unsafe { info.assume_init() }.pti_resident_size)
@@ -387,13 +398,25 @@ async fn generation_sessions(peer: &LegacyPeer) -> Result<GenerationSessions, St
         DaemonResponse::ListSessionsOk { sessions, .. } => sessions,
         other => return Err(format!("Unexpected answer listing sessions: {other:?}")),
     };
-    let live = match peer.send_request(&DaemonRequest::DescribeLiveSessions).await? {
+    let live = match peer
+        .send_request(&DaemonRequest::DescribeLiveSessions)
+        .await?
+    {
         DaemonResponse::DescribeLiveSessionsOk { sessions, .. } => sessions,
-        other => return Err(format!("Unexpected answer describing live sessions: {other:?}")),
+        other => {
+            return Err(format!(
+                "Unexpected answer describing live sessions: {other:?}"
+            ))
+        }
     };
-    let own: BTreeMap<String, LiveSessionKind> =
-        live.into_iter().map(|session| (session.backend_id, session.kind)).collect();
-    let inherited = listed.into_iter().filter(|id| !own.contains_key(id)).collect();
+    let own: BTreeMap<String, LiveSessionKind> = live
+        .into_iter()
+        .map(|session| (session.backend_id, session.kind))
+        .collect();
+    let inherited = listed
+        .into_iter()
+        .filter(|id| !own.contains_key(id))
+        .collect();
     Ok(GenerationSessions { own, inherited })
 }
 
@@ -567,7 +590,11 @@ impl DaemonSessionService {
         check_identity(pid, start).await?;
 
         let sessions = generation_sessions(&peer).await.map_err(|error| {
-            refusal(PREDECESSOR_UNREACHABLE, error, Some(serde_json::json!({ "pid": pid })))
+            refusal(
+                PREDECESSOR_UNREACHABLE,
+                error,
+                Some(serde_json::json!({ "pid": pid })),
+            )
         })?;
         let confirmed: BTreeSet<&String> = confirm_sessions.iter().collect();
         let inherited: Vec<&String> = confirmed
@@ -633,7 +660,9 @@ impl DaemonSessionService {
         let stranded: Vec<&String> = sessions
             .inherited
             .iter()
-            .filter(|id| peer.contains_session(id) && !others.iter().any(|other| other.contains_session(id)))
+            .filter(|id| {
+                peer.contains_session(id) && !others.iter().any(|other| other.contains_session(id))
+            })
             .collect();
         if !stranded.is_empty() {
             return Err(Box::new(refusal(
@@ -656,7 +685,12 @@ impl DaemonSessionService {
         let mut remaining = Vec::new();
         for id in &listed {
             match self.drain_retained_session_locked(id, paired_hosts).await {
-                Ok(true) => results.push(session_result(id, RetireSessionOutcome::Drained, None, None)),
+                Ok(true) => results.push(session_result(
+                    id,
+                    RetireSessionOutcome::Drained,
+                    None,
+                    None,
+                )),
                 Ok(false) => remaining.push(id.clone()),
                 Err(error) => {
                     tracing::warn!(session_id = %id, %error, "Drain before retirement failed; restoring after the predecessor exits");
@@ -675,7 +709,12 @@ impl DaemonSessionService {
                     self.prune_from_dead_peers(&peer, id).await;
                 }
                 let restored = match recovered {
-                    Ok(()) if self.session_router.find_legacy_peer_for_session(id).is_none() => {
+                    Ok(())
+                        if self
+                            .session_router
+                            .find_legacy_peer_for_session(id)
+                            .is_none() =>
+                    {
                         session_result(id, RetireSessionOutcome::Restored, None, None)
                     }
                     Ok(()) => session_result(
@@ -726,12 +765,8 @@ impl DaemonSessionService {
             if !other.contains_session(id) || !other.confirmed_dead().await {
                 continue;
             }
-            other.remove_session(id);
-            if let Err(error) = other.persist_sessions().await {
+            if let Err(error) = self.session_router.forget_dead_route(&other, id).await {
                 tracing::warn!(session_id = id, %error, "Restored a retired generation's session but could not prune a dead generation's route");
-            }
-            if other.session_ids().is_empty() {
-                self.session_router.remove_legacy_peer(&other);
             }
         }
     }
@@ -773,7 +808,9 @@ impl DaemonSessionService {
         }
         let manifest_path = peer.socket_path().with_file_name("handover_routes.json");
         let manifest = crate::ipc::run_blocking(move || {
-            Ok(crate::daemon::manifest::HandoverManifest::load_from_path(&manifest_path))
+            Ok(crate::daemon::manifest::HandoverManifest::load_from_path(
+                &manifest_path,
+            ))
         })
         .await
         .unwrap_or_default();
@@ -812,11 +849,21 @@ impl DaemonSessionService {
                 .map_err(crate::ipc::IpcError::internal)
         })
         .await
-        .map_err(|error| refusal(PREDECESSOR_IDENTITY, error.to_string(), Some(serde_json::json!({ "pid": pid }))))?;
+        .map_err(|error| {
+            refusal(
+                PREDECESSOR_IDENTITY,
+                error.to_string(),
+                Some(serde_json::json!({ "pid": pid })),
+            )
+        })?;
         let pin = tokio::net::UnixStream::connect(peer.socket_path())
             .await
             .map_err(|error| {
-                refusal(PREDECESSOR_UNREACHABLE, error.to_string(), Some(serde_json::json!({ "pid": pid })))
+                refusal(
+                    PREDECESSOR_UNREACHABLE,
+                    error.to_string(),
+                    Some(serde_json::json!({ "pid": pid })),
+                )
             })?;
         let served_by = signal.peer_pid(&pin);
         if served_by != Some(pid) {
@@ -846,7 +893,11 @@ impl DaemonSessionService {
         }
 
         signal.terminate(pid).map_err(|error| {
-            refusal(PREDECESSOR_SIGNAL_FAILED, error.to_string(), Some(serde_json::json!({ "pid": pid })))
+            refusal(
+                PREDECESSOR_SIGNAL_FAILED,
+                error.to_string(),
+                Some(serde_json::json!({ "pid": pid })),
+            )
         })?;
         tracing::info!(pid, start, "Sent SIGTERM to an older daemon generation");
 
@@ -887,7 +938,9 @@ async fn check_identity(pid: u32, start: u64) -> Result<ProcessView, Box<Refusal
         Ok(process) => Err(Box::new(refusal(
             PREDECESSOR_IDENTITY,
             "The pid now names a different process than the one confirmed",
-            Some(serde_json::json!({ "pid": pid, "expectedStart": start, "actualStart": process.start })),
+            Some(
+                serde_json::json!({ "pid": pid, "expectedStart": start, "actualStart": process.start }),
+            ),
         ))),
         Err(ProcError::Vanished) => Err(Box::new(refusal(
             PREDECESSOR_NOT_FOUND,

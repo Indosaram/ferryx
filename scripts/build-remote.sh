@@ -6,7 +6,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 
 usage() {
   cat >&2 <<'MSG'
-usage: scripts/build-remote.sh <slug> -- <command...>
+usage: scripts/build-remote.sh [--os <linux|darwin|win32>] <slug> -- <command...>
+  --os      pick only a host of that OS (forwarded to the picker; FERRYX_BUILD_OS
+            in the environment reaches the picker as well)
   <slug>    short name for this run, used in the log path (lowercase, - only)
   command   executed on the picked host, via that host's transport
 exit: remote status; 2 usage, 3 no idle host, 4 no roster, 5 claim not ours, 1 untrusted status
@@ -14,6 +16,12 @@ MSG
   exit 2
 }
 
+pick_os=""
+if [ "${1:-}" = "--os" ]; then
+  # An explicit empty value is a usage error, never a silently disabled filter.
+  [ $# -ge 2 ] && [ -n "$2" ] || usage
+  pick_os=$2; shift 2
+fi
 [ $# -ge 3 ] || usage
 slug=$1; shift
 [ "$1" = "--" ] || usage
@@ -28,7 +36,7 @@ PICK=$HERE/pick-build-host.sh
 # moment the picker exits. The picker has always honoured this variable.
 owner=$$
 export FERRYX_BUILD_OWNER_PID=$owner
-host=$("$PICK")
+if [ -n "$pick_os" ]; then host=$("$PICK" --os "$pick_os"); else host=$("$PICK"); fi
 rc=$?
 case "$rc" in
   0) ;;

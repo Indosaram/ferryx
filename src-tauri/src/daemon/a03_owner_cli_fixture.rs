@@ -406,7 +406,9 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_LANE_LIFECYCLE_CAPABILITY);
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY);
             }
-            if server.remote_state.vault_remote_lease_ready() {
+            // get_capabilities appends these after the named set, for a machine Control device,
+            // on the same predicates.
+            if server.remote_state.machine_services.is_some() && server.remote_state.vault_remote_lease_ready() {
                 capabilities.push(crate::vault::VAULT_REMOTE_LEASE_CAPABILITY);
             }
             #[cfg(feature = "remote-desktop")]

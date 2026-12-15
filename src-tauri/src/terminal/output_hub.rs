@@ -1529,7 +1529,7 @@ impl TerminalOutputHub {
         }
     }
 
-    const SCREEN_MIRROR_MAX_SCROLLBACK_BYTES: usize = 8 * 1024 * 1024;
+    pub(crate) const SCREEN_MIRROR_MAX_SCROLLBACK_BYTES: usize = 8 * 1024 * 1024;
 
     /// The byte ceiling the session's screen mirror enforces for `ceiling`. The mirror only keeps
     /// `MIRROR_SCROLLBACK_LINES` (2,000) rows for full-attach seeds and visible-screen snapshots,

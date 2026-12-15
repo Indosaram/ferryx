@@ -206,6 +206,30 @@ impl RemoteTerminalMirror {
         })
     }
 
+    /// A mirror that is only read at its bottom screen, never scrolled: the reference-chat screen
+    /// cache's reconstructions. Its scrollback is bounded like the hub's per-session
+    /// `ScreenMirror` (`screen_mirror::MIRROR_SCROLLBACK_LINES` rows, at most
+    /// `TerminalOutputHub::SCREEN_MIRROR_MAX_SCROLLBACK_BYTES`) instead of the 50,000-line,
+    /// 64 MiB default a scrollable viewer gets, because the cache keeps one per polled session
+    /// for a minute after its last read. A resize only pulls rows back from the bottom of
+    /// scrollback, so the screen such a read renders is unchanged. This assumes every pane is
+    /// shorter than that 2,000-row scrollback cap.
+    pub fn for_screen_reads(cols: u16, rows: u16) -> Result<Self, NativeTerminalError> {
+        let mut mirror = Self::new(cols, rows)?;
+        mirror.engine.set_scrollback_limit_lines(Some(
+            crate::terminal::screen_mirror::MIRROR_SCROLLBACK_LINES,
+        ))?;
+        mirror.engine.set_scrollback_limit_bytes(Some(
+            crate::terminal::output_hub::TerminalOutputHub::SCREEN_MIRROR_MAX_SCROLLBACK_BYTES,
+        ))?;
+        Ok(mirror)
+    }
+
+    /// The scrollback byte limit the parser enforces; `None` means unlimited.
+    pub fn scrollback_limit_bytes(&self) -> Result<Option<usize>, NativeTerminalError> {
+        self.engine.scrollback_limit_bytes()
+    }
+
     /// Records output or another change at `now`; idle compression restarts its delay.
     pub fn mark_activity(&mut self, now: Instant) {
         self.compression.mark_activity(now);
@@ -1525,6 +1549,36 @@ mod tests {
         }
         mirror.feed(input.as_bytes()).expect("feed");
         assert!(mirror.engine.scrollback_rows().unwrap() >= 29_000);
+    }
+
+    #[test]
+    fn a_screen_read_mirror_bounds_its_scrollback_like_the_hub_mirror() {
+        let lines = crate::terminal::screen_mirror::MIRROR_SCROLLBACK_LINES;
+        let mut mirror = RemoteTerminalMirror::for_screen_reads(40, 5).expect("mirror");
+        assert_eq!(
+            mirror.scrollback_limit_bytes().expect("limit"),
+            Some(
+                crate::terminal::output_hub::TerminalOutputHub::SCREEN_MIRROR_MAX_SCROLLBACK_BYTES
+            )
+        );
+        let mut input = String::new();
+        for i in 0..(lines * 3) {
+            input.push_str(&format!("{i}\r\n"));
+        }
+        mirror.feed(input.as_bytes()).expect("feed");
+        // libghostty prunes whole pages, so the row count may exceed the limit by part of one
+        // page; the 50,000-line default would have kept every one of the 6,000 rows.
+        let kept = mirror.engine.scrollback_rows().unwrap();
+        assert!(kept <= lines * 2, "kept {kept} scrollback rows");
+        // The screen itself still shows the newest output.
+        let newest = format!("{}", lines * 3 - 1);
+        let screen: String = match mirror.full_frame().expect("frame") {
+            RemoteGridFrame::Grid { lines, .. } | RemoteGridFrame::GridDiff { lines, .. } => lines
+                .iter()
+                .flat_map(|line| line.runs.iter().map(|run| run.text.clone()))
+                .collect(),
+        };
+        assert!(screen.contains(&newest), "{screen:?}");
     }
 
     fn first_line(frame: &RemoteGridFrame) -> &RemoteGridLine {

@@ -1924,7 +1924,10 @@ async fn test_transfer_sessions_excludes_remote_sessions_from_handover() {
 /// every line the client received after `attachOk`, once the relay ended.
 async fn legacy_status_dedup_relay(frames: Vec<String>) -> Vec<serde_json::Value> {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::Builder::new().prefix("fx").tempdir_in("/tmp").unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("fx")
+        .tempdir_in("/tmp")
+        .unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.path().join("daemon.sock");
     let listener = UnixListener::bind(&path).unwrap();
@@ -1932,8 +1935,16 @@ async fn legacy_status_dedup_relay(frames: Vec<String>) -> Vec<serde_json::Value
         let (stream, _) = listener.accept().await.unwrap();
         let (read, mut write) = stream.into_split();
         let mut lines = BufReader::new(read).lines();
-        assert!(lines.next_line().await.unwrap().unwrap().contains("handshake"));
-        write.write_all(b"{\"type\":\"handshakeOk\",\"version\":3,\"pid\":1,\"epoch\":1}\n").await.unwrap();
+        assert!(lines
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("handshake"));
+        write
+            .write_all(b"{\"type\":\"handshakeOk\",\"version\":3,\"pid\":1,\"epoch\":1}\n")
+            .await
+            .unwrap();
         assert!(lines.next_line().await.unwrap().unwrap().contains("attach"));
         write.write_all(b"{\"type\":\"attachOk\",\"epoch\":1,\"sessionId\":\"s\",\"startSequence\":null,\"endSequence\":null,\"gap\":null,\"history\":\"\"}\n").await.unwrap();
         for frame in frames {
@@ -1951,24 +1962,48 @@ async fn legacy_status_dedup_relay(frames: Vec<String>) -> Vec<serde_json::Value
     // Kept open for the whole relay: closing it would read as a client disconnect.
     let (_client_input, mut relay_reader) = tokio::io::duplex(64);
     let relay = tokio::spawn(async move {
-        peer.attach_and_stream("s", None, &mut relay_writer, &mut relay_reader, agent_states, agent_hub).await
+        peer.attach_and_stream(
+            "s",
+            None,
+            &mut relay_writer,
+            &mut relay_reader,
+            agent_states,
+            agent_hub,
+        )
+        .await
     });
     let mut received = Vec::new();
     let mut lines = BufReader::new(client_side).lines();
     tokio::time::timeout(Duration::from_secs(10), async {
-        assert!(lines.next_line().await.unwrap().unwrap().contains("attachOk"));
+        assert!(lines
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("attachOk"));
         while let Some(line) = lines.next_line().await.unwrap() {
             received.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
         }
     })
     .await
     .expect("the relay must end after the predecessor's exit frame");
-    tokio::time::timeout(Duration::from_secs(5), relay).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), relay)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     legacy.abort();
     received
 }
 
-fn legacy_status_frame(state: &str, generation: u64, failure: serde_json::Value, replay_gap: serde_json::Value, host: &str, cursor: u64) -> String {
+fn legacy_status_frame(
+    state: &str,
+    generation: u64,
+    failure: serde_json::Value,
+    replay_gap: serde_json::Value,
+    host: &str,
+    cursor: u64,
+) -> String {
     serde_json::json!({
         "type": "remoteStatus", "sessionId": "s", "state": state, "generation": generation,
         "failure": failure, "replayGap": replay_gap,
@@ -1978,7 +2013,8 @@ fn legacy_status_frame(state: &str, generation: u64, failure: serde_json::Value,
 }
 
 fn legacy_output_frame(sequence: u64) -> String {
-    serde_json::json!({"type":"output","sessionId":"s","sequence":sequence,"data":"eA=="}).to_string()
+    serde_json::json!({"type":"output","sessionId":"s","sequence":sequence,"data":"eA=="})
+        .to_string()
 }
 
 const LEGACY_EXIT_FRAME: &str = "{\"type\":\"exit\",\"sessionId\":\"s\",\"exitCode\":0}";
@@ -1987,20 +2023,46 @@ const LEGACY_EXIT_FRAME: &str = "{\"type\":\"exit\",\"sessionId\":\"s\",\"exitCo
 async fn legacy_status_dedup_forwards_one_of_a_thousand_identical_statuses_and_every_output() {
     let mut frames = Vec::new();
     for sequence in 1..=1000 {
-        frames.push(legacy_status_frame("connected", 1, serde_json::Value::Null, serde_json::Value::Null, "host", 0));
+        frames.push(legacy_status_frame(
+            "connected",
+            1,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            "host",
+            0,
+        ));
         frames.push(legacy_output_frame(sequence));
     }
     frames.push(LEGACY_EXIT_FRAME.to_string());
     let received = legacy_status_dedup_relay(frames).await;
-    let statuses: Vec<_> = received.iter().filter(|frame| frame["type"] == "remoteStatus").collect();
-    assert_eq!(statuses.len(), 1, "identical statuses must collapse to the first");
-    assert_eq!(received[0]["type"], "remoteStatus", "the first status is forwarded before any later frame");
-    let sequences: Vec<u64> = received.iter()
+    let statuses: Vec<_> = received
+        .iter()
+        .filter(|frame| frame["type"] == "remoteStatus")
+        .collect();
+    assert_eq!(
+        statuses.len(),
+        1,
+        "identical statuses must collapse to the first"
+    );
+    assert_eq!(
+        received[0]["type"], "remoteStatus",
+        "the first status is forwarded before any later frame"
+    );
+    let sequences: Vec<u64> = received
+        .iter()
         .filter(|frame| frame["type"] == "output")
         .map(|frame| frame["sequence"].as_u64().unwrap())
         .collect();
-    assert_eq!(sequences, (1..=1000).collect::<Vec<_>>(), "every output arrives, in order");
-    assert_eq!(received.last().unwrap()["type"], "exit", "exit is forwarded last");
+    assert_eq!(
+        sequences,
+        (1..=1000).collect::<Vec<_>>(),
+        "every output arrives, in order"
+    );
+    assert_eq!(
+        received.last().unwrap()["type"],
+        "exit",
+        "exit is forwarded last"
+    );
     assert_eq!(received.len(), 1002);
 }
 
@@ -2011,16 +2073,67 @@ async fn legacy_status_dedup_forwards_each_real_change_once_and_ignores_the_curs
     let gap = json!({"requestedAfterCursor":"1","availableFromCursor":"9"});
     let statuses = [
         // (frame, forwarded)
-        (legacy_status_frame("connected", 1, Null, Null, "host", 0), true),
-        (legacy_status_frame("connected", 1, Null, Null, "host", 0), false),
-        (legacy_status_frame("connected", 1, Null, Null, "host", 4096), false),
-        (legacy_status_frame("reconnecting", 1, Null, Null, "host", 4096), true),
-        (legacy_status_frame("reconnecting", 2, Null, Null, "host", 4096), true),
-        (legacy_status_frame("reconnecting", 2, failure.clone(), Null, "host", 4096), true),
-        (legacy_status_frame("reconnecting", 2, failure.clone(), gap.clone(), "host", 4096), true),
-        (legacy_status_frame("reconnecting", 2, failure.clone(), gap.clone(), "other-host", 4096), true),
-        (legacy_status_frame("reconnecting", 2, failure.clone(), gap.clone(), "other-host", 8192), false),
-        (legacy_status_frame("reconnecting", 2, failure, gap, "other-host", 8192), false),
+        (
+            legacy_status_frame("connected", 1, Null, Null, "host", 0),
+            true,
+        ),
+        (
+            legacy_status_frame("connected", 1, Null, Null, "host", 0),
+            false,
+        ),
+        (
+            legacy_status_frame("connected", 1, Null, Null, "host", 4096),
+            false,
+        ),
+        (
+            legacy_status_frame("reconnecting", 1, Null, Null, "host", 4096),
+            true,
+        ),
+        (
+            legacy_status_frame("reconnecting", 2, Null, Null, "host", 4096),
+            true,
+        ),
+        (
+            legacy_status_frame("reconnecting", 2, failure.clone(), Null, "host", 4096),
+            true,
+        ),
+        (
+            legacy_status_frame(
+                "reconnecting",
+                2,
+                failure.clone(),
+                gap.clone(),
+                "host",
+                4096,
+            ),
+            true,
+        ),
+        (
+            legacy_status_frame(
+                "reconnecting",
+                2,
+                failure.clone(),
+                gap.clone(),
+                "other-host",
+                4096,
+            ),
+            true,
+        ),
+        (
+            legacy_status_frame(
+                "reconnecting",
+                2,
+                failure.clone(),
+                gap.clone(),
+                "other-host",
+                8192,
+            ),
+            false,
+        ),
+        (
+            legacy_status_frame("reconnecting", 2, failure, gap, "other-host", 8192),
+            false,
+        ),
     ];
     let mut frames = Vec::new();
     let mut expected = Vec::new();
@@ -2043,35 +2156,66 @@ async fn legacy_status_dedup_forwards_each_real_change_once_and_ignores_the_curs
 async fn legacy_status_dedup_watch_loop_sends_no_event_for_cursor_only_updates() {
     use crate::terminal::remote::RemoteConnectionState as S;
     let dir = tempfile::tempdir().unwrap();
-    let daemon = DaemonServer::new_with_paths(Some(dir.path().join("config")), Some(dir.path().join("auth")));
-    let descriptor = serde_json::from_value(handover_persistence_record("cursor-ssh", "cursor-target")["descriptor"].clone()).unwrap();
-    daemon.terminal_service.remote().live_import(crate::terminal::remote::RemoteExportState {
-        descriptor, generation: 1, pending_size: None, pid: None, bridge_transfer: None,
-    }, None).unwrap();
-    let entry = daemon.terminal_service.remote().entry_for_test("cursor-ssh").unwrap();
+    let daemon = DaemonServer::new_with_paths(
+        Some(dir.path().join("config")),
+        Some(dir.path().join("auth")),
+    );
+    let descriptor = serde_json::from_value(
+        handover_persistence_record("cursor-ssh", "cursor-target")["descriptor"].clone(),
+    )
+    .unwrap();
+    daemon
+        .terminal_service
+        .remote()
+        .live_import(
+            crate::terminal::remote::RemoteExportState {
+                descriptor,
+                generation: 1,
+                pending_size: None,
+                pid: None,
+                bridge_transfer: None,
+            },
+            None,
+        )
+        .unwrap();
+    let entry = daemon
+        .terminal_service
+        .remote()
+        .entry_for_test("cursor-ssh")
+        .unwrap();
     // A disconnected session passes the "disconnected_checked" barrier once per loop iteration,
     // which tells the test exactly when each update has been handled.
     entry.state.lock().details.state = S::Disconnected;
     entry.notify_for_test();
     let (reached, mut stages) = tokio::sync::mpsc::unbounded_channel();
     let barrier = Arc::new(crate::daemon::session_service::SettlementTestBarrier {
-        reached, proceed: tokio::sync::Semaphore::new(0),
+        reached,
+        proceed: tokio::sync::Semaphore::new(0),
     });
     let mut events = daemon.remote_event_tx.subscribe();
-    crate::daemon::session_service::SETTLEMENT_TEST_BARRIER.scope(barrier.clone(), async {
-        daemon.session_service.watch_remote_session("cursor-ssh").unwrap();
-    }).await;
+    crate::daemon::session_service::SETTLEMENT_TEST_BARRIER
+        .scope(barrier.clone(), async {
+            daemon
+                .session_service
+                .watch_remote_session("cursor-ssh")
+                .unwrap();
+        })
+        .await;
     settlement_stage(&mut stages, "disconnected_checked").await;
     let first = events.try_recv().expect("the first status is always sent");
     assert_eq!(first.event, "terminal_remote_status");
     assert_eq!(first.payload["state"], "disconnected");
     assert!(events.try_recv().is_err());
     for cursor in 1..=100u64 {
-        entry.state.lock().details.descriptor.remote_cursor = crate::ssh::bridge::RemoteCursor(cursor);
+        entry.state.lock().details.descriptor.remote_cursor =
+            crate::ssh::bridge::RemoteCursor(cursor);
         entry.notify_for_test();
         barrier.proceed.add_permits(1);
         settlement_stage(&mut stages, "disconnected_checked").await;
-        assert!(events.try_recv().is_err(), "cursor-only update {cursor} must not send an event");
+        assert!(
+            events.try_recv().is_err(),
+            "cursor-only update {cursor} must not send an event"
+        );
     }
     entry.state.lock().details.generation = 2;
     entry.notify_for_test();
