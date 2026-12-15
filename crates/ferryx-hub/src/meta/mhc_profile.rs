@@ -164,10 +164,10 @@ owner and nothing must be recorded. To change the record, end the reply with one
 {\"add\":[{\"kind\":\"risk\",\"text\":\"...\",\"source\":\"observed\",\"evidence\":[\"...\"],\"followUpAt\":\"...\"}],\"close\":[{\"id\":\"R12\",\"reason\":\"done\"}]}
 ```
 
-The hub strips the block before the owner sees anything. `kind` is one of `blocker`, `risk`,
-`dependency` or `opportunity`; `source` is `observed` or `inferred`; `reason` is `done` or
-`superseded`; `evidence` and `followUpAt` are optional. To act, call `supervisor_submit_work`
-(it waits for the owner).
+The hub strips the block before the owner sees anything. `kind` is one of
+`goal|decision|blocker|risk|note`; dependencies and opportunities worth remembering are recorded
+as `note`. `source` is `observed` or `inferred`; `reason` is `done` or `superseded`; `evidence`
+and `followUpAt` are optional. To act, call `supervisor_submit_work` (it waits for the owner).
 
 Messages starting `[PROJECT_BRIEF]` ask for the Projects section of the owner's brief: group by
 project, blockers and risks first, at most 10 lines, in the owner's language, `NO_REPLY` if
@@ -1650,6 +1650,20 @@ mod tests {
         ] {
             assert!(section.contains(token), "missing token {token}");
         }
+        // The record block teaches the kinds the hub's record store parses, not the finding
+        // line tags: a kind the store rejects would make every taught record block invalid.
+        let kinds = ["goal", "decision", "blocker", "risk", "note"];
+        for kind in kinds {
+            assert!(
+                crate::supervisor::project_record::Kind::parse(kind).is_ok(),
+                "record store must accept taught kind {kind}"
+            );
+        }
+        let kind_list = kinds.join("|");
+        assert!(
+            section.contains(&kind_list),
+            "missing record kind list {kind_list}"
+        );
         println!("--- SECTION BEGIN ---\n{section}\n--- SECTION END ---");
         assert!(section.lines().count() < 45, "must be under 45 lines");
     }
