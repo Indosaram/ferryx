@@ -573,7 +573,7 @@ const TOOL_NAMES: &[&str] = &[
     "[web_search:",
 ];
 
-fn stack_trace() -> &'static Regex {
+pub(crate) fn stack_trace() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?m)^\s*at .*:\d+").expect("static regex"))
 }

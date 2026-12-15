@@ -630,15 +630,22 @@ pub fn parse_due_at(text: &str, sent_at: DateTime<Utc>) -> Option<DateTime<Utc>>
 }
 
 pub const DIGEST_JOB_ID: &str = "omon:inbox-digest";
-/// Conversations shown per digest section; the rest collapse into one count line.
-const DIGEST_MAX_GROUPS: usize = 15;
-/// Conversations shown in the owner section; the rest collapse into one count line.
+/// Conversations shown in the owner section; the rest join the overflow line.
 const DIGEST_OWNER_MAX_GROUPS: usize = 10;
 /// An open owner item older than this is not listed in the digest unless it has a due date
 /// still ahead: the owner has seen its alert, and an item that old is settled elsewhere.
 const DIGEST_OWNER_STALE_HOURS: i64 = 72;
-/// Recent message previews kept per conversation.
-const DIGEST_PREVIEWS: usize = 2;
+/// Open bot items newer than this are counted on the digest's bot line.
+const DIGEST_BOT_HOURS: i64 = 72;
+/// Bot conversations named on the bot line.
+const DIGEST_BOT_NAMES: usize = 3;
+/// The whole digest, in bytes of Slack text ([`slack_len`]), so it stays one Slack message
+/// (`chat::mrkdwn::MESSAGE_LIMIT` is 3900 bytes) after the mrkdwn conversion and escaping.
+const DIGEST_MAX_BYTES: usize = 3500;
+/// The cron and sign-in part of the digest, so the owner's own items always keep room.
+const DIGEST_TAIL_MAX_BYTES: usize = 1500;
+/// Characters of what to do on one owner line.
+const DIGEST_WHAT_CHARS: usize = 80;
 
 #[derive(sqlx::FromRow)]
 struct DigestRow {
@@ -646,8 +653,10 @@ struct DigestRow {
     author: Option<String>,
     title: Option<String>,
     snippet: String,
-    received_at: String,
     link: Option<String>,
+    /// `inbox_decisions.proposed_action`: what to do, when the classifier said it.
+    action: Option<String>,
+    due_at: Option<String>,
 }
 
 struct DigestGroup {
@@ -655,8 +664,10 @@ struct DigestGroup {
     name: String,
     who: Option<String>,
     count: usize,
-    latest: String,
-    previews: Vec<String>,
+    /// The newest proposed action of the conversation, else its newest message.
+    what: Option<String>,
+    /// The earliest due date of the conversation's items.
+    due: Option<DateTime<Utc>>,
     link: Option<String>,
 }
 
@@ -680,25 +691,74 @@ fn digest_key(row: &DigestRow) -> String {
     }
 }
 
-/// `at` as month/day hour:minute in the owner's time zone.
-fn local_short(at: &str) -> String {
-    let zone = crate::locale::current().timezone;
-    DateTime::parse_from_rfc3339(at)
-        .map(|d| d.with_timezone(&zone).format("%m/%d %H:%M").to_string())
-        .unwrap_or_else(|_| at.to_owned())
+/// `text` as one plain line of at most `max_chars` characters: terminal escape sequences and
+/// stack-trace frames are removed, so a pasted log never reaches the owner raw.
+fn digest_text_line(text: &str, max_chars: usize) -> String {
+    let plain = crate::cron_remediate::strip_ansi(text);
+    let frame = crate::report_gate::stack_trace();
+    let kept: Vec<&str> = plain.lines().filter(|line| !frame.is_match(line)).collect();
+    crate::owner_alert::one_line(&kept.join("\n"), max_chars)
 }
 
-/// Rows arrive newest first; one entry per conversation keeps the newest previews and link.
+/// Where the owner reads the full list: the hub dashboard at the configured tracker address.
+fn dashboard_link() -> Option<String> {
+    dashboard_url(&crate::hub_env::var("FERRYX_HUB_TRACKER_ADDR").ok()?)
+}
+
+/// The dashboard URL of tracker address `addr` (`host:port` or a full URL), or None when the
+/// owner cannot open it from Slack: a loopback or unspecified address only works on the hub's
+/// own machine.
+fn dashboard_url(addr: &str) -> Option<String> {
+    let addr = addr.trim().trim_end_matches('/');
+    let (authority, url) = match addr.split_once("://") {
+        Some((_, rest)) => (rest, format!("{addr}/")),
+        None => (addr, format!("http://{addr}/")),
+    };
+    let authority = authority.split('/').next().unwrap_or_default();
+    let ip = authority
+        .parse::<std::net::SocketAddr>()
+        .map(|socket| socket.ip())
+        .or_else(|_| authority.trim_matches(['[', ']']).parse::<std::net::IpAddr>());
+    let local = match ip {
+        Ok(ip) => ip.is_loopback() || ip.is_unspecified(),
+        Err(_) => {
+            let host = authority.rsplit_once(':').map_or(authority, |(host, _)| host);
+            host.is_empty() || host.eq_ignore_ascii_case("localhost")
+        }
+    };
+    (!local).then_some(url)
+}
+
+/// Bytes `text` takes in Slack once converted to mrkdwn, where `&`, `<` and `>` are escaped.
+fn slack_len(text: &str) -> usize {
+    crate::chat::mrkdwn::to_mrkdwn(text).len()
+}
+
+/// The line that counts the items a section leaves out, with the dashboard link if there is one.
+fn overflow_line(count: usize) -> String {
+    let locale = crate::locale::current();
+    let mut line = if locale.is_korean() {
+        format!("- 외 {count}건")
+    } else {
+        format!("- +{count} more")
+    };
+    if let Some(link) = dashboard_link() {
+        line.push_str(&if locale.is_korean() {
+            format!(" — 전체 목록: {link}")
+        } else {
+            format!(" — full list: {link}")
+        });
+    }
+    line
+}
+
+/// Rows arrive newest first; one entry per conversation keeps the newest action or message,
+/// the earliest due date and the newest link.
 fn group_digest_rows(rows: Vec<DigestRow>) -> Vec<DigestGroup> {
-    use crate::owner_alert::one_line;
     let mut groups: Vec<DigestGroup> = Vec::new();
+    let mut actions: Vec<Option<String>> = Vec::new();
     for row in rows {
         let key = digest_key(&row);
-        let snippet = match row.source.as_str() {
-            "cron" => strip_cron_boilerplate(&row.snippet),
-            _ => row.snippet.as_str(),
-        };
-        let preview = one_line(snippet, 80);
         let index = match groups
             .iter()
             .position(|g| g.source == row.source && g.name == key)
@@ -708,17 +768,18 @@ fn group_digest_rows(rows: Vec<DigestRow>) -> Vec<DigestGroup> {
                 let who = row
                     .author
                     .as_deref()
-                    .map(|a| one_line(a, 40))
+                    .map(|a| digest_text_line(a, 40))
                     .filter(|a| !a.is_empty() && *a != key && row.source != "cron");
                 groups.push(DigestGroup {
                     source: row.source.clone(),
                     name: key,
                     who,
                     count: 0,
-                    latest: row.received_at.clone(),
-                    previews: Vec::new(),
+                    what: None,
+                    due: None,
                     link: None,
                 });
+                actions.push(None);
                 groups.len() - 1
             }
         };
@@ -727,14 +788,42 @@ fn group_digest_rows(rows: Vec<DigestRow>) -> Vec<DigestGroup> {
         if group.link.is_none() {
             group.link = row.link.filter(|l| !l.trim().is_empty());
         }
-        if group.previews.len() < DIGEST_PREVIEWS
-            && !preview.is_empty()
-            && !group.previews.contains(&preview)
+        if let Some(due) = row
+            .due_at
+            .as_deref()
+            .and_then(|due| DateTime::parse_from_rfc3339(due).ok())
+            .map(|due| due.with_timezone(&Utc))
         {
-            group.previews.push(preview);
+            if group.due.is_none_or(|earliest| due < earliest) {
+                group.due = Some(due);
+            }
+        }
+        if actions[index].is_none() {
+            actions[index] = row
+                .action
+                .as_deref()
+                .and_then(|action| digest_what(&row.source, action));
+        }
+        if group.what.is_none() {
+            group.what = digest_what(&row.source, &row.snippet);
+        }
+    }
+    for (group, action) in groups.iter_mut().zip(actions) {
+        if action.is_some() {
+            group.what = action;
         }
     }
     groups
+}
+
+/// What to do on one owner line: `text` without the cron failure prefix (a cron item stores
+/// the same failure text as its snippet and its proposed action) as one clean line.
+fn digest_what(source: &str, text: &str) -> Option<String> {
+    let text = match source {
+        "cron" => strip_cron_boilerplate(text),
+        _ => text,
+    };
+    Some(digest_text_line(text, DIGEST_WHAT_CHARS)).filter(|what| !what.is_empty())
 }
 
 /// A cron failure snippet opens with "cron script failed with Some(N): "; the cause follows it.
@@ -746,60 +835,124 @@ fn strip_cron_boilerplate(snippet: &str) -> &str {
         .map_or(trimmed, |(_, cause)| cause)
 }
 
-/// One readable block per conversation: where, who, how many, when, and what was said.
-/// At most `max_groups` conversations are shown; the rest collapse into one count line.
-fn render_digest_section(heading: &str, rows: Vec<DigestRow>, max_groups: usize) -> String {
-    use crate::owner_alert::{one_line, source_label};
+/// One digest section: a heading and one line per entry, each with the number of items it
+/// stands for, plus the items already left out.
+struct DigestBlock {
+    heading: String,
+    lines: Vec<(String, usize)>,
+    hidden: usize,
+}
+
+impl DigestBlock {
+    /// The section within `budget` bytes of Slack text ([`slack_len`]). Entries that do not
+    /// fit join the left-out items, which are said once on an [`overflow_line`].
+    fn render(&self, budget: usize) -> String {
+        let mut out = self.heading.clone();
+        let mut used = slack_len(&out);
+        let mut hidden = self.hidden;
+        for (index, (line, _)) in self.lines.iter().enumerate() {
+            let after: usize = self.lines[index + 1..].iter().map(|(_, count)| count).sum();
+            let rest = hidden + after;
+            let reserve = if rest > 0 {
+                slack_len(&overflow_line(rest)) + 1
+            } else {
+                0
+            };
+            let len = slack_len(line) + 1;
+            if used + len + reserve > budget {
+                hidden = rest + self.lines[index].1;
+                break;
+            }
+            used += len;
+            out.push('\n');
+            out.push_str(line);
+        }
+        if hidden > 0 {
+            out.push('\n');
+            out.push_str(&overflow_line(hidden));
+        }
+        out
+    }
+}
+
+/// The owner section: one line per conversation, `- [source] who: what to do (기한 MM/DD) link`.
+/// At most `max_groups` conversations are listed; the rest are counted on the overflow line.
+fn owner_digest_section(heading: &str, rows: Vec<DigestRow>, max_groups: usize) -> DigestBlock {
+    use crate::owner_alert::source_label;
     let locale = crate::locale::current();
     let total = rows.len();
     let groups = group_digest_rows(rows);
     if groups.is_empty() {
-        return format!("## {heading}\n{}", locale.pick("없음", "None"));
+        return DigestBlock {
+            heading: format!("## {heading}\n{}", locale.pick("없음", "None")),
+            lines: Vec::new(),
+            hidden: 0,
+        };
     }
     let places = groups.len();
-    let mut out = if locale.is_korean() {
+    let heading = if locale.is_korean() {
         format!("## {heading} — {places}곳, {total}건")
     } else {
         format!("## {heading} — {places} conversations, {total} items")
     };
-    for group in groups.iter().take(max_groups) {
-        out.push_str(&format!(
-            "\n- [{}] {}",
-            source_label(&group.source),
-            one_line(&group.name, 60)
-        ));
-        if let Some(who) = &group.who {
-            out.push_str(&format!(" ({who})"));
-        }
-        if group.count > 1 {
-            let count = group.count;
-            out.push_str(locale.pick(&format!(" · {count}건"), &format!(" · {count} items")));
-        }
-        out.push_str(&format!(" · {} {}", locale.pick("최근", "latest"), local_short(&group.latest)));
-        for preview in &group.previews {
-            out.push_str(&format!("\n  > {preview}"));
-        }
-        if let Some(link) = &group.link {
-            out.push_str(&format!("\n  {link}"));
-        }
+    let lines = groups
+        .iter()
+        .take(max_groups)
+        .map(|group| {
+            let mut line = format!(
+                "- [{}] {}",
+                source_label(&group.source),
+                digest_text_line(&group.name, 40)
+            );
+            if let Some(who) = &group.who {
+                line.push_str(&format!(" ({who})"));
+            }
+            if let Some(what) = &group.what {
+                line.push_str(&format!(": {what}"));
+            }
+            if let Some(due) = group.due {
+                let date = due.with_timezone(&locale.timezone).format("%m/%d");
+                line.push_str(&format!(" ({} {date})", locale.pick("기한", "due")));
+            }
+            if let Some(link) = &group.link {
+                line.push(' ');
+                line.push_str(link.trim());
+            }
+            (line, group.count)
+        })
+        .collect();
+    let hidden = groups
+        .iter()
+        .skip(max_groups)
+        .map(|group| group.count)
+        .sum();
+    DigestBlock {
+        heading,
+        lines,
+        hidden,
     }
-    if groups.len() > max_groups {
-        let mut rest: Vec<&DigestGroup> = groups[max_groups..].iter().collect();
-        let count: usize = rest.iter().map(|g| g.count).sum();
-        let more = rest.len();
-        out.push_str(locale.pick(
-            &format!("\n- 외 {more}곳, {count}건"),
-            &format!("\n- +{more} more ({count} items)"),
-        ));
-        rest.sort_by_key(|g| std::cmp::Reverse(g.count));
-        let busiest: Vec<String> = rest
-            .iter()
-            .take(3)
-            .map(|g| format!("{} {}", one_line(&g.name, 30), g.count))
-            .collect();
-        out.push_str(&format!(" ({} …)", busiest.join(", ")));
+}
+
+/// The bot section as one line: how many open items of the last [`DIGEST_BOT_HOURS`] hours the
+/// bot could handle, and its busiest few conversations. None when there are none.
+fn bot_digest_line(rows: Vec<DigestRow>) -> Option<String> {
+    if rows.is_empty() {
+        return None;
     }
-    out
+    let total = rows.len();
+    let mut groups = group_digest_rows(rows);
+    groups.sort_by_key(|group| std::cmp::Reverse(group.count));
+    let names = groups
+        .iter()
+        .take(DIGEST_BOT_NAMES)
+        .map(|group| digest_text_line(&group.name, 30))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(if crate::locale::current().is_korean() {
+        format!("봇이 처리할 수 있는 항목 {total}건 (최근 {DIGEST_BOT_HOURS}시간): {names}")
+    } else {
+        format!("Bot can handle {total} items (last {DIGEST_BOT_HOURS} hours): {names}")
+    })
 }
 
 /// The open owner items the digest lists, newest first: only those still worth the owner's
@@ -814,7 +967,7 @@ async fn digest_owner_rows(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<
     let fresh = (now - TimeDelta::hours(DIGEST_OWNER_STALE_HOURS)).to_rfc3339();
     let cron_since = (now - TimeDelta::hours(24)).to_rfc3339();
     let rows = sqlx::query_as::<_, DigestRow>(
-        "SELECT i.source, i.author, i.title, i.snippet, i.received_at, i.link
+        "SELECT i.source, i.author, i.title, i.snippet, i.link, d.proposed_action AS action, d.due_at
            FROM inbox_decisions d JOIN inbox_items i ON i.id = d.item_id
           WHERE d.class = 'owner' AND d.status = 'open'
             AND (julianday(i.received_at) >= julianday(?1)
@@ -848,8 +1001,10 @@ async fn digest_owner_rows(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<
 }
 
 /// One digest per owner-local day. A succeeded run already stored today suppresses a second
-/// copy. Open owner items still worth his attention ([`digest_owner_rows`]), open bot
-/// decisions, auth-expired cursors, and yesterday's cron count are the body.
+/// copy. Open owner items still worth his attention ([`digest_owner_rows`]) one line each, a
+/// one-line count of the last [`DIGEST_BOT_HOURS`] hours' open bot decisions, the cron
+/// problems, auth-expired cursors and a closing usage line are the body: one message of at most
+/// [`DIGEST_MAX_BYTES`] bytes, the owner items that do not fit counted with the dashboard link.
 pub async fn build_scheduled_digest(
     pool: &SqlitePool,
     now: DateTime<Utc>,
@@ -870,11 +1025,13 @@ pub async fn build_scheduled_digest(
     }
     let owner = digest_owner_rows(pool, now).await?;
     let bot = sqlx::query_as::<_, DigestRow>(
-        "SELECT i.source, i.author, i.title, i.snippet, i.received_at, i.link
+        "SELECT i.source, i.author, i.title, i.snippet, i.link, d.proposed_action AS action, d.due_at
            FROM inbox_decisions d JOIN inbox_items i ON i.id = d.item_id
           WHERE d.class = 'bot' AND d.status = 'open'
+            AND julianday(i.received_at) >= julianday(?)
           ORDER BY julianday(i.received_at) DESC, i.id",
     )
+    .bind((now - TimeDelta::hours(DIGEST_BOT_HOURS)).to_rfc3339())
     .fetch_all(pool)
     .await?;
     let errors: Vec<(String,)> = sqlx::query_as(
@@ -900,39 +1057,97 @@ pub async fn build_scheduled_digest(
     if owner.is_empty() && bot.is_empty() && errors.is_empty() && runs == 0 {
         return Ok(None);
     }
-    let mut message = format!(
-        "{}\n\n{}",
-        render_digest_section(locale.pick("대표 확인 필요", "Needs you"), owner, DIGEST_OWNER_MAX_GROUPS),
-        render_digest_section(locale.pick("봇 처리 제안", "Bot can handle"), bot, DIGEST_MAX_GROUPS)
+    let owner = owner_digest_section(
+        locale.pick("대표 확인 필요", "Needs you"),
+        owner,
+        DIGEST_OWNER_MAX_GROUPS,
     );
-    message.push_str(&format!("\n\nUsage: {runs} cron runs in the last day"));
-    // omo digest: yesterday's judge and inbox prefilter counts.
+    // omo digest: yesterday's judge and inbox prefilter counts, said once at the end.
     let usage = crate::usage::yesterday(pool, now).await?;
-    message.push_str(&format!("\n{}", usage.digest_line()));
+    let usage_line = if locale.is_korean() {
+        format!(
+            "사용량: 최근 24시간 크론 실행 {runs}회 · {}",
+            usage.digest_line()
+        )
+    } else {
+        format!(
+            "Usage: {runs} cron runs in the last day · {}",
+            usage.digest_line()
+        )
+    };
+    let auth = (!errors.is_empty()).then(|| DigestBlock {
+        heading: locale
+            .pick("## 다시 로그인 필요", "## Source authentication")
+            .to_owned(),
+        lines: errors
+            .iter()
+            .map(|(source,)| {
+                let line = if locale.is_korean() {
+                    let label = crate::owner_alert::source_label(source);
+                    format!("- [{}] 로그인 만료", digest_text_line(label, 40))
+                } else {
+                    format!("- [{}] login required", digest_text_line(source, 40))
+                };
+                (line, 1)
+            })
+            .collect(),
+        hidden: 0,
+    });
+    let bot_line = bot_digest_line(bot);
     let remediation = crate::cron_remediate::digest_section(pool, now).await?;
-    if failed > 0 || remediation.is_some() {
-        message.push_str("\n\n## Cron");
+    let cron = (failed > 0 || remediation.is_some()).then(|| {
+        let mut lines = Vec::new();
         if failed > 0 {
-            message.push_str(&format!("\n- {failed} failed"));
+            let line = if locale.is_korean() {
+                format!("- 실패 {failed}건")
+            } else {
+                format!("- {failed} failed")
+            };
+            lines.push((line, 1));
         }
-        if let Some(section) = remediation {
-            for line in section.lines().skip(1) {
-                message.push('\n');
-                message.push_str(line);
+        for line in remediation
+            .iter()
+            .flat_map(|section| section.lines().skip(1))
+        {
+            let line = digest_text_line(line, 200);
+            if !line.is_empty() {
+                lines.push((line, 1));
+            }
+        }
+        DigestBlock {
+            heading: locale.pick("## 크론", "## Cron").to_owned(),
+            lines,
+            hidden: 0,
+        }
+    });
+    // The cron and sign-in sections share what the bot and usage lines leave of the tail.
+    let usage_room = slack_len(&usage_line) + 2;
+    let bot_room = bot_line.as_ref().map_or(0, |line| slack_len(line) + 2);
+    let mut budget = DIGEST_TAIL_MAX_BYTES.saturating_sub(bot_room + usage_room);
+    let mut tail: Vec<String> = bot_line.into_iter().collect();
+    for block in [cron, auth].into_iter().flatten() {
+        let text = block.render(budget.saturating_sub(2));
+        budget = budget.saturating_sub(slack_len(&text) + 2);
+        tail.push(text);
+    }
+    let tail_room = tail.iter().map(|part| slack_len(part) + 2).sum::<usize>();
+    let owner = owner.render(DIGEST_MAX_BYTES.saturating_sub(tail_room + usage_room));
+    let mut body = std::iter::once(owner)
+        .chain(tail)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    // Last resort, never reached within the budgets above: drop whole lines from the end of
+    // the body, never the usage line, until the message fits.
+    while slack_len(&body) + usage_room > DIGEST_MAX_BYTES {
+        match body.rfind('\n') {
+            Some(cut) => body.truncate(cut),
+            None => {
+                body.pop();
             }
         }
     }
-    if !errors.is_empty() {
-        message.push_str("\n\n## Source authentication\n");
-        message.push_str(
-            &errors
-                .iter()
-                .map(|(source,)| format!("- [{source}] login required"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-    }
-    Ok(Some(message))
+    body.truncate(body.trim_end().len());
+    Ok(Some(format!("{body}\n\n{usage_line}")))
 }
 
 #[cfg(test)]
@@ -965,114 +1180,144 @@ mod tests {
         assert!(digest.contains("## fyi"));
     }
 
-    #[test]
-    fn the_owner_digest_groups_a_room_and_shows_who_when_and_what() {
-        let row = |source: &str, author: &str, title: &str, snippet: &str, at: &str| DigestRow {
+    fn digest_row(source: &str, author: &str, title: &str, snippet: &str) -> DigestRow {
+        DigestRow {
             source: source.into(),
             author: Some(author.into()),
             title: Some(title.into()),
             snippet: snippet.into(),
-            received_at: at.into(),
             link: None,
-        };
+            action: None,
+            due_at: None,
+        }
+    }
+
+    #[test]
+    fn the_owner_digest_is_one_line_per_conversation_with_what_to_do() {
+        let row = digest_row;
+        let mut newest = row("kakao", "여신님", "여신님", "도착 시간 톡해주세요");
+        newest.link = Some("https://k/1".into());
+        let mut asked = row("kakao", "김진옥", "이모님", "청약서 보낼까");
+        asked.action = Some("청약서 회신하기".into());
+        asked.due_at = Some("2026-10-27T05:00:00+00:00".into());
         let rows = vec![
-            row(
-                "kakao",
-                "여신님",
-                "여신님",
-                "도착 시간 톡해주세요",
-                "2026-10-26T07:20:59+00:00",
-            ),
-            row(
-                "kakao",
-                "김진옥",
-                "이모님",
-                "청약서 보낼까",
-                "2026-10-26T05:00:00+00:00",
-            ),
-            row(
-                "kakao",
-                "여신님",
-                "여신님",
-                "긴급",
-                "2026-10-26T02:37:52+00:00",
-            ),
-            row(
-                "kakao",
-                "여신님",
-                "여신님",
-                "호시는?",
-                "2026-10-26T01:00:00+00:00",
-            ),
+            newest,
+            asked,
+            row("kakao", "여신님", "여신님", "긴급"),
+            row("kakao", "여신님", "여신님", "호시는?"),
             row(
                 "cron",
                 "omon",
                 "job-a: needs you - failed: boom",
                 "cron script failed with Some(1): boom",
-                "2026-10-26T00:00:00+00:00",
             ),
-            row(
-                "cron",
-                "omon",
-                "job-a: needs you - failed: again",
-                "again",
-                "2026-10-25T00:00:00+00:00",
-            ),
+            row("cron", "omon", "job-a: needs you - failed: again", "again"),
         ];
-        let text = render_digest_section("대표 확인 필요", rows, DIGEST_MAX_GROUPS);
+        let text = owner_digest_section("대표 확인 필요", rows, DIGEST_OWNER_MAX_GROUPS)
+            .render(DIGEST_MAX_BYTES);
         assert_eq!(
             text,
             "## 대표 확인 필요 — 3곳, 6건\n\
-             - [카톡] 여신님 · 3건 · 최근 10/26 16:20\n  > 도착 시간 톡해주세요\n  > 긴급\n\
-             - [카톡] 이모님 (김진옥) · 최근 10/26 14:00\n  > 청약서 보낼까\n\
-             - [크론] job-a · 2건 · 최근 10/26 09:00\n  > boom\n  > again"
+             - [카톡] 여신님: 도착 시간 톡해주세요 https://k/1\n\
+             - [카톡] 이모님 (김진옥): 청약서 회신하기 (기한 10/27)\n\
+             - [크론] job-a: boom"
         );
         assert_eq!(
-            render_digest_section("봇 처리 제안", Vec::new(), DIGEST_MAX_GROUPS),
-            "## 봇 처리 제안\n없음"
+            owner_digest_section("대표 확인 필요", Vec::new(), DIGEST_OWNER_MAX_GROUPS)
+                .render(DIGEST_MAX_BYTES),
+            "## 대표 확인 필요\n없음"
         );
-        let mut many: Vec<DigestRow> = (0..DIGEST_MAX_GROUPS)
-            .map(|n| {
-                row(
-                    "mail",
-                    "a",
-                    &format!("t{n}"),
-                    "s",
-                    "2026-10-26T00:00:00+00:00",
-                )
-            })
+        let mut many: Vec<DigestRow> = (0..15)
+            .map(|n| row("mail", "a", &format!("t{n}"), "s"))
             .collect();
-        many.push(row("kakao", "x", "방1", "s", "2026-10-25T00:00:00+00:00"));
-        many.push(row("kakao", "y", "방2", "s", "2026-10-25T00:00:00+00:00"));
-        many.push(row("kakao", "y", "방2", "s2", "2026-10-24T00:00:00+00:00"));
-        assert!(render_digest_section("x", many, DIGEST_MAX_GROUPS).ends_with("\n- 외 2곳, 3건 (방2 2, 방1 1 …)"));
+        many.push(row("kakao", "x", "방1", "s"));
+        many.push(row("kakao", "y", "방2", "s"));
+        many.push(row("kakao", "y", "방2", "s2"));
+        let text =
+            owner_digest_section("x", many, DIGEST_OWNER_MAX_GROUPS).render(DIGEST_MAX_BYTES);
+        assert!(text.ends_with(&format!("\n{}", overflow_line(8))), "{text}");
     }
 
     #[test]
     fn an_english_owner_reads_the_digest_in_english_and_utc() {
         crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
-            let row = |title: &str, at: &str| DigestRow {
-                source: "kakao".into(),
-                author: Some("Ann".into()),
-                title: Some(title.into()),
-                snippet: "where are you?".into(),
-                received_at: at.into(),
-                link: None,
-            };
+            let row = |title: &str| digest_row("kakao", "Ann", title, "where are you?");
             let rows: Vec<DigestRow> = (0..3)
-                .map(|n| row(&format!("room{n}"), "2026-10-26T07:20:00+00:00"))
-                .chain([row("room0", "2026-10-26T06:00:00+00:00")])
+                .map(|n| row(&format!("room{n}")))
+                .chain([row("room0")])
                 .collect();
-            let text = render_digest_section("Needs you", rows, 2);
+            let text = owner_digest_section("Needs you", rows, 2).render(DIGEST_MAX_BYTES);
             assert_eq!(
                 text,
-                "## Needs you — 3 conversations, 4 items\n\
-                 - [KakaoTalk] room0 (Ann) · 2 items · latest 10/26 07:20\n  > where are you?\n\
-                 - [KakaoTalk] room1 (Ann) · latest 10/26 07:20\n  > where are you?\n\
-                 - +1 more (1 items) (room2 1 …)"
+                format!(
+                    "## Needs you — 3 conversations, 4 items\n\
+                     - [KakaoTalk] room0 (Ann): where are you?\n\
+                     - [KakaoTalk] room1 (Ann): where are you?\n\
+                     {}",
+                    overflow_line(1)
+                )
             );
-            assert_eq!(render_digest_section("Bot can handle", Vec::new(), 2), "## Bot can handle\nNone");
+            assert_eq!(
+                owner_digest_section("Needs you", Vec::new(), 2).render(DIGEST_MAX_BYTES),
+                "## Needs you\nNone"
+            );
+            let bot = vec![row("room0")];
+            assert_eq!(
+                bot_digest_line(bot).unwrap(),
+                "Bot can handle 1 items (last 72 hours): room0"
+            );
         });
+    }
+
+    #[test]
+    fn the_bot_section_is_one_line_with_at_most_three_names() {
+        assert_eq!(bot_digest_line(Vec::new()), None);
+        let rows: Vec<DigestRow> = ["a", "b", "b", "c", "d"]
+            .iter()
+            .map(|room| digest_row("kakao", "x", room, "s"))
+            .collect();
+        assert_eq!(
+            bot_digest_line(rows).unwrap(),
+            "봇이 처리할 수 있는 항목 5건 (최근 72시간): b, a, c"
+        );
+    }
+
+    /// A snippet that is a pasted log: colours, then a JavaScript stack.
+    const LOG_SNIPPET: &str = "\u{1b}[31mTypeError: x is undefined\u{1b}[0m\n    at Object.<anonymous> (/srv/app/index.js:12:5)\n    at Module._compile (node:internal/modules/cjs/loader:1105:14)";
+
+    /// Forty owner conversations whose lines all carry a log snippet and a long link still make
+    /// one Slack message of at most 3500 characters, one line per conversation, the rest counted.
+    #[test]
+    fn forty_owner_items_fit_one_message_one_line_each() {
+        let rows: Vec<DigestRow> = (0..40)
+            .map(|n| {
+                let mut row = digest_row("mail", "Sentry", &format!("alert {n}"), LOG_SNIPPET);
+                row.link = Some(format!("https://mail.google.com/mail/u/0/#inbox/{n:0>40}"));
+                row
+            })
+            .collect();
+        let text = owner_digest_section("대표 확인 필요", rows, 40).render(DIGEST_MAX_BYTES);
+        assert!(
+            text.len() <= DIGEST_MAX_BYTES && text.chars().count() <= 3500,
+            "{} bytes",
+            text.len()
+        );
+        assert_eq!(crate::chat::mrkdwn::render(&text).len(), 1);
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        let frame = crate::report_gate::stack_trace();
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        let (items, overflow) = lines.split_at(lines.len() - 1);
+        for line in items {
+            assert!(line.starts_with("- [메일] alert "), "{text}");
+            assert!(!frame.is_match(line) && !line.contains(" at "), "{text}");
+        }
+        assert!(
+            items
+                .iter()
+                .all(|line| line.contains(": TypeError: x is undefined https://mail.google.com/")),
+            "{text}"
+        );
+        assert_eq!(overflow[0], overflow_line(40 - items.len()));
     }
 
     async fn owner_row(pool: &SqlitePool, id: &str, source: &str, thread: &str, (author, snippet): (&str, &str), at: &str, status: &str) {
@@ -1131,9 +1376,343 @@ mod tests {
         for n in 0..12 {
             owner_row(&pool, &format!("m{n}"), "mail", &format!("t{n}"), (&format!("s{n}"), "x"), &hours_ago(1), "open").await;
         }
-        let text = render_digest_section("대표 확인 필요", digest_owner_rows(&pool, now).await.unwrap(), DIGEST_OWNER_MAX_GROUPS);
-        assert_eq!(text.lines().filter(|line| line.starts_with("- [")).count(), DIGEST_OWNER_MAX_GROUPS);
-        assert!(text.contains("\n- 외 5곳, 5건"), "{text}");
+        let text = owner_digest_section(
+            "대표 확인 필요",
+            digest_owner_rows(&pool, now).await.unwrap(),
+            DIGEST_OWNER_MAX_GROUPS,
+        )
+        .render(DIGEST_MAX_BYTES);
+        assert_eq!(
+            text.lines().filter(|line| line.starts_with("- [")).count(),
+            DIGEST_OWNER_MAX_GROUPS
+        );
+        assert!(text.ends_with(&format!("\n{}", overflow_line(5))), "{text}");
+    }
+
+    /// QA happy path: a day with forty open owner items, five bot items (one older than three
+    /// days) and a proposed action with a due date is one short Slack message of action items,
+    /// a one-line bot count and the usage line last.
+    #[tokio::test]
+    async fn qa_the_scheduled_digest_is_one_short_message_of_action_items() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let hours_ago = |h: i64| (now - TimeDelta::hours(h)).to_rfc3339();
+        for n in 0..40 {
+            let at = hours_ago(1 + n);
+            owner_row(
+                &pool,
+                &format!("o{n}"),
+                "mail",
+                &format!("t{n}"),
+                (&format!("sender{n}"), "please check the invoice"),
+                &at,
+                "open",
+            )
+            .await;
+        }
+        sqlx::query(
+            "UPDATE inbox_decisions SET proposed_action = '세금계산서 발행 승인', due_at = ? WHERE item_id = 'o0'",
+        )
+        .bind((now + TimeDelta::hours(30)).to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE inbox_items SET link = 'https://mail.example/o0' WHERE id = 'o0'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (id, room, age) in [
+            ("b1", "방A", 2),
+            ("b2", "방A", 3),
+            ("b3", "방B", 4),
+            ("b4", "방C", 5),
+            ("b5", "방D", 100),
+        ] {
+            owner_row(
+                &pool,
+                id,
+                "kakao",
+                id,
+                (room, "회의실 예약해줘"),
+                &hours_ago(age),
+                "open",
+            )
+            .await;
+            sqlx::query("UPDATE inbox_decisions SET class = 'bot' WHERE item_id = ?")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let before: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT item_id, class, proposed_action, due_at FROM inbox_decisions WHERE item_id IN ('o0', 'b5') ORDER BY item_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        eprintln!("rows: {before:?}");
+        let digest = build_scheduled_digest(&pool, now).await.unwrap().unwrap();
+        eprintln!(
+            "digest ({} bytes, {} chars):\n{digest}",
+            digest.len(),
+            digest.chars().count()
+        );
+        assert!(digest.len() <= DIGEST_MAX_BYTES);
+        assert_eq!(crate::chat::mrkdwn::render(&digest).len(), 1);
+        let lines: Vec<&str> = digest.lines().collect();
+        assert_eq!(lines[0], "## 대표 확인 필요 — 40곳, 40건");
+        assert_eq!(
+            lines[1],
+            "- [메일] sender0: 세금계산서 발행 승인 (기한 11/02) https://mail.example/o0"
+        );
+        assert_eq!(lines[2], "- [메일] sender1: please check the invoice");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("- [메일] "))
+                .count(),
+            DIGEST_OWNER_MAX_GROUPS
+        );
+        assert!(lines.contains(&overflow_line(30).as_str()), "{digest}");
+        assert!(
+            lines.contains(&"봇이 처리할 수 있는 항목 4건 (최근 72시간): 방A, 방B, 방C"),
+            "{digest}"
+        );
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .starts_with("사용량: 최근 24시간 크론 실행 0회 · 어제: jev 0회"),
+            "{digest}"
+        );
+        assert!(
+            !digest.contains("Usage:") && !digest.contains("\n  "),
+            "{digest}"
+        );
+        eprintln!("QA happy: PASS");
+    }
+
+    /// QA failure path: an owner item whose snippet is a coloured log with a stack trace is one
+    /// clean line in the digest, while the stored row keeps the raw text.
+    #[tokio::test]
+    async fn qa_an_item_with_ansi_and_a_stack_trace_renders_clean() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        owner_row(
+            &pool,
+            "sentry",
+            "mail",
+            "t-sentry",
+            ("Sentry", LOG_SNIPPET),
+            &(now - TimeDelta::hours(1)).to_rfc3339(),
+            "open",
+        )
+        .await;
+        let stored: String =
+            sqlx::query_scalar("SELECT snippet FROM inbox_items WHERE id = 'sentry'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        eprintln!("stored snippet: {stored:?}");
+        let digest = build_scheduled_digest(&pool, now).await.unwrap().unwrap();
+        eprintln!("digest:\n{digest}");
+        assert_eq!(stored, LOG_SNIPPET);
+        assert!(!digest.contains('\u{1b}'), "{digest:?}");
+        assert!(
+            !crate::report_gate::stack_trace().is_match(&digest),
+            "{digest}"
+        );
+        assert!(
+            digest.starts_with(
+                "## 대표 확인 필요 — 1곳, 1건\n- [메일] Sentry: TypeError: x is undefined\n\n"
+            ),
+            "{digest}"
+        );
+        eprintln!("QA failure: PASS");
+    }
+
+    /// A failing cron job stores "cron script failed with Some(1): boom" as both its snippet
+    /// and its proposed action; once its problem has been quiet for a day the owner section
+    /// lists it, and its line says only the cause.
+    #[tokio::test]
+    async fn a_cron_failure_line_says_only_the_cause() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        let at = (now - TimeDelta::hours(1)).to_rfc3339();
+        let quiet = (now - TimeDelta::hours(40)).to_rfc3339();
+        sqlx::query(
+            "INSERT INTO cron_problems(id, job_id, summary, created_at, status, kind, signature, detail, updated_at)
+             VALUES('p1', 'job-a', 'boom', ?, 'needs_owner', 'failed', 'sig', 'boom', ?)",
+        )
+        .bind(&quiet)
+        .bind(&quiet)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut tx = pool.begin_write().await.unwrap();
+        crate::schedule::upsert_cron_owner_item(
+            &mut tx,
+            &crate::schedule::CronOwnerItem {
+                job_id: "job-a",
+                title: "job-a: 확인 필요 - failed: cron script failed with Some(1): boom",
+                action: "cron script failed with Some(1): boom",
+                reason: "failed",
+                lane_key: None,
+                at: &at,
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let digest = build_scheduled_digest(&pool, now).await.unwrap().unwrap();
+        assert!(
+            digest.lines().any(|line| line == "- [크론] job-a: boom"),
+            "{digest}"
+        );
+    }
+
+    /// Slack escapes `&`, `<` and `>`, so forty owner items full of them still fit one message
+    /// only because the budget is measured on the escaped text.
+    #[tokio::test]
+    async fn an_escape_heavy_day_is_one_slack_message() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let at = (now - TimeDelta::hours(1)).to_rfc3339();
+        let snippet = "&<>".repeat(60);
+        for n in 0..40 {
+            let id = format!("o{n}");
+            let who = format!("<R&D> team {n}");
+            owner_row(&pool, &id, "mail", &id, (&who, &snippet), &at, "open").await;
+            sqlx::query("UPDATE inbox_items SET link = ? WHERE id = ?")
+                .bind(format!("https://e.com/?a=1&b=2&c={n:0>40}"))
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let digest = build_scheduled_digest(&pool, now).await.unwrap().unwrap();
+        assert!(
+            slack_len(&digest) <= DIGEST_MAX_BYTES,
+            "{}",
+            slack_len(&digest)
+        );
+        assert_eq!(crate::chat::mrkdwn::render(&digest).len(), 1, "{digest}");
+        assert!(
+            digest.lines().last().unwrap().starts_with("사용량: "),
+            "{digest}"
+        );
+    }
+
+    #[test]
+    fn only_an_address_the_owner_can_open_becomes_the_overflow_link() {
+        for local in [
+            "127.0.0.1:9119",
+            "0.0.0.0:9119",
+            "[::1]:9119",
+            "localhost:9119",
+            "",
+            "::1",
+            "::",
+            "http://127.0.0.1:9119/",
+        ] {
+            assert_eq!(dashboard_url(local), None, "{local}");
+        }
+        assert_eq!(
+            dashboard_url("100.64.0.7:9119").as_deref(),
+            Some("http://100.64.0.7:9119/")
+        );
+        assert_eq!(
+            dashboard_url("https://hub.example.com/").as_deref(),
+            Some("https://hub.example.com/")
+        );
+    }
+
+    /// Every section at once and each of them oversized (forty owner items with long links,
+    /// two hundred expired sign-ins with long source names, fifty failed cron runs, bot items)
+    /// still make one message of at most 3500 bytes that ends with the usage line.
+    #[tokio::test]
+    async fn an_oversized_day_still_fits_one_message() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ago = |h: i64| (now - TimeDelta::hours(h)).to_rfc3339();
+        for n in 0..40 {
+            let id = format!("o{n}");
+            let who = format!("발신자{n}");
+            owner_row(
+                &pool,
+                &id,
+                "mail",
+                &id,
+                (&who, "청구서 확인 부탁드립니다"),
+                &ago(1),
+                "open",
+            )
+            .await;
+            sqlx::query("UPDATE inbox_items SET link = ? WHERE id = ?")
+                .bind(format!("https://mail.google.com/mail/u/0/#inbox/{n:0>60}"))
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for n in 0..5 {
+            let id = format!("b{n}");
+            owner_row(&pool, &id, "kakao", &id, ("방", "예약"), &ago(2), "open").await;
+            sqlx::query("UPDATE inbox_decisions SET class = 'bot' WHERE item_id = ?")
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for n in 0..200 {
+            sqlx::query(
+                "INSERT INTO inbox_cursors(source, cursor, updated_at, error) VALUES(?, 'c', ?, 'auth_expired')",
+            )
+            .bind(format!("source-with-a-rather-long-name-{n:0>40}"))
+            .bind(ago(1))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        for n in 0..50 {
+            sqlx::query(
+                "INSERT INTO cron_runs(id, job_id, status, started_at, finished_at, output) VALUES(?, 'job', 'failed', ?, ?, '')",
+            )
+            .bind(format!("r{n}"))
+            .bind(ago(2))
+            .bind(ago(2))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let digest = build_scheduled_digest(&pool, now).await.unwrap().unwrap();
+        assert!(digest.len() <= DIGEST_MAX_BYTES, "{} bytes", digest.len());
+        assert_eq!(crate::chat::mrkdwn::render(&digest).len(), 1);
+        assert!(
+            digest.starts_with("## 대표 확인 필요 — 40곳, 40건\n- [메일] "),
+            "{digest}"
+        );
+        assert!(digest.contains("\n## 다시 로그인 필요\n"), "{digest}");
+        assert!(
+            digest.contains("\n봇이 처리할 수 있는 항목 5건"),
+            "{digest}"
+        );
+        assert!(
+            digest
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("사용량: 최근 24시간 크론 실행 50회"),
+            "{digest}"
+        );
     }
 
     #[tokio::test]
