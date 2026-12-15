@@ -20,7 +20,10 @@ fn rejects_zero_local_port() {
         assert_eq!(validate_spec(&value).is_ok(), port != 0);
     }
     value.remote_port = 0;
-    assert_eq!(validate_spec(&value).unwrap_err().code, IpcErrorCode::InvalidArgument);
+    assert_eq!(
+        validate_spec(&value).unwrap_err().code,
+        IpcErrorCode::InvalidArgument
+    );
     value.remote_port = 5432;
     value.label.clear();
     assert!(validate_spec(&value).is_err());
@@ -34,7 +37,10 @@ fn saved_spec_requires_a_port() {
     let mut value = spec();
     value.local_port = None;
     assert!(validate_spec(&value).is_ok());
-    assert_eq!(validate_saved_spec(&value).unwrap_err().code, IpcErrorCode::InvalidArgument);
+    assert_eq!(
+        validate_saved_spec(&value).unwrap_err().code,
+        IpcErrorCode::InvalidArgument
+    );
     value.local_port = Some(5432);
     assert!(validate_saved_spec(&value).is_ok());
 }
@@ -53,11 +59,20 @@ fn wire_decode_rejects_out_of_range_port() {
 #[test]
 fn rejects_empty_remote_host() {
     for (host, accepted) in [
-        ("", false), ("a:1:b", false), ("a/b", false),
-        ("a b", false), ("a\tb", false), ("a\0b", false),
-        ("[::1]", true), ("::1", true), ("fd00::5", true),
-        ("db.internal", true), ("127.0.0.1", true),
-        ("-host", false), ("*", false), ("[a:1:b]", false),
+        ("", false),
+        ("a:1:b", false),
+        ("a/b", false),
+        ("a b", false),
+        ("a\tb", false),
+        ("a\0b", false),
+        ("[::1]", true),
+        ("::1", true),
+        ("fd00::5", true),
+        ("db.internal", true),
+        ("127.0.0.1", true),
+        ("-host", false),
+        ("*", false),
+        ("[a:1:b]", false),
     ] {
         let mut value = spec();
         value.remote_host = host.into();
@@ -70,10 +85,19 @@ fn rejects_duplicate_local_port_in_one_host() {
     let first = spec();
     let mut second = first.clone();
     second.id = TunnelSpecId("spec-2".into());
-    assert!(matches!(validate_specs_for_host(&[first.clone(), second.clone()])[0], SpecError::DuplicateLocalPort { local_port: 5432, .. }));
+    assert!(matches!(
+        validate_specs_for_host(&[first.clone(), second.clone()])[0],
+        SpecError::DuplicateLocalPort {
+            local_port: 5432,
+            ..
+        }
+    ));
     second.local_port = Some(5433);
     second.id = first.id.clone();
-    assert!(matches!(validate_specs_for_host(&[first, second])[0], SpecError::DuplicateId { .. }));
+    assert!(matches!(
+        validate_specs_for_host(&[first, second])[0],
+        SpecError::DuplicateId { .. }
+    ));
     let mut one = spec();
     one.local_port = None;
     let mut two = one.clone();
@@ -122,17 +146,29 @@ fn failure_codes_are_the_ten_snake_case_strings() {
         (TunnelFailureCode::AuthFailed, "auth_failed"),
         (TunnelFailureCode::HostKeyRejected, "host_key_rejected"),
         (TunnelFailureCode::ChannelFailed, "channel_failed"),
-        (TunnelFailureCode::UnsupportedPlatform, "unsupported_platform"),
+        (
+            TunnelFailureCode::UnsupportedPlatform,
+            "unsupported_platform",
+        ),
         (TunnelFailureCode::UnsupportedConfig, "unsupported_config"),
         (TunnelFailureCode::DaemonUnavailable, "daemon_unavailable"),
-        (TunnelFailureCode::CredentialUnavailable, "credential_unavailable"),
+        (
+            TunnelFailureCode::CredentialUnavailable,
+            "credential_unavailable",
+        ),
         (TunnelFailureCode::HostChanged, "host_changed"),
     ];
     for (code, token) in codes {
         assert_eq!(serde_json::to_value(code).unwrap(), token);
-        assert_eq!(serde_json::from_value::<TunnelFailureCode>(json!(token)).unwrap(), code);
+        assert_eq!(
+            serde_json::from_value::<TunnelFailureCode>(json!(token)).unwrap(),
+            code
+        );
     }
-    assert_eq!(serde_json::to_string(&TunnelFailureCode::HostUnreachable).unwrap(), "\"host_unreachable\"");
+    assert_eq!(
+        serde_json::to_string(&TunnelFailureCode::HostUnreachable).unwrap(),
+        "\"host_unreachable\""
+    );
     assert_eq!(UNSUPPORTED_CONFIG_PIECES.len(), 14);
     assert!(UNSUPPORTED_CONFIG_PIECES.contains(&"unsupported_directive"));
 }
@@ -163,16 +199,57 @@ fn stopped_view_has_no_runtime_id() {
 #[test]
 fn tunnel_spec_keys_are_camel_case() {
     let mut wire = serde_json::to_value(spec()).unwrap();
-    let keys: std::collections::BTreeSet<_> = wire.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["id", "label", "localPort", "remoteHost", "remotePort", "enabled"].into_iter().collect());
+    let keys: std::collections::BTreeSet<_> = wire
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "id",
+            "label",
+            "localPort",
+            "remoteHost",
+            "remotePort",
+            "enabled"
+        ]
+        .into_iter()
+        .collect()
+    );
     wire.as_object_mut().unwrap().remove("id");
     assert_eq!(serde_json::from_value::<TunnelSpec>(wire).unwrap().id.0, "");
     let identity = TunnelHostIdentity {
-        hostname: "bastion".into(), username: Some("user".into()), port: Some(22),
-        identity_file: Some("/keys/id".into()), jump_host: None, disabled: Some(false),
+        hostname: "bastion".into(),
+        username: Some("user".into()),
+        port: Some(22),
+        identity_file: Some("/keys/id".into()),
+        jump_host: None,
+        disabled: Some(false),
     };
     let wire = serde_json::to_value(&identity).unwrap();
-    let keys: std::collections::BTreeSet<_> = wire.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["hostname", "username", "port", "identityFile", "jumpHost", "disabled"].into_iter().collect());
-    assert_eq!(serde_json::from_value::<TunnelHostIdentity>(wire).unwrap(), identity);
+    let keys: std::collections::BTreeSet<_> = wire
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "hostname",
+            "username",
+            "port",
+            "identityFile",
+            "jumpHost",
+            "disabled"
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(
+        serde_json::from_value::<TunnelHostIdentity>(wire).unwrap(),
+        identity
+    );
 }

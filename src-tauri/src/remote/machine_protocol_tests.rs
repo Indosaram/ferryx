@@ -305,8 +305,11 @@ fn published_origins_are_optional_on_the_wire_and_omitted_when_empty() {
         "capabilities": ["terminalStreamV1"],
         "limits": {"directoryEntries": 1000, "terminalSessions": 64}
     });
-    let parsed: Capabilities =
-        decode_json(&serde_json::to_vec(&legacy).unwrap(), MACHINE_JSON_MAX_BYTES).unwrap();
+    let parsed: Capabilities = decode_json(
+        &serde_json::to_vec(&legacy).unwrap(),
+        MACHINE_JSON_MAX_BYTES,
+    )
+    .unwrap();
     assert_eq!(parsed.schema_fingerprint, None);
     assert_eq!(parsed.schema_major, None);
     assert_eq!(parsed.schema_gate(), SchemaGate::default());
@@ -371,19 +374,30 @@ fn request_ids_must_be_bare_hyphenated_uuids_on_the_host_wire() {
         format!("{uuid} "),
         String::new(),
     ] {
-        assert!(!is_hyphenated_uuid(&bad), "{bad} must not pass the wire contract");
+        assert!(
+            !is_hyphenated_uuid(&bad),
+            "{bad} must not pass the wire contract"
+        );
     }
 }
 
 #[test]
 fn host_request_id_rewrites_only_non_conforming_ids() {
     let uuid = "2f9a1c3e-4b5d-4e6f-8a90-1b2c3d4e5f60";
-    assert_eq!(host_request_id(uuid), uuid, "conforming ids pass through unchanged");
+    assert_eq!(
+        host_request_id(uuid),
+        uuid,
+        "conforming ids pass through unchanged"
+    );
     let prefixed = format!("shell-replacement-{uuid}");
     let rewritten = host_request_id(&prefixed);
     assert_ne!(rewritten, prefixed);
     assert!(is_hyphenated_uuid(&rewritten));
-    assert_ne!(host_request_id(""), host_request_id(""), "fresh ids stay unique");
+    assert_ne!(
+        host_request_id(""),
+        host_request_id(""),
+        "fresh ids stay unique"
+    );
 }
 
 #[test]
@@ -425,7 +439,11 @@ fn agent_continue_roundtrips_and_refuses_unknown_keys_and_client_argv() {
     for extra in ["argv", "args", "command"] {
         let mut bad = value.clone();
         bad[extra] = json!(["--dangerously-skip-permissions"]);
-        assert_eq!(validate_create_startup(&bad), Err("INVALID_REQUEST"), "{extra}");
+        assert_eq!(
+            validate_create_startup(&bad),
+            Err("INVALID_REQUEST"),
+            "{extra}"
+        );
     }
     let mut nested = value.clone();
     nested["providerSession"]["transcriptPath"] = json!("/tmp/secret");
@@ -463,7 +481,14 @@ fn tm_golden_wire_fixture_round_trips_and_omits_unset_optional_fields() {
     // An older reporter's frame decodes with the new fields absent and re-encodes unchanged.
     let legacy: crate::daemon::protocol::AgentStateReport =
         assert_golden_round_trip(&golden["agentStateReport"]["legacy"]);
-    assert_eq!((legacy.files, legacy.last_action, legacy.degraded_policy_reason), (None, None, None));
+    assert_eq!(
+        (
+            legacy.files,
+            legacy.last_action,
+            legacy.degraded_policy_reason
+        ),
+        (None, None, None)
+    );
     let full: crate::daemon::protocol::AgentStateReport =
         assert_golden_round_trip(&golden["agentStateReport"]["full"]);
     assert_eq!(full.files.as_deref().map(<[String]>::len), Some(2));
@@ -472,39 +497,67 @@ fn tm_golden_wire_fixture_round_trips_and_omits_unset_optional_fields() {
         assert_golden_round_trip(&golden["remoteWrite"]["legacy"]);
     assert!(matches!(
         write,
-        crate::remote::protocol::ClientControlMessage::RemoteWrite { input_seq: None, payload_sha256: None, .. }
+        crate::remote::protocol::ClientControlMessage::RemoteWrite {
+            input_seq: None,
+            payload_sha256: None,
+            ..
+        }
     ));
     let write: crate::remote::protocol::ClientControlMessage =
         assert_golden_round_trip(&golden["remoteWrite"]["sequenced"]);
     assert!(matches!(
         write,
-        crate::remote::protocol::ClientControlMessage::RemoteWrite { input_epoch: Some(2), input_seq: Some(9), .. }
+        crate::remote::protocol::ClientControlMessage::RemoteWrite {
+            input_epoch: Some(2),
+            input_seq: Some(9),
+            ..
+        }
     ));
-    let ack: crate::remote::protocol::ServerControlMessage = assert_golden_round_trip(&golden["inputAck"]);
+    let ack: crate::remote::protocol::ServerControlMessage =
+        assert_golden_round_trip(&golden["inputAck"]);
     assert!(matches!(
         ack,
-        crate::remote::protocol::ServerControlMessage::InputAck { accepted_seq: 9, committed_seq: 8, .. }
+        crate::remote::protocol::ServerControlMessage::InputAck {
+            accepted_seq: 9,
+            committed_seq: 8,
+            ..
+        }
     ));
-    let reset: crate::remote::protocol::ServerControlMessage = assert_golden_round_trip(&golden["inputReset"]);
-    assert!(matches!(reset, crate::remote::protocol::ServerControlMessage::InputReset { next_epoch: 3, .. }));
+    let reset: crate::remote::protocol::ServerControlMessage =
+        assert_golden_round_trip(&golden["inputReset"]);
+    assert!(matches!(
+        reset,
+        crate::remote::protocol::ServerControlMessage::InputReset { next_epoch: 3, .. }
+    ));
     assert_golden_round_trip::<crate::daemon::protocol::TerminalInputAckSnapshotResp>(
         &golden["terminalInputAckSnapshot"],
     );
-    let guard: crate::daemon::protocol::AgentGuardEvent = assert_golden_round_trip(&golden["agentGuardEvent"]);
+    let guard: crate::daemon::protocol::AgentGuardEvent =
+        assert_golden_round_trip(&golden["agentGuardEvent"]);
     assert_eq!(guard.degraded_policy_reason, None);
 
-    let minimal: MutationFailedEvent = assert_golden_round_trip(&golden["mutationFailedEvent"]["minimal"]);
+    let minimal: MutationFailedEvent =
+        assert_golden_round_trip(&golden["mutationFailedEvent"]["minimal"]);
     assert_eq!(minimal.rollback_revision, None);
-    let full: MutationFailedEvent = assert_golden_round_trip(&golden["mutationFailedEvent"]["full"]);
+    let full: MutationFailedEvent =
+        assert_golden_round_trip(&golden["mutationFailedEvent"]["full"]);
     assert_eq!(full.rollback_revision, Some(41));
     let receipt: GitWriteReceipt = assert_golden_round_trip(&golden["gitWriteReceipt"]);
-    assert_eq!((receipt.op, receipt.status), (GitWriteOp::Push, GitWriteStatus::Applied));
+    assert_eq!(
+        (receipt.op, receipt.status),
+        (GitWriteOp::Push, GitWriteStatus::Applied)
+    );
 
-    let states = golden["canonicalDeliveryStates"].as_array().expect("state list");
+    let states = golden["canonicalDeliveryStates"]
+        .as_array()
+        .expect("state list");
     let decoded: Vec<crate::agent_control::outcome::CanonicalDeliveryState> =
         states.iter().map(assert_golden_round_trip).collect();
     assert_eq!(decoded.iter().filter(|state| state.is_held()).count(), 1);
-    assert!(decoded.last().is_some_and(|state| state.is_held()), "unknown is held");
+    assert!(
+        decoded.last().is_some_and(|state| state.is_held()),
+        "unknown is held"
+    );
 }
 
 #[test]
@@ -520,14 +573,18 @@ fn tm_payloads_missing_a_request_id_are_refused_without_panicking() {
     let mut receipt = tm_golden()["gitWriteReceipt"].clone();
     receipt.as_object_mut().unwrap().remove("requestId");
     assert!(serde_json::from_value::<GitWriteReceipt>(receipt).is_err());
-    assert!(serde_json::from_value::<crate::daemon::protocol::CommitOwnerResolveReq>(
-        json!({"repoId": "repo-1", "commitSha": "abc"})
-    )
-    .is_err());
-    assert!(serde_json::from_value::<crate::daemon::protocol::WorkloadWindowAcquireReq>(
-        json!({"workload": "build", "weight": 1, "ttlMs": 1000})
-    )
-    .is_err());
+    assert!(
+        serde_json::from_value::<crate::daemon::protocol::CommitOwnerResolveReq>(
+            json!({"repoId": "repo-1", "commitSha": "abc"})
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<crate::daemon::protocol::WorkloadWindowAcquireReq>(
+            json!({"workload": "build", "weight": 1, "ttlMs": 1000})
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -536,23 +593,39 @@ fn tm_schema_compatibility_matrix_matches_the_golden_fixture() {
     for case in golden["schemaCompatibility"].as_array().expect("case list") {
         let local: SchemaGate = serde_json::from_value(case["local"].clone()).unwrap();
         let peer: SchemaGate = serde_json::from_value(case["peer"].clone()).unwrap();
-        let expected: SchemaCompatibility = serde_json::from_value(case["expected"].clone()).unwrap();
-        assert_eq!(classify_schema_compatibility(&local, &peer), expected, "{case}");
+        let expected: SchemaCompatibility =
+            serde_json::from_value(case["expected"].clone()).unwrap();
+        assert_eq!(
+            classify_schema_compatibility(&local, &peer),
+            expected,
+            "{case}"
+        );
     }
 }
 
 #[test]
 fn tm_schema_fingerprint_is_deterministic_and_skew_is_compatible() {
     let fingerprint = schema_fingerprint();
-    assert_eq!(fingerprint, schema_fingerprint(), "byte-identical across calls");
+    assert_eq!(
+        fingerprint,
+        schema_fingerprint(),
+        "byte-identical across calls"
+    );
     assert!(fingerprint.starts_with("sha256:"));
     assert_eq!(fingerprint.len(), "sha256:".len() + 64);
     let mut reversed = wire_schema_tokens();
     reversed.reverse();
-    assert_eq!(schema_fingerprint_of(&reversed), fingerprint, "token order does not matter");
+    assert_eq!(
+        schema_fingerprint_of(&reversed),
+        fingerprint,
+        "token order does not matter"
+    );
 
     let current = SchemaGate::current();
-    assert_eq!(classify_schema_compatibility(&current, &current.clone()), SchemaCompatibility::Exact);
+    assert_eq!(
+        classify_schema_compatibility(&current, &current.clone()),
+        SchemaCompatibility::Exact
+    );
 
     // A peer that added one optional field differs in fingerprint only: compatible skew.
     let mut grown = wire_schema_tokens();
@@ -562,20 +635,36 @@ fn tm_schema_fingerprint_is_deterministic_and_skew_is_compatible() {
         schema_fingerprint: Some(schema_fingerprint_of(&grown)),
     };
     assert_ne!(skewed.schema_fingerprint, current.schema_fingerprint);
-    assert_eq!(classify_schema_compatibility(&current, &skewed), SchemaCompatibility::CompatibleSkew);
+    assert_eq!(
+        classify_schema_compatibility(&current, &skewed),
+        SchemaCompatibility::CompatibleSkew
+    );
 
     // A peer that predates the gate is classified, never rejected.
     let legacy = SchemaGate::default();
-    assert_eq!(serde_json::to_value(&legacy).unwrap(), json!({}), "unset fields stay off the wire");
-    assert_eq!(classify_schema_compatibility(&current, &legacy), SchemaCompatibility::CompatibleSkew);
+    assert_eq!(
+        serde_json::to_value(&legacy).unwrap(),
+        json!({}),
+        "unset fields stay off the wire"
+    );
+    assert_eq!(
+        classify_schema_compatibility(&current, &legacy),
+        SchemaCompatibility::CompatibleSkew
+    );
 
     // Only a major mismatch is incompatible, even with an identical fingerprint.
     let next_major = SchemaGate {
         schema_major: Some(SCHEMA_MAJOR + 1),
         schema_fingerprint: current.schema_fingerprint.clone(),
     };
-    assert_eq!(classify_schema_compatibility(&current, &next_major), SchemaCompatibility::Incompatible);
-    assert_eq!(classify_schema_compatibility(&next_major, &current), SchemaCompatibility::Incompatible);
+    assert_eq!(
+        classify_schema_compatibility(&current, &next_major),
+        SchemaCompatibility::Incompatible
+    );
+    assert_eq!(
+        classify_schema_compatibility(&next_major, &current),
+        SchemaCompatibility::Incompatible
+    );
 }
 
 #[test]
@@ -588,8 +677,14 @@ fn tm_deep_links_match_the_golden_fixture_and_parse_back() {
         assert_eq!(deep_link(panel, session_ref), link);
         assert_eq!(parse_deep_link(link), Some((panel, session_ref.to_owned())));
     }
-    assert_eq!(decision_deep_link("local:pty-1"), "/?panel=decision&session=local%3Apty-1");
-    assert_eq!(session_deep_link("local:pty-1"), "/?panel=session&session=local%3Apty-1");
+    assert_eq!(
+        decision_deep_link("local:pty-1"),
+        "/?panel=decision&session=local%3Apty-1"
+    );
+    assert_eq!(
+        session_deep_link("local:pty-1"),
+        "/?panel=session&session=local%3Apty-1"
+    );
     for junk in [
         "/?panel=decision",
         "/?session=local%3Apty-1",

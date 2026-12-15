@@ -26,8 +26,12 @@ impl Fixture {
         };
         std::fs::write(script.session(), lifecycle).unwrap();
         let mut state = SessionState::default();
-        state.metadata.insert("omo_thread_id".into(), json!(script.session()));
-        state.metadata.insert("turn_rules".into(), json!(TURN_RULES_MARKER));
+        state
+            .metadata
+            .insert("omo_thread_id".into(), json!(script.session()));
+        state
+            .metadata
+            .insert("turn_rules".into(), json!(TURN_RULES_MARKER));
         save_state(&pool, &turn.key, &state).await.unwrap();
         let config = SlackTurnConfig {
             omo: script.config.clone(),
@@ -41,12 +45,21 @@ impl Fixture {
             allow_bots: AllowBots::None,
             allow_all_users: false,
         };
-        Self { script, pool, turn, config }
+        Self {
+            script,
+            pool,
+            turn,
+            config,
+        }
     }
 
     async fn run(&self) -> Option<String> {
-        tokio::time::timeout(Duration::from_secs(10), run_session_turn(&self.config, &self.pool, self.turn.clone()))
-            .await.unwrap()
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run_session_turn(&self.config, &self.pool, self.turn.clone()),
+        )
+        .await
+        .unwrap()
     }
 }
 
@@ -81,7 +94,11 @@ async fn a_settled_legacy_session_is_resumed() {
     let reply = fixture.run().await;
     // Then: the settled session is resumed, preserving its engine thread id.
     assert_eq!(reply.as_deref(), Some("final"));
-    assert!(fixture.script.argv().windows(2).any(|args| args == ["--session", &fixture.script.session()]));
+    assert!(fixture
+        .script
+        .argv()
+        .windows(2)
+        .any(|args| args == ["--session", &fixture.script.session()]));
 }
 
 #[tokio::test]
@@ -92,7 +109,11 @@ async fn a_session_waiting_on_background_is_still_resumed() {
     let reply = fixture.run().await;
     // Then: the healthy session is resumed.
     assert_eq!(reply.as_deref(), Some("final"));
-    assert!(fixture.script.argv().windows(2).any(|args| args == ["--session", &fixture.script.session()]));
+    assert!(fixture
+        .script
+        .argv()
+        .windows(2)
+        .any(|args| args == ["--session", &fixture.script.session()]));
 }
 
 #[tokio::test]
@@ -103,10 +124,15 @@ async fn a_session_still_settling_on_its_held_engine_keeps_its_thread() {
     assert_eq!(fixture.run().await.as_deref(), Some("final"));
     let mut state = load_state(&fixture.pool, &fixture.turn.key).await.unwrap();
     // When: the owner's next message checks the thread before the engine settles.
-    let recap = legacy::recover(&fixture.pool, &fixture.turn.key, &mut state).await.unwrap();
+    let recap = legacy::recover(&fixture.pool, &fixture.turn.key, &mut state)
+        .await
+        .unwrap();
     // Then: the owned session is kept for resume.
     assert_eq!(recap, None);
-    assert_eq!(state.metadata.get("omo_thread_id"), Some(&json!(fixture.script.session())));
+    assert_eq!(
+        state.metadata.get("omo_thread_id"),
+        Some(&json!(fixture.script.session()))
+    );
     fixture.script.release_background().await;
 }
 

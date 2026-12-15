@@ -146,7 +146,11 @@ impl HttpClient for ReqwestHttp {
             .await
             .map_err(|error| CalendarError::Io(error.without_url().to_string()))?
             .to_vec();
-        Ok(HttpResponse { status, headers, body })
+        Ok(HttpResponse {
+            status,
+            headers,
+            body,
+        })
     }
 }
 
@@ -179,11 +183,24 @@ impl FixtureHttp {
 
     /// Like [`Self::on`], for one request only; put it before a reusable rule to script a
     /// sequence.
-    pub fn once(self, method: &str, url_prefix: &str, status: u16, body: impl Into<Vec<u8>>) -> Self {
+    pub fn once(
+        self,
+        method: &str,
+        url_prefix: &str,
+        status: u16,
+        body: impl Into<Vec<u8>>,
+    ) -> Self {
         self.push(method, url_prefix, status, body.into(), Some(1))
     }
 
-    fn push(self, method: &str, prefix: &str, status: u16, body: Vec<u8>, uses: Option<usize>) -> Self {
+    fn push(
+        self,
+        method: &str,
+        prefix: &str,
+        status: u16,
+        body: Vec<u8>,
+        uses: Option<usize>,
+    ) -> Self {
         self.rules
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -212,7 +229,10 @@ impl HttpClient for FixtureHttp {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(request.clone());
-        let mut rules = self.rules.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut rules = self
+            .rules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let found = rules.iter_mut().find(|rule| {
             rule.method.eq_ignore_ascii_case(&request.method)
                 && request.url.starts_with(&rule.prefix)
@@ -255,12 +275,21 @@ mod tests {
         let http = FixtureHttp::new()
             .once("POST", "https://x/token", 400, "pending")
             .on("POST", "https://x/token", 200, "done");
-        let first = http.send(HttpRequest::new("POST", "https://x/token")).await.unwrap();
-        let second = http.send(HttpRequest::new("post", "https://x/token?a")).await.unwrap();
+        let first = http
+            .send(HttpRequest::new("POST", "https://x/token"))
+            .await
+            .unwrap();
+        let second = http
+            .send(HttpRequest::new("post", "https://x/token?a"))
+            .await
+            .unwrap();
         assert_eq!((first.status, first.text()), (400, "pending".to_owned()));
         assert_eq!((second.status, second.text()), (200, "done".to_owned()));
         let missing = http.send(HttpRequest::new("GET", "https://y")).await;
-        assert!(matches!(missing, Err(CalendarError::Http { status: 599, .. })));
+        assert!(matches!(
+            missing,
+            Err(CalendarError::Http { status: 599, .. })
+        ));
         assert_eq!(http.requests().len(), 3);
     }
 }

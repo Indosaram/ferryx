@@ -230,14 +230,20 @@ impl PairedFleetWatcher {
             .lock()
             .iter()
             .map(|(host_id, stale)| {
-                let host = PairedHost { host_id: host_id.clone(), stale: *stale, sessions: Vec::new() };
+                let host = PairedHost {
+                    host_id: host_id.clone(),
+                    stale: *stale,
+                    sessions: Vec::new(),
+                };
                 (host_id.clone(), host)
             })
             .collect();
         for (host_id, sessions) in rows {
-            let host = hosts
-                .entry(host_id.clone())
-                .or_insert_with(|| PairedHost { host_id, stale: true, sessions: Vec::new() });
+            let host = hosts.entry(host_id.clone()).or_insert_with(|| PairedHost {
+                host_id,
+                stale: true,
+                sessions: Vec::new(),
+            });
             host.stale |= sessions.values().any(|session| session.stale);
             host.sessions = sessions.into_values().collect();
         }
@@ -305,7 +311,10 @@ impl PairedFleetWatcher {
     }
 
     fn has_row(&self, host_id: &str, id: &str) -> bool {
-        self.rows.lock().get(host_id).is_some_and(|sessions| sessions.contains_key(id))
+        self.rows
+            .lock()
+            .get(host_id)
+            .is_some_and(|sessions| sessions.contains_key(id))
     }
 
     /// Changes one row in place; answers the row as it was, `None` when there is none.
@@ -350,7 +359,12 @@ impl PairedFleetWatcher {
             .rows
             .lock()
             .get(host_id)
-            .map(|rows| rows.keys().filter(|id| !keep.contains(*id)).cloned().collect())
+            .map(|rows| {
+                rows.keys()
+                    .filter(|id| !keep.contains(*id))
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         for id in gone {
             self.remove(host_id, &id);
@@ -366,7 +380,9 @@ impl PairedFleetWatcher {
         }
         let changed: Vec<FleetChange> = {
             let mut rows = self.rows.lock();
-            let Some(sessions) = rows.get_mut(host_id) else { return };
+            let Some(sessions) = rows.get_mut(host_id) else {
+                return;
+            };
             sessions
                 .values_mut()
                 .filter(|session| !session.stale)
@@ -416,8 +432,11 @@ impl PairedFleetWatcher {
             HashMap::new();
         while alive() {
             if let Ok(Some(hosts)) = tokio::time::timeout(HOST_REFRESH, transport.hosts()).await {
-                let current: HashSet<String> = hosts.iter().map(|host| host.host_id.clone()).collect();
-                self.followed.lock().retain(|host_id, _| current.contains(host_id));
+                let current: HashSet<String> =
+                    hosts.iter().map(|host| host.host_id.clone()).collect();
+                self.followed
+                    .lock()
+                    .retain(|host_id, _| current.contains(host_id));
                 watched.retain(|host_id, (_, task)| {
                     let keep = current.contains(host_id);
                     if !keep {
@@ -495,7 +514,9 @@ impl PairedFleetWatcher {
                     .rows
                     .lock()
                     .iter()
-                    .map(|(host_id, sessions)| (host_id.clone(), sessions.values().cloned().collect()))
+                    .map(|(host_id, sessions)| {
+                        (host_id.clone(), sessions.values().cloned().collect())
+                    })
                     .collect(),
             };
             let target = path.clone();
@@ -531,7 +552,9 @@ fn same_row(old: &FleetSession, new: &FleetSession) -> bool {
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 async fn sleep_until_some(deadline: Option<Instant>) {
@@ -618,7 +641,11 @@ fn apply_slim(row: &mut FleetSession, frame: &Value, now_ms: i64) {
             _ => AttentionActivity::Unknown,
         };
         if let Some(read) = read {
-            axes.read = if read { AttentionRead::Read } else { AttentionRead::Unread };
+            axes.read = if read {
+                AttentionRead::Read
+            } else {
+                AttentionRead::Unread
+            };
         }
         if frame.get("completedAtMs").is_some() {
             axes.completion = if row.completed_at_ms.is_some() {
@@ -628,7 +655,10 @@ fn apply_slim(row: &mut FleetSession, frame: &Value, now_ms: i64) {
             };
         }
         if row.pending_prompt.is_none()
-            && matches!(axes.demand, AttentionDemand::Question | AttentionDemand::Approval)
+            && matches!(
+                axes.demand,
+                AttentionDemand::Question | AttentionDemand::Approval
+            )
         {
             axes.demand = AttentionDemand::None;
         }
@@ -823,7 +853,10 @@ impl HostTask {
         let host = self.host();
         let transport = Arc::clone(&self.transport);
         let listed = self
-            .guarded(tokio::time::timeout(AGENT_CALL_TIMEOUT, transport.list(&host.host_id)))
+            .guarded(tokio::time::timeout(
+                AGENT_CALL_TIMEOUT,
+                transport.list(&host.host_id),
+            ))
             .await;
         let value = match listed {
             Ok(Ok(value)) => value,
@@ -840,7 +873,8 @@ impl HostTask {
             tracing::debug!(host_id = %host.host_id, "paired host session list has no sessions array");
             return false;
         };
-        self.watcher.replace_host(&host.host_id, rows_of(&host, sessions.clone()));
+        self.watcher
+            .replace_host(&host.host_id, rows_of(&host, sessions.clone()));
         self.watcher.reached(&host.host_id);
         self.lost_at = None;
         self.stale = false;
@@ -852,7 +886,10 @@ impl HostTask {
         let host_id = self.host().host_id;
         let transport = Arc::clone(&self.transport);
         let attached = self
-            .guarded(tokio::time::timeout(ATTACH_TIMEOUT, transport.attach(&host_id)))
+            .guarded(tokio::time::timeout(
+                ATTACH_TIMEOUT,
+                transport.attach(&host_id),
+            ))
             .await;
         let events = match attached {
             Ok(Ok(events)) => events,
@@ -873,7 +910,10 @@ impl HostTask {
                 return Next::Wait(self.next_backoff());
             }
         };
-        let HostEvents { own_host_id, mut frames } = events;
+        let HostEvents {
+            own_host_id,
+            mut frames,
+        } = events;
         let own_host_id = own_host_id.as_deref();
         // Seeded at the socket's first inventory boundary: from there on, every change reaches
         // this socket, and a close counts as a cut rather than a refusal.
@@ -922,7 +962,9 @@ impl HostTask {
         if text.len() > MAX_FRAME_BYTES {
             return true;
         }
-        let Ok(frame) = serde_json::from_str::<Value>(text) else { return true };
+        let Ok(frame) = serde_json::from_str::<Value>(text) else {
+            return true;
+        };
         match frame.get("type").and_then(Value::as_str) {
             Some("inventoryInvalidated") if frame.get("reason").is_some() => {
                 if !*established {
@@ -950,7 +992,10 @@ impl HostTask {
             }
             Some("panel.session") => {
                 // Bound outside the macro: its expansion imports tracing's own `Value`.
-                let session_ref = frame.get("sessionRef").and_then(Value::as_str).unwrap_or("");
+                let session_ref = frame
+                    .get("sessionRef")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let sequence = frame.get("sequence").and_then(Value::as_u64);
                 let state = frame.get("state").and_then(Value::as_str).unwrap_or("");
                 tracing::info!(
@@ -999,9 +1044,15 @@ impl HostTask {
             self.watcher.put(remap(session, &host));
             return;
         }
-        let prompt = frame.get("promptId").and_then(Value::as_str).map(str::to_owned);
+        let prompt = frame
+            .get("promptId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let now = now_ms();
-        match self.watcher.update(&host.host_id, &id, |row| apply_slim(row, frame, now)) {
+        match self
+            .watcher
+            .update(&host.host_id, &id, |row| apply_slim(row, frame, now))
+        {
             Some(before) => {
                 let before = before.pending_prompt.map(|pending| pending.prompt_id);
                 // A read in flight answers with the state it saw; a frame after it needs another.
@@ -1050,7 +1101,9 @@ impl HostTask {
                 return;
             }
         };
-        let Some(flight) = self.inflight.remove(&id) else { return };
+        let Some(flight) = self.inflight.remove(&id) else {
+            return;
+        };
         if flight.cancelled {
             return;
         }
@@ -1148,7 +1201,8 @@ impl FleetTransport for DaemonTransport {
     }
 
     async fn list(&self, host_id: &str) -> Result<Value, String> {
-        self.agent(host_id, crate::agent_control::AgentControlOp::List).await
+        self.agent(host_id, crate::agent_control::AgentControlOp::List)
+            .await
     }
 
     async fn read(&self, host_id: &str, session_id: &str) -> Result<Value, String> {
@@ -1204,11 +1258,7 @@ fn text_frames(events: super::client::PairedMachineEvents) -> FrameStream {
 /// Reads text frames off `socket`, pinging it every [`PING_INTERVAL`]. A socket nothing has
 /// been heard from for [`SILENCE_LIMIT`] (a half-open route) ends the stream, so the watcher
 /// reconnects and its rows go stale after [`CUT_GRACE`] if the host stays unreachable.
-fn live_text_frames<S, K>(
-    socket: S,
-    keep: K,
-    cancelled: watch::Receiver<bool>,
-) -> FrameStream
+fn live_text_frames<S, K>(socket: S, keep: K, cancelled: watch::Receiver<bool>) -> FrameStream
 where
     S: Stream<Item = Result<tungstenite::Message, tungstenite::Error>>
         + futures_util::Sink<tungstenite::Message>

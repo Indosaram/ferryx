@@ -3,7 +3,8 @@
 
 use super::{
     load_store, save_store, site_origin, Answer, Broker, MediaCapture, Outcome, PendingPrompt,
-    PermissionAsk, PermissionKind, SitePermission, SitePermissionDecision, SitePermissionStore, STORE_FILE,
+    PermissionAsk, PermissionKind, SitePermission, SitePermissionDecision, SitePermissionStore,
+    STORE_FILE,
 };
 use crate::ipc::error::{IpcError, IpcErrorCode};
 use parking_lot::Mutex;
@@ -75,7 +76,10 @@ fn data_dir<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<PathBuf> {
 
 /// Wires site permissions to the app and loads the remembered decisions. Until they are
 /// loaded every request is asked about; nothing is granted on a guess.
-pub fn init<R: tauri::Runtime>(app: &tauri::AppHandle<R>, manager: Arc<crate::browser::BrowserManager>) {
+pub fn init<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    manager: Arc<crate::browser::BrowserManager>,
+) {
     use tauri::Emitter;
     let emitter = app.clone();
     let runner = app.clone();
@@ -89,7 +93,10 @@ pub fn init<R: tauri::Runtime>(app: &tauri::AppHandle<R>, manager: Arc<crate::br
             }
         }),
         profile_of: Arc::new(move |browser_id| {
-            manager.get_state(browser_id).ok().map(|state| state.profile_id.as_str().to_string())
+            manager
+                .get_state(browser_id)
+                .ok()
+                .map(|state| state.profile_id.as_str().to_string())
         }),
     };
     if HOST.set(host).is_err() {
@@ -102,7 +109,8 @@ pub fn init<R: tauri::Runtime>(app: &tauri::AppHandle<R>, manager: Arc<crate::br
     STATE.lock().store_path = Some(path.clone());
     tauri::async_runtime::spawn(async move {
         let loaded = crate::ipc::run_blocking(move || {
-            load_store(&path).map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))
+            load_store(&path)
+                .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))
         })
         .await;
         let mut state = STATE.lock();
@@ -114,14 +122,18 @@ pub fn init<R: tauri::Runtime>(app: &tauri::AppHandle<R>, manager: Arc<crate::br
                 }
                 state.store = store;
             }
-            Err(error) => tracing::warn!(error = %error.message, "could not read remembered site permissions"),
+            Err(error) => {
+                tracing::warn!(error = %error.message, "could not read remembered site permissions")
+            }
         }
     });
 }
 
 /// Writes the store in the background; returns at once.
 fn save(state: &mut State) {
-    let Some(path) = state.store_path.clone() else { return };
+    let Some(path) = state.store_path.clone() else {
+        return;
+    };
     state.save_seq += 1;
     let seq = state.save_seq;
     let snapshot = state.store.clone();
@@ -129,7 +141,8 @@ fn save(state: &mut State) {
         let saved = crate::ipc::run_blocking(move || {
             let mut last = SAVED.lock();
             if seq > *last {
-                save_store(&path, &snapshot).map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
+                save_store(&path, &snapshot)
+                    .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
                 *last = seq;
             }
             Ok(())
@@ -153,14 +166,22 @@ fn capture_payload(browser_id: &str, capture: Option<&Capture>) -> serde_json::V
 }
 
 /// Records a grant of capture kinds; returns the payload to emit when it changed.
-fn record_grant(state: &mut State, browser_id: &str, origin: &str, kinds: &[PermissionKind]) -> Option<serde_json::Value> {
+fn record_grant(
+    state: &mut State,
+    browser_id: &str,
+    origin: &str,
+    kinds: &[PermissionKind],
+) -> Option<serde_json::Value> {
     let grant = MediaCapture::of(kinds);
     if !grant.any() {
         return None;
     }
     let entry = state.capture.entry(browser_id.to_string()).or_default();
     if entry.origin != origin {
-        *entry = Capture { origin: origin.to_string(), ..Capture::default() };
+        *entry = Capture {
+            origin: origin.to_string(),
+            ..Capture::default()
+        };
     }
     entry.granted = entry.granted.union(grant);
     entry.active = entry.active.union(grant);
@@ -177,7 +198,11 @@ fn prompt_closed(prompt: &PendingPrompt) {
 /// Asks about a request: a remembered decision answers it, otherwise the tab's pane prompts.
 pub fn request(ask: PermissionAsk, answer: Answer) {
     let browser_id = ask.browser_id.clone();
-    let origin = ask.origin.as_deref().and_then(site_origin).unwrap_or_default();
+    let origin = ask
+        .origin
+        .as_deref()
+        .and_then(site_origin)
+        .unwrap_or_default();
     let kinds = ask.kinds.clone();
     let (outcome, capture) = {
         let mut guard = STATE.lock();
@@ -199,14 +224,28 @@ pub fn request(ask: PermissionAsk, answer: Answer) {
 }
 
 /// A request from a system-webview tab, identified by its browser id.
-pub fn request_for_browser(browser_id: &str, origin: Option<String>, kinds: Vec<PermissionKind>, answer: Answer) {
+pub fn request_for_browser(
+    browser_id: &str,
+    origin: Option<String>,
+    kinds: Vec<PermissionKind>,
+    answer: Answer,
+) {
     let profile = HOST.get().and_then(|host| (host.profile_of)(browser_id));
     let Some(profile) = profile else {
         // Not a tab Ferryx knows: denied.
         answer.send(false);
         return;
     };
-    request(PermissionAsk { browser_id: browser_id.to_string(), profile, origin, kinds, external: None }, answer);
+    request(
+        PermissionAsk {
+            browser_id: browser_id.to_string(),
+            profile,
+            origin,
+            kinds,
+            external: None,
+        },
+        answer,
+    );
 }
 
 /// The tab closed: its unanswered requests are denied and its prompts and indicator go.
@@ -221,14 +260,20 @@ pub fn forget_browser(browser_id: &str) {
     }
     let (forgotten, had_capture) = {
         let mut state = STATE.lock();
-        (state.broker.forget_browser(browser_id), state.capture.remove(browser_id).is_some())
+        (
+            state.broker.forget_browser(browser_id),
+            state.capture.remove(browser_id).is_some(),
+        )
     };
     for (prompt, answer) in forgotten {
         drop(answer);
         prompt_closed(&prompt);
     }
     if had_capture {
-        emit(BROWSER_MEDIA_CAPTURE_EVENT, capture_payload(browser_id, None));
+        emit(
+            BROWSER_MEDIA_CAPTURE_EVENT,
+            capture_payload(browser_id, None),
+        );
     }
 }
 
@@ -237,7 +282,10 @@ pub fn decide(request_id: u64, allow: bool, remember: bool) -> bool {
     let (decided, capture) = {
         let mut guard = STATE.lock();
         let state = &mut *guard;
-        let Some(decided) = state.broker.decide(&mut state.store, request_id, allow, remember) else {
+        let Some(decided) = state
+            .broker
+            .decide(&mut state.store, request_id, allow, remember)
+        else {
             return false;
         };
         if decided.store_changed {
@@ -286,7 +334,13 @@ pub fn site_decision(profile: &str, origin: &str, kind: PermissionKind) -> SiteP
 
 /// A Chromium engine request; the engine holds it until [`decide`] or a dismissal.
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-pub fn cef_request(profile: &str, tab: String, request_id: u64, kinds: Vec<PermissionKind>, origin: String) {
+pub fn cef_request(
+    profile: &str,
+    tab: String,
+    request_id: u64,
+    kinds: Vec<PermissionKind>,
+    origin: String,
+) {
     let engine_profile = profile.to_string();
     let answer = Answer::new(Box::new(move |allow| {
         if !crate::browser::cef_engine::answer_permission(&engine_profile, request_id, allow) {
@@ -306,7 +360,10 @@ pub fn cef_request(profile: &str, tab: String, request_id: u64, kinds: Vec<Permi
 /// The engine dropped a request on its own (navigation, the tab closed).
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub fn cef_dismissed(profile: &str, request_id: u64) {
-    let dismissed = STATE.lock().broker.dismiss_external(&format!("{profile}:{request_id}"));
+    let dismissed = STATE
+        .lock()
+        .broker
+        .dismiss_external(&format!("{profile}:{request_id}"));
     if let Some((prompt, answer)) = dismissed {
         drop(answer);
         prompt_closed(&prompt);
@@ -321,7 +378,11 @@ pub fn cef_media_access(tab: &str, video: bool, audio: bool) {
         let entry = state.capture.entry(tab.to_string()).or_default();
         // Video is a camera unless the page was granted only screen capture.
         let screen_only = entry.granted.screen && !entry.granted.camera;
-        let active = MediaCapture { camera: video && !screen_only, microphone: audio, screen: video && screen_only };
+        let active = MediaCapture {
+            camera: video && !screen_only,
+            microphone: audio,
+            screen: video && screen_only,
+        };
         if entry.active == active {
             return;
         }
@@ -348,21 +409,31 @@ pub fn install_webview<R: tauri::Runtime>(webview: &tauri::Webview<R>, browser_i
 
 fn parse_kind_arg(kind: Option<&str>) -> Result<Option<PermissionKind>, IpcError> {
     kind.map(|name| {
-        PermissionKind::parse(name)
-            .ok_or_else(|| IpcError::new(IpcErrorCode::InvalidArgument, format!("unknown permission kind {name}")))
+        PermissionKind::parse(name).ok_or_else(|| {
+            IpcError::new(
+                IpcErrorCode::InvalidArgument,
+                format!("unknown permission kind {name}"),
+            )
+        })
     })
     .transpose()
 }
 
 /// Answers the pane's prompt. `false` when the request is no longer pending.
 #[tauri::command]
-pub async fn cmd_browser_permission_decide(request_id: u64, allow: bool, remember: bool) -> Result<bool, IpcError> {
+pub async fn cmd_browser_permission_decide(
+    request_id: u64,
+    allow: bool,
+    remember: bool,
+) -> Result<bool, IpcError> {
     Ok(decide(request_id, allow, remember))
 }
 
 /// The prompts a tab waits on (a pane that mounts late shows them).
 #[tauri::command]
-pub async fn cmd_browser_permission_pending(browser_id: String) -> Result<Vec<PendingPrompt>, IpcError> {
+pub async fn cmd_browser_permission_pending(
+    browser_id: String,
+) -> Result<Vec<PendingPrompt>, IpcError> {
     Ok(STATE.lock().broker.pending_for(&browser_id))
 }
 

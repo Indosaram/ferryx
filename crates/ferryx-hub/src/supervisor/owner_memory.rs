@@ -173,13 +173,19 @@ pub fn memory_id(text: &str) -> String {
 /// Whether owner text states a standing preference ([`PREFERENCE_MARKERS`]).
 pub fn is_preference(text: &str) -> bool {
     let lower = format!("{} ", text.to_lowercase());
-    PREFERENCE_MARKERS.iter().any(|marker| lower.contains(marker))
+    PREFERENCE_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
 }
 
 /// Stores one row on `executor`. Empty or credential-shaped text is never stored. A text
 /// already stored only has its `seen_at` refreshed. Returns the row id, `None` when nothing was
 /// stored.
-async fn remember_on<'c, E>(executor: E, item: NewMemory<'_>, now: &str) -> Result<Option<String>, SupervisorError>
+async fn remember_on<'c, E>(
+    executor: E,
+    item: NewMemory<'_>,
+    now: &str,
+) -> Result<Option<String>, SupervisorError>
 where
     E: sqlx::Executor<'c, Database = sqlx::Sqlite>,
 {
@@ -189,7 +195,11 @@ where
     }
     let id = memory_id(&text);
     let source_ref: String = item.source_ref.chars().take(512).collect();
-    let source_ref = if source_ref.trim().is_empty() { item.source.to_owned() } else { source_ref };
+    let source_ref = if source_ref.trim().is_empty() {
+        item.source.to_owned()
+    } else {
+        source_ref
+    };
     sqlx::query(
         "INSERT INTO supervisor_owner_memory(memory_id, kind, text, source, source_ref, project_id,
             keywords, created_at, seen_at)
@@ -213,10 +223,11 @@ where
 /// Stores one row ([`remember_on`]); returns whether it is new.
 pub async fn remember(pool: &SqlitePool, item: NewMemory<'_>) -> Result<bool, SupervisorError> {
     let id = memory_id(item.text);
-    let existed: Option<i64> = sqlx::query_scalar("SELECT 1 FROM supervisor_owner_memory WHERE memory_id = ?")
-        .bind(&id)
-        .fetch_optional(pool)
-        .await?;
+    let existed: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM supervisor_owner_memory WHERE memory_id = ?")
+            .bind(&id)
+            .fetch_optional(pool)
+            .await?;
     let stored = remember_on(pool, item, &now_rfc3339()).await?;
     Ok(stored.is_some() && existed.is_none())
 }
@@ -246,7 +257,10 @@ pub struct MirrorReport {
 /// Mirrors `files` into owner memory as `omo-memory` rows: every paragraph is stored once, and
 /// a row of an earlier pass that no file holds any more is removed. Deterministic and free: no
 /// engine call. A pass whose files hash to the last pass's fingerprint writes nothing.
-pub async fn mirror_agent_memory(pool: &SqlitePool, files: &[MirrorFile]) -> Result<MirrorReport, SupervisorError> {
+pub async fn mirror_agent_memory(
+    pool: &SqlitePool,
+    files: &[MirrorFile],
+) -> Result<MirrorReport, SupervisorError> {
     let mut sorted: Vec<&MirrorFile> = files.iter().collect();
     sorted.sort_by(|a, b| a.path.cmp(&b.path));
     let mut canonical = String::new();
@@ -261,7 +275,10 @@ pub async fn mirror_agent_memory(pool: &SqlitePool, files: &[MirrorFile]) -> Res
         canonical.push('\u{2}');
     }
     let fingerprint = crate::usage::sha256_hex(&canonical);
-    let mut report = MirrorReport { files: files.len(), ..MirrorReport::default() };
+    let mut report = MirrorReport {
+        files: files.len(),
+        ..MirrorReport::default()
+    };
     let stored: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
         .bind(MIRROR_KEY)
         .fetch_optional(pool)
@@ -270,11 +287,12 @@ pub async fn mirror_agent_memory(pool: &SqlitePool, files: &[MirrorFile]) -> Res
         report.unchanged = true;
         return Ok(report);
     }
-    let before: HashSet<String> = sqlx::query_scalar("SELECT memory_id FROM supervisor_owner_memory")
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .collect();
+    let before: HashSet<String> =
+        sqlx::query_scalar("SELECT memory_id FROM supervisor_owner_memory")
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect();
     let mirrored_before: Vec<String> =
         sqlx::query_scalar("SELECT memory_id FROM supervisor_owner_memory WHERE source = ?")
             .bind(SOURCE_AGENT_MEMORY)
@@ -354,7 +372,10 @@ pub async fn relevant(
     .await?;
     let mut frequency: HashMap<&str, usize> = HashMap::new();
     for (_, _, _, row_keywords, _, _) in &rows {
-        for token in row_keywords.split(' ').filter(|token| wanted.contains(*token)) {
+        for token in row_keywords
+            .split(' ')
+            .filter(|token| wanted.contains(*token))
+        {
             *frequency.entry(token).or_default() += 1;
         }
     }
@@ -368,11 +389,19 @@ pub async fn relevant(
                 .split(' ')
                 .collect::<HashSet<_>>()
                 .into_iter()
-                .filter(|token| wanted.contains(*token) && frequency.get(token).is_some_and(|count| *count <= common))
+                .filter(|token| {
+                    wanted.contains(*token)
+                        && frequency.get(token).is_some_and(|count| *count <= common)
+                })
                 .count();
             (score >= min_shared.max(1)).then(|| {
                 (
-                    MemoryLine { memory_id: id.clone(), kind, text: text.clone(), score },
+                    MemoryLine {
+                        memory_id: id.clone(),
+                        kind,
+                        text: text.clone(),
+                        score,
+                    },
                     seen_at.clone(),
                 )
             })
@@ -491,7 +520,11 @@ impl DigestPolicy {
     /// `FERRYX_HUB_OWNER_MEMORY_DIGEST_HOURS` (1-168) and
     /// `FERRYX_HUB_OWNER_MEMORY_DIGESTS_PER_DAY` (0-24; 0 turns digests off), else the defaults.
     pub fn from_env() -> Self {
-        let read = |key: &str| crate::hub_env::var(key).ok().and_then(|value| value.trim().parse::<i64>().ok());
+        let read = |key: &str| {
+            crate::hub_env::var(key)
+                .ok()
+                .and_then(|value| value.trim().parse::<i64>().ok())
+        };
         let mut policy = Self::default();
         if let Some(hours) = read(DIGEST_HOURS_ENV).filter(|hours| (1..=168).contains(hours)) {
             policy.interval = Duration::hours(hours);
@@ -540,11 +573,14 @@ pub async fn digest_state(pool: &SqlitePool) -> Result<DigestState, SupervisorEr
         .bind(DIGEST_KEY)
         .fetch_optional(pool)
         .await?;
-    Ok(stored.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default())
+    Ok(stored
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default())
 }
 
 async fn save_digest_state(pool: &SqlitePool, state: &DigestState) -> Result<(), SupervisorError> {
-    let value = serde_json::to_string(state).map_err(|error| SupervisorError::Invalid(error.to_string()))?;
+    let value = serde_json::to_string(state)
+        .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
     sqlx::query(
         "INSERT INTO hub_meta(key, value) VALUES(?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -596,7 +632,11 @@ pub fn digest_text(items: &[(String, String)]) -> String {
         items.len()
     );
     for (index, (source, body)) in items.iter().enumerate() {
-        out.push_str(&format!("\n--- message {} ({source})\n{}\n", index + 1, body.trim()));
+        out.push_str(&format!(
+            "\n--- message {} ({source})\n{}\n",
+            index + 1,
+            body.trim()
+        ));
     }
     out
 }
@@ -651,7 +691,10 @@ pub async fn digest_if_due(
     now: DateTime<Utc>,
     policy: DigestPolicy,
 ) -> Result<DigestReport, SupervisorError> {
-    let mut report = DigestReport { queued: queued_count(pool).await?, ..DigestReport::default() };
+    let mut report = DigestReport {
+        queued: queued_count(pool).await?,
+        ..DigestReport::default()
+    };
     let mut state = digest_state(pool).await?;
     let today = now.date_naive().to_string();
     let requested: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
@@ -709,20 +752,35 @@ pub async fn digest_if_due(
     state.today += 1;
     state.last_at = Some(now.to_rfc3339());
     save_digest_state(pool, &state).await?;
-    sqlx::query("DELETE FROM hub_meta WHERE key = ?").bind(DIGEST_REQUEST_KEY).execute(pool).await?;
+    sqlx::query("DELETE FROM hub_meta WHERE key = ?")
+        .bind(DIGEST_REQUEST_KEY)
+        .execute(pool)
+        .await?;
     report.ran = true;
     let cause = crate::usage::CallCause::new(DIGEST_CAUSE).events([source_id.clone()]);
-    let outcome = crate::usage::with_cause(cause, memory.ingest_owner_text(&source_id, &digest_text(&items))).await;
+    let outcome = crate::usage::with_cause(
+        cause,
+        memory.ingest_owner_text(&source_id, &digest_text(&items)),
+    )
+    .await;
     match outcome {
         Ok(learned) => {
             if let IngestOutcome::Learned { reply } = learned {
                 let stamp = now_rfc3339();
                 for (kind, text) in digest_facts(&reply) {
-                    let item = NewMemory { kind, text: &text, source: SOURCE_DIGEST, source_ref: &source_id, project_id: None };
-                    let existed: Option<i64> = sqlx::query_scalar("SELECT 1 FROM supervisor_owner_memory WHERE memory_id = ?")
-                        .bind(memory_id(&text))
-                        .fetch_optional(pool)
-                        .await?;
+                    let item = NewMemory {
+                        kind,
+                        text: &text,
+                        source: SOURCE_DIGEST,
+                        source_ref: &source_id,
+                        project_id: None,
+                    };
+                    let existed: Option<i64> = sqlx::query_scalar(
+                        "SELECT 1 FROM supervisor_owner_memory WHERE memory_id = ?",
+                    )
+                    .bind(memory_id(&text))
+                    .fetch_optional(pool)
+                    .await?;
                     if remember_on(pool, item, &stamp).await?.is_some() && existed.is_none() {
                         report.stored += 1;
                     }
@@ -751,25 +809,34 @@ pub async fn digest_if_due(
 }
 
 /// Stored rows ordered by text, at most `limit`: `(kind, text, source_ref)`.
-pub async fn list(pool: &SqlitePool, limit: i64) -> Result<Vec<(String, String, String)>, SupervisorError> {
-    Ok(sqlx::query_as("SELECT kind, text, source_ref FROM supervisor_owner_memory ORDER BY text LIMIT ?")
-        .bind(limit)
-        .fetch_all(pool)
-        .await?)
+pub async fn list(
+    pool: &SqlitePool,
+    limit: i64,
+) -> Result<Vec<(String, String, String)>, SupervisorError> {
+    Ok(sqlx::query_as(
+        "SELECT kind, text, source_ref FROM supervisor_owner_memory ORDER BY text LIMIT ?",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
 }
 
 /// [`digest_if_due`] at the current time with [`DigestPolicy::from_env`].
-pub async fn digest_now(pool: &SqlitePool, memory: &dyn OwnerMemory) -> Result<DigestReport, SupervisorError> {
+pub async fn digest_now(
+    pool: &SqlitePool,
+    memory: &dyn OwnerMemory,
+) -> Result<DigestReport, SupervisorError> {
     digest_if_due(pool, memory, Utc::now(), DigestPolicy::from_env()).await
 }
 
 /// Counts and the digest state for health surfaces: rows per kind, queued owner messages, the
 /// last digest.
 pub async fn summary(pool: &SqlitePool) -> Result<Value, SupervisorError> {
-    let kinds: Vec<(String, i64)> =
-        sqlx::query_as("SELECT kind, COUNT(*) FROM supervisor_owner_memory GROUP BY kind ORDER BY kind")
-            .fetch_all(pool)
-            .await?;
+    let kinds: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT kind, COUNT(*) FROM supervisor_owner_memory GROUP BY kind ORDER BY kind",
+    )
+    .fetch_all(pool)
+    .await?;
     let mut by_kind = serde_json::Map::new();
     let mut total = 0;
     for (kind, count) in kinds {

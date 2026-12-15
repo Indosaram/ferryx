@@ -73,7 +73,9 @@ pub(crate) fn is_generation_key(text: &str) -> bool {
             .chars()
             .all(|ch| ch.is_ascii_digit() || matches!(ch, 'a'..='f'));
     let version_ok = version.starts_with(|ch: char| ch.is_ascii_digit())
-        && version.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '.');
+        && version
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '.');
     hash_ok && version_ok
 }
 
@@ -206,10 +208,11 @@ fn hub_secret_key(key: &str) -> bool {
 
 fn forwarded_key(key: &str) -> bool {
     let locale = key == "LANG" || key == "LANGUAGE" || key.starts_with("LC_");
-    let locale = locale && key.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
-    locale
-        || FORWARDED_FERRYX_KEYS.contains(&key)
-        || (hub_config_key(key) && !hub_secret_key(key))
+    let locale = locale
+        && key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+    locale || FORWARDED_FERRYX_KEYS.contains(&key) || (hub_config_key(key) && !hub_secret_key(key))
 }
 
 /// QA barrier channel of a `local-split-qa` build (todo 12): forwarded only into a QA-named unit,
@@ -280,7 +283,11 @@ pub(crate) fn secret_env(vars: &[(OsString, OsString)]) -> Vec<(String, String)>
 /// environment rather than falling back to persistent storage.
 pub(crate) fn secret_env_path(runtime_dir: Option<&OsStr>, name: &str) -> Option<PathBuf> {
     let runtime_dir = runtime_dir.map(Path::new).filter(|dir| dir.is_absolute())?;
-    Some(runtime_dir.join(SECRET_ENV_SUBDIR).join(format!("{name}.env")))
+    Some(
+        runtime_dir
+            .join(SECRET_ENV_SUBDIR)
+            .join(format!("{name}.env")),
+    )
 }
 
 /// A double-quoted `EnvironmentFile=` value: inside double quotes systemd unescapes a backslash,
@@ -304,7 +311,8 @@ pub(crate) fn render_secret_env(vars: &[(OsString, OsString)]) -> Option<String>
     if secrets.is_empty() {
         return None;
     }
-    let mut content = String::from("# Managed by Ferryx: daemon secrets for supervisor restarts.\n");
+    let mut content =
+        String::from("# Managed by Ferryx: daemon secrets for supervisor restarts.\n");
     for (key, value) in secrets {
         content.push_str(&format!("{key}={}\n", env_file_quoted(&value)));
     }
@@ -433,11 +441,19 @@ fn quoted(value: &str, escape_dollar: bool) -> String {
 /// never rendered here: the unit always names the optional runtime env file (`%t` is
 /// `$XDG_RUNTIME_DIR`, `%N` the unit name without `.service`), so a secret appearing, changing or
 /// going away never rewrites the unit.
-pub(crate) fn render_unit(executable: &Path, vars: &[(OsString, OsString)]) -> Result<String, String> {
+pub(crate) fn render_unit(
+    executable: &Path,
+    vars: &[(OsString, OsString)],
+) -> Result<String, String> {
     let exe = executable
         .to_str()
         .filter(|exe| !exe.contains(['\n', '\r']))
-        .ok_or_else(|| format!("Unsupported daemon executable path: {}", executable.display()))?;
+        .ok_or_else(|| {
+            format!(
+                "Unsupported daemon executable path: {}",
+                executable.display()
+            )
+        })?;
     let mut unit = format!(
         "# Managed by Ferryx: rewritten when the app or its environment changes.\n\
          [Unit]\n\
@@ -456,7 +472,10 @@ pub(crate) fn render_unit(executable: &Path, vars: &[(OsString, OsString)]) -> R
         SECRET_ENV_SUBDIR
     );
     for (key, value) in forwarded_env(vars) {
-        unit.push_str(&format!("Environment={}\n", quoted(&format!("{key}={value}"), false)));
+        unit.push_str(&format!(
+            "Environment={}\n",
+            quoted(&format!("{key}={value}"), false)
+        ));
     }
     unit.push_str("\n[Install]\nWantedBy=default.target\n");
     Ok(unit)
@@ -486,16 +505,17 @@ pub(crate) fn unavailable_reason(
     if set("WSL_DISTRO_NAME") || set("WSL_INTEROP") {
         return Some("WSL has no dependable systemd user manager".to_string());
     }
-    if set("container") || exists(Path::new("/.dockerenv")) || exists(Path::new("/run/.containerenv"))
+    if set("container")
+        || exists(Path::new("/.dockerenv"))
+        || exists(Path::new("/run/.containerenv"))
     {
         return Some("running inside a container".to_string());
     }
     if !exists(Path::new("/run/systemd/system")) {
         return Some("systemd is not the init system".to_string());
     }
-    let on_path = env("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|dir| exists(&dir.join("systemctl")))
-    });
+    let on_path = env("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| exists(&dir.join("systemctl"))));
     if !on_path {
         return Some("systemctl is not on PATH".to_string());
     }
@@ -521,7 +541,11 @@ fn current_uid() -> u32 {
 pub fn availability() -> &'static Option<String> {
     static AVAILABILITY: OnceLock<Option<String>> = OnceLock::new();
     AVAILABILITY.get_or_init(|| {
-        unavailable_reason(&|key| std::env::var_os(key), &|path| path.exists(), current_uid())
+        unavailable_reason(
+            &|key| std::env::var_os(key),
+            &|path| path.exists(),
+            current_uid(),
+        )
     })
 }
 
@@ -669,7 +693,11 @@ pub(crate) fn remove_login_autostart_with(
     }
     let failures: Vec<String> = units
         .iter()
-        .filter_map(|name| systemctl.run(&["disable", &format!("{name}.service")]).err())
+        .filter_map(|name| {
+            systemctl
+                .run(&["disable", &format!("{name}.service")])
+                .err()
+        })
         .collect();
     if failures.is_empty() {
         Ok(())
@@ -772,7 +800,11 @@ pub(crate) fn migrate_legacy_unit_with(
 /// [`migrate_legacy_unit_with`] for the real user manager; a removed unit also loses its secret
 /// env file.
 #[cfg(target_os = "linux")]
-pub(crate) fn migrate_legacy_unit(name: &str, path: &Path, owner_absent: bool) -> Result<bool, String> {
+pub(crate) fn migrate_legacy_unit(
+    name: &str,
+    path: &Path,
+    owner_absent: bool,
+) -> Result<bool, String> {
     let changed = migrate_legacy_unit_with(&UserSystemctl, name, path, owner_absent)?;
     if owner_absent && !path.exists() {
         remove_secret_env(name)?;
@@ -967,8 +999,15 @@ mod tests {
 
     #[test]
     fn qa_barrier_env_reaches_only_a_qa_named_unit() {
-        let plain = vars(&[("FERRYX_DATA_DIR", "/qa"), ("FERRYX_QA_BARRIER_DIR", "/qa/b"), ("FERRYX_QA_RUN_ID", "r1")]);
-        let keys: Vec<String> = forwarded_env(&plain).into_iter().map(|(key, _)| key).collect();
+        let plain = vars(&[
+            ("FERRYX_DATA_DIR", "/qa"),
+            ("FERRYX_QA_BARRIER_DIR", "/qa/b"),
+            ("FERRYX_QA_RUN_ID", "r1"),
+        ]);
+        let keys: Vec<String> = forwarded_env(&plain)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
         assert_eq!(keys, ["FERRYX_DATA_DIR"], "no QA name, no barrier env");
         let qa = vars(&[
             ("FERRYX_DATA_DIR", "/qa"),
@@ -979,7 +1018,16 @@ mod tests {
         ]);
         let keys: Vec<String> = forwarded_env(&qa).into_iter().map(|(key, _)| key).collect();
         if cfg!(feature = "local-split-qa") {
-            assert_eq!(keys, ["FERRYX_DAEMON_SUPERVISOR_NAME", "FERRYX_DATA_DIR", "FERRYX_QA_BARRIER_DIR", "FERRYX_QA_FAULT", "FERRYX_QA_RUN_ID"]);
+            assert_eq!(
+                keys,
+                [
+                    "FERRYX_DAEMON_SUPERVISOR_NAME",
+                    "FERRYX_DATA_DIR",
+                    "FERRYX_QA_BARRIER_DIR",
+                    "FERRYX_QA_FAULT",
+                    "FERRYX_QA_RUN_ID"
+                ]
+            );
         } else {
             assert_eq!(keys, ["FERRYX_DAEMON_SUPERVISOR_NAME", "FERRYX_DATA_DIR"]);
         }
@@ -987,7 +1035,11 @@ mod tests {
         // line of a QA-named unit only.
         let unit = render_unit(Path::new("/opt/ferryx/ferryx"), &qa).unwrap();
         let line = "Environment=\"FERRYX_QA_BARRIER_DIR=/qa/b\"\n";
-        assert_eq!(unit.contains(line), cfg!(feature = "local-split-qa"), "{unit}");
+        assert_eq!(
+            unit.contains(line),
+            cfg!(feature = "local-split-qa"),
+            "{unit}"
+        );
         let unit = render_unit(Path::new("/opt/ferryx/ferryx"), &plain).unwrap();
         assert!(!unit.contains("FERRYX_QA_"), "{unit}");
     }
@@ -997,20 +1049,38 @@ mod tests {
     /// The name reaches a QA-named unit on every build, and a plain unit never gets one.
     #[test]
     fn qa_unit_carries_its_supervisor_name_so_its_daemon_can_start_a_successor() {
-        let qa = vars(&[("FERRYX_DATA_DIR", "/qa"), ("FERRYX_DAEMON_SUPERVISOR_NAME", "ferryx-qa-r1")]);
+        let qa = vars(&[
+            ("FERRYX_DATA_DIR", "/qa"),
+            ("FERRYX_DAEMON_SUPERVISOR_NAME", "ferryx-qa-r1"),
+        ]);
         let unit = render_unit(Path::new("/opt/ferryx/ferryx"), &qa).unwrap();
-        assert!(unit.contains("Environment=\"FERRYX_DAEMON_SUPERVISOR_NAME=ferryx-qa-r1\"\n"), "{unit}");
+        assert!(
+            unit.contains("Environment=\"FERRYX_DAEMON_SUPERVISOR_NAME=ferryx-qa-r1\"\n"),
+            "{unit}"
+        );
         // What the unit's daemon then sees: Environment= lines are its whole FERRYX_* env.
         let daemon_env: Vec<(OsString, OsString)> = forwarded_env(&qa)
             .into_iter()
             .map(|(key, value)| (OsString::from(key), OsString::from(value)))
             .collect();
-        let lookup = |key: &str| daemon_env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        let lookup = |key: &str| {
+            daemon_env
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
         assert!(
-            crate::daemon::supervisor::non_empty(&lookup, crate::daemon::supervisor::SUPERVISOR_NAME_ENV).is_some(),
+            crate::daemon::supervisor::non_empty(
+                &lookup,
+                crate::daemon::supervisor::SUPERVISOR_NAME_ENV
+            )
+            .is_some(),
             "the unit's daemon must see its QA name: {unit}"
         );
-        let plain = vars(&[("FERRYX_DATA_DIR", "/qa"), ("FERRYX_DAEMON_SUPERVISOR_NAME", "")]);
+        let plain = vars(&[
+            ("FERRYX_DATA_DIR", "/qa"),
+            ("FERRYX_DAEMON_SUPERVISOR_NAME", ""),
+        ]);
         let unit = render_unit(Path::new("/opt/ferryx/ferryx"), &plain).unwrap();
         assert!(!unit.contains("FERRYX_DAEMON_SUPERVISOR_NAME"), "{unit}");
     }
@@ -1024,10 +1094,18 @@ mod tests {
         let plain = vars(&[("FERRYX_DATA_DIR", "/qa"), pin]);
         let unit = render_unit(Path::new("/opt/ferryx/ferryx"), &plain).unwrap();
         assert!(!unit.contains("FERRYX_QA_SSH_KNOWN_HOSTS"), "{unit}");
-        let qa = vars(&[("FERRYX_DATA_DIR", "/qa"), ("FERRYX_DAEMON_SUPERVISOR_NAME", "ferryx-qa-r1"), pin]);
+        let qa = vars(&[
+            ("FERRYX_DATA_DIR", "/qa"),
+            ("FERRYX_DAEMON_SUPERVISOR_NAME", "ferryx-qa-r1"),
+            pin,
+        ]);
         let unit = render_unit(Path::new("/opt/ferryx/ferryx"), &qa).unwrap();
         let line = "Environment=\"FERRYX_QA_SSH_KNOWN_HOSTS=/qa/sshd/known_hosts\"\n";
-        assert_eq!(unit.contains(line), cfg!(feature = "local-split-qa"), "{unit}");
+        assert_eq!(
+            unit.contains(line),
+            cfg!(feature = "local-split-qa"),
+            "{unit}"
+        );
     }
 
     #[test]
@@ -1040,7 +1118,10 @@ mod tests {
             ("FERRYX_PTY_INCARNATION", "7"),
             ("FERRYX_MACHINE_TOKEN", "machine-secret"),
         ]);
-        let keys: Vec<String> = forwarded_env(&env).into_iter().map(|(key, _)| key).collect();
+        let keys: Vec<String> = forwarded_env(&env)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
         assert_eq!(keys, ["FERRYX_DATA_DIR"]);
         let unit = render_unit(Path::new("/opt/ferryx/ferryx"), &env).unwrap();
         assert!(
@@ -1054,7 +1135,10 @@ mod tests {
             "pty-session-1234",
             "FERRYX_MACHINE_TOKEN",
         ] {
-            assert!(!unit.contains(leaked), "{leaked} leaked into the unit: {unit}");
+            assert!(
+                !unit.contains(leaked),
+                "{leaked} leaked into the unit: {unit}"
+            );
         }
     }
 
@@ -1067,11 +1151,15 @@ mod tests {
         );
         assert_eq!(
             unit_path(None, home, "ferryx-daemon"),
-            Some(PathBuf::from("/home/u/.config/systemd/user/ferryx-daemon.service"))
+            Some(PathBuf::from(
+                "/home/u/.config/systemd/user/ferryx-daemon.service"
+            ))
         );
         assert_eq!(
             unit_path(Some(OsStr::new("relative/cfg")), home, "ferryx-daemon"),
-            Some(PathBuf::from("/home/u/.config/systemd/user/ferryx-daemon.service")),
+            Some(PathBuf::from(
+                "/home/u/.config/systemd/user/ferryx-daemon.service"
+            )),
             "a relative XDG_CONFIG_HOME is ignored"
         );
         assert_eq!(unit_path(None, None, "ferryx-daemon"), None);
@@ -1089,7 +1177,10 @@ mod tests {
             ("FERRYX_RELAY_URL", "ws://relay.test:8080"),
             ("FERRYX_ALLOW_INSECURE_RELAY", "1"),
         ]);
-        let keys: Vec<String> = forwarded_env(&env).into_iter().map(|(key, _)| key).collect();
+        let keys: Vec<String> = forwarded_env(&env)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
         assert_eq!(keys, ["FERRYX_ALLOW_INSECURE_RELAY", "FERRYX_RELAY_URL"]);
         let unit = render_unit(Path::new("/opt/ferryx/ferryx"), &env).unwrap();
         let environment: Vec<&str> = unit
@@ -1112,8 +1203,14 @@ mod tests {
             ("FERRYX_ALLOW_INSECURE_LAN", "1"),
             ("FERRYX_ALLOW_INSECURE_DIRECT", "1"),
         ]);
-        let keys: Vec<String> = forwarded_env(&env).into_iter().map(|(key, _)| key).collect();
-        assert_eq!(keys, ["FERRYX_ALLOW_INSECURE_DIRECT", "FERRYX_ALLOW_INSECURE_LAN"]);
+        let keys: Vec<String> = forwarded_env(&env)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        assert_eq!(
+            keys,
+            ["FERRYX_ALLOW_INSECURE_DIRECT", "FERRYX_ALLOW_INSECURE_LAN"]
+        );
         let unit = render_unit(exe, &env).unwrap();
         let environment: Vec<&str> = unit
             .lines()
@@ -1153,11 +1250,16 @@ mod tests {
             unit,
             "a secret appearing or changing must not rewrite the unit"
         );
-        let secret_keys: Vec<String> =
-            secret_env(&with_token).into_iter().map(|(key, _)| key).collect();
+        let secret_keys: Vec<String> = secret_env(&with_token)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
         assert_eq!(secret_keys, ["FERRYX_MACHINE_TOKEN"]);
         let agent = vars(&[("FERRYX_AGENT_STATE_TOKEN", "per-session")]);
-        assert!(secret_env(&agent).is_empty(), "per-session tokens are not daemon secrets");
+        assert!(
+            secret_env(&agent).is_empty(),
+            "per-session tokens are not daemon secrets"
+        );
     }
 
     /// RequestUpgrade starts the successor from this unit. `FERRYX_HUB=on` and hub paths have to
@@ -1172,7 +1274,10 @@ mod tests {
             ("FERRYX_HUB_TRACKER_TOKEN", "tracker-secret"),
             ("FERRYX_SESSION_ID", "nope"),
         ]);
-        let keys: Vec<String> = forwarded_env(&env).into_iter().map(|(key, _)| key).collect();
+        let keys: Vec<String> = forwarded_env(&env)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
         assert_eq!(
             keys,
             [
@@ -1231,19 +1336,33 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), content);
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "secret env file mode {mode:o}");
-        let dir_mode = fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+        let dir_mode = fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(dir_mode, 0o700, "secret env dir mode {dir_mode:o}");
         let entries: Vec<OsString> = fs::read_dir(path.parent().unwrap())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
-        assert_eq!(entries, [OsString::from("ferryx-daemon.env")], "no temp file left behind");
+        assert_eq!(
+            entries,
+            [OsString::from("ferryx-daemon.env")],
+            "no temp file left behind"
+        );
 
         let without = vars(&[("FERRYX_DATA_DIR", "/home/u/.ferryx")]);
         assert_eq!(render_secret_env(&without), None);
         assert!(write_secret_env(render_secret_env(&without).as_deref(), &path).unwrap());
-        assert!(!path.exists(), "a secret that went away must remove the file");
-        assert!(!write_secret_env(None, &path).unwrap(), "removing a missing file is a no-op");
+        assert!(
+            !path.exists(),
+            "a secret that went away must remove the file"
+        );
+        assert!(
+            !write_secret_env(None, &path).unwrap(),
+            "removing a missing file is a no-op"
+        );
     }
 
     #[test]
@@ -1258,14 +1377,21 @@ mod tests {
             !write_secret_env(Some(&content), &path).unwrap(),
             "an unchanged secret env must not be rewritten"
         );
-        assert_eq!(fs::metadata(&path).unwrap().ino(), inode, "the file was replaced");
+        assert_eq!(
+            fs::metadata(&path).unwrap().ino(),
+            inode,
+            "the file was replaced"
+        );
 
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(
             write_secret_env(Some(&content), &path).unwrap(),
             "a widened mode must be repaired"
         );
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         let next = render_secret_env(&vars(&[("FERRYX_MACHINE_TOKEN", "mt-2")])).unwrap();
         assert!(write_secret_env(Some(&next), &path).unwrap());
@@ -1308,7 +1434,10 @@ mod tests {
             "/run/user/1000/systemd/private",
         ];
         let healthy_env = env_of(vec![("PATH", "/usr/local/bin:/usr/bin")]);
-        assert_eq!(unavailable_reason(&healthy_env, &probe(&HEALTHY), 1000), None);
+        assert_eq!(
+            unavailable_reason(&healthy_env, &probe(&HEALTHY), 1000),
+            None
+        );
 
         let no_systemctl = env_of(vec![("PATH", "/opt/empty")]);
         assert_eq!(
@@ -1327,8 +1456,14 @@ mod tests {
         const NO_USER_BUS: [&str; 2] = ["/run/systemd/system", "/usr/bin/systemctl"];
         assert!(unavailable_reason(&healthy_env, &probe(&NO_USER_BUS), 1000)
             .is_some_and(|reason| reason.contains("no systemd user manager")));
-        let custom_runtime = env_of(vec![("PATH", "/usr/bin"), ("XDG_RUNTIME_DIR", "/run/user/1000")]);
-        assert_eq!(unavailable_reason(&custom_runtime, &probe(&HEALTHY), 1000), None);
+        let custom_runtime = env_of(vec![
+            ("PATH", "/usr/bin"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ]);
+        assert_eq!(
+            unavailable_reason(&custom_runtime, &probe(&HEALTHY), 1000),
+            None
+        );
     }
 
     #[test]
@@ -1416,7 +1551,10 @@ mod tests {
             "a QA base keeps its own prefix"
         );
         let unit = render(STAGED);
-        assert!(unit.contains(&format!("ExecStart=\"{STAGED}\" --daemon\n")), "{unit}");
+        assert!(
+            unit.contains(&format!("ExecStart=\"{STAGED}\" --daemon\n")),
+            "{unit}"
+        );
         assert!(!unit.contains(".AppImage"), "{unit}");
         let lines = service_lines(&unit);
         assert!(lines.contains(&"KillMode=process"), "{unit}");
@@ -1437,7 +1575,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let name = generation_unit_name(DEFAULT_UNIT_NAME, KEY).unwrap();
         let path = dir.path().join(format!("{name}.service"));
-        for state in ["active", "activating", "reloading", "deactivating", "refreshing"] {
+        for state in [
+            "active",
+            "activating",
+            "reloading",
+            "deactivating",
+            "refreshing",
+        ] {
             let systemctl = FakeSystemctl::with_states(&[(&name, state)]);
             assert_eq!(
                 ensure_generation_with(&systemctl, &name, &path, &render(STAGED)),
@@ -1445,7 +1589,10 @@ mod tests {
                 "{state}"
             );
             assert_eq!(systemctl.mutations(), Vec::<Vec<String>>::new(), "{state}");
-            assert!(!path.exists(), "a busy unit's file must not be rewritten ({state})");
+            assert!(
+                !path.exists(),
+                "a busy unit's file must not be rewritten ({state})"
+            );
         }
     }
 
@@ -1469,7 +1616,10 @@ mod tests {
         for state in ["inactive", "failed"] {
             let _ = fs::remove_file(&path);
             let systemctl = FakeSystemctl::with_states(&[(&name, state)]);
-            assert_eq!(ensure_generation_with(&systemctl, &name, &path, &content), Ok(true));
+            assert_eq!(
+                ensure_generation_with(&systemctl, &name, &path, &content),
+                Ok(true)
+            );
             assert_eq!(
                 systemctl.mutations(),
                 [
@@ -1483,7 +1633,10 @@ mod tests {
         }
         // An unchanged unit file needs no daemon-reload.
         let systemctl = FakeSystemctl::with_states(&[(&name, "inactive")]);
-        assert_eq!(ensure_generation_with(&systemctl, &name, &path, &content), Ok(true));
+        assert_eq!(
+            ensure_generation_with(&systemctl, &name, &path, &content),
+            Ok(true)
+        );
         assert_eq!(
             systemctl.mutations(),
             [
@@ -1504,16 +1657,31 @@ mod tests {
         let newest = generation_unit_name(DEFAULT_UNIT_NAME, KEY).unwrap();
         let older = generation_unit_name(DEFAULT_UNIT_NAME, OLDER_KEY).unwrap();
         let older_path = dir.path().join(format!("{older}.service"));
-        let older_unit = render("/home/u/.local/share/ferryx/daemon-runtime/2026.1012.1-ffee0011/ferryx");
+        let older_unit =
+            render("/home/u/.local/share/ferryx/daemon-runtime/2026.1012.1-ffee0011/ferryx");
         fs::write(&older_path, &older_unit).unwrap();
         // Neither the legacy single unit nor a QA unit sharing the prefix is a generation.
-        fs::write(dir.path().join("ferryx-daemon.service"), render("/opt/ferryx/ferryx")).unwrap();
-        fs::write(dir.path().join("ferryx-daemon-qa-1.service"), render("/opt/qa/ferryx")).unwrap();
+        fs::write(
+            dir.path().join("ferryx-daemon.service"),
+            render("/opt/ferryx/ferryx"),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("ferryx-daemon-qa-1.service"),
+            render("/opt/qa/ferryx"),
+        )
+        .unwrap();
 
         let systemctl = FakeSystemctl::with_states(&[(&older, "active")]);
         let path = dir.path().join(format!("{newest}.service"));
         assert_eq!(
-            register_generation_with(&systemctl, DEFAULT_UNIT_NAME, &newest, &path, &render(STAGED)),
+            register_generation_with(
+                &systemctl,
+                DEFAULT_UNIT_NAME,
+                &newest,
+                &path,
+                &render(STAGED)
+            ),
             Ok(true)
         );
         assert_eq!(
@@ -1541,16 +1709,24 @@ mod tests {
         let newest = generation_unit_name(DEFAULT_UNIT_NAME, KEY).unwrap();
         let older = generation_unit_name(DEFAULT_UNIT_NAME, OLDER_KEY).unwrap();
         let newest_unit = render(STAGED);
-        let older_unit = render("/home/u/.local/share/ferryx/daemon-runtime/2026.1012.1-ffee0011/ferryx");
+        let older_unit =
+            render("/home/u/.local/share/ferryx/daemon-runtime/2026.1012.1-ffee0011/ferryx");
         let legacy_unit = render("/opt/ferryx/ferryx");
         fs::write(dir.path().join(format!("{newest}.service")), &newest_unit).unwrap();
         fs::write(dir.path().join(format!("{older}.service")), &older_unit).unwrap();
         fs::write(dir.path().join("ferryx-daemon.service"), &legacy_unit).unwrap();
         // Another base's unit sharing the prefix is not ours.
-        fs::write(dir.path().join("ferryx-daemon-qa-1.service"), render("/opt/qa/ferryx")).unwrap();
+        fs::write(
+            dir.path().join("ferryx-daemon-qa-1.service"),
+            render("/opt/qa/ferryx"),
+        )
+        .unwrap();
 
         let systemctl = FakeSystemctl::with_states(&[(&newest, "active"), (&older, "active")]);
-        assert_eq!(remove_login_autostart_with(&systemctl, dir.path(), DEFAULT_UNIT_NAME), Ok(()));
+        assert_eq!(
+            remove_login_autostart_with(&systemctl, dir.path(), DEFAULT_UNIT_NAME),
+            Ok(())
+        );
         let mut calls = systemctl.calls();
         calls.sort();
         let mut expected = vec![
@@ -1565,9 +1741,18 @@ mod tests {
                 assert!(!call.iter().any(|arg| arg == forbidden), "{call:?}");
             }
         }
-        assert_eq!(fs::read_to_string(dir.path().join(format!("{newest}.service"))).unwrap(), newest_unit);
-        assert_eq!(fs::read_to_string(dir.path().join(format!("{older}.service"))).unwrap(), older_unit);
-        assert_eq!(fs::read_to_string(dir.path().join("ferryx-daemon.service")).unwrap(), legacy_unit);
+        assert_eq!(
+            fs::read_to_string(dir.path().join(format!("{newest}.service"))).unwrap(),
+            newest_unit
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(format!("{older}.service"))).unwrap(),
+            older_unit
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("ferryx-daemon.service")).unwrap(),
+            legacy_unit
+        );
 
         // Without a legacy unit file, only the generations are disabled.
         fs::remove_file(dir.path().join("ferryx-daemon.service")).unwrap();
@@ -1585,7 +1770,10 @@ mod tests {
         let path = dir.path().join(format!("{name}.service"));
         let systemctl = FakeSystemctl::with_states(&[(&name, "inactive")]);
         remove_login_autostart_with(&systemctl, dir.path(), DEFAULT_UNIT_NAME).unwrap();
-        assert_eq!(ensure_generation_with(&systemctl, &name, &path, &render(STAGED)), Ok(true));
+        assert_eq!(
+            ensure_generation_with(&systemctl, &name, &path, &render(STAGED)),
+            Ok(true)
+        );
         assert_eq!(
             systemctl.mutations(),
             [
@@ -1597,7 +1785,10 @@ mod tests {
         // Opt-out after the start disables it again without stopping it.
         let systemctl = FakeSystemctl::with_states(&[(&name, "active")]);
         remove_login_autostart_with(&systemctl, dir.path(), DEFAULT_UNIT_NAME).unwrap();
-        assert_eq!(systemctl.calls(), [call(&["disable", &format!("{name}.service")])]);
+        assert_eq!(
+            systemctl.calls(),
+            [call(&["disable", &format!("{name}.service")])]
+        );
     }
 
     #[test]
@@ -1615,8 +1806,13 @@ mod tests {
         fs::write(dir.path().join(format!("{newest}.service")), render(STAGED)).unwrap();
         fs::write(dir.path().join(format!("{older}.service")), render(STAGED)).unwrap();
         let systemctl = Failing(Default::default());
-        let error = remove_login_autostart_with(&systemctl, dir.path(), DEFAULT_UNIT_NAME).unwrap_err();
-        assert_eq!(systemctl.0.borrow().len(), 2, "a failure must not skip the remaining units");
+        let error =
+            remove_login_autostart_with(&systemctl, dir.path(), DEFAULT_UNIT_NAME).unwrap_err();
+        assert_eq!(
+            systemctl.0.borrow().len(),
+            2,
+            "a failure must not skip the remaining units"
+        );
         assert!(error.contains(&newest) && error.contains(&older), "{error}");
     }
 
@@ -1624,8 +1820,14 @@ mod tests {
     fn generation_units_and_registered_executables_are_discovered() {
         assert!(is_generation_key(KEY));
         assert!(is_generation_key("2026.1013.2-00000000"));
-        assert!(!is_generation_key("qa-1"), "a QA suffix is not a generation key");
-        assert!(!is_generation_key("2026.1013.2-0A1B2C3D"), "the hash is lowercase hex");
+        assert!(
+            !is_generation_key("qa-1"),
+            "a QA suffix is not a generation key"
+        );
+        assert!(
+            !is_generation_key("2026.1013.2-0A1B2C3D"),
+            "the hash is lowercase hex"
+        );
         assert!(!is_generation_key("2026.1013.2-0a1b2c3"));
         assert!(!is_generation_key("v2026-0a1b2c3d"));
 
@@ -1633,8 +1835,16 @@ mod tests {
         let newest = generation_unit_name(DEFAULT_UNIT_NAME, KEY).unwrap();
         let older = generation_unit_name(DEFAULT_UNIT_NAME, OLDER_KEY).unwrap();
         fs::write(dir.path().join(format!("{newest}.service")), render(STAGED)).unwrap();
-        fs::write(dir.path().join(format!("{older}.service")), render("/data/100%/$x/fe\"r")).unwrap();
-        fs::write(dir.path().join("ferryx-daemon.service"), render("/opt/ferryx/ferryx")).unwrap();
+        fs::write(
+            dir.path().join(format!("{older}.service")),
+            render("/data/100%/$x/fe\"r"),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("ferryx-daemon.service"),
+            render("/opt/ferryx/ferryx"),
+        )
+        .unwrap();
         fs::write(dir.path().join("notes.txt"), "ExecStart=/not/a/unit").unwrap();
 
         let names: Vec<String> = generation_units_in(dir.path(), DEFAULT_UNIT_NAME)
@@ -1675,8 +1885,18 @@ mod tests {
     /// Commands that could end a running legacy daemon.
     fn assert_never_stops(calls: &[Vec<String>]) {
         for call in calls {
-            for forbidden in ["--now", "stop", "restart", "kill", "try-restart", "reload-or-restart"] {
-                assert!(!call.iter().any(|arg| arg == forbidden), "forbidden systemctl call {call:?}");
+            for forbidden in [
+                "--now",
+                "stop",
+                "restart",
+                "kill",
+                "try-restart",
+                "reload-or-restart",
+            ] {
+                assert!(
+                    !call.iter().any(|arg| arg == forbidden),
+                    "forbidden systemctl call {call:?}"
+                );
             }
         }
     }
@@ -1689,7 +1909,10 @@ mod tests {
         let (path, wants) = install_legacy_unit(dir.path());
         let unit = format!("{DEFAULT_UNIT_NAME}.service");
         let systemctl = FakeSystemctl::with_states(&[(DEFAULT_UNIT_NAME, "active")]);
-        assert_eq!(migrate_legacy_unit_with(&systemctl, DEFAULT_UNIT_NAME, &path, false), Ok(true));
+        assert_eq!(
+            migrate_legacy_unit_with(&systemctl, DEFAULT_UNIT_NAME, &path, false),
+            Ok(true)
+        );
         assert_eq!(systemctl.calls(), [call(&["disable", &unit])]);
         assert_never_stops(&systemctl.calls());
         assert!(path.exists(), "the running legacy unit keeps its file");
@@ -1697,8 +1920,15 @@ mod tests {
         // The real `disable` drops the wants link; the next run sees a disabled unit.
         fs::remove_file(&wants).unwrap();
         let again = FakeSystemctl::with_states(&[(DEFAULT_UNIT_NAME, "active")]);
-        assert_eq!(migrate_legacy_unit_with(&again, DEFAULT_UNIT_NAME, &path, false), Ok(false));
-        assert!(again.calls().is_empty(), "the second run issues nothing: {:?}", again.calls());
+        assert_eq!(
+            migrate_legacy_unit_with(&again, DEFAULT_UNIT_NAME, &path, false),
+            Ok(false)
+        );
+        assert!(
+            again.calls().is_empty(),
+            "the second run issues nothing: {:?}",
+            again.calls()
+        );
     }
 
     /// Todo 14: an Absent legacy owner's idle unit is disabled and removed once (no stop), and the
@@ -1710,7 +1940,10 @@ mod tests {
             let (path, wants) = install_legacy_unit(dir.path());
             let unit = format!("{DEFAULT_UNIT_NAME}.service");
             let systemctl = FakeSystemctl::with_states(&[(DEFAULT_UNIT_NAME, state)]);
-            assert_eq!(migrate_legacy_unit_with(&systemctl, DEFAULT_UNIT_NAME, &path, true), Ok(true));
+            assert_eq!(
+                migrate_legacy_unit_with(&systemctl, DEFAULT_UNIT_NAME, &path, true),
+                Ok(true)
+            );
             assert_eq!(
                 systemctl.mutations(),
                 [call(&["disable", &unit]), call(&["daemon-reload"])],
@@ -1721,8 +1954,15 @@ mod tests {
 
             fs::remove_file(&wants).unwrap();
             let again = FakeSystemctl::with_states(&[]);
-            assert_eq!(migrate_legacy_unit_with(&again, DEFAULT_UNIT_NAME, &path, true), Ok(false));
-            assert!(again.calls().is_empty(), "the second run issues nothing: {:?}", again.calls());
+            assert_eq!(
+                migrate_legacy_unit_with(&again, DEFAULT_UNIT_NAME, &path, true),
+                Ok(false)
+            );
+            assert!(
+                again.calls().is_empty(),
+                "the second run issues nothing: {:?}",
+                again.calls()
+            );
         }
     }
 
@@ -1733,7 +1973,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (path, _) = install_legacy_unit(dir.path());
         let systemctl = FakeSystemctl::with_states(&[(DEFAULT_UNIT_NAME, "activating")]);
-        assert_eq!(migrate_legacy_unit_with(&systemctl, DEFAULT_UNIT_NAME, &path, true), Ok(true));
+        assert_eq!(
+            migrate_legacy_unit_with(&systemctl, DEFAULT_UNIT_NAME, &path, true),
+            Ok(true)
+        );
         assert_eq!(
             systemctl.mutations(),
             [call(&["disable", &format!("{DEFAULT_UNIT_NAME}.service")])]
@@ -1743,6 +1986,9 @@ mod tests {
         let unreadable = FakeSystemctl::with_states(&[]);
         assert!(migrate_legacy_unit_with(&unreadable, DEFAULT_UNIT_NAME, &path, true).is_err());
         assert_never_stops(&unreadable.calls());
-        assert!(path.exists(), "an unreadable unit state is never treated as idle");
+        assert!(
+            path.exists(),
+            "an unreadable unit state is never treated as idle"
+        );
     }
 }

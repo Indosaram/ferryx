@@ -20,7 +20,10 @@ const MIN: i64 = 60_000;
 struct NoopWake;
 #[async_trait]
 impl crate::supervisor::wakes::WakeHandler for NoopWake {
-    async fn handle(&self, _turn: &crate::supervisor::wakes::WakeTurn) -> crate::supervisor::wakes::WakeAck {
+    async fn handle(
+        &self,
+        _turn: &crate::supervisor::wakes::WakeTurn,
+    ) -> crate::supervisor::wakes::WakeAck {
         crate::supervisor::wakes::WakeAck::Done
     }
 }
@@ -32,16 +35,30 @@ impl Clock for FakeClock {
     }
 }
 
-struct PersistedPause { pool: SqlitePool, alerts: Mutex<HashSet<SessionRef>> }
+struct PersistedPause {
+    pool: SqlitePool,
+    alerts: Mutex<HashSet<SessionRef>>,
+}
 #[async_trait]
 impl PauseGate for PersistedPause {
-    async fn paused(&self) -> bool { false }
+    async fn paused(&self) -> bool {
+        false
+    }
     async fn lane_paused(&self, lane: &str) -> bool {
-        crate::supervisor::hold::lane_held(&self.pool, lane).await.unwrap_or(true)
+        crate::supervisor::hold::lane_held(&self.pool, lane)
+            .await
+            .unwrap_or(true)
     }
     async fn observe_held(&self, session: &FleetSession) -> bool {
-        let first = crate::supervisor::hold::observe(&self.pool, session).await.expect("observe failed");
-        if first { self.alerts.lock().unwrap().insert(session.session_ref.clone()); }
+        let first = crate::supervisor::hold::observe(&self.pool, session)
+            .await
+            .expect("observe failed");
+        if first {
+            self.alerts
+                .lock()
+                .unwrap()
+                .insert(session.session_ref.clone());
+        }
         first
     }
 }
@@ -64,7 +81,10 @@ impl ActionLog for Log {
     async fn upsert_incident(&self, entry: ActionEntry) -> Result<ActionEntry> {
         *self.writes.lock().unwrap() += 1;
         let mut rows = self.rows.lock().unwrap();
-        match rows.iter_mut().find(|r| r.incident_key == entry.incident_key) {
+        match rows
+            .iter_mut()
+            .find(|r| r.incident_key == entry.incident_key)
+        {
             Some(row) => *row = entry.clone(),
             None => rows.push(entry.clone()),
         }
@@ -124,13 +144,22 @@ struct Stream {
 /// screen is never read by recovery.
 fn typed_fault_of(report: &str, now: i64) -> Option<HealthKind> {
     let lower = report.to_ascii_lowercase();
-    if ["429", "usage limit", "rate limit", "quota"].iter().any(|m| lower.contains(m)) {
+    if ["429", "usage limit", "rate limit", "quota"]
+        .iter()
+        .any(|m| lower.contains(m))
+    {
         return Some(HealthKind::Quota {
             reset_at_ms: crate::supervisor::health::reset_at_from_text(report, now),
         });
     }
-    if ["502", "503", "bad gateway", "overloaded"].iter().any(|m| lower.contains(m)) {
-        let status = ["502", "503"].iter().find(|code| lower.contains(*code)).map(|code| code.parse().unwrap());
+    if ["502", "503", "bad gateway", "overloaded"]
+        .iter()
+        .any(|m| lower.contains(m))
+    {
+        let status = ["502", "503"]
+            .iter()
+            .find(|code| lower.contains(*code))
+            .map(|code| code.parse().unwrap());
         return Some(HealthKind::UpstreamError { status });
     }
     None
@@ -158,7 +187,11 @@ struct World {
 }
 impl World {
     fn now(&self) -> i64 {
-        self.clock.lock().unwrap().as_ref().map_or(T0, |clock| clock.now_ms())
+        self.clock
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(T0, |clock| clock.now_ms())
     }
     /// One typed event of `session`: a fault report when `report` names one, else activity.
     fn push(&self, session: &SessionRef, report: &str) {
@@ -178,8 +211,17 @@ impl World {
     /// The fleet entry as the daemon lists it: typed provenance and the newest typed report.
     fn overlay(&self, mut session: FleetSession) -> FleetSession {
         let streams = self.streams.lock().unwrap();
-        let stream = streams.get(&session.session_ref).cloned().unwrap_or_default();
-        if self.unreadable.lock().unwrap().contains(&session.session_ref) || stream.seq == 0 {
+        let stream = streams
+            .get(&session.session_ref)
+            .cloned()
+            .unwrap_or_default();
+        if self
+            .unreadable
+            .lock()
+            .unwrap()
+            .contains(&session.session_ref)
+            || stream.seq == 0
+        {
             session.event_sequence = None;
             session.event_is_snapshot = false;
         } else {
@@ -218,7 +260,13 @@ impl SessionControl for World {
         self.push(session, &report);
         Ok(())
     }
-    async fn answer(&self, _: &SessionRef, _: &str, _: Option<&str>, _: usize) -> Result<Option<String>> {
+    async fn answer(
+        &self,
+        _: &SessionRef,
+        _: &str,
+        _: Option<&str>,
+        _: usize,
+    ) -> Result<Option<String>> {
         Ok(None)
     }
     async fn read_tail(&self, _session: &SessionRef, _lines: usize) -> Result<String> {
@@ -235,7 +283,14 @@ impl FleetSource for Fleet {
     }
 }
 
-fn session(host: &str, id: &str, agent: &str, state: &str, source: &str, changed: i64) -> FleetSession {
+fn session(
+    host: &str,
+    id: &str,
+    agent: &str,
+    state: &str,
+    source: &str,
+    changed: i64,
+) -> FleetSession {
     FleetSession {
         session_ref: SessionRef::new(host, id),
         host_id: host.to_owned(),
@@ -292,12 +347,22 @@ struct Rig {
 }
 
 fn rig(sessions: Vec<FleetSession>, initial_tail: &str) -> Rig {
-    rig_with(sessions, initial_tail, Arc::new(Log::default()), Arc::new(FakeClock(AtomicI64::new(T0))))
+    rig_with(
+        sessions,
+        initial_tail,
+        Arc::new(Log::default()),
+        Arc::new(FakeClock(AtomicI64::new(T0))),
+    )
 }
 
 /// A rig over an existing log and clock: a second scheduler over the first one's rows is a
 /// restarted daemon.
-fn rig_with(sessions: Vec<FleetSession>, initial_tail: &str, log: Arc<Log>, clock: Arc<FakeClock>) -> Rig {
+fn rig_with(
+    sessions: Vec<FleetSession>,
+    initial_tail: &str,
+    log: Arc<Log>,
+    clock: Arc<FakeClock>,
+) -> Rig {
     let world = Arc::new(World::default());
     *world.clock.lock().unwrap() = Some(clock.clone());
     *world.error.lock().unwrap() = initial_tail.lines().last().unwrap_or("").to_owned();
@@ -321,7 +386,17 @@ fn rig_with(sessions: Vec<FleetSession>, initial_tail: &str, log: Arc<Log>, cloc
         pause: pause.clone(),
         escalations: cards.clone(),
     }));
-    Rig { sched, rules, fleet, refs, clock, pause, log, cards, world }
+    Rig {
+        sched,
+        rules,
+        fleet,
+        refs,
+        clock,
+        pause,
+        log,
+        cards,
+        world,
+    }
 }
 
 impl Rig {
@@ -358,7 +433,16 @@ const BAD_GATEWAY: &str = "API Error: 502 Bad Gateway";
 
 fn four_claude_sessions() -> Vec<FleetSession> {
     (1..=4)
-        .map(|n| session("mac-2", &format!("s{n}"), "claude", "working", "provider", T0))
+        .map(|n| {
+            session(
+                "mac-2",
+                &format!("s{n}"),
+                "claude",
+                "working",
+                "provider",
+                T0,
+            )
+        })
         .collect()
 }
 
@@ -374,7 +458,10 @@ async fn outage_without_card(rig: &Rig, total_ms: i64) -> Vec<i64> {
         if rig.world.ops().len() > before {
             send_times.push(rig.clock.0.load(Ordering::SeqCst));
         }
-        assert!(rig.opened().is_empty(), "no card while handling, at +{elapsed} ms");
+        assert!(
+            rig.opened().is_empty(),
+            "no card while handling, at +{elapsed} ms"
+        );
     }
     send_times
 }
@@ -388,7 +475,11 @@ async fn a_twenty_minute_outage_resumes_all_four_sessions_with_one_row_and_no_ca
     rig.outbreak(BAD_GATEWAY);
     rig.sched.tick().await;
     let probes = outage_without_card(&rig, BUDGET_MS).await;
-    assert_eq!(probes.len(), 4, "backoff 1, 2, 5, 10 min inside the outage: {probes:?}");
+    assert_eq!(
+        probes.len(),
+        4,
+        "backoff 1, 2, 5, 10 min inside the outage: {probes:?}"
+    );
     assert!(probes.iter().all(|at| *at < T0 + BUDGET_MS), "{probes:?}");
     rig.world.up.store(true, Ordering::SeqCst);
     // The next scheduled retry (10 min after the last failure) resumes everyone.
@@ -402,12 +493,20 @@ async fn a_twenty_minute_outage_resumes_all_four_sessions_with_one_row_and_no_ca
         }
     }
     let closed_at = closed_at.expect("the incident closed after the outage");
-    assert!(closed_at <= T0 + 35 * MIN, "resumed at the next retry: +{} ms", closed_at - T0);
+    assert!(
+        closed_at <= T0 + 35 * MIN,
+        "resumed at the next retry: +{} ms",
+        closed_at - T0
+    );
     for n in 1..=4 {
         let r = SessionRef::new("mac-2", &format!("s{n}"));
         assert!(rig.world.sends_to(&r) >= 1, "{r} was resumed");
     }
-    assert!(rig.world.ops().iter().all(|op| op.starts_with("send ") && op.ends_with(" continue")));
+    assert!(rig
+        .world
+        .ops()
+        .iter()
+        .all(|op| op.starts_with("send ") && op.ends_with(" continue")));
     let rows = rig.rows();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].kind, ActionKind::Resumed);
@@ -445,22 +544,44 @@ async fn an_outage_past_the_budget_escalates_once_with_a_recommendation() {
         }
     }
     let card_at = card_at.expect("a persistent outage escalates");
-    let first_late = *sends.iter().find(|at| **at >= deadline).expect("a post-deadline retry");
-    assert!(card_at > first_late, "card at +{} ms, before the post-deadline retry at +{} ms", card_at - T0, first_late - T0);
+    let first_late = *sends
+        .iter()
+        .find(|at| **at >= deadline)
+        .expect("a post-deadline retry");
+    assert!(
+        card_at > first_late,
+        "card at +{} ms, before the post-deadline retry at +{} ms",
+        card_at - T0,
+        first_late - T0
+    );
     assert_eq!(
-        sends.iter().filter(|at| **at < card_at && **at >= deadline).count(),
+        sends
+            .iter()
+            .filter(|at| **at < card_at && **at >= deadline)
+            .count(),
         1,
         "escalated after the first post-deadline retry failed: {sends:?}"
     );
     let opened = rig.opened();
     assert_eq!(opened.len(), 1, "{opened:?}");
     assert_eq!(opened[0].recommended_index, 0);
-    assert_eq!(opened[0].prompt.options[opened[0].recommended_index], "Keep retrying");
+    assert_eq!(
+        opened[0].prompt.options[opened[0].recommended_index],
+        "Keep retrying"
+    );
     assert!(!opened[0].reason.is_empty());
-    assert!(opened[0].prompt.question.contains("20 minutes"), "{:?}", opened[0].prompt.question);
+    assert!(
+        opened[0].prompt.question.contains("20 minutes"),
+        "{:?}",
+        opened[0].prompt.question
+    );
     assert_eq!(rig.rows().len(), 1);
     assert_eq!(rig.rows()[0].kind, ActionKind::Escalated);
-    assert!(rig.rows()[0].summary.contains("outlasted the retry budget"), "{:?}", rig.rows());
+    assert!(
+        rig.rows()[0].summary.contains("outlasted the retry budget"),
+        "{:?}",
+        rig.rows()
+    );
 }
 
 /// Marks every session of the rig stale (its host stopped answering) or fresh again.
@@ -488,17 +609,37 @@ async fn an_outage_that_also_hides_the_sessions_escalates_once_past_the_budget()
         }
     }
     let card_at = card_at.expect("a persistent unobservable outage escalates");
-    assert!(card_at >= T0 + BUDGET_MS, "not before the budget: +{} ms", card_at - T0);
-    assert!(card_at <= T0 + 30 * MIN, "at the first retry due past the budget: +{} ms", card_at - T0);
-    assert_eq!(rig.opened().len(), 1, "exactly one card: {:?}", rig.opened());
-    assert!(rig.world.ops().is_empty(), "nothing sent blind: {:?}", rig.world.ops());
+    assert!(
+        card_at >= T0 + BUDGET_MS,
+        "not before the budget: +{} ms",
+        card_at - T0
+    );
+    assert!(
+        card_at <= T0 + 30 * MIN,
+        "at the first retry due past the budget: +{} ms",
+        card_at - T0
+    );
+    assert_eq!(
+        rig.opened().len(),
+        1,
+        "exactly one card: {:?}",
+        rig.opened()
+    );
+    assert!(
+        rig.world.ops().is_empty(),
+        "nothing sent blind: {:?}",
+        rig.world.ops()
+    );
     let rows = rig.rows();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].kind, ActionKind::Escalated);
     // "Keep retrying" starts a fresh budget: no card until a retry past the new deadline
     // could not be tried either.
     let card = rig.opened().remove(0);
-    rig.sched.answer_card(&card.prompt.prompt_id, 0).await.unwrap();
+    rig.sched
+        .answer_card(&card.prompt.prompt_id, 0)
+        .await
+        .unwrap();
     let answered_at = rig.clock.0.load(Ordering::SeqCst);
     let mut second_at = None;
     for _ in 0..120 {
@@ -508,7 +649,11 @@ async fn an_outage_that_also_hides_the_sessions_escalates_once_past_the_budget()
         }
     }
     let second_at = second_at.expect("the outage outlasted the new budget too");
-    assert!(second_at >= answered_at + BUDGET_MS, "fresh budget: +{} ms", second_at - answered_at);
+    assert!(
+        second_at >= answered_at + BUDGET_MS,
+        "fresh budget: +{} ms",
+        second_at - answered_at
+    );
     assert_eq!(rig.opened().len(), 2, "{:?}", rig.opened());
     assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
 }
@@ -557,8 +702,18 @@ async fn a_resume_that_can_never_be_judged_escalates_once_past_the_budget() {
     for _ in 0..120 {
         rig.step(30_000).await;
     }
-    assert_eq!(rig.opened().len(), 1, "exactly one card: {:?}", rig.opened());
-    assert_eq!(rig.world.sends_to(&s1), 1, "nothing resent blind: {:?}", rig.world.ops());
+    assert_eq!(
+        rig.opened().len(),
+        1,
+        "exactly one card: {:?}",
+        rig.opened()
+    );
+    assert_eq!(
+        rig.world.sends_to(&s1),
+        1,
+        "nothing resent blind: {:?}",
+        rig.world.ops()
+    );
 }
 
 #[tokio::test]
@@ -578,7 +733,11 @@ async fn a_429_waits_for_the_reset_and_never_rereads_old_output() {
     // The old limit line is still in the scrollback; only fresh lines are read.
     rig.step(31_000).await;
     rig.step(31_000).await;
-    assert_eq!(rig.world.ops().len(), 1, "the old 429 line was not read twice");
+    assert_eq!(
+        rig.world.ops().len(),
+        1,
+        "the old 429 line was not read twice"
+    );
     let rows = rig.rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].kind, ActionKind::Resumed);
@@ -592,7 +751,8 @@ async fn a_session_that_starts_after_the_first_pass_already_at_its_429_resumes_a
     rig.world.up.store(true, Ordering::SeqCst);
     rig.sched.tick().await;
     let late = session("naver", "q1", "claude", "idle", "provider", T0 + 5_000);
-    rig.world.push(&late.session_ref, "Working on quota-1 (turn 1)");
+    rig.world
+        .push(&late.session_ref, "Working on quota-1 (turn 1)");
     rig.world.push(
         &late.session_ref,
         "API Error: 429 Too Many Requests - Usage limit reached. Try again in 3 minutes",
@@ -615,15 +775,28 @@ async fn a_session_that_starts_after_the_first_pass_already_at_its_429_resumes_a
 
 #[tokio::test]
 async fn a_repeated_stall_cancels_and_resumes_once_then_escalates_once() {
-    let stalled = session("mac-2", "s1", "claude", "working", "provider", T0 - 10 * MIN);
+    let stalled = session(
+        "mac-2",
+        "s1",
+        "claude",
+        "working",
+        "provider",
+        T0 - 10 * MIN,
+    );
     let rig = rig(vec![stalled], "thinking...");
     rig.sched.tick().await;
     rig.step(MIN).await;
-    assert!(rig.world.ops().is_empty(), "the typed clock starts at first sight");
+    assert!(
+        rig.world.ops().is_empty(),
+        "the typed clock starts at first sight"
+    );
     rig.step(4 * MIN).await;
     assert_eq!(
         rig.world.ops(),
-        vec!["stop mac-2:s1".to_owned(), "send mac-2:s1 continue".to_owned()]
+        vec![
+            "stop mac-2:s1".to_owned(),
+            "send mac-2:s1 continue".to_owned()
+        ]
     );
     assert!(rig.opened().is_empty());
     for _ in 0..30 {
@@ -648,14 +821,20 @@ async fn pause_stops_every_recovery_action() {
     }
     assert!(rig.world.ops().is_empty());
     assert!(rig.opened().is_empty());
-    assert_eq!(*rig.log.writes.lock().unwrap(), writes, "no row written while paused");
+    assert_eq!(
+        *rig.log.writes.lock().unwrap(),
+        writes,
+        "no row written while paused"
+    );
 }
 
 #[tokio::test]
 async fn an_unknown_agent_is_refused_with_a_typed_error_and_nothing_is_sent() {
     assert_eq!(
         resume_for("omo"),
-        Err(Refusal::UnknownAgent { agent: "omo".to_owned() })
+        Err(Refusal::UnknownAgent {
+            agent: "omo".to_owned()
+        })
     );
     let rig = rig(
         vec![session("mac-2", "s1", "omo", "working", "provider", T0)],
@@ -763,7 +942,12 @@ async fn a_stall_after_the_restart_screen_change_stays_in_one_incident_and_escal
     for _ in 0..40 {
         rig.step(30_000).await;
     }
-    assert_eq!(rig.world.ops().len(), 2, "exactly one Stop+Send: {:?}", rig.world.ops());
+    assert_eq!(
+        rig.world.ops().len(),
+        2,
+        "exactly one Stop+Send: {:?}",
+        rig.world.ops()
+    );
     assert_eq!(rig.opened().len(), 1, "{:?}", rig.opened());
     assert_eq!(rig.rows().len(), 1, "{:?}", rig.rows());
     assert_eq!(rig.rows()[0].kind, ActionKind::Escalated);
@@ -806,7 +990,12 @@ async fn a_spinner_after_the_send_is_not_recovery_while_the_outage_continues() {
     rig.world.spinner.store(true, Ordering::SeqCst);
     rig.sched.tick().await;
     rig.step(61_000).await;
-    assert_eq!(rig.world.ops().len(), 1, "first probe only: {:?}", rig.world.ops());
+    assert_eq!(
+        rig.world.ops().len(),
+        1,
+        "first probe only: {:?}",
+        rig.world.ops()
+    );
     // The spinner shows right after the send; the 502 arrives on a later pass.
     rig.step(10_000).await;
     rig.world.spinner.store(false, Ordering::SeqCst);
@@ -814,7 +1003,11 @@ async fn a_spinner_after_the_send_is_not_recovery_while_the_outage_continues() {
     for _ in 0..3 {
         rig.step(30_000).await;
     }
-    assert_eq!(rig.world.ops().len(), 1, "no sweep while the outage continues");
+    assert_eq!(
+        rig.world.ops().len(),
+        1,
+        "no sweep while the outage continues"
+    );
     let rows = rig.rows();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(rows[0].live, "{rows:?}");
@@ -846,7 +1039,11 @@ async fn a_confirmed_member_that_faults_again_keeps_the_incident_open_and_later_
     assert_eq!(rig.world.sends_to(&s1), 1, "{:?}", rig.world.ops());
     rig.step(61_000).await;
     let swept = rig.world.ops().len();
-    assert!(swept >= 4, "the sweep reached the other members: {:?}", rig.world.ops());
+    assert!(
+        swept >= 4,
+        "the sweep reached the other members: {:?}",
+        rig.world.ops()
+    );
     // The confirmed s1 faults again while s2-s4 are still confirming.
     rig.world.push(&s1, BAD_GATEWAY);
     rig.step(10_000).await;
@@ -886,7 +1083,12 @@ async fn a_freeze_after_post_restart_output_is_a_stall_in_the_same_incident() {
     for _ in 0..40 {
         rig.step(30_000).await;
     }
-    assert_eq!(rig.world.ops().len(), 2, "exactly one Stop+Send: {:?}", rig.world.ops());
+    assert_eq!(
+        rig.world.ops().len(),
+        2,
+        "exactly one Stop+Send: {:?}",
+        rig.world.ops()
+    );
     assert_eq!(rig.opened().len(), 1, "{:?}", rig.opened());
     let rows = rig.rows();
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -915,10 +1117,20 @@ async fn restart_closes_stale_live_rows_and_never_reuses_incident_keys() {
     again.sched.tick().await;
     again.step(61_000).await;
     let rows = again.rows();
-    assert_eq!(rows.len(), 2, "the old row is kept, the new incident has its own: {rows:?}");
+    assert_eq!(
+        rows.len(),
+        2,
+        "the old row is kept, the new incident has its own: {rows:?}"
+    );
     assert_ne!(rows[0].incident_key, rows[1].incident_key);
-    let old = rows.iter().find(|r| r.incident_key == before[0].incident_key).unwrap();
-    assert!(!old.live, "an interrupted incident is not shown as handled: {old:?}");
+    let old = rows
+        .iter()
+        .find(|r| r.incident_key == before[0].incident_key)
+        .unwrap();
+    assert!(
+        !old.live,
+        "an interrupted incident is not shown as handled: {old:?}"
+    );
 }
 
 /// A legacy goal lane an earlier version deferred until the supervisor's usage limit reset is
@@ -946,7 +1158,10 @@ async fn a_live_legacy_goal_quota_row_is_closed_on_restore_and_never_retried() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(!rows[0].live, "{rows:?}");
     assert_eq!(rows[0].kind, ActionKind::Finished);
-    assert!(rows[0].summary.contains("legacy goal loop is gone"), "{rows:?}");
+    assert!(
+        rows[0].summary.contains("legacy goal loop is gone"),
+        "{rows:?}"
+    );
     let writes = *rig.log.writes.lock().unwrap();
     rig.step(10 * MIN).await;
     assert_eq!(*rig.log.writes.lock().unwrap(), writes, "closed once");
@@ -974,54 +1189,153 @@ async fn a_vanished_session_is_never_reported_as_resumed() {
 #[tokio::test]
 async fn recovery_and_wakes_never_continue_a_held_lane() {
     let pool = crate::storage::memory().await.unwrap();
-    crate::lanes::state::insert_lane(&pool, "held-lane", "Held", "lead-a", "/tmp", "done").await.unwrap();
-    crate::lanes::state::transition(&pool, "held-lane", crate::lanes::state::LaneStatus::Working, Some("started")).await.unwrap();
-    crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "held-lane", "owner").await.unwrap();
-    crate::lanes::threads::remember_thread_ref(&pool, "held-lane", "slack:C123:1700000000.000001").await.unwrap();
+    crate::lanes::state::insert_lane(&pool, "held-lane", "Held", "lead-a", "/tmp", "done")
+        .await
+        .unwrap();
+    crate::lanes::state::transition(
+        &pool,
+        "held-lane",
+        crate::lanes::state::LaneStatus::Working,
+        Some("started"),
+    )
+    .await
+    .unwrap();
+    crate::lanes::pause::pause(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        "held-lane",
+        "owner",
+    )
+    .await
+    .unwrap();
+    crate::lanes::threads::remember_thread_ref(&pool, "held-lane", "slack:C123:1700000000.000001")
+        .await
+        .unwrap();
 
-    let gate = Arc::new(PersistedPause { pool: pool.clone(), alerts: Mutex::new(HashSet::new()) });
-    let rig = rig(vec![session("local", "lead-a", "claude", "working", "screen", T0)], "");
+    let gate = Arc::new(PersistedPause {
+        pool: pool.clone(),
+        alerts: Mutex::new(HashSet::new()),
+    });
+    let rig = rig(
+        vec![session(
+            "local", "lead-a", "claude", "working", "screen", T0,
+        )],
+        "",
+    );
     let scheduler = Arc::new(RecoveryScheduler::new(RecoveryDeps {
-        fleet: rig.fleet.clone(), control: rig.world.clone(), rules: rig.rules.clone(), log: rig.log.clone(),
-        classifier: Arc::new(SessionHealthClassifier), clock: rig.clock.clone(), pause: gate.clone(), escalations: rig.cards.clone(),
+        fleet: rig.fleet.clone(),
+        control: rig.world.clone(),
+        rules: rig.rules.clone(),
+        log: rig.log.clone(),
+        classifier: Arc::new(SessionHealthClassifier),
+        clock: rig.clock.clone(),
+        pause: gate.clone(),
+        escalations: rig.cards.clone(),
     }));
     rig.clock.0.fetch_add(2 * MIN, Ordering::SeqCst);
     scheduler.tick().await;
-    assert!(crate::lanes::pause::is_paused(&pool, "held-lane").await.unwrap());
-    let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key='held-lane'").fetch_one(&pool).await.unwrap();
+    assert!(crate::lanes::pause::is_paused(&pool, "held-lane")
+        .await
+        .unwrap());
+    let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key='held-lane'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(status, "working");
 
-    let wake = crate::supervisor::wakes::WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), Arc::new(NoopWake));
+    let wake = crate::supervisor::wakes::WakeScheduler::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+        Arc::new(NoopWake),
+    );
     wake.tick(chrono::Utc::now()).await.unwrap();
-    assert!(crate::lanes::pause::is_paused(&pool, "held-lane").await.unwrap());
+    assert!(crate::lanes::pause::is_paused(&pool, "held-lane")
+        .await
+        .unwrap());
 
-    let worker = FleetSession { state: "working".into(), ..rig.fleet.0.lock().unwrap()[0].clone() };
-    assert_eq!(gate.alerts.lock().unwrap().len(), 1, "tick observed the active stretch once");
+    let worker = FleetSession {
+        state: "working".into(),
+        ..rig.fleet.0.lock().unwrap()[0].clone()
+    };
+    assert_eq!(
+        gate.alerts.lock().unwrap().len(),
+        1,
+        "tick observed the active stretch once"
+    );
     let alerts = || async {
         sqlx::query_as::<_, (String, Option<String>, String, String)>(
             "SELECT kind, lane_key, lead_session_key, body FROM lane_events WHERE kind = 'held_lane_active' ORDER BY id",
         ).fetch_all(&pool).await.unwrap()
     };
     let first = alerts().await;
-    assert_eq!(first.len(), 1, "the lead is told once when a held lane starts working: {first:?}");
+    assert_eq!(
+        first.len(),
+        1,
+        "the lead is told once when a held lane starts working: {first:?}"
+    );
     assert_eq!(first[0].1.as_deref(), Some("held-lane"));
     assert_eq!(first[0].2, "lead-a");
-    assert!(first[0].3.contains("held-lane") && first[0].3.contains("local:lead-a"), "{}", first[0].3);
-    assert!(!gate.observe_held(&worker).await, "one active working stretch alerts once");
+    assert!(
+        first[0].3.contains("held-lane") && first[0].3.contains("local:lead-a"),
+        "{}",
+        first[0].3
+    );
+    assert!(
+        !gate.observe_held(&worker).await,
+        "one active working stretch alerts once"
+    );
     scheduler.tick().await;
-    assert_eq!(alerts().await.len(), 1, "a second pass in the same stretch is not a second notice");
-    let stopped = FleetSession { state: "idle".into(), ..worker.clone() };
+    assert_eq!(
+        alerts().await.len(),
+        1,
+        "a second pass in the same stretch is not a second notice"
+    );
+    let stopped = FleetSession {
+        state: "idle".into(),
+        ..worker.clone()
+    };
     assert!(!gate.observe_held(&stopped).await);
-    assert!(gate.observe_held(&worker).await, "a new active stretch alerts once again");
-    assert_eq!(alerts().await.len(), 2, "the idle gap ended the stretch: the lead hears the next one");
+    assert!(
+        gate.observe_held(&worker).await,
+        "a new active stretch alerts once again"
+    );
+    assert_eq!(
+        alerts().await.len(),
+        2,
+        "the idle gap ended the stretch: the lead hears the next one"
+    );
     assert_eq!(gate.alerts.lock().unwrap().len(), 1);
     // Explicit continue releases the lane and clears its stretch, so a lane held again is news.
-    assert_eq!(crate::supervisor::hold::resume_slack_thread(&pool, "C123", "1700000000.000001").await.unwrap(), vec!["held-lane".to_owned()]);
-    assert!(crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "held-lane", "owner").await.unwrap());
-    assert!(gate.observe_held(&worker).await, "a re-held lane alerts on its next active stretch");
-    assert_eq!(alerts().await.len(), 3, "one notice per active stretch, never per pass");
-    assert!(crate::lanes::pause::is_paused(&pool, "held-lane").await.unwrap());
-    let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key='held-lane'").fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        crate::supervisor::hold::resume_slack_thread(&pool, "C123", "1700000000.000001")
+            .await
+            .unwrap(),
+        vec!["held-lane".to_owned()]
+    );
+    assert!(crate::lanes::pause::pause(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        "held-lane",
+        "owner"
+    )
+    .await
+    .unwrap());
+    assert!(
+        gate.observe_held(&worker).await,
+        "a re-held lane alerts on its next active stretch"
+    );
+    assert_eq!(
+        alerts().await.len(),
+        3,
+        "one notice per active stretch, never per pass"
+    );
+    assert!(crate::lanes::pause::is_paused(&pool, "held-lane")
+        .await
+        .unwrap());
+    let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key='held-lane'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(status, "working");
 }
 
@@ -1038,7 +1352,11 @@ async fn members_that_recover_on_their_own_are_not_reported_as_ended() {
     }
     rig.step(30_000).await;
     rig.step(30_000).await;
-    assert!(rig.world.ops().is_empty(), "nothing was sent: {:?}", rig.world.ops());
+    assert!(
+        rig.world.ops().is_empty(),
+        "nothing was sent: {:?}",
+        rig.world.ops()
+    );
     let rows = rig.rows();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(!rows[0].live, "{rows:?}");
@@ -1055,7 +1373,12 @@ async fn an_ordinary_prompt_after_the_probe_send_is_progress_and_sweeps_the_rest
     rig.sched.tick().await;
     rig.step(61_000).await;
     let s1 = SessionRef::new("mac-2", "s1");
-    assert_eq!(rig.world.sends_to(&s1), 1, "probe sent: {:?}", rig.world.ops());
+    assert_eq!(
+        rig.world.sends_to(&s1),
+        1,
+        "probe sent: {:?}",
+        rig.world.ops()
+    );
     // The probe resumed and now asks an ordinary permission question.
     rig.world.push(&s1, "Do you want to proceed? 1. Yes 2. No");
     {
@@ -1080,7 +1403,11 @@ async fn an_ordinary_prompt_after_the_probe_send_is_progress_and_sweeps_the_rest
     }
     for n in 2..=4 {
         let r = SessionRef::new("mac-2", &format!("s{n}"));
-        assert!(rig.world.sends_to(&r) >= 1, "{r} was swept: {:?}", rig.world.ops());
+        assert!(
+            rig.world.sends_to(&r) >= 1,
+            "{r} was swept: {:?}",
+            rig.world.ops()
+        );
     }
     assert!(rig.opened().is_empty(), "no false unreachable card");
     for _ in 0..8 {
@@ -1134,25 +1461,45 @@ async fn recovery_card_answers_do_what_they_say() {
     }
     let card = rig.opened().remove(0);
     let id = card.prompt.prompt_id.clone();
-    assert_eq!(rig.sched.answer_card(&id, 7).await, Err(CardError::BadOption));
-    assert_eq!(rig.sched.answer_card("recovery:nope:g0", 0).await, Err(CardError::NotOpen));
-    assert_eq!(rig.sched.answer_card("not-recovery", 0).await, Err(CardError::NotOpen));
+    assert_eq!(
+        rig.sched.answer_card(&id, 7).await,
+        Err(CardError::BadOption)
+    );
+    assert_eq!(
+        rig.sched.answer_card("recovery:nope:g0", 0).await,
+        Err(CardError::NotOpen)
+    );
+    assert_eq!(
+        rig.sched.answer_card("not-recovery", 0).await,
+        Err(CardError::NotOpen)
+    );
     rig.sched.answer_card(&id, 0).await.unwrap();
     assert_eq!(rig.cards.resolved.lock().unwrap().len(), 1);
     rig.step(30_000).await;
-    assert_eq!(rig.world.ops().len(), 4, "one more Stop+Send: {:?}", rig.world.ops());
+    assert_eq!(
+        rig.world.ops().len(),
+        4,
+        "one more Stop+Send: {:?}",
+        rig.world.ops()
+    );
     for _ in 0..30 {
         rig.step(30_000).await;
     }
     let second = rig.opened().pop().unwrap();
     assert_eq!(rig.opened().len(), 2);
     let ops = rig.world.ops().len();
-    rig.sched.answer_card(&second.prompt.prompt_id, 1).await.unwrap();
+    rig.sched
+        .answer_card(&second.prompt.prompt_id, 1)
+        .await
+        .unwrap();
     for _ in 0..30 {
         rig.step(30_000).await;
     }
     assert_eq!(rig.world.ops().len(), ops, "left alone after 'leave it'");
-    assert_eq!(rig.sched.answer_card(&second.prompt.prompt_id, 1).await, Err(CardError::NotOpen));
+    assert_eq!(
+        rig.sched.answer_card(&second.prompt.prompt_id, 1).await,
+        Err(CardError::NotOpen)
+    );
 }
 
 #[tokio::test]
@@ -1169,10 +1516,23 @@ async fn the_stop_answer_interrupts_each_session_once_and_leaves_them_alone() {
     }
     let card = rig.opened().remove(0);
     let before = rig.world.ops().len();
-    rig.sched.answer_card(&card.prompt.prompt_id, 1).await.unwrap();
+    rig.sched
+        .answer_card(&card.prompt.prompt_id, 1)
+        .await
+        .unwrap();
     let ops = rig.world.ops();
-    assert_eq!(ops[before..].iter().filter(|op| op.starts_with("stop ")).count(), 4, "{ops:?}");
-    assert_eq!(rig.sched.answer_card(&card.prompt.prompt_id, 1).await, Err(CardError::NotOpen));
+    assert_eq!(
+        ops[before..]
+            .iter()
+            .filter(|op| op.starts_with("stop "))
+            .count(),
+        4,
+        "{ops:?}"
+    );
+    assert_eq!(
+        rig.sched.answer_card(&card.prompt.prompt_id, 1).await,
+        Err(CardError::NotOpen)
+    );
     // The interrupted agents report idle (a typed state change), so no stall follows either.
     for s in rig.fleet.0.lock().unwrap().iter_mut() {
         s.state = "idle".into();
@@ -1180,7 +1540,11 @@ async fn the_stop_answer_interrupts_each_session_once_and_leaves_them_alone() {
     for _ in 0..10 {
         rig.step(30_000).await;
     }
-    assert_eq!(rig.world.ops().len(), ops.len(), "no Ctrl-C repeated, nothing resent");
+    assert_eq!(
+        rig.world.ops().len(),
+        ops.len(),
+        "no Ctrl-C repeated, nothing resent"
+    );
     let rows = rig.rows();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].kind, ActionKind::Stopped);
@@ -1191,10 +1555,16 @@ async fn the_stop_answer_interrupts_each_session_once_and_leaves_them_alone() {
 /// Escalated row follows once the card has been visible for another.
 async fn refuse_visibly(rig: &Rig) {
     rig.step(30_000).await;
-    assert!(rig.opened().is_empty(), "no card inside the confirmation window");
+    assert!(
+        rig.opened().is_empty(),
+        "no card inside the confirmation window"
+    );
     rig.step(30_000).await;
     assert_eq!(rig.opened().len(), 1, "card after the window");
-    assert!(rig.rows().is_empty(), "no row before the card was visible for a window");
+    assert!(
+        rig.rows().is_empty(),
+        "no row before the card was visible for a window"
+    );
     rig.step(60_000).await;
     assert_eq!(rig.rows().len(), 1, "{:?}", rig.rows());
     assert_eq!(rig.rows()[0].kind, ActionKind::Escalated);
@@ -1202,7 +1572,10 @@ async fn refuse_visibly(rig: &Rig) {
 
 #[tokio::test]
 async fn a_refused_row_and_card_are_cleared_when_the_session_moves_on() {
-    let rig = rig(vec![session("mac-2", "s1", "omo", "working", "provider", T0)], BAD_GATEWAY);
+    let rig = rig(
+        vec![session("mac-2", "s1", "omo", "working", "provider", T0)],
+        BAD_GATEWAY,
+    );
     rig.sched.tick().await;
     rig.outbreak(BAD_GATEWAY);
     rig.sched.tick().await;
@@ -1210,7 +1583,11 @@ async fn a_refused_row_and_card_are_cleared_when_the_session_moves_on() {
     assert!(rig.rows()[0].live);
     rig.outbreak("all good, carrying on with the task");
     rig.step(30_000).await;
-    assert_eq!(rig.cards.resolved.lock().unwrap().len(), 1, "card withdrawn");
+    assert_eq!(
+        rig.cards.resolved.lock().unwrap().len(),
+        1,
+        "card withdrawn"
+    );
     let rows = rig.rows();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(!rows[0].live, "{rows:?}");
@@ -1227,7 +1604,10 @@ async fn a_refused_row_and_card_are_cleared_when_the_session_moves_on() {
 
 #[tokio::test]
 async fn a_refused_row_and_card_are_cleared_when_the_session_ends() {
-    let rig = rig(vec![session("mac-2", "s1", "omo", "working", "provider", T0)], BAD_GATEWAY);
+    let rig = rig(
+        vec![session("mac-2", "s1", "omo", "working", "provider", T0)],
+        BAD_GATEWAY,
+    );
     rig.sched.tick().await;
     rig.outbreak(BAD_GATEWAY);
     rig.sched.tick().await;
@@ -1245,7 +1625,10 @@ async fn a_refused_row_and_card_are_cleared_when_the_session_ends() {
 async fn a_transient_refusal_opens_no_card_and_writes_no_row() {
     // GAP-S10: an unknown-agent fault that clears inside the confirmation window is no
     // action of the supervisor's, so the action log and the owner never see it.
-    let rig = rig(vec![session("mac-2", "s1", "omo", "working", "provider", T0)], BAD_GATEWAY);
+    let rig = rig(
+        vec![session("mac-2", "s1", "omo", "working", "provider", T0)],
+        BAD_GATEWAY,
+    );
     rig.sched.tick().await;
     rig.outbreak(BAD_GATEWAY);
     rig.sched.tick().await;
@@ -1272,7 +1655,10 @@ async fn a_transient_refusal_opens_no_card_and_writes_no_row() {
 
 #[tokio::test]
 async fn a_card_withdrawn_before_its_row_writes_no_row() {
-    let rig = rig(vec![session("mac-2", "s1", "omo", "working", "provider", T0)], BAD_GATEWAY);
+    let rig = rig(
+        vec![session("mac-2", "s1", "omo", "working", "provider", T0)],
+        BAD_GATEWAY,
+    );
     rig.sched.tick().await;
     rig.outbreak(BAD_GATEWAY);
     rig.sched.tick().await;
@@ -1280,7 +1666,11 @@ async fn a_card_withdrawn_before_its_row_writes_no_row() {
     assert_eq!(rig.opened().len(), 1);
     rig.outbreak("all good, carrying on with the task");
     rig.step(30_000).await;
-    assert_eq!(rig.cards.resolved.lock().unwrap().len(), 1, "card withdrawn");
+    assert_eq!(
+        rig.cards.resolved.lock().unwrap().len(),
+        1,
+        "card withdrawn"
+    );
     for _ in 0..6 {
         rig.step(30_000).await;
     }
@@ -1289,7 +1679,10 @@ async fn a_card_withdrawn_before_its_row_writes_no_row() {
 
 #[tokio::test]
 async fn an_incident_with_a_retry_keeps_one_row_edited_in_place() {
-    let rig = rig(vec![session("mac-2", "s1", "claude", "working", "provider", T0)], BAD_GATEWAY);
+    let rig = rig(
+        vec![session("mac-2", "s1", "claude", "working", "provider", T0)],
+        BAD_GATEWAY,
+    );
     rig.sched.tick().await;
     rig.outbreak(BAD_GATEWAY);
     rig.sched.tick().await;
@@ -1344,7 +1737,10 @@ async fn a_failed_send_after_stop_never_repeats_ctrl_c() {
     rig.step(2 * MIN).await;
     assert_eq!(
         rig.world.ops(),
-        vec!["stop mac-2:s1".to_owned(), "send mac-2:s1 continue".to_owned()],
+        vec![
+            "stop mac-2:s1".to_owned(),
+            "send mac-2:s1 continue".to_owned()
+        ],
         "one Ctrl-C, then only the text"
     );
 }
@@ -1364,8 +1760,16 @@ async fn budgets_and_resume_text_come_from_the_rules() {
     }
     let opened = rig.opened();
     assert_eq!(opened.len(), 1, "{opened:?}");
-    assert!(opened[0].prompt.question.contains("2 minutes"), "{:?}", opened[0].prompt.question);
-    assert!(rig.world.ops().iter().any(|op| op.ends_with(" go on")), "{:?}", rig.world.ops());
+    assert!(
+        opened[0].prompt.question.contains("2 minutes"),
+        "{:?}",
+        opened[0].prompt.question
+    );
+    assert!(
+        rig.world.ops().iter().any(|op| op.ends_with(" go on")),
+        "{:?}",
+        rig.world.ops()
+    );
     assert!(rig.world.ops().iter().all(|op| !op.ends_with(" continue")));
 }
 
@@ -1383,7 +1787,11 @@ async fn screen_text_alone_never_stops_types_or_opens_an_incident() {
     for _ in 0..80 {
         rig.step(30_000).await;
     }
-    assert!(rig.world.ops().is_empty(), "nothing stopped or typed: {:?}", rig.world.ops());
+    assert!(
+        rig.world.ops().is_empty(),
+        "nothing stopped or typed: {:?}",
+        rig.world.ops()
+    );
     assert!(rig.rows().is_empty(), "{:?}", rig.rows());
     assert!(rig.opened().is_empty());
 }
@@ -1392,7 +1800,11 @@ async fn screen_text_alone_never_stops_types_or_opens_an_incident() {
 async fn an_observe_only_session_never_gets_a_stall_restart() {
     // Provider-reported working for an hour, but no typed event sequence: no stall verdict.
     let rig = rig(vec![provider_working(T0 - 60 * MIN)], "thinking...");
-    rig.world.unreadable.lock().unwrap().insert(rig.refs[0].clone());
+    rig.world
+        .unreadable
+        .lock()
+        .unwrap()
+        .insert(rig.refs[0].clone());
     for _ in 0..40 {
         rig.step(30_000).await;
     }
@@ -1412,12 +1824,21 @@ async fn a_sequence_gap_is_unknown_until_a_snapshot_and_nothing_is_done_meanwhil
     for _ in 0..20 {
         rig.step(30_000).await;
     }
-    assert!(rig.world.ops().is_empty(), "a gap is unknown, never acted on: {:?}", rig.world.ops());
+    assert!(
+        rig.world.ops().is_empty(),
+        "a gap is unknown, never acted on: {:?}",
+        rig.world.ops()
+    );
     assert!(rig.rows().is_empty(), "{:?}", rig.rows());
     // A snapshot resyncs the stream: the fault after the baseline is news again.
     rig.world.incremental.store(false, Ordering::SeqCst);
     for _ in 0..4 {
         rig.step(30_000).await;
     }
-    assert_eq!(rig.world.ops().len(), 1, "resumed after the snapshot: {:?}", rig.world.ops());
+    assert_eq!(
+        rig.world.ops().len(),
+        1,
+        "resumed after the snapshot: {:?}",
+        rig.world.ops()
+    );
 }

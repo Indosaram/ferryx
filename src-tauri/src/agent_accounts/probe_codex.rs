@@ -40,7 +40,10 @@ pub struct CodexProbeConfig {
 
 impl Default for CodexProbeConfig {
     fn default() -> Self {
-        Self { program: None, timeout: CODEX_PROBE_TIMEOUT }
+        Self {
+            program: None,
+            timeout: CODEX_PROBE_TIMEOUT,
+        }
     }
 }
 
@@ -58,21 +61,37 @@ pub fn probe_with(
 ) -> QuotaSnapshot {
     let previous = profile.last_quota.as_ref();
     if profile.provider != AccountProvider::Codex {
-        return QuotaSnapshot::carrying(previous, QuotaStatus::ProbeError { code: "PROVIDER_MISMATCH".into() }, now_ms);
+        return QuotaSnapshot::carrying(
+            previous,
+            QuotaStatus::ProbeError {
+                code: "PROVIDER_MISMATCH".into(),
+            },
+            now_ms,
+        );
     }
     if !profile.enabled {
         return QuotaSnapshot::carrying(previous, QuotaStatus::ProbeDisabled, now_ms);
     }
     let Ok(_ticket) = gate.try_begin(&profile.id, now_ms, CODEX_PROBE_CADENCE_MS) else {
-        return previous.map_or_else(|| QuotaSnapshot::unknown(now_ms), |snapshot| snapshot.effective(now_ms, CODEX_PROBE_CADENCE_MS));
+        return previous.map_or_else(
+            || QuotaSnapshot::unknown(now_ms),
+            |snapshot| snapshot.effective(now_ms, CODEX_PROBE_CADENCE_MS),
+        );
     };
     match run_exchange(home, config, now_ms) {
         Ok(snapshot) => snapshot,
-        Err(code) => QuotaSnapshot::carrying(previous, QuotaStatus::ProbeError { code: code.into() }, now_ms),
+        Err(code) => QuotaSnapshot::carrying(
+            previous,
+            QuotaStatus::ProbeError { code: code.into() },
+            now_ms,
+        ),
     }
 }
 
-fn spawn_app_server(home: &Path, config: &CodexProbeConfig) -> Result<std::process::Child, &'static str> {
+fn spawn_app_server(
+    home: &Path,
+    config: &CodexProbeConfig,
+) -> Result<std::process::Child, &'static str> {
     let programs: Vec<OsString> = match &config.program {
         Some(program) => vec![program.clone()],
         None => DEFAULT_PROGRAMS.iter().map(OsString::from).collect(),
@@ -113,7 +132,11 @@ fn requests() -> String {
     lines.iter().map(|line| format!("{line}\n")).collect()
 }
 
-fn run_exchange(home: &Path, config: &CodexProbeConfig, now_ms: u64) -> Result<QuotaSnapshot, &'static str> {
+fn run_exchange(
+    home: &Path,
+    config: &CodexProbeConfig,
+    now_ms: u64,
+) -> Result<QuotaSnapshot, &'static str> {
     let mut child = spawn_app_server(home, config)?;
     let deadline = Instant::now() + config.timeout;
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
@@ -130,7 +153,10 @@ fn run_exchange(home: &Path, config: &CodexProbeConfig, now_ms: u64) -> Result<Q
             }
         }
     });
-    let result = match stdin.write_all(requests().as_bytes()).and_then(|()| stdin.flush()) {
+    let result = match stdin
+        .write_all(requests().as_bytes())
+        .and_then(|()| stdin.flush())
+    {
         Ok(()) => await_rate_limits(&receiver, deadline, now_ms),
         Err(_) => Err("CODEX_EXITED"),
     };
@@ -142,7 +168,11 @@ fn run_exchange(home: &Path, config: &CodexProbeConfig, now_ms: u64) -> Result<Q
 }
 
 /// Waits for the rate-limit answer among the server's lines until `deadline`.
-pub(crate) fn await_rate_limits(lines: &Receiver<String>, deadline: Instant, now_ms: u64) -> Result<QuotaSnapshot, &'static str> {
+pub(crate) fn await_rate_limits(
+    lines: &Receiver<String>,
+    deadline: Instant,
+    now_ms: u64,
+) -> Result<QuotaSnapshot, &'static str> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -162,7 +192,10 @@ pub(crate) fn await_rate_limits(lines: &Receiver<String>, deadline: Instant, now
 
 /// The rate-limit answer in one server line, or `None` for any other line (the initialize
 /// answer, notifications, noise).
-pub fn parse_rate_limits_line(line: &str, now_ms: u64) -> Option<Result<QuotaSnapshot, &'static str>> {
+pub fn parse_rate_limits_line(
+    line: &str,
+    now_ms: u64,
+) -> Option<Result<QuotaSnapshot, &'static str>> {
     let message: Value = serde_json::from_str(line.trim()).ok()?;
     if message.get("id").and_then(Value::as_u64) != Some(RATE_LIMITS_ID) {
         return None;
@@ -170,7 +203,13 @@ pub fn parse_rate_limits_line(line: &str, now_ms: u64) -> Option<Result<QuotaSna
     if message.get("error").is_some() {
         return Some(Err("CODEX_RPC_ERROR"));
     }
-    Some(message.get("result").map_or(Err("CODEX_RATE_LIMITS_MALFORMED"), |result| parse_rate_limits_result(result, now_ms)))
+    Some(
+        message
+            .get("result")
+            .map_or(Err("CODEX_RATE_LIMITS_MALFORMED"), |result| {
+                parse_rate_limits_result(result, now_ms)
+            }),
+    )
 }
 
 struct Window {
@@ -180,21 +219,39 @@ struct Window {
 }
 
 fn field<'a>(value: &'a Value, names: &[&str]) -> Option<&'a Value> {
-    names.iter().find_map(|name| value.get(*name)).filter(|value| !value.is_null())
+    names
+        .iter()
+        .find_map(|name| value.get(*name))
+        .filter(|value| !value.is_null())
 }
 
 /// Epoch seconds or milliseconds to milliseconds.
 pub(crate) fn epoch_ms(value: &Value) -> Option<u64> {
-    let raw = value.as_u64().or_else(|| value.as_f64().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64))?;
-    Some(if raw < 1_000_000_000_000 { raw.saturating_mul(1000) } else { raw })
+    let raw = value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v as u64)
+    })?;
+    Some(if raw < 1_000_000_000_000 {
+        raw.saturating_mul(1000)
+    } else {
+        raw
+    })
 }
 
 fn window(value: Option<&Value>) -> Option<Window> {
     let value = value?;
-    let used = field(value, &["usedPercent", "used_percent"])?.as_f64().filter(|used| used.is_finite())?;
+    let used = field(value, &["usedPercent", "used_percent"])?
+        .as_f64()
+        .filter(|used| used.is_finite())?;
     Some(Window {
         remaining_pct: (100.0 - used).clamp(0.0, 100.0),
-        minutes: field(value, &["windowDurationMins", "window_minutes", "windowMinutes"]).and_then(Value::as_i64),
+        minutes: field(
+            value,
+            &["windowDurationMins", "window_minutes", "windowMinutes"],
+        )
+        .and_then(Value::as_i64),
         resets_at_ms: field(value, &["resetsAt", "resets_at"]).and_then(epoch_ms),
     })
 }
@@ -202,14 +259,26 @@ fn window(value: Option<&Value>) -> Option<Window> {
 /// A `account/rateLimits/read` result: `{ rateLimits: { primary, secondary } }` (or the snapshot
 /// itself). A window of a day or longer is the weekly one; otherwise `primary` is the five-hour
 /// window and `secondary` the weekly one.
-pub fn parse_rate_limits_result(result: &Value, now_ms: u64) -> Result<QuotaSnapshot, &'static str> {
+pub fn parse_rate_limits_result(
+    result: &Value,
+    now_ms: u64,
+) -> Result<QuotaSnapshot, &'static str> {
     let limits = field(result, &["rateLimits", "rate_limits"]).unwrap_or(result);
     let mut five_hour = None;
     let mut weekly = None;
-    for (slot, default_weekly) in [(window(limits.get("primary")), false), (window(limits.get("secondary")), true)] {
+    for (slot, default_weekly) in [
+        (window(limits.get("primary")), false),
+        (window(limits.get("secondary")), true),
+    ] {
         let Some(slot) = slot else { continue };
-        let is_weekly = slot.minutes.map_or(default_weekly, |minutes| minutes >= 24 * 60);
-        let target = if is_weekly { &mut weekly } else { &mut five_hour };
+        let is_weekly = slot
+            .minutes
+            .map_or(default_weekly, |minutes| minutes >= 24 * 60);
+        let target = if is_weekly {
+            &mut weekly
+        } else {
+            &mut five_hour
+        };
         if target.is_none() {
             *target = Some(slot);
         }
@@ -261,10 +330,18 @@ mod tests {
     fn window_lengths_decide_which_window_is_weekly() {
         let result = json!({ "primary": { "used_percent": 10, "window_minutes": 10080 }, "secondary": null });
         let snapshot = parse_rate_limits_result(&result, 1).unwrap();
-        assert_eq!(snapshot.five_hour_remaining_pct, None, "an unknown window is not 0%");
+        assert_eq!(
+            snapshot.five_hour_remaining_pct, None,
+            "an unknown window is not 0%"
+        );
         assert_eq!(snapshot.weekly_remaining_pct, Some(90.0));
         let over = json!({ "rateLimits": { "primary": { "usedPercent": 140 } } });
-        assert_eq!(parse_rate_limits_result(&over, 1).unwrap().five_hour_remaining_pct, Some(0.0));
+        assert_eq!(
+            parse_rate_limits_result(&over, 1)
+                .unwrap()
+                .five_hour_remaining_pct,
+            Some(0.0)
+        );
     }
 
     #[test]
@@ -272,33 +349,56 @@ mod tests {
         assert!(parse_rate_limits_line(r#"{"id":1,"result":{"userAgent":"codex"}}"#, 1).is_none());
         assert!(parse_rate_limits_line(r#"{"method":"account/updated","params":{}}"#, 1).is_none());
         assert!(parse_rate_limits_line("not json", 1).is_none());
-        assert_eq!(parse_rate_limits_line(r#"{"id":2,"error":{"code":-32601,"message":"no"}}"#, 1), Some(Err("CODEX_RPC_ERROR")));
-        assert_eq!(parse_rate_limits_line(r#"{"id":2,"result":{"rateLimits":{}}}"#, 1), Some(Err("CODEX_RATE_LIMITS_MALFORMED")));
+        assert_eq!(
+            parse_rate_limits_line(r#"{"id":2,"error":{"code":-32601,"message":"no"}}"#, 1),
+            Some(Err("CODEX_RPC_ERROR"))
+        );
+        assert_eq!(
+            parse_rate_limits_line(r#"{"id":2,"result":{"rateLimits":{}}}"#, 1),
+            Some(Err("CODEX_RATE_LIMITS_MALFORMED"))
+        );
     }
 
     #[test]
     fn the_answer_is_awaited_past_other_lines() {
         let (sender, receiver) = std::sync::mpsc::channel();
         sender.send(r#"{"id":1,"result":{}}"#.to_owned()).unwrap();
-        sender.send(r#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":0}}}}"#.to_owned()).unwrap();
-        let snapshot = await_rate_limits(&receiver, Instant::now() + Duration::from_secs(5), 1).unwrap();
+        sender
+            .send(r#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":0}}}}"#.to_owned())
+            .unwrap();
+        let snapshot =
+            await_rate_limits(&receiver, Instant::now() + Duration::from_secs(5), 1).unwrap();
         assert_eq!(snapshot.five_hour_remaining_pct, Some(100.0));
     }
 
     #[test]
     fn a_silent_server_times_out_and_an_exited_one_is_reported() {
         let (sender, receiver) = std::sync::mpsc::channel::<String>();
-        assert_eq!(await_rate_limits(&receiver, Instant::now(), 1), Err("PROBE_TIMEOUT"));
+        assert_eq!(
+            await_rate_limits(&receiver, Instant::now(), 1),
+            Err("PROBE_TIMEOUT")
+        );
         drop(sender);
-        assert_eq!(await_rate_limits(&receiver, Instant::now() + Duration::from_secs(5), 1), Err("CODEX_EXITED"));
+        assert_eq!(
+            await_rate_limits(&receiver, Instant::now() + Duration::from_secs(5), 1),
+            Err("CODEX_EXITED")
+        );
     }
 
     #[test]
     fn a_missing_binary_is_codex_not_found() {
         let home = tempfile::tempdir().unwrap();
-        let config = CodexProbeConfig { program: Some("ferryx-test-codex-binary-that-does-not-exist".into()), timeout: CODEX_PROBE_TIMEOUT };
+        let config = CodexProbeConfig {
+            program: Some("ferryx-test-codex-binary-that-does-not-exist".into()),
+            timeout: CODEX_PROBE_TIMEOUT,
+        };
         let snapshot = probe_with(&codex_profile(), home.path(), 5, &ProbeGate::new(), &config);
-        assert_eq!(snapshot.status, QuotaStatus::ProbeError { code: "CODEX_NOT_FOUND".into() });
+        assert_eq!(
+            snapshot.status,
+            QuotaStatus::ProbeError {
+                code: "CODEX_NOT_FOUND".into()
+            }
+        );
         assert_eq!(snapshot.five_hour_remaining_pct, None);
     }
 
@@ -306,11 +406,24 @@ mod tests {
     fn a_probe_inside_the_cadence_reuses_the_last_reading() {
         let home = tempfile::tempdir().unwrap();
         let gate = ProbeGate::new();
-        let config = CodexProbeConfig { program: Some("ferryx-test-codex-binary-that-does-not-exist".into()), timeout: CODEX_PROBE_TIMEOUT };
+        let config = CodexProbeConfig {
+            program: Some("ferryx-test-codex-binary-that-does-not-exist".into()),
+            timeout: CODEX_PROBE_TIMEOUT,
+        };
         probe_with(&codex_profile(), home.path(), 5, &gate, &config);
         let again = probe_with(&codex_profile(), home.path(), 6, &gate, &config);
-        assert_eq!(again.status, QuotaStatus::Unknown, "throttled, not re-spawned and not 0%");
-        let disabled = AgentAccountProfile { enabled: false, ..codex_profile() };
-        assert_eq!(probe_with(&disabled, home.path(), 7, &ProbeGate::new(), &config).status, QuotaStatus::ProbeDisabled);
+        assert_eq!(
+            again.status,
+            QuotaStatus::Unknown,
+            "throttled, not re-spawned and not 0%"
+        );
+        let disabled = AgentAccountProfile {
+            enabled: false,
+            ..codex_profile()
+        };
+        assert_eq!(
+            probe_with(&disabled, home.path(), 7, &ProbeGate::new(), &config).status,
+            QuotaStatus::ProbeDisabled
+        );
     }
 }

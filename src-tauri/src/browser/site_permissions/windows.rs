@@ -44,8 +44,14 @@ pub fn permission_kind(kind: COREWEBVIEW2_PERMISSION_KIND) -> PermissionKind {
 }
 
 fn complete(token: u64, allow: bool) {
-    let Some(held) = HELD.with_borrow_mut(|held| held.remove(&token)) else { return };
-    let state = if allow { COREWEBVIEW2_PERMISSION_STATE_ALLOW } else { COREWEBVIEW2_PERMISSION_STATE_DENY };
+    let Some(held) = HELD.with_borrow_mut(|held| held.remove(&token)) else {
+        return;
+    };
+    let state = if allow {
+        COREWEBVIEW2_PERMISSION_STATE_ALLOW
+    } else {
+        COREWEBVIEW2_PERMISSION_STATE_DENY
+    };
     if let Err(error) = unsafe { held.args.SetState(state) } {
         tracing::warn!(%error, "could not set a WebView2 permission state");
     }
@@ -54,7 +60,10 @@ fn complete(token: u64, allow: bool) {
     }
 }
 
-fn on_request(browser_id: &str, args: ICoreWebView2PermissionRequestedEventArgs) -> windows::core::Result<()> {
+fn on_request(
+    browser_id: &str,
+    args: ICoreWebView2PermissionRequestedEventArgs,
+) -> windows::core::Result<()> {
     let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
     unsafe { args.PermissionKind(&mut kind) }?;
     let mut uri = PWSTR::null();
@@ -74,7 +83,12 @@ fn on_request(browser_id: &str, args: ICoreWebView2PermissionRequestedEventArgs)
     let answer = Answer::new(Box::new(move |allow| {
         super::run_on_main(Box::new(move || complete(token, allow)));
     }));
-    super::request_for_browser(browser_id, Some(origin), vec![permission_kind(kind)], answer);
+    super::request_for_browser(
+        browser_id,
+        Some(origin),
+        vec![permission_kind(kind)],
+        answer,
+    );
     Ok(())
 }
 
@@ -109,11 +123,29 @@ mod tests {
 
     #[test]
     fn webview2_kinds_map_to_ferryx_kinds() {
-        assert_eq!(permission_kind(COREWEBVIEW2_PERMISSION_KIND_CAMERA), PermissionKind::Camera);
-        assert_eq!(permission_kind(COREWEBVIEW2_PERMISSION_KIND_MICROPHONE), PermissionKind::Microphone);
-        assert_eq!(permission_kind(COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS), PermissionKind::Notifications);
-        assert_eq!(permission_kind(COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION), PermissionKind::Geolocation);
-        assert_eq!(permission_kind(COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ), PermissionKind::Clipboard);
-        assert_eq!(permission_kind(COREWEBVIEW2_PERMISSION_KIND::default()), PermissionKind::Other);
+        assert_eq!(
+            permission_kind(COREWEBVIEW2_PERMISSION_KIND_CAMERA),
+            PermissionKind::Camera
+        );
+        assert_eq!(
+            permission_kind(COREWEBVIEW2_PERMISSION_KIND_MICROPHONE),
+            PermissionKind::Microphone
+        );
+        assert_eq!(
+            permission_kind(COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS),
+            PermissionKind::Notifications
+        );
+        assert_eq!(
+            permission_kind(COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION),
+            PermissionKind::Geolocation
+        );
+        assert_eq!(
+            permission_kind(COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ),
+            PermissionKind::Clipboard
+        );
+        assert_eq!(
+            permission_kind(COREWEBVIEW2_PERMISSION_KIND::default()),
+            PermissionKind::Other
+        );
     }
 }

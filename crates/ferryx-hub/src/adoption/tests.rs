@@ -68,7 +68,9 @@ async fn submit(pool: &SqlitePool, request_id: &str, text: &str) -> String {
 /// removes it from the pool, and `SqliteConnection::close` returns only once its worker
 /// thread has closed the SQLite handle.
 async fn second_machine(dir: &Path) -> (String, String, String) {
-    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+    use sqlx::sqlite::{
+        SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
+    };
     use sqlx::Connection;
     let options = SqliteConnectOptions::new()
         .filename(dir.join(LIVE_DB))
@@ -88,11 +90,12 @@ async fn second_machine(dir: &Path) -> (String, String, String) {
     let done = submit(&pool, "slack-2", "Write the release notes.").await;
     // A terminal goal is only valid on a settled lane (migration 0067): settle the lane first,
     // exactly as the goal path does.
-    let lane: String = sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
-        .bind(&done)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let lane: String =
+        sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+            .bind(&done)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     crate::lanes::state::transition(
         &pool,
         &lane,
@@ -152,7 +155,10 @@ async fn settle(db: &Path) {
     for suffix in ["-wal", "-shm"] {
         let mut name = db.as_os_str().to_owned();
         name.push(suffix);
-        assert!(!PathBuf::from(name).exists(), "{suffix} is gone once settled");
+        assert!(
+            !PathBuf::from(name).exists(),
+            "{suffix} is gone once settled"
+        );
     }
 }
 
@@ -162,10 +168,15 @@ async fn standby_archives_once_and_lists_only_open_goals() {
     let (supervisor_id, open, done) = second_machine(&dir).await;
     let live_before = fs::read(dir.join(LIVE_DB)).unwrap();
 
-    let archive = archive_before_replace(&dir, NOW).unwrap().expect("first standby archives");
+    let archive = archive_before_replace(&dir, NOW)
+        .unwrap()
+        .expect("first standby archives");
     assert_eq!(archive, dir.join(format!("{ARCHIVE_PREFIX}{NOW}")));
     assert_eq!(fs::read(&archive).unwrap(), live_before);
-    assert!(dir.join(LIVE_DB).exists(), "the live database is never moved or deleted");
+    assert!(
+        dir.join(LIVE_DB).exists(),
+        "the live database is never moved or deleted"
+    );
     // A second standby (another daemon start) is a no-op.
     assert_eq!(archive_before_replace(&dir, NOW + 60).unwrap(), None);
     assert!(!dir.join(format!("{ARCHIVE_PREFIX}{}", NOW + 60)).exists());
@@ -184,7 +195,10 @@ async fn standby_archives_once_and_lists_only_open_goals() {
 async fn a_hub_without_a_database_or_archive_has_nothing_to_archive_or_adopt() {
     let dir = temp_dir("empty");
     assert_eq!(archive_before_replace(&dir, NOW).unwrap(), None);
-    assert!(adoptable_goals(&dir, "Laptop B", None).await.unwrap().is_empty());
+    assert!(adoptable_goals(&dir, "Laptop B", None)
+        .await
+        .unwrap()
+        .is_empty());
     assert_eq!(
         adopt_archived(&dir, &AdoptSelection::All, |_| async { Ok(json!({})) })
             .await
@@ -207,7 +221,10 @@ async fn adopt_submits_each_goal_once_and_re_adopt_is_idempotent() {
 
     let holder = crate::storage::memory().await.unwrap();
     let holder_supervisor = provisioned(&holder, "machine:laptop-a").await;
-    assert_ne!(holder_supervisor, supervisor_id, "two identities before adoption");
+    assert_ne!(
+        holder_supervisor, supervisor_id,
+        "two identities before adoption"
+    );
     let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let send = |envelope: Value| {
         let pool = holder.clone();
@@ -218,7 +235,9 @@ async fn adopt_submits_each_goal_once_and_re_adopt_is_idempotent() {
         }
     };
 
-    let first = adopt_archived(&dir, &AdoptSelection::All, send).await.unwrap();
+    let first = adopt_archived(&dir, &AdoptSelection::All, send)
+        .await
+        .unwrap();
     assert_eq!(first.len(), 1);
     assert!(first[0].adopted, "{:?}", first[0]);
     let source = format!("archived:{supervisor_id}:{open}");
@@ -236,15 +255,29 @@ async fn adopt_submits_each_goal_once_and_re_adopt_is_idempotent() {
     .fetch_one(&holder)
     .await
     .unwrap();
-    assert_eq!(body, "Create result.txt containing READY.", "the original request text");
-    assert_eq!(owner_supervisor, holder_supervisor, "adopted into the holder's identity");
+    assert_eq!(
+        body, "Create result.txt containing READY.",
+        "the original request text"
+    );
+    assert_eq!(
+        owner_supervisor, holder_supervisor,
+        "adopted into the holder's identity"
+    );
 
     // Recorded in the ledger, so no longer adoptable; `--all` sends nothing again.
     let ledger = adopted(&dir).unwrap();
     assert_eq!(ledger.len(), 1);
-    assert_eq!(ledger[0].holder_goal_id.as_deref(), Some(holder_goal.as_str()));
-    assert!(adoptable_goals(&dir, "Laptop B", None).await.unwrap().is_empty());
-    let again = adopt_archived(&dir, &AdoptSelection::All, send).await.unwrap();
+    assert_eq!(
+        ledger[0].holder_goal_id.as_deref(),
+        Some(holder_goal.as_str())
+    );
+    assert!(adoptable_goals(&dir, "Laptop B", None)
+        .await
+        .unwrap()
+        .is_empty());
+    let again = adopt_archived(&dir, &AdoptSelection::All, send)
+        .await
+        .unwrap();
     assert!(again.is_empty());
 
     // An explicit re-adopt reaches the holder and returns the same goal.
@@ -255,10 +288,18 @@ async fn adopt_submits_each_goal_once_and_re_adopt_is_idempotent() {
     let answer = re[0].answer.as_ref().unwrap();
     assert_eq!(answer["duplicate"], true, "{answer}");
     assert_eq!(answer["receipt"]["goal_id"], holder_goal.as_str());
-    assert_eq!(goal_count(&holder).await, 1, "a re-adopt admits nothing new");
+    assert_eq!(
+        goal_count(&holder).await,
+        1,
+        "a re-adopt admits nothing new"
+    );
     assert_eq!(adopted(&dir).unwrap().len(), 1);
 
-    assert_eq!(fingerprint(&archive), archived, "the archive is never written");
+    assert_eq!(
+        fingerprint(&archive),
+        archived,
+        "the archive is never written"
+    );
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -268,13 +309,19 @@ async fn a_failed_send_is_not_recorded_and_stays_adoptable() {
     let (_, open, _) = second_machine(&dir).await;
     archive_before_replace(&dir, NOW).unwrap().unwrap();
     let refused = adopt_archived(&dir, &AdoptSelection::All, |_| async {
-        Err(crate::holder::standby_failure(Some("laptop-a"), Some("Laptop A")))
+        Err(crate::holder::standby_failure(
+            Some("laptop-a"),
+            Some("Laptop A"),
+        ))
     })
     .await
     .unwrap();
     assert_eq!(refused.len(), 1);
     assert!(!refused[0].adopted);
-    assert_eq!(refused[0].error.as_ref().unwrap()["code"], "SUPERVISOR_STANDBY");
+    assert_eq!(
+        refused[0].error.as_ref().unwrap()["code"],
+        "SUPERVISOR_STANDBY"
+    );
     assert!(adopted(&dir).unwrap().is_empty());
     let listed = adoptable_goals(&dir, "Laptop B", None).await.unwrap();
     assert_eq!(listed.len(), 1);
@@ -288,7 +335,13 @@ fn only_archived_source_ids_parse() {
         parse_archived_source("archived:sup-1:goal-1"),
         Some(("sup-1".to_owned(), "goal-1".to_owned()))
     );
-    for other in ["slack-1", "archived:", "archived:sup", "archived::g", "archived:s:g:x"] {
+    for other in [
+        "slack-1",
+        "archived:",
+        "archived:sup",
+        "archived::g",
+        "archived:s:g:x",
+    ] {
         assert_eq!(parse_archived_source(other), None, "{other}");
     }
 }
@@ -301,7 +354,9 @@ async fn replace_local_archives_then_imports() {
     let root = temp_dir("replace");
     let source = root.join("source");
     fs::create_dir_all(&source).unwrap();
-    let pool = crate::storage::connect(&source.join(LIVE_DB)).await.unwrap();
+    let pool = crate::storage::connect(&source.join(LIVE_DB))
+        .await
+        .unwrap();
     provisioned(&pool, "local").await;
     let exported = export(
         &pool,
@@ -335,9 +390,18 @@ async fn replace_local_archives_then_imports() {
     import(&exported.path, &target, "machine-b", &[], options())
         .await
         .unwrap();
-    assert!(target.join("hub.sqlite.incoming").exists(), "the checkpoint is staged");
+    assert!(
+        target.join("hub.sqlite.incoming").exists(),
+        "the checkpoint is staged"
+    );
     assert!(archive.exists(), "the archive stays");
-    assert_eq!(adoptable_goals(&target, "Laptop B", None).await.unwrap().len(), 1);
+    assert_eq!(
+        adoptable_goals(&target, "Laptop B", None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     fs::remove_dir_all(&root).unwrap();
 }
 
@@ -351,18 +415,29 @@ async fn a_standby_of_the_holders_own_identity_archives_nothing() {
     let live = fingerprint(&dir.join(LIVE_DB));
     let before = listing(&dir);
 
-    let archived = archive_for_holder(&dir, Some(supervisor_id.as_str()), NOW).await.unwrap();
+    let archived = archive_for_holder(&dir, Some(supervisor_id.as_str()), NOW)
+        .await
+        .unwrap();
     assert_eq!(archived, None);
     assert_eq!(latest_archive(&dir).unwrap(), None, "no archive is written");
     // The identity is read from a scratch copy that is removed again: the live database is
     // never opened (no -wal/-shm of a reader appears, nothing stays open on Windows).
     assert_eq!(listing(&dir), before, "the hub directory is left as it was");
-    assert_eq!(fingerprint(&dir.join(LIVE_DB)), live, "the live database is untouched");
-    assert!(adoptable_goals(&dir, "Laptop B", Some(supervisor_id.as_str()))
+    assert_eq!(
+        fingerprint(&dir.join(LIVE_DB)),
+        live,
+        "the live database is untouched"
+    );
+    assert!(
+        adoptable_goals(&dir, "Laptop B", Some(supervisor_id.as_str()))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(adoptable_goals(&dir, "Laptop B", None)
         .await
         .unwrap()
         .is_empty());
-    assert!(adoptable_goals(&dir, "Laptop B", None).await.unwrap().is_empty());
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -376,15 +451,26 @@ async fn a_standby_archives_only_once_a_different_holder_identity_is_known() {
     assert_ne!(holder, supervisor_id);
 
     assert_eq!(archive_for_holder(&dir, None, NOW).await.unwrap(), None);
-    assert_eq!(latest_archive(&dir).unwrap(), None, "unknown holder identity defers");
+    assert_eq!(
+        latest_archive(&dir).unwrap(),
+        None,
+        "unknown holder identity defers"
+    );
 
     let archive = archive_for_holder(&dir, Some(holder.as_str()), NOW)
         .await
         .unwrap()
         .expect("a different holder identity archives");
     assert_eq!(archive, dir.join(format!("{ARCHIVE_PREFIX}{NOW}")));
-    assert_eq!(archive_for_holder(&dir, Some(holder.as_str()), NOW + 60).await.unwrap(), None);
-    let listed = adoptable_goals(&dir, "Laptop B", Some(holder.as_str())).await.unwrap();
+    assert_eq!(
+        archive_for_holder(&dir, Some(holder.as_str()), NOW + 60)
+            .await
+            .unwrap(),
+        None
+    );
+    let listed = adoptable_goals(&dir, "Laptop B", Some(holder.as_str()))
+        .await
+        .unwrap();
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert_eq!(listed[0].goal_id, open);
     assert_eq!(listed[0].supervisor_id, supervisor_id);
@@ -399,11 +485,16 @@ async fn adoptable_goals_skip_an_archive_of_the_holders_identity() {
     let (supervisor_id, _, _) = second_machine(&dir).await;
     archive_before_replace(&dir, NOW).unwrap().unwrap();
 
-    assert_eq!(adoptable_goals(&dir, "Laptop B", None).await.unwrap().len(), 1);
-    assert!(adoptable_goals(&dir, "Laptop B", Some(supervisor_id.as_str()))
-        .await
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        adoptable_goals(&dir, "Laptop B", None).await.unwrap().len(),
+        1
+    );
+    assert!(
+        adoptable_goals(&dir, "Laptop B", Some(supervisor_id.as_str()))
+            .await
+            .unwrap()
+            .is_empty()
+    );
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -413,7 +504,9 @@ async fn the_holder_identity_is_read_from_its_checkpoint() {
     let root = temp_dir("manifest");
     let source = root.join("source");
     fs::create_dir_all(&source).unwrap();
-    let pool = crate::storage::connect(&source.join(LIVE_DB)).await.unwrap();
+    let pool = crate::storage::connect(&source.join(LIVE_DB))
+        .await
+        .unwrap();
     let supervisor_id = provisioned(&pool, "local").await;
     let exported = export(
         &pool,

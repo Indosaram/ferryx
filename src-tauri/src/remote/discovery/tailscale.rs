@@ -5,8 +5,8 @@
 //! Tailscale IPv4 address becomes a [`TailscaleSshPeer`].
 
 use serde::Deserialize;
-use std::net::Ipv4Addr;
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 
 /// Default TCP port Ferryx listens on.
 pub const DEFAULT_FERRYX_PORT: u16 = 43821;
@@ -68,7 +68,10 @@ pub enum TailscaleDiscoveryError {
 
 impl std::fmt::Display for TailscaleDiscoveryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self { Self::Timeout => write!(f, "tailscale status command timed out"), Self::Command(message) | Self::Parse(message) => f.write_str(message) }
+        match self {
+            Self::Timeout => write!(f, "tailscale status command timed out"),
+            Self::Command(message) | Self::Parse(message) => f.write_str(message),
+        }
     }
 }
 
@@ -82,19 +85,47 @@ impl TailscaleDiscoveryProvider {
     }
 
     pub fn parse_ssh_status(json_str: &str) -> Result<TailscaleSshStatus, String> {
-        let status: TailscaleStatus = serde_json::from_str(json_str).map_err(|e| format!("invalid tailscale status json: {e}"))?;
-        if status.backend_state.as_deref().is_some_and(|state| state != "Running") {
-            return Err(format!("tailscale backend is not running: {}", status.backend_state.as_deref().unwrap_or("unknown")));
+        let status: TailscaleStatus = serde_json::from_str(json_str)
+            .map_err(|e| format!("invalid tailscale status json: {e}"))?;
+        if status
+            .backend_state
+            .as_deref()
+            .is_some_and(|state| state != "Running")
+        {
+            return Err(format!(
+                "tailscale backend is not running: {}",
+                status.backend_state.as_deref().unwrap_or("unknown")
+            ));
         }
-        let self_ipv4 = status.myself.as_ref().and_then(|myself| tailnet_ipv4(&myself.tailscale_ips));
-        let peers = status.peer.into_iter().filter_map(|(key, peer)| {
-            let ipv4 = tailnet_ipv4(&peer.tailscale_ips)?;
-            let node_id = peer.id.filter(|id| !id.is_empty()).unwrap_or(key);
-            let hostname = peer.host_name.filter(|name| !name.is_empty()).unwrap_or_else(|| node_id.clone());
-            let dns_name = peer.dns_name.map(|name| name.trim_end_matches('.').to_owned()).filter(|name| !name.is_empty());
-            let online = peer.online;
-            Some(TailscaleSshPeer { node_id, hostname, dns_name, ipv4, online, os: peer.os })
-        }).collect();
+        let self_ipv4 = status
+            .myself
+            .as_ref()
+            .and_then(|myself| tailnet_ipv4(&myself.tailscale_ips));
+        let peers = status
+            .peer
+            .into_iter()
+            .filter_map(|(key, peer)| {
+                let ipv4 = tailnet_ipv4(&peer.tailscale_ips)?;
+                let node_id = peer.id.filter(|id| !id.is_empty()).unwrap_or(key);
+                let hostname = peer
+                    .host_name
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| node_id.clone());
+                let dns_name = peer
+                    .dns_name
+                    .map(|name| name.trim_end_matches('.').to_owned())
+                    .filter(|name| !name.is_empty());
+                let online = peer.online;
+                Some(TailscaleSshPeer {
+                    node_id,
+                    hostname,
+                    dns_name,
+                    ipv4,
+                    online,
+                    os: peer.os,
+                })
+            })
+            .collect();
         Ok(TailscaleSshStatus { peers, self_ipv4 })
     }
 
@@ -108,26 +139,45 @@ impl TailscaleDiscoveryProvider {
             .output()
             .map_err(|e| format!("failed to run tailscale status: {e}"))?;
         if !output.status.success() {
-            return Err(format!("tailscale status exited with error: {}", String::from_utf8_lossy(&output.stderr)));
+            return Err(format!(
+                "tailscale status exited with error: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
         }
         Self::parse_ssh_peers(&String::from_utf8_lossy(&output.stdout))
     }
 
-    pub async fn discover_ssh_status_async(&self) -> Result<TailscaleSshStatus, TailscaleDiscoveryError> {
-        let executable = crate::ipc::run_blocking(|| Ok(tailscale_executable())).await
+    pub async fn discover_ssh_status_async(
+        &self,
+    ) -> Result<TailscaleSshStatus, TailscaleDiscoveryError> {
+        let executable = crate::ipc::run_blocking(|| Ok(tailscale_executable()))
+            .await
             .map_err(|error| TailscaleDiscoveryError::Command(error.to_string()))?;
         let result = tokio::time::timeout(std::time::Duration::from_secs(6), async move {
             let output = crate::util::no_window_tokio_command(executable)
                 .args(["status", "--json"])
                 .kill_on_drop(true)
-                .output().await.map_err(|e| TailscaleDiscoveryError::Command(format!("failed to run tailscale status: {e}")))?;
-            if !output.status.success() { return Err(TailscaleDiscoveryError::Command(format!("tailscale status exited with error: {}", String::from_utf8_lossy(&output.stderr)))); }
-            Self::parse_ssh_status(&String::from_utf8_lossy(&output.stdout)).map_err(TailscaleDiscoveryError::Parse)
-        }).await;
+                .output()
+                .await
+                .map_err(|e| {
+                    TailscaleDiscoveryError::Command(format!("failed to run tailscale status: {e}"))
+                })?;
+            if !output.status.success() {
+                return Err(TailscaleDiscoveryError::Command(format!(
+                    "tailscale status exited with error: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )));
+            }
+            Self::parse_ssh_status(&String::from_utf8_lossy(&output.stdout))
+                .map_err(TailscaleDiscoveryError::Parse)
+        })
+        .await;
         result.map_err(|_| TailscaleDiscoveryError::Timeout)?
     }
 
-    pub async fn discover_ssh_peers_async(&self) -> Result<Vec<TailscaleSshPeer>, TailscaleDiscoveryError> {
+    pub async fn discover_ssh_peers_async(
+        &self,
+    ) -> Result<Vec<TailscaleSshPeer>, TailscaleDiscoveryError> {
         Ok(self.discover_ssh_status_async().await?.peers)
     }
 }
@@ -143,14 +193,22 @@ fn tailnet_ipv4(values: &[String]) -> Option<String> {
 fn tailscale_executable() -> std::path::PathBuf {
     #[cfg(target_os = "macos")]
     {
-        for candidate in ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale"] {
+        for candidate in [
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+            "/usr/local/bin/tailscale",
+            "/opt/homebrew/bin/tailscale",
+        ] {
             let candidate = std::path::PathBuf::from(candidate);
-            if candidate.is_file() { return candidate; }
+            if candidate.is_file() {
+                return candidate;
+            }
         }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 let bundled = dir.join("../Resources/tailscale");
-                if bundled.is_file() { return bundled; }
+                if bundled.is_file() {
+                    return bundled;
+                }
             }
         }
     }
@@ -201,7 +259,10 @@ mod tests {
             .find(|p| p.node_id == "peer-1")
             .expect("mac-mini peer present");
         assert_eq!(mac_mini.hostname, "mac-mini");
-        assert_eq!(mac_mini.dns_name.as_deref(), Some("mac-mini.tailnet-1234.ts.net"));
+        assert_eq!(
+            mac_mini.dns_name.as_deref(),
+            Some("mac-mini.tailnet-1234.ts.net")
+        );
         assert_eq!(mac_mini.ipv4, "100.64.0.2");
         assert!(mac_mini.online);
 
@@ -210,7 +271,10 @@ mod tests {
             .find(|p| p.node_id == "peer-2")
             .expect("workstation peer present");
         assert_eq!(workstation.hostname, "workstation");
-        assert_eq!(workstation.dns_name.as_deref(), Some("workstation.tailnet-1234.ts.net"));
+        assert_eq!(
+            workstation.dns_name.as_deref(),
+            Some("workstation.tailnet-1234.ts.net")
+        );
         assert_eq!(workstation.ipv4, "100.64.0.3");
         assert!(!workstation.online);
     }
@@ -236,8 +300,7 @@ mod tests {
             }
         }
         "#;
-        let peers =
-            TailscaleDiscoveryProvider::parse_ssh_peers(json).expect("should parse json");
+        let peers = TailscaleDiscoveryProvider::parse_ssh_peers(json).expect("should parse json");
         assert!(peers.is_empty());
     }
 
@@ -254,6 +317,8 @@ mod tests {
     #[test]
     fn stopped_local_backend_is_a_discovery_error() {
         let json = r#"{"BackendState":"Stopped","Peer":{}}"#;
-        assert!(TailscaleDiscoveryProvider::parse_ssh_peers(json).unwrap_err().contains("not running"));
+        assert!(TailscaleDiscoveryProvider::parse_ssh_peers(json)
+            .unwrap_err()
+            .contains("not running"));
     }
 }

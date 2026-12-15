@@ -79,7 +79,8 @@ impl Serialize for AutomationLimit {
 impl<'de> serde::Deserialize<'de> for AutomationLimit {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let token = String::deserialize(deserializer)?;
-        Self::from_token(&token).ok_or_else(|| serde::de::Error::custom(format!("unknown automation limit `{token}`")))
+        Self::from_token(&token)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown automation limit `{token}`")))
     }
 }
 
@@ -99,7 +100,10 @@ mod tests {
             assert_eq!(AutomationLimit::from_token(limit.as_token()), Some(limit));
             let json = serde_json::to_value(limit).unwrap();
             assert_eq!(json, limit.as_token());
-            assert_eq!(serde_json::from_value::<AutomationLimit>(json).unwrap(), limit);
+            assert_eq!(
+                serde_json::from_value::<AutomationLimit>(json).unwrap(),
+                limit
+            );
         }
         assert_eq!(AutomationLimit::from_token("frame"), None);
         assert!(serde_json::from_str::<AutomationLimit>("\"nope\"").is_err());

@@ -568,9 +568,15 @@ mod tests {
 
     #[test]
     fn corrections_follow_the_owner_language() {
-        assert_eq!(correction_text("3 lines.", "4"), "정정: 3 lines. -> 실제 측정값: 4");
+        assert_eq!(
+            correction_text("3 lines.", "4"),
+            "정정: 3 lines. -> 실제 측정값: 4"
+        );
         crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
-            assert_eq!(correction_text("3 lines.", "4"), "Correction: 3 lines. -> measured: 4");
+            assert_eq!(
+                correction_text("3 lines.", "4"),
+                "Correction: 3 lines. -> measured: 4"
+            );
         });
     }
 

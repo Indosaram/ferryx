@@ -1,8 +1,8 @@
 use crate::ipc::{run_blocking, IpcError, IpcErrorCode};
 use crate::session::{
     clear_session_from_path, load_session_from_path, load_session_reporting_corruption,
-    save_session_to_path, session_path_for_window,
-    PersistedWorkspaceSession, PRIMARY_SESSION_WINDOW_LABEL,
+    save_session_to_path, session_path_for_window, PersistedWorkspaceSession,
+    PRIMARY_SESSION_WINDOW_LABEL,
 };
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -175,7 +175,12 @@ mod tests {
     #[test]
     fn session_dir_wins_over_data_dir() {
         assert_eq!(
-            session_file_path(Some(PathBuf::from("/qa/session")), Some(OsStr::new("/qa/data")), true, no_app_dir),
+            session_file_path(
+                Some(PathBuf::from("/qa/session")),
+                Some(OsStr::new("/qa/data")),
+                true,
+                no_app_dir
+            ),
             Ok(PathBuf::from("/qa/session/session_state.json"))
         );
     }

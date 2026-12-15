@@ -592,12 +592,18 @@ async fn ssh_reconnect_long_outage_retains_target_and_recovers_without_respawn()
     tx.send(Err(BridgeError::ConnectionClosed)).unwrap();
     let target = runtime.details("local-stable").unwrap().descriptor.target;
     for attempt in 1..=121 {
-        state(&mut rx, |d| d.state == RemoteConnectionState::Reconnecting && d.attempts == attempt).await;
+        state(&mut rx, |d| {
+            d.state == RemoteConnectionState::Reconnecting && d.attempts == attempt
+        })
+        .await;
         assert!(runtime.keeps_predecessor_alive("local-stable"));
         *dialer.failure.lock() = Some(BridgeError::ConnectionClosed);
         dialer.clock.add_permits(1);
     }
-    state(&mut rx, |d| d.state == RemoteConnectionState::Reconnecting && d.attempts == 122).await;
+    state(&mut rx, |d| {
+        d.state == RemoteConnectionState::Reconnecting && d.attempts == 122
+    })
+    .await;
     assert!(runtime.keeps_predecessor_alive("local-stable"));
     assert!(!runtime.settle_ended("local-stable"));
     *dialer.failure.lock() = None;
@@ -994,8 +1000,7 @@ async fn ssh_remote_input_coalesces_queued_writes_into_bounded_transport_batches
     let history = dialer.fake.write_history.lock().clone();
     let combined_bytes: Vec<u8> = history.into_iter().flatten().collect();
     assert_eq!(
-        combined_bytes,
-        b"key-1;key-2;key-3;key-4;",
+        combined_bytes, b"key-1;key-2;key-3;key-4;",
         "concatenated bytes must match FIFO input order"
     );
 }
@@ -1563,13 +1568,18 @@ async fn ssh_agent_state_invalid_state_and_zero_revision_rejected() {
 async fn ssh_imported_transport_recovers_after_read_disconnect() {
     // Given: a live handover owns an existing remote PTY without a new dial.
     let (runtime, hub, dialer, tx) = fixture();
-    runtime.live_import(RemoteExportState {
-        descriptor: descriptor(),
-        generation: 7,
-        pending_size: None,
-        pid: Some(RemotePid(8888)),
-        bridge_transfer: None,
-    }, Some(dialer.fake.clone())).unwrap();
+    runtime
+        .live_import(
+            RemoteExportState {
+                descriptor: descriptor(),
+                generation: 7,
+                pending_size: None,
+                pid: Some(RemotePid(8888)),
+                bridge_transfer: None,
+            },
+            Some(dialer.fake.clone()),
+        )
+        .unwrap();
     let mut updates = runtime.subscribe("local-stable").unwrap();
     reads_started(&dialer.fake, 1).await;
 
@@ -1577,9 +1587,15 @@ async fn ssh_imported_transport_recovers_after_read_disconnect() {
     tx.send(Err(BridgeError::ConnectionClosed)).unwrap();
     state(&mut updates, |d| d.attempts == 1 && d.generation > 7).await;
     dialer.clock.add_permits(1);
-    let recovered = state(&mut updates, |d| d.state == RemoteConnectionState::Connected && d.generation > 7).await;
+    let recovered = state(&mut updates, |d| {
+        d.state == RemoteConnectionState::Connected && d.generation > 7
+    })
+    .await;
     tx.send(Ok(output(1, false))).unwrap();
-    state(&mut updates, |d| d.descriptor.remote_cursor == RemoteCursor(1)).await;
+    state(&mut updates, |d| {
+        d.descriptor.remote_cursor == RemoteCursor(1)
+    })
+    .await;
 
     // Then: the same remote target produces output without a stop or replacement.
     assert_eq!(recovered.descriptor.target, descriptor().target);
@@ -1604,7 +1620,10 @@ async fn ssh_close_of_gone_target_succeeds_and_forgets_the_session() {
         let (runtime, hub, dialer, tx) = fixture();
         runtime.restore(descriptor()).unwrap();
         let mut updates = runtime.subscribe("local-stable").unwrap();
-        state(&mut updates, |d| d.state == RemoteConnectionState::Connected).await;
+        state(&mut updates, |d| {
+            d.state == RemoteConnectionState::Connected
+        })
+        .await;
         tx.send(Err(BridgeError::RemoteTargetExpired)).unwrap();
         state(&mut updates, |d| d.state == RemoteConnectionState::Expired).await;
         *dialer.failure.lock() = Some(error);
@@ -1621,9 +1640,15 @@ async fn ssh_close_with_unreachable_host_forgets_the_session() {
     let (runtime, hub, dialer, tx) = fixture();
     runtime.restore(descriptor()).unwrap();
     let mut updates = runtime.subscribe("local-stable").unwrap();
-    state(&mut updates, |d| d.state == RemoteConnectionState::Connected).await;
+    state(&mut updates, |d| {
+        d.state == RemoteConnectionState::Connected
+    })
+    .await;
     tx.send(Err(BridgeError::ConnectionClosed)).unwrap();
-    state(&mut updates, |d| d.state == RemoteConnectionState::Reconnecting).await;
+    state(&mut updates, |d| {
+        d.state == RemoteConnectionState::Reconnecting
+    })
+    .await;
     // The host stays unreachable for the close attempt too.
     *dialer.failure.lock() = Some(BridgeError::ConnectionClosed);
     let failure = runtime.close("local-stable").await.unwrap_err();
@@ -1633,7 +1658,11 @@ async fn ssh_close_with_unreachable_host_forgets_the_session() {
     let dials = dialer.calls.load(Ordering::SeqCst);
     dialer.clock.add_permits(4);
     tokio::task::yield_now().await;
-    assert_eq!(dialer.calls.load(Ordering::SeqCst), dials, "a closed session must not be redialed");
+    assert_eq!(
+        dialer.calls.load(Ordering::SeqCst),
+        dials,
+        "a closed session must not be redialed"
+    );
 }
 
 #[tokio::test]
@@ -1641,10 +1670,16 @@ async fn ssh_reconnect_to_exited_target_publishes_its_final_output() {
     let (runtime, hub, dialer, tx) = fixture();
     runtime.restore(descriptor()).unwrap();
     let mut updates = runtime.subscribe("local-stable").unwrap();
-    state(&mut updates, |d| d.state == RemoteConnectionState::Connected).await;
+    state(&mut updates, |d| {
+        d.state == RemoteConnectionState::Connected
+    })
+    .await;
     let (_history, mut hub_output) = hub.subscribe("local-stable").expect("hub session");
     tx.send(Err(BridgeError::ConnectionClosed)).unwrap();
-    state(&mut updates, |d| d.state == RemoteConnectionState::Reconnecting).await;
+    state(&mut updates, |d| {
+        d.state == RemoteConnectionState::Reconnecting
+    })
+    .await;
     // While disconnected the remote program printed its last words and exited.
     dialer.fake.describe_exited.store(true, Ordering::SeqCst);
     tx.send(Ok(output(7, false))).unwrap();
@@ -1663,7 +1698,10 @@ async fn ssh_retry_on_expired_session_is_refused_without_redial() {
     let (runtime, _hub, dialer, tx) = fixture();
     runtime.restore(descriptor()).unwrap();
     let mut updates = runtime.subscribe("local-stable").unwrap();
-    state(&mut updates, |d| d.state == RemoteConnectionState::Connected).await;
+    state(&mut updates, |d| {
+        d.state == RemoteConnectionState::Connected
+    })
+    .await;
     tx.send(Err(BridgeError::RemoteTargetExpired)).unwrap();
     state(&mut updates, |d| d.state == RemoteConnectionState::Expired).await;
     let dials = dialer.calls.load(Ordering::SeqCst);
@@ -1680,7 +1718,10 @@ async fn ssh_retry_while_close_stops_target_does_not_orphan_a_reconnect_loop() {
     let (runtime, hub, dialer, _tx) = fixture();
     runtime.restore(descriptor()).unwrap();
     let mut updates = runtime.subscribe("local-stable").unwrap();
-    state(&mut updates, |d| d.state == RemoteConnectionState::Connected).await;
+    state(&mut updates, |d| {
+        d.state == RemoteConnectionState::Connected
+    })
+    .await;
     let dials_before = dialer.calls.load(Ordering::SeqCst);
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -1714,24 +1755,38 @@ async fn ssh_retry_while_close_stops_target_does_not_orphan_a_reconnect_loop() {
 #[tokio::test]
 async fn ssh_imported_transport_recovers_after_control_disconnect() {
     let (runtime, hub, dialer, tx) = fixture();
-    runtime.live_import(RemoteExportState {
-        descriptor: descriptor(),
-        generation: 7,
-        pending_size: None,
-        pid: Some(RemotePid(8888)),
-        bridge_transfer: None,
-    }, Some(dialer.fake.clone())).unwrap();
+    runtime
+        .live_import(
+            RemoteExportState {
+                descriptor: descriptor(),
+                generation: 7,
+                pending_size: None,
+                pid: Some(RemotePid(8888)),
+                bridge_transfer: None,
+            },
+            Some(dialer.fake.clone()),
+        )
+        .unwrap();
     let mut updates = runtime.subscribe("local-stable").unwrap();
     reads_started(&dialer.fake, 1).await;
 
     *dialer.fake.write_failure.lock() = Some(BridgeError::ConnectionClosed);
-    let result = runtime.write("local-stable", 7, b"once".to_vec()).unwrap().await;
+    let result = runtime
+        .write("local-stable", 7, b"once".to_vec())
+        .unwrap()
+        .await;
     assert!(result.is_err());
     state(&mut updates, |d| d.attempts == 1 && d.generation > 7).await;
     dialer.clock.add_permits(1);
-    let recovered = state(&mut updates, |d| d.state == RemoteConnectionState::Connected && d.generation > 7).await;
+    let recovered = state(&mut updates, |d| {
+        d.state == RemoteConnectionState::Connected && d.generation > 7
+    })
+    .await;
     tx.send(Ok(output(1, false))).unwrap();
-    state(&mut updates, |d| d.descriptor.remote_cursor == RemoteCursor(1)).await;
+    state(&mut updates, |d| {
+        d.descriptor.remote_cursor == RemoteCursor(1)
+    })
+    .await;
 
     assert_eq!(recovered.descriptor.target, descriptor().target);
     assert_eq!(hub.subscribe("local-stable").unwrap().0, b"record-1;");
@@ -1745,11 +1800,20 @@ async fn ssh_target_not_found_is_retryable_disconnected_owner_unknown_not_expire
     let (runtime, _hub, _dialer, tx) = fixture();
     runtime.restore(descriptor()).unwrap();
     let mut updates = runtime.subscribe("local-stable").unwrap();
-    state(&mut updates, |d| d.state == RemoteConnectionState::Connected).await;
+    state(&mut updates, |d| {
+        d.state == RemoteConnectionState::Connected
+    })
+    .await;
 
     tx.send(Err(BridgeError::TargetNotFound)).unwrap();
-    let disconnected = state(&mut updates, |d| d.state == RemoteConnectionState::Disconnected).await;
-    assert_eq!(disconnected.failure.as_ref().unwrap().kind, RemoteFailureKind::Missing);
+    let disconnected = state(&mut updates, |d| {
+        d.state == RemoteConnectionState::Disconnected
+    })
+    .await;
+    assert_eq!(
+        disconnected.failure.as_ref().unwrap().kind,
+        RemoteFailureKind::Missing
+    );
 
     // retry() must be accepted because session is Disconnected (not terminal Expired)
     assert!(runtime.retry("local-stable").is_ok());
@@ -1762,12 +1826,18 @@ async fn ssh_helper_exit_proof_remains_terminal_expired() {
     let (runtime, _hub, _dialer, tx) = fixture();
     runtime.restore(descriptor()).unwrap();
     let mut updates = runtime.subscribe("local-stable").unwrap();
-    state(&mut updates, |d| d.state == RemoteConnectionState::Connected).await;
+    state(&mut updates, |d| {
+        d.state == RemoteConnectionState::Connected
+    })
+    .await;
 
     // Simulate helper reporting confirmed remote target exit
     tx.send(Err(BridgeError::RemoteTargetExpired)).unwrap();
     let expired = state(&mut updates, |d| d.state == RemoteConnectionState::Expired).await;
-    assert_eq!(expired.failure.as_ref().unwrap().kind, RemoteFailureKind::Expired);
+    assert_eq!(
+        expired.failure.as_ref().unwrap().kind,
+        RemoteFailureKind::Expired
+    );
 
     // An expired target cannot be revived by retry RPC
     let err = runtime.retry("local-stable").unwrap_err();
@@ -1779,24 +1849,38 @@ async fn ssh_authentication_read_failure_does_not_auto_redial() {
     let (runtime, _hub, dialer, tx) = fixture();
     runtime.restore(descriptor()).unwrap();
     let mut updates = runtime.subscribe("local-stable").unwrap();
-    state(&mut updates, |d| d.state == RemoteConnectionState::Connected).await;
+    state(&mut updates, |d| {
+        d.state == RemoteConnectionState::Connected
+    })
+    .await;
     reads_started(&dialer.fake, 1).await;
     let initial_dials = dialer.calls.load(Ordering::SeqCst);
-    let owner = runtime.take_recovery_owner_for_test("local-stable").unwrap();
+    let owner = runtime
+        .take_recovery_owner_for_test("local-stable")
+        .unwrap();
     tx.send(Err(BridgeError::ProcessExited {
         code: Some(255),
         stderr: "Permission denied (publickey)".into(),
     }))
     .unwrap();
-    let failed = state(&mut updates, |d| d.state == RemoteConnectionState::Disconnected).await;
-    assert_eq!(failed.failure.unwrap().kind, RemoteFailureKind::Authentication);
+    let failed = state(&mut updates, |d| {
+        d.state == RemoteConnectionState::Disconnected
+    })
+    .await;
+    assert_eq!(
+        failed.failure.unwrap().kind,
+        RemoteFailureKind::Authentication
+    );
     tokio::time::timeout(Duration::from_secs(3), owner)
         .await
         .expect("authentication failure terminates the recovery owner")
         .expect("recovery owner completes without panic or cancellation");
     assert_eq!(dialer.calls.load(Ordering::SeqCst), initial_dials);
     assert!(runtime.retry("local-stable").is_ok());
-    assert_eq!(runtime.details("local-stable").unwrap().state, RemoteConnectionState::Reconnecting);
+    assert_eq!(
+        runtime.details("local-stable").unwrap().state,
+        RemoteConnectionState::Reconnecting
+    );
 }
 
 #[tokio::test]
@@ -1804,14 +1888,22 @@ async fn ssh_protocol_read_failure_does_not_auto_redial() {
     let (runtime, _hub, dialer, tx) = fixture();
     runtime.restore(descriptor()).unwrap();
     let mut updates = runtime.subscribe("local-stable").unwrap();
-    state(&mut updates, |d| d.state == RemoteConnectionState::Connected).await;
+    state(&mut updates, |d| {
+        d.state == RemoteConnectionState::Connected
+    })
+    .await;
     reads_started(&dialer.fake, 1).await;
     let initial_dials = dialer.calls.load(Ordering::SeqCst);
-    let owner = runtime.take_recovery_owner_for_test("local-stable").unwrap();
+    let owner = runtime
+        .take_recovery_owner_for_test("local-stable")
+        .unwrap();
 
     tx.send(Err(BridgeError::Protocol("invalid response".into())))
         .unwrap();
-    let failed = state(&mut updates, |d| d.state == RemoteConnectionState::Disconnected).await;
+    let failed = state(&mut updates, |d| {
+        d.state == RemoteConnectionState::Disconnected
+    })
+    .await;
     assert_eq!(failed.failure.unwrap().kind, RemoteFailureKind::Protocol);
     tokio::time::timeout(Duration::from_secs(3), owner)
         .await
@@ -1819,7 +1911,10 @@ async fn ssh_protocol_read_failure_does_not_auto_redial() {
         .expect("recovery owner completes without panic or cancellation");
     assert_eq!(dialer.calls.load(Ordering::SeqCst), initial_dials);
     assert!(runtime.retry("local-stable").is_ok());
-    assert_eq!(runtime.details("local-stable").unwrap().state, RemoteConnectionState::Reconnecting);
+    assert_eq!(
+        runtime.details("local-stable").unwrap().state,
+        RemoteConnectionState::Reconnecting
+    );
 }
 
 #[tokio::test]
@@ -1827,20 +1922,31 @@ async fn ssh_late_control_failure_preserves_terminal_expiry() {
     let (runtime, _, dialer, tx) = fixture();
     runtime.restore(descriptor()).unwrap();
     let mut updates = runtime.subscribe("local-stable").unwrap();
-    let connected = state(&mut updates, |d| d.state == RemoteConnectionState::Connected).await;
+    let connected = state(&mut updates, |d| {
+        d.state == RemoteConnectionState::Connected
+    })
+    .await;
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     *dialer.fake.write_entered.lock() = Some(entered.clone());
     *dialer.fake.write_pause.lock() = Some(release.clone());
     *dialer.fake.write_failure.lock() = Some(BridgeError::Protocol("late failure".into()));
-    let write = runtime.write("local-stable", connected.generation, b"held".to_vec()).unwrap();
+    let write = runtime
+        .write("local-stable", connected.generation, b"held".to_vec())
+        .unwrap();
     let writing = tokio::spawn(write);
-    tokio::time::timeout(Duration::from_secs(3), entered.notified()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .unwrap();
 
     tx.send(Err(BridgeError::RemoteTargetExpired)).unwrap();
     let expired = state(&mut updates, |d| d.state == RemoteConnectionState::Expired).await;
     release.notify_one();
-    assert!(tokio::time::timeout(Duration::from_secs(3), writing).await.unwrap().unwrap().is_err());
+    assert!(tokio::time::timeout(Duration::from_secs(3), writing)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
 
     let current = runtime.details("local-stable").unwrap();
     assert_eq!(current.state, RemoteConnectionState::Expired);
@@ -1854,7 +1960,10 @@ async fn settled_expiry_stays_answerable_after_the_entry_leaves_the_runtime() {
     let (runtime, hub, _dialer, tx) = fixture();
     runtime.restore(descriptor()).unwrap();
     let mut updates = runtime.subscribe("local-stable").unwrap();
-    state(&mut updates, |d| d.state == RemoteConnectionState::Connected).await;
+    state(&mut updates, |d| {
+        d.state == RemoteConnectionState::Connected
+    })
+    .await;
 
     tx.send(Err(BridgeError::RemoteTargetExpired)).unwrap();
     let expired = state(&mut updates, |d| d.state == RemoteConnectionState::Expired).await;
@@ -1887,7 +1996,10 @@ async fn explicit_close_forgets_the_settled_observation() {
     let (runtime, _, _dialer, tx) = fixture();
     runtime.restore(descriptor()).unwrap();
     let mut updates = runtime.subscribe("local-stable").unwrap();
-    state(&mut updates, |d| d.state == RemoteConnectionState::Connected).await;
+    state(&mut updates, |d| {
+        d.state == RemoteConnectionState::Connected
+    })
+    .await;
     tx.send(Err(BridgeError::RemoteTargetExpired)).unwrap();
     state(&mut updates, |d| d.state == RemoteConnectionState::Expired).await;
     assert!(runtime.settle_ended("local-stable"));
@@ -1903,7 +2015,10 @@ async fn ssh_agent_state_released_when_remote_target_expires() {
     let (runtime, _, _dialer, tx, sink, notify) = agent_fixture(true);
     runtime.restore(descriptor()).unwrap();
     let mut updates = runtime.subscribe("local-stable").unwrap();
-    state(&mut updates, |d| d.state == RemoteConnectionState::Connected).await;
+    state(&mut updates, |d| {
+        d.state == RemoteConnectionState::Connected
+    })
+    .await;
 
     let working = AgentStateSnapshot {
         revision: RemoteCursor(1),
@@ -1930,5 +2045,8 @@ async fn ssh_agent_state_released_when_remote_target_expires() {
     })
     .await
     .expect("agent state released on terminal expiry");
-    assert_eq!(sink.released.lock().as_slice(), &["local-stable".to_string()]);
+    assert_eq!(
+        sink.released.lock().as_slice(),
+        &["local-stable".to_string()]
+    );
 }

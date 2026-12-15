@@ -1,6 +1,7 @@
 use crate::supervisor::*;
 
-pub(in crate::supervisor) const GOAL_COLUMNS: &str = "goal_id, supervisor_id, project_id, lane_key, owner_principal, \
+pub(in crate::supervisor) const GOAL_COLUMNS: &str =
+    "goal_id, supervisor_id, project_id, lane_key, owner_principal, \
      run_state, state_detail, revision, created_at, updated_at";
 
 pub(in crate::supervisor) type GoalRow = (
@@ -16,7 +17,9 @@ pub(in crate::supervisor) type GoalRow = (
     String,
 );
 
-pub(in crate::supervisor) fn goal_from_row(row: GoalRow) -> Result<SupervisorGoal, SupervisorError> {
+pub(in crate::supervisor) fn goal_from_row(
+    row: GoalRow,
+) -> Result<SupervisorGoal, SupervisorError> {
     let (
         goal_id,
         supervisor_id,
@@ -77,7 +80,9 @@ pub(in crate::supervisor) type BindingRow = (
     String,
 );
 
-pub(in crate::supervisor) fn binding_from_row(row: BindingRow) -> Result<ExecutionBinding, SupervisorError> {
+pub(in crate::supervisor) fn binding_from_row(
+    row: BindingRow,
+) -> Result<ExecutionBinding, SupervisorError> {
     let (goal_id, kind, host_id, provider_session_id, run_id, generation, updated_at) = row;
     Ok(ExecutionBinding {
         goal_id,
@@ -151,7 +156,10 @@ pub async fn execution_binding_of(
 
 /// True when the goal has a started, unsettled dispatch on its binding's current generation,
 /// run and provider session.
-pub(in crate::supervisor) async fn has_live_run(conn: &mut SqliteConnection, goal_id: &str) -> Result<bool, SupervisorError> {
+pub(in crate::supervisor) async fn has_live_run(
+    conn: &mut SqliteConnection,
+    goal_id: &str,
+) -> Result<bool, SupervisorError> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(
             SELECT 1 FROM supervisor_dispatches d
@@ -225,8 +233,16 @@ pub async fn transition_goal(
     detail: Option<&str>,
 ) -> Result<SupervisorGoal, SupervisorError> {
     let mut tx = pool.begin_write().await?;
-    let goal =
-        transition_goal_in(&mut tx, rt, goal_id, expected_revision, expected_state, to, detail).await?;
+    let goal = transition_goal_in(
+        &mut tx,
+        rt,
+        goal_id,
+        expected_revision,
+        expected_state,
+        to,
+        detail,
+    )
+    .await?;
     tx.commit().await?;
     rt.changes().announce(goal_id);
     rt.poke_wakes();
@@ -242,7 +258,12 @@ pub async fn transition_goal(
 /// [`transition_goal`], so the report has to be raised at the commit site to happen at all.
 /// [`goal_report::report_settled`] keys on the goal and its state, so calling it again for the
 /// same settle writes nothing.
-pub(crate) async fn after_settle(pool: &SqlitePool, rt: &SupervisorRuntime, goal_id: &str, to: RunState) {
+pub(crate) async fn after_settle(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal_id: &str,
+    to: RunState,
+) {
     if !goal_report::is_settled(to) {
         return;
     }
@@ -549,7 +570,11 @@ pub(crate) async fn revise_goal_in(
 /// An owner hold or correction landed while a dispatch of `goal_id` is claimed: that claim
 /// may already be past its confirm call and waiting for the pane, so it is revoked in the
 /// generation's typing fence ([`delivery::Revocations::check_before_typing`]) and nothing of it is typed.
-pub(in crate::supervisor) async fn revoke_claimed(conn: &mut SqliteConnection, rt: &SupervisorRuntime, goal_id: &str) -> Result<(), SupervisorError> {
+pub(in crate::supervisor) async fn revoke_claimed(
+    conn: &mut SqliteConnection,
+    rt: &SupervisorRuntime,
+    goal_id: &str,
+) -> Result<(), SupervisorError> {
     let claimed: Vec<String> = sqlx::query_scalar(
         "SELECT request_id FROM supervisor_dispatches WHERE goal_id = ? AND state = 'claimed'",
     )

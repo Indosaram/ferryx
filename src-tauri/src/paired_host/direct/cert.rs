@@ -28,8 +28,7 @@ impl fmt::Debug for EphemeralCert {
 }
 
 pub fn generate_ephemeral_cert() -> Result<EphemeralCert, CertError> {
-    let key_pair = rcgen::KeyPair::generate()
-        .map_err(|e| CertError::Generation(e.to_string()))?;
+    let key_pair = rcgen::KeyPair::generate().map_err(|e| CertError::Generation(e.to_string()))?;
     let params = rcgen::CertificateParams::new(vec!["ferryx-direct".to_string()])
         .map_err(|e| CertError::Generation(e.to_string()))?;
     let cert = params

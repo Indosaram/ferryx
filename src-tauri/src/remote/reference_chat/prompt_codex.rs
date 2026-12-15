@@ -335,7 +335,10 @@ pub fn codex_model_list_waits(screen: &str) -> bool {
     for start in 0..shown.len() {
         // Join a footer split inside words by a very narrow pane. Anything printed after it
         // prevents the match, so an old title/footer in the transcript cannot hide a new prompt.
-        let footer: String = shown[start..].iter().map(|(text, _)| text.as_str()).collect();
+        let footer: String = shown[start..]
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect();
         let footer = re_whitespace_run().replace_all(&footer, "").to_string();
         if re_model_picks_flat().is_match(&footer) {
             return true;
@@ -397,7 +400,8 @@ pub fn plan_reference_codex_answer(
         if text.is_empty() || parsed.prompt.multi_select {
             return Err("This prompt does not accept a custom answer.".to_string());
         }
-        let mut navigation = navigation_keys(custom_menu_index as i64 - parsed.selected_index as i64);
+        let mut navigation =
+            navigation_keys(custom_menu_index as i64 - parsed.selected_index as i64);
         // Codex's queue types into its last row once it is selected: no enter first.
         if !matches!(
             parsed.responder,
@@ -755,7 +759,9 @@ pub fn parse_codex_approval(screen: &str) -> Option<ReferenceCodexPrompt> {
         responder: ReferenceCodexResponder::Approval,
         selected_index: rows.iter().position(|row| row.selected).unwrap_or(0),
         custom_menu_index: None,
-        reject_with_escape_index: rows.iter().position(|row| re_reject_row().is_match(&row.label)),
+        reject_with_escape_index: rows
+            .iter()
+            .position(|row| re_reject_row().is_match(&row.label)),
         option_steps: None,
         row_key: None,
     }))
@@ -950,7 +956,10 @@ fn queued_prompt(
 /// screen parse, so it never reaches this gate. The arms below are exactly the ones the pinned
 /// function has.
 fn prompt_tail_is_active(parsed: &ReferenceCodexPrompt, screen: &str) -> bool {
-    let clean_lines: Vec<String> = split_lines(screen).iter().map(|line| clean_line(line)).collect();
+    let clean_lines: Vec<String> = split_lines(screen)
+        .iter()
+        .map(|line| clean_line(line))
+        .collect();
     let visible: Vec<String> = clean_lines
         .iter()
         .filter(|line| !line.is_empty() && !is_divider(line))
@@ -966,8 +975,7 @@ fn prompt_tail_is_active(parsed: &ReferenceCodexPrompt, screen: &str) -> bool {
             if !pattern.is_match(&joined) {
                 return false;
             }
-            span == 1
-                || !pattern.is_match(&shown[shown.len() - span..shown.len() - 1].join(" "))
+            span == 1 || !pattern.is_match(&shown[shown.len() - span..shown.len() - 1].join(" "))
         })
     };
     match parsed.responder {
@@ -1072,7 +1080,9 @@ fn parse_numbered_rows(lines: &[String], start: usize, end: usize) -> Vec<Number
         let Some(captures) = re_numbered_option().captures(raw.trim()) else {
             continue;
         };
-        let Some(number) = captures.get(2).and_then(|value| value.as_str().parse::<usize>().ok())
+        let Some(number) = captures
+            .get(2)
+            .and_then(|value| value.as_str().parse::<usize>().ok())
         else {
             continue;
         };
@@ -1105,7 +1115,11 @@ fn parse_numbered_rows(lines: &[String], start: usize, end: usize) -> Vec<Number
 
 /// Upstream `sequentialRows` (`:224-226`).
 fn sequential_rows(rows: &[NumberedRow]) -> bool {
-    !rows.is_empty() && rows.iter().enumerate().all(|(index, row)| row.number == index + 1)
+    !rows.is_empty()
+        && rows
+            .iter()
+            .enumerate()
+            .all(|(index, row)| row.number == index + 1)
 }
 
 /// Upstream `navigationKeys` (`:1987-1989`).
@@ -1133,7 +1147,8 @@ fn key_steps(keys: Vec<String>) -> Vec<ReferenceCodexAnswerStep> {
 fn same_text(shown: &str, asked: &str) -> bool {
     let a = comparable(shown);
     let b = comparable(asked);
-    a == b || (re_trailing_ellipsis().is_match(shown) && a.chars().count() >= 24 && b.starts_with(&a))
+    a == b
+        || (re_trailing_ellipsis().is_match(shown) && a.chars().count() >= 24 && b.starts_with(&a))
 }
 
 /// Upstream `comparable` (`:2523`): letters and digits only, lowercased.
@@ -1217,7 +1232,9 @@ fn list_row(line: &str, shape: &Regex) -> Option<ListRow> {
         }
     });
     Some(ListRow {
-        number: captures.get(2).and_then(|value| value.as_str().parse::<usize>().ok())?,
+        number: captures
+            .get(2)
+            .and_then(|value| value.as_str().parse::<usize>().ok())?,
         cursor,
         edge,
         text: text.to_string(),
@@ -1248,16 +1265,17 @@ fn list_names(rows: &[ListRow]) -> Option<Vec<(String, Option<String>)>> {
             None => counts.push((row.column, 1)),
         }
     }
-    let (column, count) = counts
-        .iter()
-        .copied()
-        .fold((-1i64, 0usize), |best, entry| {
-            if entry.1 > best.1 {
-                entry
-            } else {
-                best
-            }
-        });
+    let (column, count) =
+        counts.iter().copied().fold(
+            (-1i64, 0usize),
+            |best, entry| {
+                if entry.1 > best.1 {
+                    entry
+                } else {
+                    best
+                }
+            },
+        );
     let shared = if count >= 2 { column } else { -1 };
     if rows
         .iter()
@@ -1296,7 +1314,11 @@ fn list_rows(lines: &[String], hint_index: usize, shape: &Regex, more: Option<&R
     let start = hint_index.saturating_sub(80);
     for (index, line) in lines.iter().enumerate().take(hint_index).skip(start) {
         let text = line.trim();
-        let above = if ended { None } else { rows.len().checked_sub(1) };
+        let above = if ended {
+            None
+        } else {
+            rows.len().checked_sub(1)
+        };
         // what a row says, wrapped under itself: told by its column, before anything it happens
         // to begin with
         if let Some(above_index) = above {
@@ -1666,7 +1688,8 @@ macro_rules! pinned_regex {
     ($name:ident, $pattern:expr) => {
         fn $name() -> &'static Regex {
             static PATTERN: OnceLock<Regex> = OnceLock::new();
-            PATTERN.get_or_init(|| Regex::new($pattern).expect("a pinned reference pattern compiles"))
+            PATTERN
+                .get_or_init(|| Regex::new($pattern).expect("a pinned reference pattern compiles"))
         }
     };
 }
@@ -1717,7 +1740,10 @@ pinned_regex!(
     re_codex_model_tail,
     r"(?i)(?:^|\s)enter select\s*·\s*esc back$|(?:^|\s)enter (?:default|apply)\s*·\s*s session\s*·\s*esc back$"
 );
-pinned_regex!(re_codex_unknown_tail, r"(?i)ctrl\+g to edit|shift\+tab to approve with this feedback");
+pinned_regex!(
+    re_codex_unknown_tail,
+    r"(?i)ctrl\+g to edit|shift\+tab to approve with this feedback"
+);
 // Codex's /model lists
 pinned_regex!(re_model_open_hint, r"(?i)^enter select\s*·\s*esc back$");
 pinned_regex!(
@@ -1729,12 +1755,18 @@ pinned_regex!(
     r"^(?:Select Model and Effort|Select Reasoning Level for (\S.*)|Advanced Reasoning)$"
 );
 pinned_regex!(re_model_title_start, r"^(?:Select\b|Advanced Reasoning$)");
-pinned_regex!(re_reasoning_title, r"^Select Reasoning Level for(?: \S.*)?$");
+pinned_regex!(
+    re_reasoning_title,
+    r"^Select Reasoning Level for(?: \S.*)?$"
+);
 pinned_regex!(re_model_more_row, r"^More reasoning(?:…|\.{3})$");
 pinned_regex!(re_model_row, r"^\s*([❯›>])?\s*(\d+)\.\s+(\S.*)$");
 pinned_regex!(re_current_suffix, r"\s*\(current\)$");
 pinned_regex!(re_default_suffix, r"(?i)\s*\(default\)$");
-pinned_regex!(re_model_picks_flat, r"(?i)^enter(?:default|apply)·ssession·escback$");
+pinned_regex!(
+    re_model_picks_flat,
+    r"(?i)^enter(?:default|apply)·ssession·escback$"
+);
 pinned_regex!(
     re_model_guard_hint,
     r"(?i)^(?:(?:ctrl|alt|shift|cmd|super)\+)*(?:enter|return|tab|space|esc|escape|backspace|delete|insert|home|end|pageup|pagedown|up|down|left|right|f\d{1,2}|[a-z0-9])(?:select|default|apply|confirm)·(?:ssession·)?(?:(?:ctrl|alt|shift|super)\+)*(?:enter|return|tab|space|esc|escape|backspace|delete|insert|home|end|pageup|pagedown|up|down|left|right|f\d{1,2}|[a-z0-9])back$"
@@ -1764,26 +1796,21 @@ mod tests {
         include_str!("fixtures/codex/model-levels-names-only.txt");
     const MODEL_LEVELS_WRAPPED_TITLE: &str =
         include_str!("fixtures/codex/model-levels-wrapped-title.txt");
-    const MODEL_LIST_GAP_IN_NAME: &str =
-        include_str!("fixtures/codex/model-list-gap-in-name.txt");
+    const MODEL_LIST_GAP_IN_NAME: &str = include_str!("fixtures/codex/model-list-gap-in-name.txt");
     const MODEL_LIST_GAP_IN_NAME_BESIDE: &str =
         include_str!("fixtures/codex/model-list-gap-in-name-beside.txt");
-    const MODEL_LIST_OTHER_TITLE: &str =
-        include_str!("fixtures/codex/model-list-other-title.txt");
+    const MODEL_LIST_OTHER_TITLE: &str = include_str!("fixtures/codex/model-list-other-title.txt");
     const MODEL_LIST_PRESETS: &str = include_str!("fixtures/codex/model-list-presets.txt");
     const MODEL_LEVELS_CONFIRM_FOOTER: &str =
         include_str!("fixtures/codex/model-levels-confirm-footer.txt");
-    const STALE_MODEL_ANSWERED: &str =
-        include_str!("fixtures/codex/stale-model-answered.txt");
-    const MODEL_LEVELS_NO_CURSOR: &str =
-        include_str!("fixtures/codex/model-levels-no-cursor.txt");
-    const MODEL_LIST_SINGLE_ROW: &str =
-        include_str!("fixtures/codex/model-list-single-row.txt");
-    const MODEL_LEVELS_LOADING: &str =
-        include_str!("fixtures/codex/model-levels-loading.txt");
+    const STALE_MODEL_ANSWERED: &str = include_str!("fixtures/codex/stale-model-answered.txt");
+    const MODEL_LEVELS_NO_CURSOR: &str = include_str!("fixtures/codex/model-levels-no-cursor.txt");
+    const MODEL_LIST_SINGLE_ROW: &str = include_str!("fixtures/codex/model-list-single-row.txt");
+    const MODEL_LEVELS_LOADING: &str = include_str!("fixtures/codex/model-levels-loading.txt");
     const STALE_MENU: &str = include_str!("fixtures/codex/stale-menu.txt");
     const STALE_APPROVAL: &str = include_str!("fixtures/codex/stale-approval.txt");
-    const AMBIGUOUS_DOUBLE_CURSOR: &str = include_str!("fixtures/codex/ambiguous-double-cursor.txt");
+    const AMBIGUOUS_DOUBLE_CURSOR: &str =
+        include_str!("fixtures/codex/ambiguous-double-cursor.txt");
     const AMBIGUOUS_QUEUE_MENU: &str = include_str!("fixtures/codex/ambiguous-queue-menu.txt");
 
     fn labels(parsed: &ReferenceCodexPrompt) -> Vec<String> {
@@ -1860,11 +1887,7 @@ mod tests {
         // two moves then Enter: the cursor starts on row 1, so option 2 is two rows down
         assert_eq!(
             texts(&plan_reference_codex_answer(&parsed, &answer(Some(2), None, None)).unwrap()),
-            vec![
-                keys_of(&["down"]),
-                keys_of(&["down"]),
-                keys_of(&["enter"])
-            ]
+            vec![keys_of(&["down"]), keys_of(&["down"]), keys_of(&["enter"])]
         );
         // the frozen DTO projection carries the same keys
         let planned = plan_reference_codex_answer(&parsed, &answer(Some(2), None, None)).unwrap();
@@ -1897,7 +1920,9 @@ mod tests {
         assert!(parsed.prompt.queued.is_none());
         // the typed answer goes through the notes row: the moves to it, tab, the text, Enter
         assert_eq!(
-            texts(&plan_reference_codex_answer(&parsed, &answer(None, None, Some("ROCm"))).unwrap()),
+            texts(
+                &plan_reference_codex_answer(&parsed, &answer(None, None, Some("ROCm"))).unwrap()
+            ),
             vec![
                 keys_of(&["down"]),
                 keys_of(&["down"]),
@@ -1947,8 +1972,11 @@ mod tests {
         // an answer of its own is typed into the last row once it is selected, then submitted
         assert_eq!(
             texts(
-                &plan_reference_codex_answer(&parsed, &answer(None, None, Some("Q255 only, keep logs")))
-                    .unwrap()
+                &plan_reference_codex_answer(
+                    &parsed,
+                    &answer(None, None, Some("Q255 only, keep logs"))
+                )
+                .unwrap()
             ),
             vec![
                 keys_of(&["down"]),
@@ -1974,7 +2002,9 @@ mod tests {
         assert_eq!(parsed.prompt.custom_option_index, Some(0));
         assert_eq!(parsed.custom_menu_index, Some(0));
         assert_eq!(
-            texts(&plan_reference_codex_answer(&parsed, &answer(None, None, Some("none"))).unwrap()),
+            texts(
+                &plan_reference_codex_answer(&parsed, &answer(None, None, Some("none"))).unwrap()
+            ),
             vec![
                 ReferenceCodexAnswerStep::Text("none".to_string()),
                 keys_of(&["enter"])
@@ -1987,7 +2017,10 @@ mod tests {
     #[test]
     fn a_free_form_answer_line_holding_text_takes_no_custom_answer() {
         let screen = ASYNC_FREE_FORM.replace("  Type your answer\n", "  abc\n");
-        assert_ne!(screen, ASYNC_FREE_FORM, "the fixture holds the placeholder line");
+        assert_ne!(
+            screen, ASYNC_FREE_FORM,
+            "the fixture holds the placeholder line"
+        );
         let parsed = parse_reference_codex_prompt(&screen).expect("the free form parses");
         assert_eq!(parsed.responder, ReferenceCodexResponder::AsyncQuestion);
         assert_eq!(parsed.prompt.question, "Any notes?");
@@ -2002,7 +2035,11 @@ mod tests {
             let screen =
                 ASYNC_FREE_FORM.replace("  Type your answer\n", &format!("  {placeholder}\n"));
             let parsed = parse_reference_codex_prompt(&screen).expect("the free form parses");
-            assert_eq!(parsed.prompt.custom_option_index, Some(0), "{placeholder:?}");
+            assert_eq!(
+                parsed.prompt.custom_option_index,
+                Some(0),
+                "{placeholder:?}"
+            );
             assert_eq!(parsed.custom_menu_index, Some(0), "{placeholder:?}");
         }
     }
@@ -2048,7 +2085,10 @@ mod tests {
             .expect("the collapsed queue has a card");
         assert_eq!(card.responder, ReferenceCodexResponder::QueuedQuestion);
         assert_eq!(card.prompt.kind, ReferencePromptKind::Question);
-        assert_eq!(card.prompt.queued, Some(ReferencePromptQueueState::Collapsed));
+        assert_eq!(
+            card.prompt.queued,
+            Some(ReferencePromptQueueState::Collapsed)
+        );
         assert_eq!(card.prompt.title, "Question 1 of 2");
         assert_eq!(card.prompt.question, "Which dataset?");
         assert_eq!(labels(&card), vec!["LM-O"]);
@@ -2138,7 +2178,9 @@ mod tests {
             texts(&plan_reference_codex_answer(&parsed, &answer(Some(2), None, None)).unwrap()),
             vec![keys_of(&["esc"])]
         );
-        assert!(parsed.prompt.needs_confirmation(&answer(Some(0), None, None)));
+        assert!(parsed
+            .prompt
+            .needs_confirmation(&answer(Some(0), None, None)));
     }
 
     /// The folder-trust prompt heads its card with its own question and puts the explanation in
@@ -2181,10 +2223,7 @@ mod tests {
             "Select model for this session (currently GPT-6-Astra)"
         );
         assert_eq!(parsed.prompt.options.len(), 7);
-        assert_eq!(
-            parsed.prompt.options[0].label,
-            "GPT-6.1-Sol (default)"
-        );
+        assert_eq!(parsed.prompt.options[0].label, "GPT-6.1-Sol (default)");
         assert_eq!(
             parsed.prompt.options[0].description.as_deref(),
             Some("Latest workhorse model for coding and everyday work.")
@@ -2239,8 +2278,7 @@ mod tests {
 
         // with the cursor on that row in the terminal, its footer is a row that opens a list: the
         // same card, and the moves to a level count from where the cursor is
-        let on_more =
-            parse_reference_codex_prompt(MODEL_LEVELS_MORE).expect("the more row parses");
+        let on_more = parse_reference_codex_prompt(MODEL_LEVELS_MORE).expect("the more row parses");
         assert_eq!(on_more.prompt.id, parsed.prompt.id);
         assert_eq!(on_more.selected_index, 4);
         assert_eq!(on_more.row_key, None);
@@ -2259,7 +2297,10 @@ mod tests {
     #[test]
     fn the_advanced_levels_carry_their_note_and_survive_a_narrow_pane() {
         let wide = parse_reference_codex_prompt(MODEL_ADVANCED).expect("the advanced list parses");
-        assert_eq!(wide.prompt.question, "Select advanced reasoning for this session");
+        assert_eq!(
+            wide.prompt.question,
+            "Select advanced reasoning for this session"
+        );
         assert_eq!(
             wide.prompt.body.as_deref(),
             Some("⚠ Consumes usage limits faster")
@@ -2282,14 +2323,17 @@ mod tests {
     /// description is absent rather than invented.
     #[test]
     fn the_levels_list_draws_the_names_alone_where_the_pane_has_no_room() {
-        let parsed =
-            parse_reference_codex_prompt(MODEL_LEVELS_NAMES_ONLY).expect("the names-only list parses");
+        let parsed = parse_reference_codex_prompt(MODEL_LEVELS_NAMES_ONLY)
+            .expect("the names-only list parses");
         assert_eq!(parsed.responder, ReferenceCodexResponder::Model);
         assert_eq!(
             parsed.prompt.question,
             "Select reasoning level for GPT-6-Astra for this session (currently Medium). More levels are listed in the terminal."
         );
-        assert_eq!(labels(&parsed), vec!["Low", "Medium (default)", "High", "Extra high"]);
+        assert_eq!(
+            labels(&parsed),
+            vec!["Low", "Medium (default)", "High", "Extra high"]
+        );
         assert!(parsed
             .prompt
             .options
@@ -2366,11 +2410,17 @@ mod tests {
         for (name, screen) in [
             ("another list's title", MODEL_LIST_OTHER_TITLE),
             ("the quick presets", MODEL_LIST_PRESETS),
-            ("a footer this reader does not know", MODEL_LEVELS_CONFIRM_FOOTER),
+            (
+                "a footer this reader does not know",
+                MODEL_LEVELS_CONFIRM_FOOTER,
+            ),
             ("an answered list", STALE_MODEL_ANSWERED),
             ("no cursor on a row", MODEL_LEVELS_NO_CURSOR),
             ("one row alone", MODEL_LIST_SINGLE_ROW),
-            ("output between the rows and their footer", MODEL_LEVELS_LOADING),
+            (
+                "output between the rows and their footer",
+                MODEL_LEVELS_LOADING,
+            ),
         ] {
             assert!(
                 parse_reference_codex_prompt(screen).is_none(),
@@ -2407,7 +2457,8 @@ mod tests {
     #[test]
     fn the_prompt_id_names_the_content_and_not_the_cursor() {
         let first = parse_reference_codex_prompt(MENU).expect("the menu parses");
-        let moved = MENU.replace("› 1. Update now", "  1. Update now")
+        let moved = MENU
+            .replace("› 1. Update now", "  1. Update now")
             .replace("  2. Skip\n", "› 2. Skip\n");
         let second = parse_reference_codex_prompt(&moved).expect("the moved menu parses");
         assert_eq!(second.selected_index, 1);
@@ -2436,11 +2487,9 @@ mod tests {
     #[test]
     fn an_answer_shape_the_card_does_not_take_is_refused() {
         let question = parse_reference_codex_prompt(QUESTION).expect("the question parses");
-        assert!(plan_reference_codex_answer(
-            &question,
-            &answer(Some(0), None, Some("also"))
-        )
-        .is_err());
+        assert!(
+            plan_reference_codex_answer(&question, &answer(Some(0), None, Some("also"))).is_err()
+        );
         assert!(
             plan_reference_codex_answer(&question, &answer(None, Some(vec![0]), None)).is_err()
         );

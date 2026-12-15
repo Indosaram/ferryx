@@ -8,21 +8,41 @@ fn next(rx: &mut broadcast::Receiver<RouteEvent>) -> RouteEvent {
 fn retry_schedule_is_per_host_capped_and_resets_on_success() {
     let routes = DirectRoutes::new();
     let mut now = Instant::now();
-    for (index, seconds) in [30, 60, 120, 240, 480, 960, 1800, 1800].into_iter().enumerate() {
+    for (index, seconds) in [30, 60, 120, 240, 480, 960, 1800, 1800]
+        .into_iter()
+        .enumerate()
+    {
         let epoch = routes.begin_attempt("blocked", now).unwrap();
         routes.fail("blocked", epoch, now);
         let delay = Duration::from_secs(seconds);
         assert_eq!(backoff(index as u32 + 1), delay);
-        assert_eq!(super::super::direct_connect::worker_backoff(index as u32 + 1), delay);
-        assert!(routes.begin_attempt("blocked", now + delay - Duration::from_nanos(1)).is_none());
+        assert_eq!(
+            super::super::direct_connect::worker_backoff(index as u32 + 1),
+            delay
+        );
+        assert!(routes
+            .begin_attempt("blocked", now + delay - Duration::from_nanos(1))
+            .is_none());
         now += delay;
     }
-    assert!(routes.begin_attempt("other", now).is_some(), "cooldown is per host");
+    assert!(
+        routes.begin_attempt("other", now).is_some(),
+        "cooldown is per host"
+    );
     let epoch = routes.begin_attempt("blocked", now).unwrap();
-    assert!(routes.publish("blocked", epoch, "http://127.0.0.1:3".into(), DirectGuard::default()));
+    assert!(routes.publish(
+        "blocked",
+        epoch,
+        "http://127.0.0.1:3".into(),
+        DirectGuard::default()
+    ));
     routes.mark_disconnected("blocked", epoch, now);
-    assert!(routes.begin_attempt("blocked", now + Duration::from_secs(29)).is_none());
-    assert!(routes.begin_attempt("blocked", now + Duration::from_secs(30)).is_some());
+    assert!(routes
+        .begin_attempt("blocked", now + Duration::from_secs(29))
+        .is_none());
+    assert!(routes
+        .begin_attempt("blocked", now + Duration::from_secs(30))
+        .is_some());
     assert_eq!(backoff(u32::MAX), Duration::from_secs(1800));
 }
 
@@ -37,12 +57,23 @@ fn a_network_change_clears_backoff_but_keeps_live_direct_routes() {
         });
         routes.fail("flaky", epoch, now);
     }
-    assert!(routes.begin_attempt("flaky", now).is_none(), "backed off before the change");
+    assert!(
+        routes.begin_attempt("flaky", now).is_none(),
+        "backed off before the change"
+    );
     let live = routes.begin_attempt("live", now).unwrap();
-    assert!(routes.publish("live", live, "http://127.0.0.1:4".into(), DirectGuard::default()));
+    assert!(routes.publish(
+        "live",
+        live,
+        "http://127.0.0.1:4".into(),
+        DirectGuard::default()
+    ));
 
     routes.clear_backoff_all();
-    assert!(routes.begin_attempt("flaky", now).is_some(), "a network change lets the host retry at once");
+    assert!(
+        routes.begin_attempt("flaky", now).is_some(),
+        "a network change lets the host retry at once"
+    );
     assert!(
         routes.begin_attempt("live", now).is_none(),
         "a host already on a direct route is left alone"
@@ -64,11 +95,18 @@ fn failed_attempt_stays_on_relay_and_backs_off() {
     let epoch = routes.begin_attempt("h", now).unwrap();
     assert_eq!(next(&mut rx).state, RouteState::Attempting);
     assert_eq!(routes.origin_for("h"), None, "attempt never blocks relay");
-    assert_eq!(routes.begin_attempt("h", now), None, "one attempt at a time");
+    assert_eq!(
+        routes.begin_attempt("h", now),
+        None,
+        "one attempt at a time"
+    );
     routes.fail("h", epoch, now);
     assert_eq!(next(&mut rx).state, RouteState::Relay);
     assert_eq!(routes.begin_attempt("h", now), None, "inside backoff");
-    assert!(routes.begin_attempt("h", now + RETRY_BASE).is_some(), "retry after backoff");
+    assert!(
+        routes.begin_attempt("h", now + RETRY_BASE).is_some(),
+        "retry after backoff"
+    );
 }
 
 #[test]
@@ -78,13 +116,27 @@ fn in_backoff_is_true_only_while_a_retry_is_pending() {
     // A host nothing ever attempted is not in backoff: its cold first attempt must still wait.
     assert!(!routes.in_backoff("h", now));
     let epoch = routes.begin_attempt("h", now).unwrap();
-    assert!(!routes.in_backoff("h", now), "an attempt in flight is not backoff");
+    assert!(
+        !routes.in_backoff("h", now),
+        "an attempt in flight is not backoff"
+    );
     routes.fail("h", epoch, now);
-    assert!(routes.in_backoff("h", now), "a failed attempt parks the host");
-    assert!(!routes.in_backoff("h", now + RETRY_BASE), "the window closes at retry_at");
+    assert!(
+        routes.in_backoff("h", now),
+        "a failed attempt parks the host"
+    );
+    assert!(
+        !routes.in_backoff("h", now + RETRY_BASE),
+        "the window closes at retry_at"
+    );
     // A published direct route is not backoff either, even with a stale retry_at.
     let epoch = routes.begin_attempt("h", now + RETRY_BASE).unwrap();
-    routes.publish("h", epoch, "http://127.0.0.1:7".into(), DirectGuard::default());
+    routes.publish(
+        "h",
+        epoch,
+        "http://127.0.0.1:7".into(),
+        DirectGuard::default(),
+    );
     assert!(!routes.in_backoff("h", now));
 }
 
@@ -95,16 +147,32 @@ fn publish_then_loss_returns_to_relay_and_retries() {
     let now = Instant::now();
     let epoch = routes.begin_attempt("h", now).unwrap();
     next(&mut rx);
-    assert!(routes.publish("h", epoch, "http://127.0.0.1:5000".into(), DirectGuard::default()));
+    assert!(routes.publish(
+        "h",
+        epoch,
+        "http://127.0.0.1:5000".into(),
+        DirectGuard::default()
+    ));
     assert_eq!(
         next(&mut rx).state,
-        RouteState::Direct { origin: "http://127.0.0.1:5000".into() }
+        RouteState::Direct {
+            origin: "http://127.0.0.1:5000".into()
+        }
     );
-    assert_eq!(routes.origin_for("h").as_deref(), Some("http://127.0.0.1:5000"));
+    assert_eq!(
+        routes.origin_for("h").as_deref(),
+        Some("http://127.0.0.1:5000")
+    );
     routes.mark_disconnected("h", epoch, now);
     assert_eq!(next(&mut rx).state, RouteState::Disconnected);
-    assert_eq!(routes.origin_for("h"), None, "lost direct falls back synchronously");
-    let retry = routes.begin_attempt("h", now + RETRY_BASE).expect("background retry");
+    assert_eq!(
+        routes.origin_for("h"),
+        None,
+        "lost direct falls back synchronously"
+    );
+    let retry = routes
+        .begin_attempt("h", now + RETRY_BASE)
+        .expect("background retry");
     assert!(retry > epoch);
 }
 
@@ -115,10 +183,23 @@ fn stale_epoch_cannot_publish_or_disconnect() {
     let old = routes.begin_attempt("h", now).unwrap();
     routes.fail("h", old, now);
     let new = routes.begin_attempt("h", now + RETRY_BASE).unwrap();
-    assert!(!routes.publish("h", old, "http://127.0.0.1:1".into(), DirectGuard::default()));
-    assert!(routes.publish("h", new, "http://127.0.0.1:2".into(), DirectGuard::default()));
+    assert!(!routes.publish(
+        "h",
+        old,
+        "http://127.0.0.1:1".into(),
+        DirectGuard::default()
+    ));
+    assert!(routes.publish(
+        "h",
+        new,
+        "http://127.0.0.1:2".into(),
+        DirectGuard::default()
+    ));
     routes.mark_disconnected("h", old, now);
-    assert_eq!(routes.origin_for("h").as_deref(), Some("http://127.0.0.1:2"));
+    assert_eq!(
+        routes.origin_for("h").as_deref(),
+        Some("http://127.0.0.1:2")
+    );
 }
 
 #[test]
@@ -126,10 +207,18 @@ fn reset_drops_direct_route() {
     let routes = DirectRoutes::new();
     let now = Instant::now();
     let epoch = routes.begin_attempt("h", now).unwrap();
-    routes.publish("h", epoch, "http://127.0.0.1:3".into(), DirectGuard::default());
+    routes.publish(
+        "h",
+        epoch,
+        "http://127.0.0.1:3".into(),
+        DirectGuard::default(),
+    );
     routes.reset("h");
     assert_eq!(routes.origin_for("h"), None);
-    assert!(routes.begin_attempt("h", now).is_some(), "reset clears backoff");
+    assert!(
+        routes.begin_attempt("h", now).is_some(),
+        "reset clears backoff"
+    );
 }
 
 #[test]
@@ -140,7 +229,12 @@ fn attempt_from_before_reset_cannot_publish_into_new_attempt() {
     routes.reset("h");
     let new = routes.begin_attempt("h", now).unwrap();
     assert_ne!(old, new, "epochs are never reused across reset");
-    assert!(!routes.publish("h", old, "http://127.0.0.1:9".into(), DirectGuard::default()));
+    assert!(!routes.publish(
+        "h",
+        old,
+        "http://127.0.0.1:9".into(),
+        DirectGuard::default()
+    ));
     assert_eq!(routes.state("h"), RouteState::Attempting);
 }
 

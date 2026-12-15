@@ -82,7 +82,10 @@ fn real_private_persistence_restart_and_secret_exclusion() {
     store
         .set_online(&row.host_id, row.generation, true)
         .unwrap();
-    assert!(store.list()[0].online, "a probe that reached the host sets online");
+    assert!(
+        store.list()[0].online,
+        "a probe that reached the host sets online"
+    );
     let lease = store.capture(&row.host_id, row.generation).unwrap();
     assert_eq!(lease.token().unwrap(), input.device_token);
     let outward = format!(
@@ -453,11 +456,7 @@ fn an_insecure_saved_relay_does_not_hide_the_other_hosts() {
         .expect("the https host stays readable");
     assert!(read.unavailable_reason.is_none());
     closed
-        .set_ssh_host_id(
-            &secure.host_id,
-            secure.generation,
-            Some("saved-ssh".into()),
-        )
+        .set_ssh_host_id(&secure.host_id, secure.generation, Some("saved-ssh".into()))
         .expect("editing a healthy host must not fence the inventory");
     let text = fs::read_to_string(path(root.path())).unwrap();
     assert!(text.contains("127.0.0.1"), "the insecure row stays on disk");
@@ -465,7 +464,9 @@ fn an_insecure_saved_relay_does_not_hide_the_other_hosts() {
 
     let again = Inventory::open(root.path()).unwrap();
     assert!(again.list().iter().any(|host| {
-        host.host_id == secure.host_id && host.unavailable_reason.is_none() && host.ssh_host_id.is_some()
+        host.host_id == secure.host_id
+            && host.unavailable_reason.is_none()
+            && host.ssh_host_id.is_some()
     }));
     assert!(again.list().iter().any(|host| {
         host.host_id == insecure.host_id
@@ -536,9 +537,13 @@ fn host_view_roundtrips_explicit_device_id_machine_values() {
         "sshHostId": "saved-ssh-42",
         "deviceId": "dev-explicit-authenticated-01"
     }"#;
-    let view: HostView = serde_json::from_str(explicit_json).expect("HostView with deviceId must decode");
+    let view: HostView =
+        serde_json::from_str(explicit_json).expect("HostView with deviceId must decode");
     assert_eq!(view.host_id, "https://relay.example/host/explicit-01");
-    assert_eq!(view.device_id.as_deref(), Some("dev-explicit-authenticated-01"));
+    assert_eq!(
+        view.device_id.as_deref(),
+        Some("dev-explicit-authenticated-01")
+    );
     assert_eq!(view.ssh_host_id.as_deref(), Some("saved-ssh-42"));
     assert_eq!(view.generation, Epoch(3));
 
@@ -571,7 +576,10 @@ fn legacy_inventory_disk_record_decodes_without_device_id() {
     let store = Inventory::open(root.path()).expect("legacy disk must load");
     let hosts = store.list();
     assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].host_id, "https://relay.example/host/legacy-disk-01");
+    assert_eq!(
+        hosts[0].host_id,
+        "https://relay.example/host/legacy-disk-01"
+    );
     assert_eq!(hosts[0].device_id, None);
     assert_eq!(hosts[0].generation, Epoch(1));
     assert_eq!(hosts[0].auth_status, AuthStatus::Paired);
@@ -626,7 +634,10 @@ fn a_host_attach_round_trips_through_the_inventory_file() {
         disk["hosts"][&row.host_id]["attach"]["machineAttachPublicKey"],
         host_attach().machine_attach_public_key
     );
-    assert_eq!(disk["hosts"][&row.host_id]["attach"]["enrollmentEpoch"], "7");
+    assert_eq!(
+        disk["hosts"][&row.host_id]["attach"]["enrollmentEpoch"],
+        "7"
+    );
 
     drop(store);
     let mut reopened = Inventory::open(root.path()).expect("reopen inventory");
@@ -661,7 +672,9 @@ fn an_invalid_host_attach_is_refused() {
         enrollment_epoch: "7".into(),
     };
     assert_eq!(
-        store.pair_attached(&pairing("attach-bad"), None, short).unwrap_err(),
+        store
+            .pair_attached(&pairing("attach-bad"), None, short)
+            .unwrap_err(),
         InventoryError::InvalidInput
     );
     root.close().unwrap();
@@ -697,7 +710,11 @@ fn published_origins_round_trip_and_keep_the_freshest_record() {
             &saved.host_id,
             generation,
             vec![
-                origin(PublishedOriginKind::Tailscale, "https://100.64.0.9:43821", 1_000),
+                origin(
+                    PublishedOriginKind::Tailscale,
+                    "https://100.64.0.9:43821",
+                    1_000,
+                ),
                 origin(PublishedOriginKind::Lan, "https://192.168.1.9:43821", 1_000),
             ],
         )
@@ -707,13 +724,21 @@ fn published_origins_round_trip_and_keep_the_freshest_record() {
         .into_iter()
         .find(|row| row.host_id == saved.host_id)
         .unwrap();
-    assert_eq!(listed.published_origins.len(), 2, "each origin is one candidate");
+    assert_eq!(
+        listed.published_origins.len(),
+        2,
+        "each origin is one candidate"
+    );
     // Re-observing the same origin replaces the record instead of duplicating the candidate.
     store
         .publish_origins(
             &saved.host_id,
             generation,
-            vec![origin(PublishedOriginKind::Lan, "https://192.168.1.9:43821", 2_000)],
+            vec![origin(
+                PublishedOriginKind::Lan,
+                "https://192.168.1.9:43821",
+                2_000,
+            )],
         )
         .unwrap();
     let listed = store
@@ -738,7 +763,11 @@ fn a_publication_from_a_stale_generation_is_refused() {
             .publish_origins(
                 &saved.host_id,
                 stale,
-                vec![origin(PublishedOriginKind::Tailscale, "https://100.64.0.9:43821", 1_000)],
+                vec![origin(
+                    PublishedOriginKind::Tailscale,
+                    "https://100.64.0.9:43821",
+                    1_000
+                )],
             )
             .unwrap_err(),
         InventoryError::StaleGeneration
@@ -773,10 +802,20 @@ fn a_valid_external_write_is_adopted_without_a_fence() {
 
     assert_eq!(store.sync_with_disk(), Ok(true));
     assert_eq!(store.fence_reason(), None, "a valid write is not a fence");
-    assert!(store.generation_snapshot().is_ok(), "an adopted change leaves no fence");
+    assert!(
+        store.generation_snapshot().is_ok(),
+        "an adopted change leaves no fence"
+    );
     assert_eq!(store.list(), other.list());
-    assert_eq!(kept.token().unwrap(), pairing("a").device_token, "an untouched host keeps its lease");
-    assert!(dropped.token().is_err(), "a host forgotten elsewhere loses its lease");
+    assert_eq!(
+        kept.token().unwrap(),
+        pairing("a").device_token,
+        "an untouched host keeps its lease"
+    );
+    assert!(
+        dropped.token().is_err(),
+        "a host forgotten elsewhere loses its lease"
+    );
     let change = store.take_external_change();
     assert_eq!(change.superseded, vec![(b.host_id.clone(), b.generation)]);
     assert!(change.refreshed);
@@ -799,27 +838,45 @@ fn an_invalid_external_write_fences_until_a_valid_write_lifts_it() {
 
     fs::write(path(root.path()), b"{private-malformed-token").unwrap();
     assert_eq!(store.sync_with_disk(), Err(InventoryError::Unavailable));
-    let reason = store.fence_reason().expect("an invalid file fences the store");
+    let reason = store
+        .fence_reason()
+        .expect("an invalid file fences the store");
     assert!(!reason.contains("private-malformed-token"));
-    assert_eq!(store.generation_snapshot(), Err(InventoryError::Unavailable));
+    assert_eq!(
+        store.generation_snapshot(),
+        Err(InventoryError::Unavailable)
+    );
     assert_eq!(store.list()[0].auth_status, AuthStatus::Unknown);
     assert!(lease.token().is_err(), "a fence cancels live leases");
-    assert!(store.take_external_change().refreshed, "the fence is announced");
+    assert!(
+        store.take_external_change().refreshed,
+        "the fence is announced"
+    );
 
     // Re-checking a still-invalid file stays fenced and announces nothing new.
     assert_eq!(store.sync_with_disk(), Err(InventoryError::Unavailable));
     assert_eq!(store.fence_reason(), Some(reason));
     assert_eq!(store.take_external_change(), ExternalChange::default());
-    assert_eq!(fs::read(path(root.path())).unwrap(), b"{private-malformed-token");
+    assert_eq!(
+        fs::read(path(root.path())).unwrap(),
+        b"{private-malformed-token"
+    );
 
     fs::write(path(root.path()), &valid).unwrap();
     assert_eq!(store.sync_with_disk(), Ok(false));
     assert_eq!(store.fence_reason(), None, "a valid write lifts the fence");
     assert!(store.generation_snapshot().is_ok());
     assert_eq!(store.list(), vec![a.clone()]);
-    assert!(store.take_external_change().refreshed, "lifting the fence is announced");
+    assert!(
+        store.take_external_change().refreshed,
+        "lifting the fence is announced"
+    );
     assert_eq!(
-        store.capture(&a.host_id, a.generation).unwrap().token().unwrap(),
+        store
+            .capture(&a.host_id, a.generation)
+            .unwrap()
+            .token()
+            .unwrap(),
         pairing("a").device_token
     );
     root.close().unwrap();
@@ -832,7 +889,10 @@ fn a_write_never_clobbers_a_file_another_process_wrote() {
     let root = fixture();
     let mut store = Inventory::open(root.path()).unwrap();
     let a = store.pair(&pairing("a")).unwrap();
-    let c = Inventory::open(root.path()).unwrap().pair(&pairing("c")).unwrap();
+    let c = Inventory::open(root.path())
+        .unwrap()
+        .pair(&pairing("c"))
+        .unwrap();
     let external = fs::read(path(root.path())).unwrap();
 
     // Memory knows nothing of c, so writing it would erase c.
@@ -841,7 +901,10 @@ fn a_write_never_clobbers_a_file_another_process_wrote() {
         Err(InventoryError::AuthorityChanged)
     );
     assert_eq!(fs::read(path(root.path())).unwrap(), external);
-    assert!(store.generation_snapshot().is_ok(), "a valid external write is adopted, not fenced");
+    assert!(
+        store.generation_snapshot().is_ok(),
+        "a valid external write is adopted, not fenced"
+    );
 
     // Retried on the adopted state, the edit lands and the other process's host survives.
     store

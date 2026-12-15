@@ -14,7 +14,9 @@ impl std::fmt::Display for AccountOriginError {
 
 pub fn account_origin() -> Result<String, AccountOriginError> {
     match configured_account_origin() {
-        Err(error) if error.code == "ACCOUNT_ORIGIN_UNSET" => Ok(crate::remote::state::DEFAULT_RELAY_URL.to_string()),
+        Err(error) if error.code == "ACCOUNT_ORIGIN_UNSET" => {
+            Ok(crate::remote::state::DEFAULT_RELAY_URL.to_string())
+        }
         result => result,
     }
 }
@@ -68,7 +70,12 @@ pub fn normalize_account_origin(value: &str) -> Result<String, AccountOriginErro
         code: "ACCOUNT_ORIGIN_INVALID",
         message: error.to_string(),
     })?;
-    if !url.username().is_empty() || url.password().is_some() || url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return Err(AccountOriginError {
             code: "ACCOUNT_ORIGIN_INVALID",
             message: "account origin must not contain credentials, path, query, or fragment".into(),
@@ -198,7 +205,9 @@ pub fn deployment_mode() -> Result<DeploymentMode, DeploymentModeError> {
 }
 
 /// Pure parser for deployment mode value, accepting an optional string slice.
-pub fn parse_deployment_mode_value(raw: Option<&str>) -> Result<DeploymentMode, DeploymentModeError> {
+pub fn parse_deployment_mode_value(
+    raw: Option<&str>,
+) -> Result<DeploymentMode, DeploymentModeError> {
     match raw {
         Some(value) if !value.trim().is_empty() => value.parse(),
         _ => Err(DeploymentModeError {
@@ -267,11 +276,7 @@ where
     REQUIRED_LEMON_SQUEEZY_ENV_VARS
         .iter()
         .copied()
-        .filter(|&key| {
-            lookup(key)
-                .map(|v| v.trim().is_empty())
-                .unwrap_or(true)
-        })
+        .filter(|&key| lookup(key).map(|v| v.trim().is_empty()).unwrap_or(true))
         .collect()
 }
 
@@ -288,7 +293,6 @@ where
     missing_lemon_squeezy_env_vars_with(lookup).is_empty()
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,13 +304,23 @@ mod tests {
         let staging = tempfile::tempdir().unwrap();
         std::env::set_var("FERRYX_ACCOUNT_DATA_DIR", staging.path());
         std::env::remove_var("FERRYX_ACCOUNT_ORIGIN_ALLOW_FERRYX_DEV");
-        assert_eq!(account_origin().unwrap(), crate::remote::state::DEFAULT_RELAY_URL);
+        assert_eq!(
+            account_origin().unwrap(),
+            crate::remote::state::DEFAULT_RELAY_URL
+        );
         let missing = configured_account_origin().expect_err("unset");
         assert_eq!(missing.code, "ACCOUNT_ORIGIN_UNSET");
 
-        std::fs::write(staging.path().join("account-origin"), "http://localhost:43822").unwrap();
+        std::fs::write(
+            staging.path().join("account-origin"),
+            "http://localhost:43822",
+        )
+        .unwrap();
         assert_eq!(account_origin().unwrap(), "http://localhost:43822");
-        assert_eq!(configured_account_origin().unwrap(), "http://localhost:43822");
+        assert_eq!(
+            configured_account_origin().unwrap(),
+            "http://localhost:43822"
+        );
         std::env::set_var("FERRYX_ACCOUNT_ORIGIN", "https://relay.ferryx.dev");
         assert_eq!(
             account_origin().expect("explicit relay").as_str(),
@@ -354,7 +368,11 @@ mod tests {
         );
         assert_eq!(
             resolve_account_data_dir(Some("/home/ferryx".into()), Some(userprofile.into())),
-            Some(PathBuf::from("/home/ferryx").join(".ferryx").join("account")),
+            Some(
+                PathBuf::from("/home/ferryx")
+                    .join(".ferryx")
+                    .join("account")
+            ),
             "HOME must keep winning so existing platforms resolve the same directory"
         );
         assert_eq!(resolve_account_data_dir(None, None), None);
@@ -362,10 +380,28 @@ mod tests {
 
     #[test]
     fn explicit_cli_origin_rejects_insecure_and_embedded_credentials() {
-        assert_eq!(normalize_account_origin("http://relay.example.com").unwrap_err().code, "ACCOUNT_ORIGIN_INSECURE");
-        assert_eq!(normalize_account_origin("https://user:pass@relay.example.com").unwrap_err().code, "ACCOUNT_ORIGIN_INVALID");
-        assert_eq!(normalize_account_origin("https://relay.example.com/path").unwrap_err().code, "ACCOUNT_ORIGIN_INVALID");
-        assert_eq!(normalize_account_origin("http://127.0.0.1:18787/").unwrap(), "http://127.0.0.1:18787");
+        assert_eq!(
+            normalize_account_origin("http://relay.example.com")
+                .unwrap_err()
+                .code,
+            "ACCOUNT_ORIGIN_INSECURE"
+        );
+        assert_eq!(
+            normalize_account_origin("https://user:pass@relay.example.com")
+                .unwrap_err()
+                .code,
+            "ACCOUNT_ORIGIN_INVALID"
+        );
+        assert_eq!(
+            normalize_account_origin("https://relay.example.com/path")
+                .unwrap_err()
+                .code,
+            "ACCOUNT_ORIGIN_INVALID"
+        );
+        assert_eq!(
+            normalize_account_origin("http://127.0.0.1:18787/").unwrap(),
+            "http://127.0.0.1:18787"
+        );
     }
 
     struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
@@ -374,7 +410,10 @@ mod tests {
     fn paid_plans_default_closed_and_open_only_on_open() {
         assert_eq!(parse_paid_plans_value(None), PaidPlans::ComingSoon);
         assert_eq!(parse_paid_plans_value(Some("")), PaidPlans::ComingSoon);
-        assert_eq!(parse_paid_plans_value(Some("closed")), PaidPlans::ComingSoon);
+        assert_eq!(
+            parse_paid_plans_value(Some("closed")),
+            PaidPlans::ComingSoon
+        );
         assert_eq!(parse_paid_plans_value(Some("1")), PaidPlans::ComingSoon);
         assert_eq!(parse_paid_plans_value(Some("open")), PaidPlans::Open);
         assert_eq!(parse_paid_plans_value(Some(" OPEN ")), PaidPlans::Open);
@@ -382,8 +421,16 @@ mod tests {
 
     impl EnvGuard {
         fn new() -> Self {
-            Self(["FERRYX_ACCOUNT_ORIGIN", "FERRYX_ACCOUNT_DATA_DIR", "FERRYX_ACCOUNT_ORIGIN_ALLOW_FERRYX_DEV"]
-                .into_iter().map(|key| (key, std::env::var_os(key))).collect())
+            Self(
+                [
+                    "FERRYX_ACCOUNT_ORIGIN",
+                    "FERRYX_ACCOUNT_DATA_DIR",
+                    "FERRYX_ACCOUNT_ORIGIN_ALLOW_FERRYX_DEV",
+                ]
+                .into_iter()
+                .map(|key| (key, std::env::var_os(key)))
+                .collect(),
+            )
         }
     }
 
@@ -408,10 +455,12 @@ mod tests {
         let err_empty = parse_deployment_mode_value(Some("")).expect_err("empty mode must error");
         assert_eq!(err_empty.code, "DEPLOYMENT_MODE_UNSET");
 
-        let err_whitespace = parse_deployment_mode_value(Some("   ")).expect_err("whitespace mode must error");
+        let err_whitespace =
+            parse_deployment_mode_value(Some("   ")).expect_err("whitespace mode must error");
         assert_eq!(err_whitespace.code, "DEPLOYMENT_MODE_UNSET");
 
-        let err_typo = parse_deployment_mode_value(Some("unknown_mode")).expect_err("typo mode must error");
+        let err_typo =
+            parse_deployment_mode_value(Some("unknown_mode")).expect_err("typo mode must error");
         assert_eq!(err_typo.code, "DEPLOYMENT_MODE_INVALID");
         assert!(err_typo.message.contains("commercial"));
         assert!(err_typo.message.contains("selfhost"));

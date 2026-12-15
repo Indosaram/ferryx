@@ -78,7 +78,10 @@ impl LinuxCapture {
 
     pub fn take_cursor(
         &mut self,
-    ) -> Option<(ferryx_rd_proto::CursorUpdate, Option<ferryx_rd_proto::CursorShape>)> {
+    ) -> Option<(
+        ferryx_rd_proto::CursorUpdate,
+        Option<ferryx_rd_proto::CursorShape>,
+    )> {
         let c = &mut self.state.cursor;
         if c.stopped {
             self.config.overlay_cursor = true;

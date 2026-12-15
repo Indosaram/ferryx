@@ -480,7 +480,10 @@ async fn open_renders_html_source_without_a_media_capability() {
     assert_eq!(payload.media_type, None);
     // The handle carries no path, but the main window gets the canonical one back.
     let resolved = Path::new(payload.resolved_path.as_deref().expect("resolved path"));
-    assert_eq!(resolved.file_name().and_then(|n| n.to_str()), Some("index.html"));
+    assert_eq!(
+        resolved.file_name().and_then(|n| n.to_str()),
+        Some("index.html")
+    );
     assert!(resolved.is_absolute(), "{resolved:?}");
 }
 
@@ -1523,7 +1526,11 @@ async fn change_polls_keep_an_on_screen_preview_leased() {
         .last_access_ms
         .store(UNTOUCHED, Ordering::Relaxed);
     assert!(!service.changed(WINDOW, &opened.handle).await.expect("poll"));
-    assert_ne!(stamp(&service), UNTOUCHED, "a change poll must renew the idle lease");
+    assert_ne!(
+        stamp(&service),
+        UNTOUCHED,
+        "a change poll must renew the idle lease"
+    );
 }
 
 #[tokio::test]
@@ -1598,14 +1605,22 @@ async fn late_open_completion_does_not_revoke_newer_preview() {
     // Attempt to register doc 1 with stale epoch 1
     let opened1 = open_blocking_path(&dir.path().join("first.txt"), None, None).unwrap();
     let err = service
-        .register_main(crate::window_registry::PRIMARY_WINDOW_LABEL, opened1, epoch1)
+        .register_main(
+            crate::window_registry::PRIMARY_WINDOW_LABEL,
+            opened1,
+            epoch1,
+        )
         .unwrap_err();
     assert_eq!(err.code, IpcErrorCode::InvalidArgument);
 
     // Doc 2's handle is STILL valid and not revoked by stale doc 1
     let reg = service.registry.lock();
     assert_eq!(
-        reg.windows.get(crate::window_registry::PRIMARY_WINDOW_LABEL).unwrap().main.as_deref(),
+        reg.windows
+            .get(crate::window_registry::PRIMARY_WINDOW_LABEL)
+            .unwrap()
+            .main
+            .as_deref(),
         Some(doc2.handle.as_str())
     );
     assert!(reg.handles.contains_key(&doc2.handle));
@@ -1645,10 +1660,7 @@ fn resolve_preview_target_relative_and_canonical() {
     assert!(resolved.exists);
     assert!(!resolved.is_directory);
     let canonical_expected = std::fs::canonicalize(&file_path).unwrap();
-    assert_eq!(
-        resolved.resolved_path,
-        canonical_expected.to_string_lossy()
-    );
+    assert_eq!(resolved.resolved_path, canonical_expected.to_string_lossy());
 }
 
 #[test]
@@ -1661,10 +1673,7 @@ fn resolve_preview_target_directory() {
     assert!(resolved.exists);
     assert!(resolved.is_directory);
     let canonical_expected = std::fs::canonicalize(&sub).unwrap();
-    assert_eq!(
-        resolved.resolved_path,
-        canonical_expected.to_string_lossy()
-    );
+    assert_eq!(resolved.resolved_path, canonical_expected.to_string_lossy());
 }
 
 #[test]
@@ -1718,7 +1727,9 @@ fn is_binary_plist_identifies_signature() {
     assert!(!is_binary_plist(b""));
     assert!(!is_binary_plist(b"hello world"));
     assert!(!is_binary_plist(b"%PDF-1.7"));
-    assert!(!is_binary_plist(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+    assert!(!is_binary_plist(
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+    ));
 }
 
 #[test]
@@ -1727,12 +1738,8 @@ fn sniff_kind_identifies_image_and_pdf_signatures() {
     assert_eq!(sniff_kind(&png), Some(FilePreviewKind::Image));
 
     let png_header = [
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A,
-        0x00, 0x00, 0x00, 0x0D,
-        b'I', b'H', b'D', b'R',
-        0x00, 0x00, 0x00, 0x10,
-        0x00, 0x00, 0x00, 0x10,
-        0x08, 0x06, 0x00, 0x00, 0x00,
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10, 0x08, 0x06, 0x00, 0x00, 0x00,
     ];
     assert_eq!(sniff_kind(&png_header), Some(FilePreviewKind::Image));
 
@@ -1810,7 +1817,10 @@ async fn unknown_extension_reclassifies_image_and_pdf_and_rejects_binary_plist()
 #[test]
 fn sniffing_trusts_only_strong_magic_numbers() {
     // inline SVG in source, or text that happens to start with "BM", stays text
-    assert_eq!(sniff_kind(b"export const Icon = () => <svg viewBox=\"0 0 1 1\" />;"), None);
+    assert_eq!(
+        sniff_kind(b"export const Icon = () => <svg viewBox=\"0 0 1 1\" />;"),
+        None
+    );
     let mut bmw = b"BMW owners manual, chapter one........".to_vec();
     bmw.resize(64, b'.');
     assert_eq!(sniff_kind(&bmw), None);
@@ -1822,18 +1832,30 @@ fn sniffing_trusts_only_strong_magic_numbers() {
 fn caret_column_uses_the_same_newlines_as_the_line_count() {
     assert_eq!(
         clamp_target("a\rbbbb\r", Some(2), Some(5)),
-        Some(FilePreviewTarget { line: 2, col: Some(5) })
+        Some(FilePreviewTarget {
+            line: 2,
+            col: Some(5)
+        })
     );
     assert_eq!(
         clamp_target("x\r\nyy\r\nzzz", Some(3), Some(4)),
-        Some(FilePreviewTarget { line: 3, col: Some(4) })
+        Some(FilePreviewTarget {
+            line: 3,
+            col: Some(4)
+        })
     );
 }
 
 #[test]
 fn dev_server_origins_are_trusted_only_by_debug_builds() {
-    assert_eq!(is_allowed_origin("http://localhost:5173"), cfg!(debug_assertions));
-    assert_eq!(is_allowed_origin("http://127.0.0.1:5173"), cfg!(debug_assertions));
+    assert_eq!(
+        is_allowed_origin("http://localhost:5173"),
+        cfg!(debug_assertions)
+    );
+    assert_eq!(
+        is_allowed_origin("http://127.0.0.1:5173"),
+        cfg!(debug_assertions)
+    );
     assert!(is_allowed_origin("tauri://localhost"));
 }
 
@@ -1860,7 +1882,10 @@ fn verbatim_windows_prefixes_are_stripped_from_canonical_paths() {
         strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\a.md")),
         PathBuf::from(r"\\server\share\a.md")
     );
-    assert_eq!(strip_verbatim_prefix(PathBuf::from("/usr/a.md")), PathBuf::from("/usr/a.md"));
+    assert_eq!(
+        strip_verbatim_prefix(PathBuf::from("/usr/a.md")),
+        PathBuf::from("/usr/a.md")
+    );
 }
 
 #[test]
@@ -1919,10 +1944,15 @@ async fn a_stalled_body_never_blocks_a_seek_on_the_same_document() {
     // a player that buffered enough and stopped reading, connection kept open
     let stalled = client.get(&url).send().await.expect("first GET");
     assert_eq!(stalled.status(), reqwest::StatusCode::OK);
-    let seek = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        async { client.get(&url).header("Range", "bytes=1000-1999").send().await?.bytes().await },
-    )
+    let seek = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        client
+            .get(&url)
+            .header("Range", "bytes=1000-1999")
+            .send()
+            .await?
+            .bytes()
+            .await
+    })
     .await
     .expect("a seek must not wait behind the stalled body")
     .expect("seek body");
@@ -1933,9 +1963,16 @@ async fn a_stalled_body_never_blocks_a_seek_on_the_same_document() {
 #[tokio::test]
 async fn revoking_releases_the_media_slot_of_a_back_pressured_body() {
     let dir = TempDir::new().expect("tempdir");
-    write_file(dir.path(), "clip.mp4", &mp4_bytes(limits::STREAM_CHUNK_BYTES * 256));
+    write_file(
+        dir.path(),
+        "clip.mp4",
+        &mp4_bytes(limits::STREAM_CHUNK_BYTES * 256),
+    );
     let service = service().await;
-    let payload = service.open(request(dir.path(), "clip.mp4")).await.expect("payload");
+    let payload = service
+        .open(request(dir.path(), "clip.mp4"))
+        .await
+        .expect("payload");
     let stalled = http()
         .get(payload.media_url.clone().unwrap())
         .send()
@@ -1961,9 +1998,16 @@ async fn streaming_renews_the_idle_lease() {
 
     let dir = TempDir::new().expect("tempdir");
     // large enough that the server is back-pressured long before the end
-    write_file(dir.path(), "clip.mp4", &mp4_bytes(limits::STREAM_CHUNK_BYTES * 256));
+    write_file(
+        dir.path(),
+        "clip.mp4",
+        &mp4_bytes(limits::STREAM_CHUNK_BYTES * 256),
+    );
     let service = service().await;
-    let payload = service.open(request(dir.path(), "clip.mp4")).await.expect("payload");
+    let payload = service
+        .open(request(dir.path(), "clip.mp4"))
+        .await
+        .expect("payload");
     let response = http()
         .get(payload.media_url.clone().unwrap())
         .send()
@@ -1972,7 +2016,14 @@ async fn streaming_renews_the_idle_lease() {
     let mut body = response.bytes_stream();
     body.next().await.expect("first chunk").expect("bytes");
     const UNTOUCHED: u64 = u64::MAX;
-    let record = Arc::clone(service.registry.lock().handles.get(&payload.handle).expect("registered"));
+    let record = Arc::clone(
+        service
+            .registry
+            .lock()
+            .handles
+            .get(&payload.handle)
+            .expect("registered"),
+    );
     record.last_access_ms.store(UNTOUCHED, Ordering::Relaxed);
     while let Some(chunk) = body.next().await {
         chunk.expect("chunk");
@@ -1990,7 +2041,10 @@ async fn an_expired_document_takes_its_image_children_with_it() {
     write_file(dir.path(), "docs.md", b"# d\n");
     write_file(dir.path(), "logo.png", &png_bytes(2, 2));
     let service = service().await;
-    let parent = service.open(request(dir.path(), "docs.md")).await.expect("markdown");
+    let parent = service
+        .open(request(dir.path(), "docs.md"))
+        .await
+        .expect("markdown");
     let child = service
         .open_child_image(WINDOW, &parent.handle, "logo.png")
         .await
@@ -2078,8 +2132,9 @@ fn a_path_swapped_after_resolution_is_refused() {
 fn missing_preview_service_is_a_typed_refusal_not_a_panic() {
     let error = require_preview_service::<u8>(None).unwrap_err();
     assert_eq!(error.code, crate::ipc::error::IpcErrorCode::Unsupported);
-    assert_eq!(error.details.as_ref().unwrap()["reason"], "previewServiceUnavailable");
+    assert_eq!(
+        error.details.as_ref().unwrap()["reason"],
+        "previewServiceUnavailable"
+    );
     assert_eq!(require_preview_service(Some(7)).unwrap(), 7);
 }
-
-

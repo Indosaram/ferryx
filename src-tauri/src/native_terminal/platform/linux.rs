@@ -703,9 +703,9 @@ mod tests {
             !descriptor.pointer_transparent,
             "the whole parent window is not pointer-transparent, so the no-child descriptor must not claim it"
         );
-        let err = descriptor
-            .validate_desktop_composition()
-            .expect_err("a target with no surface to place at the pane must fail composition loudly");
+        let err = descriptor.validate_desktop_composition().expect_err(
+            "a target with no surface to place at the pane must fail composition loudly",
+        );
         assert!(
             matches!(&err, NativeTerminalError::GpuPipelineError(msg) if msg.contains("Root WebviewWindow")),
             "Expected the whole-window rejection, got: {err:?}"
@@ -715,7 +715,10 @@ mod tests {
     #[test]
     fn child_surface_descriptor_reports_the_isolated_child() {
         let descriptor = child_surface_descriptor();
-        assert_eq!(descriptor.target_kind, CompositorTargetKind::LinuxChildWindow);
+        assert_eq!(
+            descriptor.target_kind,
+            CompositorTargetKind::LinuxChildWindow
+        );
         assert!(descriptor.layer_backed);
         assert!(descriptor.pointer_transparent);
         assert!(descriptor.validate_desktop_composition().is_ok());

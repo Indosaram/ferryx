@@ -27,10 +27,10 @@ mod imp {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetForegroundWindow, SetParent, SetWindowLongPtrW, SetWindowPos,
-        GWL_EXSTYLE, GWL_STYLE, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_CHILD,
-        WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
+        GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetParent, SetWindowLongPtrW,
+        SetWindowPos, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        WS_POPUP, WS_THICKFRAME,
     };
 
     fn parent() -> Option<HWND> {
@@ -75,7 +75,17 @@ mod imp {
 
     pub fn place(window: &Window, rect: PaneRect, visible: bool) {
         let hwnd = hwnd(window);
-        unsafe { SetWindowPos(hwnd, HWND_TOP, rect.x, rect.y, rect.width, rect.height, SWP_NOACTIVATE) };
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                SWP_NOACTIVATE,
+            )
+        };
         // Showing and hiding go through CEF: a window Views still believes hidden never
         // paints, whatever Win32 shows.
         if !visible {
@@ -108,9 +118,13 @@ mod imp {
         const MK_LBUTTON: usize = 0x0001;
         let hwnd = hwnd(window);
         let point = ((y as u32 & 0xffff) << 16 | (x as u32 & 0xffff)) as isize;
-        [(WM_MOUSEMOVE, 0), (WM_LBUTTONDOWN, MK_LBUTTON), (WM_LBUTTONUP, 0)]
-            .into_iter()
-            .all(|(message, keys)| unsafe { PostMessageW(hwnd, message, keys, point) } != 0)
+        [
+            (WM_MOUSEMOVE, 0),
+            (WM_LBUTTONDOWN, MK_LBUTTON),
+            (WM_LBUTTONUP, 0),
+        ]
+        .into_iter()
+        .all(|(message, keys)| unsafe { PostMessageW(hwnd, message, keys, point) } != 0)
     }
 
     /// Whether the window or one of its children holds the keyboard focus. A child window of
@@ -134,7 +148,7 @@ mod imp {
         use windows_sys::Win32::System::Threading::GetCurrentThreadId;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            CallNextHookEx, GetParent, IsChild, SetWindowsHookExW, HC_ACTION, MOUSEHOOKSTRUCT,
+            CallNextHookEx, GetParent, HC_ACTION, IsChild, MOUSEHOOKSTRUCT, SetWindowsHookExW,
             WH_MOUSE, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
         };
 
@@ -153,9 +167,15 @@ mod imp {
 
         unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             if code == HC_ACTION as i32
-                && matches!(wparam as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
+                && matches!(
+                    wparam as u32,
+                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+                )
                 && let Some(ferryx) = parent()
-                && let Some(root) = pane_root(unsafe { (*(lparam as *const MOUSEHOOKSTRUCT)).hwnd }, ferryx)
+                && let Some(root) = pane_root(
+                    unsafe { (*(lparam as *const MOUSEHOOKSTRUCT)).hwnd },
+                    ferryx,
+                )
             {
                 let focus = unsafe { GetFocus() };
                 if focus != root && unsafe { IsChild(root, focus) } == 0 {
@@ -169,7 +189,12 @@ mod imp {
             static ONCE: Once = Once::new();
             ONCE.call_once(|| {
                 let hook = unsafe {
-                    SetWindowsHookExW(WH_MOUSE, Some(on_mouse), std::ptr::null_mut(), GetCurrentThreadId())
+                    SetWindowsHookExW(
+                        WH_MOUSE,
+                        Some(on_mouse),
+                        std::ptr::null_mut(),
+                        GetCurrentThreadId(),
+                    )
                 };
                 if hook.is_null() {
                     eprintln!("ferryx-engine: focus hook not installed");
@@ -199,7 +224,12 @@ mod imp {
     }
 
     pub fn place(window: &Window, rect: PaneRect, visible: bool) {
-        window.set_bounds(Some(&Rect { x: rect.x, y: rect.y, width: rect.width, height: rect.height }));
+        window.set_bounds(Some(&Rect {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        }));
         if visible {
             // CEF's show() activates the engine app, which would take every click and key away
             // from Ferryx each time a pane moves: show once, then only reorder.
@@ -214,7 +244,8 @@ mod imp {
 
     /// Orders the window directly above the Ferryx window without activating either.
     pub fn raise(window: &Window) {
-        let (Some(parent), Some(ns)) = (parent_switch("ferryx-parent-window"), ns_window(window)) else {
+        let (Some(parent), Some(ns)) = (parent_switch("ferryx-parent-window"), ns_window(window))
+        else {
             return;
         };
         // NSWindowAbove = 1.
@@ -244,7 +275,13 @@ mod imp {
     #[link(name = "X11")]
     unsafe extern "C" {
         fn XOpenDisplay(name: *const c_char) -> *mut c_void;
-        fn XReparentWindow(display: *mut c_void, window: c_ulong, parent: c_ulong, x: c_int, y: c_int) -> c_int;
+        fn XReparentWindow(
+            display: *mut c_void,
+            window: c_ulong,
+            parent: c_ulong,
+            x: c_int,
+            y: c_int,
+        ) -> c_int;
         fn XMoveResizeWindow(
             display: *mut c_void,
             window: c_ulong,
@@ -254,11 +291,18 @@ mod imp {
             height: c_uint,
         ) -> c_int;
         fn XRaiseWindow(display: *mut c_void, window: c_ulong) -> c_int;
-        fn XSetInputFocus(display: *mut c_void, focus: c_ulong, revert: c_int, time: c_ulong) -> c_int;
+        fn XSetInputFocus(
+            display: *mut c_void,
+            focus: c_ulong,
+            revert: c_int,
+            time: c_ulong,
+        ) -> c_int;
         fn XGetInputFocus(display: *mut c_void, focus: *mut c_ulong, revert: *mut c_int) -> c_int;
         fn XSync(display: *mut c_void, discard: c_int) -> c_int;
         fn XFlush(display: *mut c_void) -> c_int;
-        fn XSetErrorHandler(handler: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>) -> *mut c_void;
+        fn XSetErrorHandler(
+            handler: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+        ) -> *mut c_void;
         fn XDefaultRootWindow(display: *mut c_void) -> c_ulong;
         fn XTranslateCoordinates(
             display: *mut c_void,
@@ -286,9 +330,25 @@ mod imp {
 
     #[link(name = "Xtst")]
     unsafe extern "C" {
-        fn XTestFakeMotionEvent(display: *mut c_void, screen: c_int, x: c_int, y: c_int, delay: c_ulong) -> c_int;
-        fn XTestFakeButtonEvent(display: *mut c_void, button: c_uint, is_press: c_int, delay: c_ulong) -> c_int;
-        fn XTestFakeKeyEvent(display: *mut c_void, keycode: c_uint, is_press: c_int, delay: c_ulong) -> c_int;
+        fn XTestFakeMotionEvent(
+            display: *mut c_void,
+            screen: c_int,
+            x: c_int,
+            y: c_int,
+            delay: c_ulong,
+        ) -> c_int;
+        fn XTestFakeButtonEvent(
+            display: *mut c_void,
+            button: c_uint,
+            is_press: c_int,
+            delay: c_ulong,
+        ) -> c_int;
+        fn XTestFakeKeyEvent(
+            display: *mut c_void,
+            keycode: c_uint,
+            is_press: c_int,
+            delay: c_ulong,
+        ) -> c_int;
     }
 
     /// Xlib's default error handler exits the process. A pane window can vanish between a
@@ -373,7 +433,12 @@ mod imp {
 
     pub fn place(window: &Window, rect: PaneRect, visible: bool) {
         if parent().is_none() {
-            window.set_bounds(Some(&Rect { x: rect.x, y: rect.y, width: rect.width, height: rect.height }));
+            window.set_bounds(Some(&Rect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            }));
         }
         // Showing and hiding go through CEF, as on Windows: a window Views still believes hidden
         // never paints. The pixel rectangle is applied after showing, so a show that restores
@@ -391,7 +456,9 @@ mod imp {
     /// Puts the window back on top of the Ferryx window's other children (the GTK webview can
     /// restack its own subwindows).
     pub fn raise(window: &Window) {
-        let (Some(_), Some(display)) = (parent(), display()) else { return };
+        let (Some(_), Some(display)) = (parent(), display()) else {
+            return;
+        };
         // SAFETY: as in `move_resize`.
         unsafe {
             XRaiseWindow(display, xid(window));
@@ -429,25 +496,44 @@ mod imp {
     pub fn click_and_select_all(window: &Window, x: c_int, y: c_int) -> bool {
         const XK_CONTROL_L: c_ulong = 0xffe3;
         const XK_A: c_ulong = 0x0061;
-        let (Some(_), Some(display)) = (parent(), display()) else { return false };
+        let (Some(_), Some(display)) = (parent(), display()) else {
+            return false;
+        };
         // SAFETY: as in `move_resize`; plain out-parameters, and fake input events on a live
         // display.
         unsafe {
             let root = XDefaultRootWindow(display);
             let (mut root_x, mut root_y, mut child) = (0, 0, 0);
-            if XTranslateCoordinates(display, xid(window), root, x, y, &mut root_x, &mut root_y, &mut child) == 0 {
+            if XTranslateCoordinates(
+                display,
+                xid(window),
+                root,
+                x,
+                y,
+                &mut root_x,
+                &mut root_y,
+                &mut child,
+            ) == 0
+            {
                 return false;
             }
             let (mut r, mut c, mut px, mut py, mut wx, mut wy, mut mask) = (0, 0, 0, 0, 0, 0, 0);
-            let had_pointer = XQueryPointer(display, root, &mut r, &mut c, &mut px, &mut py, &mut wx, &mut wy, &mut mask) != 0;
-            let (control, a) = (XKeysymToKeycode(display, XK_CONTROL_L), XKeysymToKeycode(display, XK_A));
+            let had_pointer = XQueryPointer(
+                display, root, &mut r, &mut c, &mut px, &mut py, &mut wx, &mut wy, &mut mask,
+            ) != 0;
+            let (control, a) = (
+                XKeysymToKeycode(display, XK_CONTROL_L),
+                XKeysymToKeycode(display, XK_A),
+            );
             let mut sent = XTestFakeMotionEvent(display, -1, root_x, root_y, 0) != 0
                 && XTestFakeButtonEvent(display, 1, 1, 0) != 0
                 && XTestFakeButtonEvent(display, 1, 0, 0) != 0;
             if sent && control != 0 && a != 0 {
                 sent = [(control, 1), (a, 1), (a, 0), (control, 0)]
                     .into_iter()
-                    .all(|(code, press)| XTestFakeKeyEvent(display, c_uint::from(code), press, 0) != 0);
+                    .all(|(code, press)| {
+                        XTestFakeKeyEvent(display, c_uint::from(code), press, 0) != 0
+                    });
             }
             if had_pointer {
                 XTestFakeMotionEvent(display, -1, px, py, 0);
@@ -515,7 +601,11 @@ mod imp {
                 y: *mut c_int,
                 mask: *mut c_uint,
             ) -> c_int;
-            fn XGetInputFocus(display: *mut c_void, focus: *mut c_ulong, revert: *mut c_int) -> c_int;
+            fn XGetInputFocus(
+                display: *mut c_void,
+                focus: *mut c_ulong,
+                revert: *mut c_int,
+            ) -> c_int;
             fn XGetGeometry(
                 display: *mut c_void,
                 drawable: c_ulong,
@@ -527,26 +617,44 @@ mod imp {
                 border: *mut c_uint,
                 depth: *mut c_uint,
             ) -> c_int;
-            fn XSetInputFocus(display: *mut c_void, focus: c_ulong, revert: c_int, time: c_ulong) -> c_int;
+            fn XSetInputFocus(
+                display: *mut c_void,
+                focus: c_ulong,
+                revert: c_int,
+                time: c_ulong,
+            ) -> c_int;
             fn XFlush(display: *mut c_void) -> c_int;
         }
 
         #[link(name = "Xi")]
         unsafe extern "C" {
             fn XIQueryVersion(display: *mut c_void, major: *mut c_int, minor: *mut c_int) -> c_int;
-            fn XISelectEvents(display: *mut c_void, window: c_ulong, masks: *mut XiEventMask, count: c_int) -> c_int;
+            fn XISelectEvents(
+                display: *mut c_void,
+                window: c_ulong,
+                masks: *mut XiEventMask,
+                count: c_int,
+            ) -> c_int;
         }
 
         static PANES: Mutex<Option<(c_ulong, HashSet<c_ulong>)>> = Mutex::new(None);
 
         pub fn track(window: c_ulong, parent: c_ulong) {
             {
-                let mut panes = PANES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                panes.get_or_insert_with(|| (parent, HashSet::new())).1.insert(window);
+                let mut panes = PANES
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                panes
+                    .get_or_insert_with(|| (parent, HashSet::new()))
+                    .1
+                    .insert(window);
             }
             static ONCE: Once = Once::new();
             ONCE.call_once(|| {
-                if let Err(error) = std::thread::Builder::new().name("ferryx-x11-focus".into()).spawn(watch) {
+                if let Err(error) = std::thread::Builder::new()
+                    .name("ferryx-x11-focus".into())
+                    .spawn(watch)
+                {
                     eprintln!("ferryx-engine: focus watcher not started: {error}");
                 }
             });
@@ -577,7 +685,13 @@ mod imp {
             }
             let (mut opcode, mut first_event, mut first_error) = (0, 0, 0);
             let present = unsafe {
-                XQueryExtension(display, c"XInputExtension".as_ptr(), &mut opcode, &mut first_event, &mut first_error)
+                XQueryExtension(
+                    display,
+                    c"XInputExtension".as_ptr(),
+                    &mut opcode,
+                    &mut first_event,
+                    &mut first_error,
+                )
             };
             // Raw events need XI 2.0+, and the version this client announces decides their delivery: an
             // XI 2.0 client gets no raw event while any client grabs the device, and every button press
@@ -585,14 +699,21 @@ mod imp {
             // From XI 2.1 raw events are delivered whatever the grab.
             let (mut major, mut minor) = (2, 2);
             if present == 0 || unsafe { XIQueryVersion(display, &mut major, &mut minor) } != 0 {
-                eprintln!("ferryx-engine: no XInput extension; clicking a page does not give it keyboard focus");
+                eprintln!(
+                    "ferryx-engine: no XInput extension; clicking a page does not give it keyboard focus"
+                );
                 return;
             }
-            eprintln!("ferryx-engine: focus watcher: XInput {major}.{minor}, watching raw button releases");
+            eprintln!(
+                "ferryx-engine: focus watcher: XInput {major}.{minor}, watching raw button releases"
+            );
             let mut bits = [0u8; 4];
             bits[(XI_RAW_BUTTON_RELEASE / 8) as usize] |= 1 << (XI_RAW_BUTTON_RELEASE % 8);
-            let mut mask =
-                XiEventMask { _deviceid: XI_ALL_MASTER_DEVICES, _mask_len: bits.len() as c_int, _mask: bits.as_mut_ptr() };
+            let mut mask = XiEventMask {
+                _deviceid: XI_ALL_MASTER_DEVICES,
+                _mask_len: bits.len() as c_int,
+                _mask: bits.as_mut_ptr(),
+            };
             // SAFETY: `mask` and `bits` outlive the call; the root window belongs to `display`.
             unsafe {
                 XISelectEvents(display, XDefaultRootWindow(display), &mut mask, 1);
@@ -610,21 +731,47 @@ mod imp {
                 };
                 // SAFETY: `event` is at least as large as an XEvent (24 longs).
                 unsafe { XNextEvent(display, &mut event) };
-                if event.kind != GENERIC_EVENT || event.extension != opcode || event.evtype != XI_RAW_BUTTON_RELEASE {
+                if event.kind != GENERIC_EVENT
+                    || event.extension != opcode
+                    || event.evtype != XI_RAW_BUTTON_RELEASE
+                {
                     continue;
                 }
-                let Some((parent, panes)) =
-                    PANES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+                let Some((parent, panes)) = PANES
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
                 else {
                     continue;
                 };
                 let (mut root, mut child, mut mask) = (0, 0, 0);
                 let (mut root_x, mut root_y, mut x, mut y) = (0, 0, 0, 0);
-                let (mut gx, mut gy, mut width, mut height, mut border, mut depth) = (0, 0, 0, 0, 0, 0);
+                let (mut gx, mut gy, mut width, mut height, mut border, mut depth) =
+                    (0, 0, 0, 0, 0, 0);
                 // SAFETY: plain out-parameters; a vanished parent makes the calls return 0.
                 let inside = unsafe {
-                    XQueryPointer(display, parent, &mut root, &mut child, &mut root_x, &mut root_y, &mut x, &mut y, &mut mask) != 0
-                        && XGetGeometry(display, parent, &mut root, &mut gx, &mut gy, &mut width, &mut height, &mut border, &mut depth) != 0
+                    XQueryPointer(
+                        display,
+                        parent,
+                        &mut root,
+                        &mut child,
+                        &mut root_x,
+                        &mut root_y,
+                        &mut x,
+                        &mut y,
+                        &mut mask,
+                    ) != 0
+                        && XGetGeometry(
+                            display,
+                            parent,
+                            &mut root,
+                            &mut gx,
+                            &mut gy,
+                            &mut width,
+                            &mut height,
+                            &mut border,
+                            &mut depth,
+                        ) != 0
                 } && x >= 0
                     && y >= 0
                     && (x as c_uint) < width
@@ -634,7 +781,9 @@ mod imp {
                 let under_pointer = inside.then_some(child);
                 let target = focus_target(parent, &panes, under_pointer, focused);
                 if let Some(target) = target {
-                    eprintln!("ferryx-engine: focus watcher: click moves X focus from {focused:#x} to {target:#x}");
+                    eprintln!(
+                        "ferryx-engine: focus watcher: click moves X focus from {focused:#x} to {target:#x}"
+                    );
                     // SAFETY: `target` is a viewable window of this server; a stale id only
                     // produces an X error the default handler logs.
                     unsafe {
@@ -681,7 +830,12 @@ mod imp {
     }
 
     pub fn place(window: &Window, rect: PaneRect, visible: bool) {
-        window.set_bounds(Some(&Rect { x: rect.x, y: rect.y, width: rect.width, height: rect.height }));
+        window.set_bounds(Some(&Rect {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        }));
         if visible {
             window.show();
         } else {
@@ -698,11 +852,11 @@ mod imp {
     }
 }
 
-pub use imp::{embed, focus, handle, native_focus, place, raise};
 #[cfg(target_os = "linux")]
 pub use imp::click_and_select_all;
 #[cfg(target_os = "windows")]
 pub use imp::post_click;
+pub use imp::{embed, focus, handle, native_focus, place, raise};
 
 /// Lets Ferryx bring its own window (a file chooser it opens for this engine) to the
 /// foreground. While a page has keyboard focus, this engine's child window holds the
@@ -710,7 +864,7 @@ pub use imp::post_click;
 /// without focus (Windows run 42808822985: the typed path went to the Ferryx window).
 #[cfg(target_os = "windows")]
 pub fn allow_foreground_handoff() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
     unsafe { AllowSetForegroundWindow(ASFW_ANY) };
 }
 

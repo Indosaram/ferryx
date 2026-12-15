@@ -36,7 +36,10 @@ impl std::fmt::Display for HandoverSocketError {
             Self::Wire(e) => write!(f, "handover wire error: {e}"),
             Self::Io(e) => write!(f, "handover socket io error: {e}"),
             Self::PeerUidMismatch { expected, actual } => {
-                write!(f, "handover peer uid mismatch: expected {expected}, actual {actual}")
+                write!(
+                    f,
+                    "handover peer uid mismatch: expected {expected}, actual {actual}"
+                )
             }
             Self::UnexpectedMessageKind(k) => write!(f, "unexpected handover message kind: {k:#x}"),
             Self::MissingRequiredDescriptor(role) => {
@@ -182,7 +185,9 @@ pub fn connect_handover_socket(
 fn dup_cloexec(fd: RawFd) -> Result<OwnedFd, HandoverSocketError> {
     let duped = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if duped < 0 {
-        return Err(HandoverSocketError::Wire(HandoverWireError::Io(std::io::Error::last_os_error())));
+        return Err(HandoverSocketError::Wire(HandoverWireError::Io(
+            std::io::Error::last_os_error(),
+        )));
     }
     Ok(unsafe { OwnedFd::from_raw_fd(duped) })
 }
@@ -255,11 +260,15 @@ pub fn send_authority_sources(
         has_agent_state_listener,
     };
 
-    let payload = serde_json::to_value(&meta)
-        .map_err(HandoverWireError::InvalidPayload)?;
+    let payload = serde_json::to_value(&meta).map_err(HandoverWireError::InvalidPayload)?;
 
-    let frame = HandoverFrame::new(KIND_AUTHORITY, transfer_id.to_string(), frame_sequence, payload)
-        .with_fds(fds);
+    let frame = HandoverFrame::new(
+        KIND_AUTHORITY,
+        transfer_id.to_string(),
+        frame_sequence,
+        payload,
+    )
+    .with_fds(fds);
 
     send_frame(stream.as_raw_fd(), &frame)?;
     Ok(())
@@ -271,43 +280,61 @@ pub fn recv_authority(stream: &StdUnixStream) -> Result<TransferredAuthority, Ha
         return Err(HandoverSocketError::UnexpectedMessageKind(frame.kind));
     }
 
-    let meta: AuthorityMetadata = serde_json::from_value(frame.payload)
-        .map_err(HandoverWireError::InvalidPayload)?;
+    let meta: AuthorityMetadata =
+        serde_json::from_value(frame.payload).map_err(HandoverWireError::InvalidPayload)?;
 
     let mut fd_iter = frame.fds.into_iter();
 
     let canonical_listener = if meta.has_canonical_listener {
-        Some(fd_iter.next().ok_or(HandoverSocketError::MissingRequiredDescriptor(
-            "canonical_listener",
-        ))?)
+        Some(
+            fd_iter
+                .next()
+                .ok_or(HandoverSocketError::MissingRequiredDescriptor(
+                    "canonical_listener",
+                ))?,
+        )
     } else {
         None
     };
 
     let legacy_lock = fd_iter
         .next()
-        .ok_or(HandoverSocketError::MissingRequiredDescriptor("legacy_lock"))?;
+        .ok_or(HandoverSocketError::MissingRequiredDescriptor(
+            "legacy_lock",
+        ))?;
 
     let persistent_lock = if meta.has_persistent_lock {
-        Some(fd_iter.next().ok_or(HandoverSocketError::MissingRequiredDescriptor(
-            "persistent_lock",
-        ))?)
+        Some(
+            fd_iter
+                .next()
+                .ok_or(HandoverSocketError::MissingRequiredDescriptor(
+                    "persistent_lock",
+                ))?,
+        )
     } else {
         None
     };
 
     let control_listener = if meta.has_control_listener {
-        Some(fd_iter.next().ok_or(HandoverSocketError::MissingRequiredDescriptor(
-            "control_listener",
-        ))?)
+        Some(
+            fd_iter
+                .next()
+                .ok_or(HandoverSocketError::MissingRequiredDescriptor(
+                    "control_listener",
+                ))?,
+        )
     } else {
         None
     };
 
     let agent_state_listener = if meta.has_agent_state_listener {
-        Some(fd_iter.next().ok_or(HandoverSocketError::MissingRequiredDescriptor(
-            "agent_state_listener",
-        ))?)
+        Some(
+            fd_iter
+                .next()
+                .ok_or(HandoverSocketError::MissingRequiredDescriptor(
+                    "agent_state_listener",
+                ))?,
+        )
     } else {
         None
     };
@@ -327,13 +354,20 @@ pub fn bound_socket_path(fd: RawFd) -> io::Result<PathBuf> {
     let mut length = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
     // SAFETY: address is a properly sized, writable sockaddr_un and length holds its size.
     let ret = unsafe {
-        libc::getsockname(fd, (&mut address as *mut libc::sockaddr_un).cast(), &mut length)
+        libc::getsockname(
+            fd,
+            (&mut address as *mut libc::sockaddr_un).cast(),
+            &mut length,
+        )
     };
     if ret != 0 {
         return Err(io::Error::last_os_error());
     }
     if i32::from(address.sun_family) != libc::AF_UNIX {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "descriptor is not a unix socket"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "descriptor is not a unix socket",
+        ));
     }
     let bytes: Vec<u8> = address
         .sun_path
@@ -455,10 +489,9 @@ pub fn validate_authority(
     )?;
     validate_lock("legacy_lock", &authority.legacy_lock, &expected.legacy_lock)?;
     if let Some(path) = expected.persistent_lock.as_deref() {
-        let fd = authority
-            .persistent_lock
-            .as_ref()
-            .ok_or(HandoverSocketError::MissingRequiredDescriptor("persistent_lock"))?;
+        let fd = authority.persistent_lock.as_ref().ok_or(
+            HandoverSocketError::MissingRequiredDescriptor("persistent_lock"),
+        )?;
         validate_lock("persistent_lock", fd, path)?;
     }
     validate_listener(
@@ -479,9 +512,12 @@ pub fn validate_authority(
 pub(crate) fn adopt_validated_authority(
     authority: TransferredAuthority,
 ) -> Result<AdoptedAuthority, HandoverSocketError> {
-    let canonical = authority
-        .canonical_listener
-        .ok_or(HandoverSocketError::MissingRequiredDescriptor("canonical_listener"))?;
+    let canonical =
+        authority
+            .canonical_listener
+            .ok_or(HandoverSocketError::MissingRequiredDescriptor(
+                "canonical_listener",
+            ))?;
     let listener = |fd: OwnedFd| -> Result<StdUnixListener, HandoverSocketError> {
         let listener = StdUnixListener::from(fd);
         listener.set_nonblocking(true)?;
@@ -528,7 +564,8 @@ pub fn request_authority(
 pub fn predecessor_closed_without_authority(error: &HandoverSocketError) -> bool {
     let io_error = match error {
         HandoverSocketError::Wire(HandoverWireError::Closed) => return true,
-        HandoverSocketError::Wire(HandoverWireError::Io(error)) | HandoverSocketError::Io(error) => error,
+        HandoverSocketError::Wire(HandoverWireError::Io(error))
+        | HandoverSocketError::Io(error) => error,
         _ => return false,
     };
     matches!(
@@ -588,10 +625,14 @@ pub fn send_session(
         session_snapshot: snapshot,
         owner,
     };
-    let payload = serde_json::to_value(&meta)
-        .map_err(HandoverWireError::InvalidPayload)?;
-    let frame = HandoverFrame::new(KIND_SESSION, transfer_id.to_string(), frame_sequence, payload)
-        .with_fds(vec![export.master_fd]);
+    let payload = serde_json::to_value(&meta).map_err(HandoverWireError::InvalidPayload)?;
+    let frame = HandoverFrame::new(
+        KIND_SESSION,
+        transfer_id.to_string(),
+        frame_sequence,
+        payload,
+    )
+    .with_fds(vec![export.master_fd]);
     send_frame(stream.as_raw_fd(), &frame)?;
     Ok(())
 }
@@ -625,7 +666,10 @@ pub fn recv_session(
 pub fn recv_session_with_owner(
     stream: &StdUnixStream,
 ) -> Result<
-    Option<(crate::terminal::session::PtySessionExport, Option<serde_json::Value>)>,
+    Option<(
+        crate::terminal::session::PtySessionExport,
+        Option<serde_json::Value>,
+    )>,
     HandoverSocketError,
 > {
     let frame = recv_frame(stream.as_raw_fd())?;
@@ -635,14 +679,19 @@ pub fn recv_session_with_owner(
     if frame.kind != KIND_SESSION {
         return Err(HandoverSocketError::UnexpectedMessageKind(frame.kind));
     }
-    let mut meta: SessionTransferMetadata = serde_json::from_value(frame.payload)
-        .map_err(HandoverWireError::InvalidPayload)?;
+    let mut meta: SessionTransferMetadata =
+        serde_json::from_value(frame.payload).map_err(HandoverWireError::InvalidPayload)?;
     if meta.session_snapshot.hub_snapshot.is_none() {
         meta.session_snapshot.hub_snapshot = meta.hub_snapshot.take();
     }
-    let master_fd = frame.fds.into_iter().next().ok_or(
-        HandoverSocketError::MissingRequiredDescriptor("pty_master_fd"),
-    )?;
+    let master_fd =
+        frame
+            .fds
+            .into_iter()
+            .next()
+            .ok_or(HandoverSocketError::MissingRequiredDescriptor(
+                "pty_master_fd",
+            ))?;
     Ok(Some((
         crate::terminal::session::PtySessionExport::from_parts(meta.session_snapshot, master_fd),
         meta.owner,
@@ -681,7 +730,8 @@ mod tests {
             .truncate(false)
             .open(&persistent_lock_path)
             .expect("create persistent lock");
-        let ret = unsafe { libc::flock(persistent_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        let ret =
+            unsafe { libc::flock(persistent_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         assert_eq!(ret, 0, "flock persistent");
 
         let transfer_id = uuid::Uuid::new_v4().to_string();
@@ -709,8 +759,12 @@ mod tests {
             let tokio_listener = tokio::net::UnixListener::from_std(adopted.canonical_listener)
                 .expect("listener adopted");
 
-            let client = StdUnixStream::connect(&listener_path).expect("connect to adopted listener");
-            let (server_stream, _) = tokio_listener.accept().await.expect("accept on adopted listener");
+            let client =
+                StdUnixStream::connect(&listener_path).expect("connect to adopted listener");
+            let (server_stream, _) = tokio_listener
+                .accept()
+                .await
+                .expect("accept on adopted listener");
             drop(client);
             drop(server_stream);
         });
@@ -779,7 +833,9 @@ mod tests {
                 legacy_lock: dup_for_authority(self.legacy_lock.as_raw_fd()).unwrap(),
                 persistent_lock: Some(dup_for_authority(self.persistent_lock.as_raw_fd()).unwrap()),
                 control_listener: Some(dup_for_authority(self.control.as_raw_fd()).unwrap()),
-                agent_state_listener: Some(dup_for_authority(self.agent_state.as_raw_fd()).unwrap()),
+                agent_state_listener: Some(
+                    dup_for_authority(self.agent_state.as_raw_fd()).unwrap(),
+                ),
             }
         }
 
@@ -792,7 +848,10 @@ mod tests {
                     "{name} was free at {transition}"
                 );
             }
-            assert!(self.path("daemon.sock").exists(), "public socket vanished at {transition}");
+            assert!(
+                self.path("daemon.sock").exists(),
+                "public socket vanished at {transition}"
+            );
         }
     }
 
@@ -849,17 +908,27 @@ mod tests {
             io::ErrorKind::ConnectionAborted,
             io::ErrorKind::UnexpectedEof,
         ] {
-            assert!(predecessor_closed_without_authority(&HandoverSocketError::Wire(HandoverWireError::Io(
-                io::Error::from(kind)
-            ))));
-            assert!(predecessor_closed_without_authority(&HandoverSocketError::Io(io::Error::from(kind))));
+            assert!(predecessor_closed_without_authority(
+                &HandoverSocketError::Wire(HandoverWireError::Io(io::Error::from(kind)))
+            ));
+            assert!(predecessor_closed_without_authority(
+                &HandoverSocketError::Io(io::Error::from(kind))
+            ));
         }
-        assert!(predecessor_closed_without_authority(&HandoverSocketError::Wire(HandoverWireError::Closed)));
-        assert!(!predecessor_closed_without_authority(&HandoverSocketError::Wire(HandoverWireError::BadMagic)));
-        assert!(!predecessor_closed_without_authority(&HandoverSocketError::Wire(HandoverWireError::Io(
-            io::Error::from(io::ErrorKind::PermissionDenied)
-        ))));
-        assert!(!predecessor_closed_without_authority(&HandoverSocketError::UnexpectedMessageKind(0x99)));
+        assert!(predecessor_closed_without_authority(
+            &HandoverSocketError::Wire(HandoverWireError::Closed)
+        ));
+        assert!(!predecessor_closed_without_authority(
+            &HandoverSocketError::Wire(HandoverWireError::BadMagic)
+        ));
+        assert!(!predecessor_closed_without_authority(
+            &HandoverSocketError::Wire(HandoverWireError::Io(io::Error::from(
+                io::ErrorKind::PermissionDenied
+            )))
+        ));
+        assert!(!predecessor_closed_without_authority(
+            &HandoverSocketError::UnexpectedMessageKind(0x99)
+        ));
     }
 
     #[test]
@@ -872,7 +941,13 @@ mod tests {
         let meta: AuthorityMetadata = serde_json::from_value(frame.payload).unwrap();
         assert_eq!(
             meta.fd_roles,
-            ["canonical_listener", "legacy_lock", "persistent_lock", "control_listener", "agent_state_listener"]
+            [
+                "canonical_listener",
+                "legacy_lock",
+                "persistent_lock",
+                "control_listener",
+                "agent_state_listener"
+            ]
         );
         assert!(meta.has_control_listener && meta.has_agent_state_listener);
         assert_eq!(frame.fds.len(), 5);
@@ -883,7 +958,11 @@ mod tests {
         let base = AuthorityMetadata {
             has_canonical_listener: true,
             has_persistent_lock: true,
-            fd_roles: vec!["canonical_listener".into(), "legacy_lock".into(), "persistent_lock".into()],
+            fd_roles: vec![
+                "canonical_listener".into(),
+                "legacy_lock".into(),
+                "persistent_lock".into(),
+            ],
             has_control_listener: false,
             has_agent_state_listener: false,
         };
@@ -904,24 +983,49 @@ mod tests {
         fixture.assert_authority_held("after validation");
 
         // Commit: the predecessor closes its copies without LOCK_UN.
-        let AuthorityFixture { dir, canonical, control, agent_state, legacy_lock, persistent_lock } = fixture;
-        drop((canonical, control, agent_state, legacy_lock, persistent_lock));
+        let AuthorityFixture {
+            dir,
+            canonical,
+            control,
+            agent_state,
+            legacy_lock,
+            persistent_lock,
+        } = fixture;
+        drop((
+            canonical,
+            control,
+            agent_state,
+            legacy_lock,
+            persistent_lock,
+        ));
         for name in ["daemon.lock", "persistent.lock"] {
-            assert!(lock_is_held_elsewhere(&dir.path().join(name)).unwrap(), "{name} free after predecessor close");
+            assert!(
+                lock_is_held_elsewhere(&dir.path().join(name)).unwrap(),
+                "{name} free after predecessor close"
+            );
         }
         assert!(dir.path().join("daemon.sock").exists());
 
         let adopted = adopt_validated_authority(authority).expect("adopt");
         for name in ["daemon.lock", "persistent.lock"] {
-            assert!(lock_is_held_elsewhere(&dir.path().join(name)).unwrap(), "{name} free after adoption");
+            assert!(
+                lock_is_held_elsewhere(&dir.path().join(name)).unwrap(),
+                "{name} free after adoption"
+            );
         }
         // The successor serves the very socket clients already know.
         let client = StdUnixStream::connect(dir.path().join("daemon.sock")).expect("connect");
         adopted.canonical_listener.set_nonblocking(false).unwrap();
-        adopted.canonical_listener.accept().expect("inherited listener accepts");
+        adopted
+            .canonical_listener
+            .accept()
+            .expect("inherited listener accepts");
         drop(client);
         let control = adopted.control_listener.expect("control listener");
-        assert_eq!(bound_socket_path(control.as_raw_fd()).unwrap(), dir.path().join("control.sock"));
+        assert_eq!(
+            bound_socket_path(control.as_raw_fd()).unwrap(),
+            dir.path().join("control.sock")
+        );
         drop(adopted.lock_files);
         assert!(!lock_is_held_elsewhere(&dir.path().join("daemon.lock")).unwrap());
     }
@@ -964,7 +1068,8 @@ mod tests {
         std::fs::remove_file(fixture.path("daemon.lock")).expect("unlink daemon.lock");
 
         let foreign_fd = dup_for_authority(foreign.as_raw_fd()).unwrap();
-        let Err(error) = validate_lock("legacy_lock", &foreign_fd, &fixture.path("daemon.lock")) else {
+        let Err(error) = validate_lock("legacy_lock", &foreign_fd, &fixture.path("daemon.lock"))
+        else {
             panic!("an unlocked descriptor passed validation just because the name was unlinked");
         };
         assert!(
@@ -975,7 +1080,10 @@ mod tests {
 
     /// Sends an authority frame whose metadata declares every fd but which carries only
     /// keep of them.
-    fn truncated_authority(fixture: &AuthorityFixture, keep: usize) -> Result<TransferredAuthority, HandoverSocketError> {
+    fn truncated_authority(
+        fixture: &AuthorityFixture,
+        keep: usize,
+    ) -> Result<TransferredAuthority, HandoverSocketError> {
         let (sender, receiver) = UnixStream::pair().unwrap();
         let sources = fixture.sources();
         let fds: Vec<OwnedFd> = [
@@ -1018,7 +1126,9 @@ mod tests {
             (4, "agent_state_listener"),
         ] {
             match truncated_authority(&fixture, keep) {
-                Err(HandoverSocketError::MissingRequiredDescriptor(missing)) => assert_eq!(missing, role),
+                Err(HandoverSocketError::MissingRequiredDescriptor(missing)) => {
+                    assert_eq!(missing, role)
+                }
                 Err(other) => panic!("{role}: unexpected error {other}"),
                 Ok(_) => panic!("{role}: a frame without it was accepted"),
             }

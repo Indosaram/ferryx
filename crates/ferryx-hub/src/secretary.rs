@@ -136,7 +136,9 @@ pub async fn settings(pool: &SqlitePool) -> Settings {
 }
 
 pub async fn save_settings(pool: &SqlitePool, settings: &Settings) -> crate::error::Result<()> {
-    settings.validate().map_err(crate::error::HubError::config)?;
+    settings
+        .validate()
+        .map_err(crate::error::HubError::config)?;
     let text = serde_json::to_string(settings)
         .map_err(|error| crate::error::HubError::message(error.to_string()))?;
     store::state_set(pool, SETTINGS_KEY, &text, chrono::Utc::now()).await?;
@@ -164,7 +166,11 @@ pub fn apply_settings_flags(current: &Settings, flags: &[String]) -> Result<Sett
             "--away" => next.away_enabled = switch(words.next(), flag)?,
             "--phrase" => next.phrase = switch(words.next(), flag)?,
             "--brief-time" => {
-                next.brief_time = words.next().ok_or("--brief-time takes HH:MM")?.trim().to_owned()
+                next.brief_time = words
+                    .next()
+                    .ok_or("--brief-time takes HH:MM")?
+                    .trim()
+                    .to_owned()
             }
             "--away-hours" => {
                 next.away_hours = words
@@ -210,7 +216,9 @@ static INSTALLED: LazyLock<RwLock<Option<Deps>>> = LazyLock::new(|| RwLock::new(
 /// Installs the daemon's dependencies (the calendar registry over the OS keystore). Until then
 /// the secretary runs with [`Deps::default`]: no calendar.
 pub fn install(deps: Deps) {
-    *INSTALLED.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(deps);
+    *INSTALLED
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(deps);
 }
 
 pub fn installed() -> Deps {
@@ -249,10 +257,8 @@ pub(crate) mod tests_support {
 
     /// A registry with one ICS subscription answered by `body` from a recorded fixture.
     pub(crate) fn ics_registry(body: &str) -> (ferryx_calendar::Registry, TempFile) {
-        let path = std::env::temp_dir().join(format!(
-            "ferryx-secretary-{}.json",
-            uuid::Uuid::new_v4()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("ferryx-secretary-{}.json", uuid::Uuid::new_v4()));
         let http = Arc::new(ferryx_calendar::FixtureHttp::new().on("GET", FEED, 200, body));
         let registry = ferryx_calendar::Registry::new(
             path.clone(),
@@ -284,11 +290,25 @@ mod tests {
     #[test]
     fn settings_flags_edit_and_validate() {
         let base = Settings::default();
-        assert_eq!(base.brief_time(), NaiveTime::from_hms_opt(8, 30, 0).unwrap());
-        let words = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
-        let next = apply_settings_flags(&base, &words("--brief off --brief-time 07:45 --away-hours 4 --target app")).unwrap();
+        assert_eq!(
+            base.brief_time(),
+            NaiveTime::from_hms_opt(8, 30, 0).unwrap()
+        );
+        let words = |text: &str| {
+            text.split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let next = apply_settings_flags(
+            &base,
+            &words("--brief off --brief-time 07:45 --away-hours 4 --target app"),
+        )
+        .unwrap();
         assert!(!next.brief_enabled);
-        assert_eq!(next.brief_time(), NaiveTime::from_hms_opt(7, 45, 0).unwrap());
+        assert_eq!(
+            next.brief_time(),
+            NaiveTime::from_hms_opt(7, 45, 0).unwrap()
+        );
         assert_eq!(next.away_hours, 4);
         assert_eq!(next.brief_target, BriefTarget::App);
         assert!(apply_settings_flags(&base, &words("--brief-time 25:00")).is_err());

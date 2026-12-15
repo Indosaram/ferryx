@@ -326,7 +326,8 @@ fn is_meeting_invite(text: &str) -> bool {
 /// A 4-8 digit run starting within [`CODE_DIGITS_REACH`] characters of `after`.
 fn has_code_digits(after: &str) -> bool {
     let near: String = after.chars().take(CODE_DIGITS_REACH).collect();
-    near.split(|ch: char| !ch.is_ascii_digit()).any(|run| (4..=8).contains(&run.len()))
+    near.split(|ch: char| !ch.is_ascii_digit())
+        .any(|run| (4..=8).contains(&run.len()))
 }
 
 fn contains_any(text: &str, needles: &[&str]) -> bool {
@@ -443,12 +444,7 @@ const PAYMENT_FAILURE_SUBJECTS: &[&str] = &[
     "이용 정지",
 ];
 
-const RECEIPT_SUBJECTS: &[&str] = &[
-    "your receipt",
-    "payment received",
-    "결제 완료",
-    "영수증",
-];
+const RECEIPT_SUBJECTS: &[&str] = &["your receipt", "payment received", "결제 완료", "영수증"];
 
 const NOTICE_PROVIDERS: &[&str] = &[
     "github.com",
@@ -758,14 +754,30 @@ mod tests {
         let rules = PrefilterRules::default();
         let shop = "Shop <help@shop.example>";
         for (author, title, snippet) in [
-            ("Slack <no-reply@slack.com>", "Slack 확인 코드: 169-399", "확인 코드 169399"),
-            (shop, "임시비밀번호 안내", "임시비밀번호 3786349 로 로그인하세요"),
+            (
+                "Slack <no-reply@slack.com>",
+                "Slack 확인 코드: 169-399",
+                "확인 코드 169399",
+            ),
+            (
+                shop,
+                "임시비밀번호 안내",
+                "임시비밀번호 3786349 로 로그인하세요",
+            ),
             (shop, "비밀번호 재발급", "임시 비밀번호: 3786349"),
             (shop, "보안코드", "보안코드 482913"),
             (shop, "Your passcode", "Passcode 482913"),
-            (shop, "Temporary password", "Your temporary password is Ab12cd"),
+            (
+                shop,
+                "Temporary password",
+                "Your temporary password is Ab12cd",
+            ),
             (shop, "Your sign-in code", "Sign-in code: 4829"),
-            (shop, "Your magic link", "Click https://x.example/?token=abc"),
+            (
+                shop,
+                "Your magic link",
+                "Click https://x.example/?token=abc",
+            ),
             (shop, "로그인 링크", "아래 로그인 링크를 누르세요"),
             (shop, "확인코드", "확인코드는 4829입니다"),
         ] {
@@ -804,10 +816,22 @@ mod tests {
         // The same words used for something else still reach triage.
         let person = "Kim <kim@client.example>";
         for (title, snippet) in [
-            ("Zoom meeting", "zoom.us/j/8123456789 Meeting ID: 812 345 6789 Passcode: 482913"),
-            ("Teams 회의 초대", "https://teams.microsoft.com/l/meetup-join/x Passcode: aB3dE5"),
-            ("Weekly sync", "Join at meet.google.com/abc-defg-hij, passcode 4829"),
-            ("카드 결제 실패", "보안코드(CVC) 불일치로 결제가 실패했습니다"),
+            (
+                "Zoom meeting",
+                "zoom.us/j/8123456789 Meeting ID: 812 345 6789 Passcode: 482913",
+            ),
+            (
+                "Teams 회의 초대",
+                "https://teams.microsoft.com/l/meetup-join/x Passcode: aB3dE5",
+            ),
+            (
+                "Weekly sync",
+                "Join at meet.google.com/abc-defg-hij, passcode 4829",
+            ),
+            (
+                "카드 결제 실패",
+                "보안코드(CVC) 불일치로 결제가 실패했습니다",
+            ),
             ("Card update", "보안코드 3자리를 다시 입력해 주세요"),
             ("PR #3786", "확인 코드리뷰 부탁드립니다"),
             ("PR #3790", "확인코드 리뷰 요청"),
@@ -1048,7 +1072,9 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         assert_eq!(drop_day(evening), "2026-11-01", "a Seoul owner's day");
-        let utc = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || drop_day(evening));
+        let utc = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
+            drop_day(evening)
+        });
         assert_eq!(utc, "2026-10-31");
     }
 

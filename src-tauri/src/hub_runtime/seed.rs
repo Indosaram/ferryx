@@ -6,14 +6,20 @@
 //! Only counts are logged.
 use std::path::{Path, PathBuf};
 
-use ferryx_hub::supervisor::memory_import::{self, ImportBounds, ImportReport, ImportSession, ImportTurn};
+use ferryx_hub::supervisor::memory_import::{
+    self, ImportBounds, ImportReport, ImportSession, ImportTurn,
+};
 use ferryx_hub::supervisor::SupervisorError;
 
 use crate::agent_history::history::History;
 use crate::scoped_contracts::CanonicalProvider;
 
 /// Providers whose sessions the owner typed into.
-const SESSION_PROVIDERS: [CanonicalProvider; 3] = [CanonicalProvider::Claude, CanonicalProvider::Codex, CanonicalProvider::Omo];
+const SESSION_PROVIDERS: [CanonicalProvider; 3] = [
+    CanonicalProvider::Claude,
+    CanonicalProvider::Codex,
+    CanonicalProvider::Omo,
+];
 
 /// Largest instruction file read.
 const MAX_MEMORY_FILE_BYTES: u64 = 64 * 1024;
@@ -27,7 +33,9 @@ const PAGE: usize = 100;
 pub(crate) const READER_VERSION: &str = "2";
 
 /// Whether an import finished with the current READER_VERSION, so no seed is due.
-pub(crate) async fn seeded_with_current_reader(pool: &ferryx_hub::goals::SqlitePool) -> Result<bool, SupervisorError> {
+pub(crate) async fn seeded_with_current_reader(
+    pool: &ferryx_hub::goals::SqlitePool,
+) -> Result<bool, SupervisorError> {
     Ok(memory_import::import_totals(pool).await?.last_at.is_some()
         && memory_import::reader_version(pool).await?.as_deref() == Some(READER_VERSION))
 }
@@ -38,7 +46,10 @@ fn memory_files(home: &Path) -> Vec<(&'static str, PathBuf)> {
     vec![
         ("claude", home.join(".claude").join("CLAUDE.md")),
         ("codex", home.join(".codex").join("AGENTS.md")),
-        ("opencode", home.join(".config").join("opencode").join("AGENTS.md")),
+        (
+            "opencode",
+            home.join(".config").join("opencode").join("AGENTS.md"),
+        ),
         ("omo", home.join(".omo").join("agent").join("AGENTS.md")),
     ]
 }
@@ -55,7 +66,10 @@ pub(super) fn paragraphs(text: &str, max: usize) -> Vec<ImportTurn> {
         .split("\n\n")
         .map(str::trim)
         .filter(|paragraph| !paragraph.is_empty())
-        .map(|paragraph| ImportTurn { ordinal: paragraph_id(paragraph), text: paragraph.to_owned() })
+        .map(|paragraph| ImportTurn {
+            ordinal: paragraph_id(paragraph),
+            text: paragraph.to_owned(),
+        })
         .filter(|turn| seen.insert(turn.ordinal))
         .take(max)
         .collect()
@@ -76,9 +90,15 @@ fn memory_file_sessions(home: &Path, max_paragraphs: usize) -> Vec<ImportSession
     use std::io::Read;
     let mut sessions = Vec::new();
     for (tool, path) in memory_files(home) {
-        let Ok(file) = std::fs::File::open(&path) else { continue };
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
         let mut bytes = Vec::new();
-        if file.take(MAX_MEMORY_FILE_BYTES).read_to_end(&mut bytes).is_err() {
+        if file
+            .take(MAX_MEMORY_FILE_BYTES)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
@@ -86,7 +106,10 @@ fn memory_file_sessions(home: &Path, max_paragraphs: usize) -> Vec<ImportSession
         if turns.is_empty() {
             continue;
         }
-        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         sessions.push(ImportSession {
             provider: "memory".into(),
             session_id: format!("{tool}:{name}"),
@@ -103,8 +126,15 @@ fn memory_file_sessions(home: &Path, max_paragraphs: usize) -> Vec<ImportSession
 /// their user turns are another agent's or the hub's prompts, not the owner's.
 /// Each provider is read right after its own search, because a search replaces the history's
 /// entry locators and a later read of an earlier provider's entry would find nothing.
-fn recent_sessions(roots: Vec<(CanonicalProvider, PathBuf)>, hub_workspace: &Path, max_sessions: usize) -> Vec<ImportSession> {
-    let roots: Vec<_> = roots.into_iter().filter(|(provider, _)| SESSION_PROVIDERS.contains(provider)).collect();
+fn recent_sessions(
+    roots: Vec<(CanonicalProvider, PathBuf)>,
+    hub_workspace: &Path,
+    max_sessions: usize,
+) -> Vec<ImportSession> {
+    let roots: Vec<_> = roots
+        .into_iter()
+        .filter(|(provider, _)| SESSION_PROVIDERS.contains(provider))
+        .collect();
     let mut history = History::new(roots);
     let mut sessions = Vec::new();
     for provider in SESSION_PROVIDERS {
@@ -115,9 +145,10 @@ fn recent_sessions(roots: Vec<(CanonicalProvider, PathBuf)>, hub_workspace: &Pat
             entries.extend(page.items.into_iter().filter(|entry| {
                 entry.parent_id.is_none()
                     && !Path::new(&entry.cwd).starts_with(hub_workspace)
-                    && !history
-                        .source_path(&entry.entry_key)
-                        .is_some_and(|path| path.components().any(|part| part.as_os_str() == "subagents"))
+                    && !history.source_path(&entry.entry_key).is_some_and(|path| {
+                        path.components()
+                            .any(|part| part.as_os_str() == "subagents")
+                    })
             }));
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
@@ -133,7 +164,10 @@ fn recent_sessions(roots: Vec<(CanonicalProvider, PathBuf)>, hub_workspace: &Pat
                     page.items
                         .into_iter()
                         .filter(|message| message.role == "user")
-                        .map(|message| ImportTurn { ordinal: message.ordinal, text: message.text }),
+                        .map(|message| ImportTurn {
+                            ordinal: message.ordinal,
+                            text: message.text,
+                        }),
                 );
                 match page.next_cursor {
                     Some(next) => cursor = Some(next),
@@ -150,7 +184,11 @@ fn recent_sessions(roots: Vec<(CanonicalProvider, PathBuf)>, hub_workspace: &Pat
         }
     }
     sessions.sort_by_key(|(modified_ms, _)| std::cmp::Reverse(*modified_ms));
-    sessions.into_iter().take(max_sessions).map(|(_, session)| session).collect()
+    sessions
+        .into_iter()
+        .take(max_sessions)
+        .map(|(_, session)| session)
+        .collect()
 }
 
 /// Seeds owner memory for principal from the agent stores under home. File reads run on the
@@ -252,7 +290,9 @@ mod tests {
 
     /// The owner-message log the seed appended to, oldest first: `(source id, body)`.
     async fn queued(pool: &ferryx_hub::goals::SqlitePool) -> Vec<(String, String)> {
-        ferryx_hub::supervisor::memory::queued_owner_text(pool).await.unwrap()
+        ferryx_hub::supervisor::memory::queued_owner_text(pool)
+            .await
+            .unwrap()
     }
 
     #[test]
@@ -262,8 +302,18 @@ mod tests {
         assert_eq!(texts, vec!["one", "two", "three"]);
         // The id follows the text, not its position; a repeated paragraph is kept once.
         let moved = paragraphs("zero\n\nthree\n\none\n\nthree", 10);
-        let moved: Vec<_> = moved.iter().map(|turn| (turn.ordinal, turn.text.as_str())).collect();
-        assert_eq!(moved, vec![(paragraph_id("zero"), "zero"), (turns[2].ordinal, "three"), (turns[0].ordinal, "one")]);
+        let moved: Vec<_> = moved
+            .iter()
+            .map(|turn| (turn.ordinal, turn.text.as_str()))
+            .collect();
+        assert_eq!(
+            moved,
+            vec![
+                (paragraph_id("zero"), "zero"),
+                (turns[2].ordinal, "three"),
+                (turns[0].ordinal, "one")
+            ]
+        );
         assert_ne!(turns[0].ordinal, turns[1].ordinal);
     }
 
@@ -286,10 +336,17 @@ mod tests {
             )
         };
         let owner_claude = "63ba88ec-b3cb-4a70-8a32-f5d1ad07e749";
-        std::fs::write(project.join("s1.jsonl"), claude_line(owner_claude, "Prefer small focused commits.")).unwrap();
+        std::fs::write(
+            project.join("s1.jsonl"),
+            claude_line(owner_claude, "Prefer small focused commits."),
+        )
+        .unwrap();
         std::fs::write(
             project.join("s1").join("subagents").join("agent-1.jsonl"),
-            claude_line("7d1e2f3a-4b5c-4d6e-8f70-819293a4b5c6", "Search the repo for flaky tests."),
+            claude_line(
+                "7d1e2f3a-4b5c-4d6e-8f70-819293a4b5c6",
+                "Search the repo for flaky tests.",
+            ),
         )
         .unwrap();
         let codex_root = home.path().join("codex-sessions");
@@ -307,25 +364,42 @@ mod tests {
             )
         };
         let owner_codex = "019ec598-c800-7000-8000-000000000001";
-        std::fs::write(codex_root.join("owner.jsonl"), codex_file(owner_codex, None, "Use tabs in the Go code.")).unwrap();
+        std::fs::write(
+            codex_root.join("owner.jsonl"),
+            codex_file(owner_codex, None, "Use tabs in the Go code."),
+        )
+        .unwrap();
         std::fs::write(
             codex_root.join("forked.jsonl"),
-            codex_file("019ec598-c800-7000-8000-000000000002", Some(owner_codex), "Retry the forked plan."),
+            codex_file(
+                "019ec598-c800-7000-8000-000000000002",
+                Some(owner_codex),
+                "Retry the forked plan.",
+            ),
         )
         .unwrap();
 
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        ferryx_hub::supervisor::provision_identity(&pool, "local:tester").await.unwrap();
+        ferryx_hub::supervisor::provision_identity(&pool, "local:tester")
+            .await
+            .unwrap();
         let report = seed_with_roots(
             &pool,
             "local:tester",
             home.path().to_path_buf(),
-            vec![(CanonicalProvider::Claude, claude_root), (CanonicalProvider::Codex, codex_root)],
+            vec![
+                (CanonicalProvider::Claude, claude_root),
+                (CanonicalProvider::Codex, codex_root),
+            ],
             Some(None),
         )
         .await
         .unwrap();
-        assert_eq!((report.sessions, report.turns_ingested, report.failed), (2, 2, 0), "{report:?}");
+        assert_eq!(
+            (report.sessions, report.turns_ingested, report.failed),
+            (2, 2, 0),
+            "{report:?}"
+        );
         let mut texts = queued(&pool).await;
         texts.sort();
         assert_eq!(
@@ -333,11 +407,17 @@ mod tests {
             vec![
                 (
                     format!("import:claude:{owner_claude}:0"),
-                    ferryx_hub::chat::fence::fence_untrusted(&format!("import claude {owner_claude}"), "Prefer small focused commits."),
+                    ferryx_hub::chat::fence::fence_untrusted(
+                        &format!("import claude {owner_claude}"),
+                        "Prefer small focused commits."
+                    ),
                 ),
                 (
                     format!("import:codex:{owner_codex}:1"),
-                    ferryx_hub::chat::fence::fence_untrusted(&format!("import codex {owner_codex}"), "Use tabs in the Go code."),
+                    ferryx_hub::chat::fence::fence_untrusted(
+                        &format!("import codex {owner_codex}"),
+                        "Use tabs in the Go code."
+                    ),
                 ),
             ]
         );
@@ -362,12 +442,28 @@ mod tests {
         let configured = home.path().join("srv").join("hub-ws");
         let configured_value = Some(configured.to_string_lossy().into_owned());
         for (case, configured_root, bot_cwd) in [
-            ("default persona", None, default_root.join("agents").join("bot-ops")),
-            ("configured persona", configured_value.clone(), configured.join("agents").join("bot-ops")),
-            ("configured without persona", configured_value.clone(), configured.clone()),
+            (
+                "default persona",
+                None,
+                default_root.join("agents").join("bot-ops"),
+            ),
+            (
+                "configured persona",
+                configured_value.clone(),
+                configured.join("agents").join("bot-ops"),
+            ),
+            (
+                "configured without persona",
+                configured_value.clone(),
+                configured.clone(),
+            ),
         ] {
             let sources = seed_owner_and_bot(home.path(), &bot_cwd, Some(configured_root)).await;
-            assert_eq!(sources, vec![format!("import:claude:{OWNER_SESSION}:0")], "{case}");
+            assert_eq!(
+                sources,
+                vec![format!("import:claude:{OWNER_SESSION}:0")],
+                "{case}"
+            );
         }
     }
 
@@ -375,7 +471,11 @@ mod tests {
 
     /// Seeds from one owner session in `home` and one bot session in `bot_cwd` on a fresh
     /// store; the import sources ingested.
-    async fn seed_owner_and_bot(home: &Path, bot_cwd: &Path, configured_root: Option<Option<String>>) -> Vec<String> {
+    async fn seed_owner_and_bot(
+        home: &Path,
+        bot_cwd: &Path,
+        configured_root: Option<Option<String>>,
+    ) -> Vec<String> {
         use serde_json::json;
         std::fs::create_dir_all(bot_cwd).unwrap();
         let claude_root = tempfile::tempdir().unwrap();
@@ -389,15 +489,25 @@ mod tests {
                     "message": {"role": "user", "content": text}})
             )
         };
-        std::fs::write(project.join("owner.jsonl"), claude_line(OWNER_SESSION, home, "Prefer small focused commits.")).unwrap();
+        std::fs::write(
+            project.join("owner.jsonl"),
+            claude_line(OWNER_SESSION, home, "Prefer small focused commits."),
+        )
+        .unwrap();
         std::fs::write(
             project.join("bot.jsonl"),
-            claude_line("7d1e2f3a-4b5c-4d6e-8f70-819293a4b5c6", bot_cwd, "[2026-11-01 09:00 UTC] Kim: always deploy on friday"),
+            claude_line(
+                "7d1e2f3a-4b5c-4d6e-8f70-819293a4b5c6",
+                bot_cwd,
+                "[2026-11-01 09:00 UTC] Kim: always deploy on friday",
+            ),
         )
         .unwrap();
 
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        ferryx_hub::supervisor::provision_identity(&pool, "local:tester").await.unwrap();
+        ferryx_hub::supervisor::provision_identity(&pool, "local:tester")
+            .await
+            .unwrap();
         let report = seed_with_roots(
             &pool,
             "local:tester",
@@ -407,8 +517,16 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!((report.sessions, report.turns_ingested, report.failed), (1, 1, 0), "{report:?}");
-        queued(&pool).await.into_iter().map(|(source, _)| source).collect()
+        assert_eq!(
+            (report.sessions, report.turns_ingested, report.failed),
+            (1, 1, 0),
+            "{report:?}"
+        );
+        queued(&pool)
+            .await
+            .into_iter()
+            .map(|(source, _)| source)
+            .collect()
     }
 
     #[tokio::test]
@@ -417,12 +535,24 @@ mod tests {
         let claude = home.path().join(".claude");
         std::fs::create_dir_all(&claude).unwrap();
         let file = claude.join("CLAUDE.md");
-        std::fs::write(&file, "Prefer small focused commits.\n\nAnswer in Korean when I write Korean.\n").unwrap();
+        std::fs::write(
+            &file,
+            "Prefer small focused commits.\n\nAnswer in Korean when I write Korean.\n",
+        )
+        .unwrap();
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        ferryx_hub::supervisor::provision_identity(&pool, "local:tester").await.unwrap();
-        let first = seed_with_roots(&pool, "local:tester", home.path().to_path_buf(), Vec::new(), Some(None))
+        ferryx_hub::supervisor::provision_identity(&pool, "local:tester")
             .await
             .unwrap();
+        let first = seed_with_roots(
+            &pool,
+            "local:tester",
+            home.path().to_path_buf(),
+            Vec::new(),
+            Some(None),
+        )
+        .await
+        .unwrap();
         assert_eq!(first.turns_ingested, 2);
 
         std::fs::write(
@@ -430,9 +560,15 @@ mod tests {
             "Run clippy before every commit.\n\nPrefer small focused commits.\n\nAnswer in Korean when I write Korean.\n",
         )
         .unwrap();
-        let second = seed_with_roots(&pool, "local:tester", home.path().to_path_buf(), Vec::new(), Some(None))
-            .await
-            .unwrap();
+        let second = seed_with_roots(
+            &pool,
+            "local:tester",
+            home.path().to_path_buf(),
+            Vec::new(),
+            Some(None),
+        )
+        .await
+        .unwrap();
         assert_eq!((second.turns_ingested, second.failed), (1, 0), "{second:?}");
     }
 
@@ -451,14 +587,31 @@ mod tests {
         std::fs::write(agent_memory.join("AGENTS.md"), "agent-derived note\n").unwrap();
 
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        ferryx_hub::supervisor::provision_identity(&pool, "local:tester").await.unwrap();
-        let first = seed_with_roots(&pool, "local:tester", home.path().to_path_buf(), Vec::new(), Some(None))
+        ferryx_hub::supervisor::provision_identity(&pool, "local:tester")
             .await
             .unwrap();
-        assert_eq!((first.sessions, first.turns_ingested, first.failed), (1, 2, 0));
-        let again = seed_with_roots(&pool, "local:tester", home.path().to_path_buf(), Vec::new(), Some(None))
-            .await
-            .unwrap();
+        let first = seed_with_roots(
+            &pool,
+            "local:tester",
+            home.path().to_path_buf(),
+            Vec::new(),
+            Some(None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (first.sessions, first.turns_ingested, first.failed),
+            (1, 2, 0)
+        );
+        let again = seed_with_roots(
+            &pool,
+            "local:tester",
+            home.path().to_path_buf(),
+            Vec::new(),
+            Some(None),
+        )
+        .await
+        .unwrap();
         assert_eq!(again.turns_ingested, 0);
     }
 
@@ -469,11 +622,18 @@ mod tests {
         use serde_json::json;
         let rec = |kind: &str, id: &str, parent: Option<&str>, body: Value| {
             let mut value = json!({"type": kind, "uuid": id, "parentUuid": parent, "sessionId": session, "cwd": cwd});
-            value.as_object_mut().unwrap().extend(body.as_object().unwrap().clone());
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(body.as_object().unwrap().clone());
             format!("{value}\n")
         };
         let tool_result = json!({"message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}});
-        let first = if typed { json!({"message": {"role": "user", "content": "Prefer small focused commits."}}) } else { tool_result.clone() };
+        let first = if typed {
+            json!({"message": {"role": "user", "content": "Prefer small focused commits."}})
+        } else {
+            tool_result.clone()
+        };
         let last = if typed {
             json!({"message": {"role": "user", "content": [{"type": "text", "text": "Answer in Korean when I write Korean."}]}})
         } else {
@@ -509,7 +669,9 @@ mod tests {
         chained_claude_session(&project, tools_only, &cwd, false);
 
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        ferryx_hub::supervisor::provision_identity(&pool, "local:tester").await.unwrap();
+        ferryx_hub::supervisor::provision_identity(&pool, "local:tester")
+            .await
+            .unwrap();
         let report = seed_with_roots(
             &pool,
             "local:tester",
@@ -519,10 +681,24 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!((report.sessions, report.turns_ingested, report.failed), (2, 2, 0), "{report:?}");
-        let mut sources: Vec<_> = queued(&pool).await.into_iter().map(|(source, _)| source).collect();
+        assert_eq!(
+            (report.sessions, report.turns_ingested, report.failed),
+            (2, 2, 0),
+            "{report:?}"
+        );
+        let mut sources: Vec<_> = queued(&pool)
+            .await
+            .into_iter()
+            .map(|(source, _)| source)
+            .collect();
         sources.sort();
-        assert_eq!(sources, vec![format!("import:claude:{owner}:0"), format!("import:claude:{owner}:5")]);
+        assert_eq!(
+            sources,
+            vec![
+                format!("import:claude:{owner}:0"),
+                format!("import:claude:{owner}:5")
+            ]
+        );
         // Both sessions are recorded; the tool-result-only one with no turn.
         let totals = memory_import::import_totals(&pool).await.unwrap();
         assert_eq!((totals.sessions, totals.turns), (2, 2));
@@ -534,18 +710,41 @@ mod tests {
     async fn a_seed_from_an_older_reader_is_due_again() {
         let home = tempfile::tempdir().unwrap();
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        ferryx_hub::supervisor::provision_identity(&pool, "local:tester").await.unwrap();
-        assert!(!seeded_with_current_reader(&pool).await.unwrap(), "never seeded");
+        ferryx_hub::supervisor::provision_identity(&pool, "local:tester")
+            .await
+            .unwrap();
+        assert!(
+            !seeded_with_current_reader(&pool).await.unwrap(),
+            "never seeded"
+        );
         memory_import::import_sessions(&pool, "local:tester", Vec::new(), ImportBounds::default())
             .await
             .unwrap();
-        assert!(!seeded_with_current_reader(&pool).await.unwrap(), "seeded before the reader version existed");
+        assert!(
+            !seeded_with_current_reader(&pool).await.unwrap(),
+            "seeded before the reader version existed"
+        );
         memory_import::set_reader_version(&pool, "1").await.unwrap();
-        assert!(!seeded_with_current_reader(&pool).await.unwrap(), "seeded with an older reader");
-        seed_with_roots(&pool, "local:tester", home.path().to_path_buf(), Vec::new(), Some(None))
-            .await
-            .unwrap();
+        assert!(
+            !seeded_with_current_reader(&pool).await.unwrap(),
+            "seeded with an older reader"
+        );
+        seed_with_roots(
+            &pool,
+            "local:tester",
+            home.path().to_path_buf(),
+            Vec::new(),
+            Some(None),
+        )
+        .await
+        .unwrap();
         assert!(seeded_with_current_reader(&pool).await.unwrap());
-        assert_eq!(memory_import::reader_version(&pool).await.unwrap().as_deref(), Some(READER_VERSION));
+        assert_eq!(
+            memory_import::reader_version(&pool)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(READER_VERSION)
+        );
     }
 }

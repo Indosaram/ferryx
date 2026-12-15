@@ -60,10 +60,29 @@ fn review_overlapping_sync_pages_apply_incoming_rules_once() {
     for action in ["mark_read", "add_star", "delete", "move_to_folder"] {
         let mut conn = database();
         conn.execute("INSERT INTO folders(id,account_id,name,path,folder_type) VALUES('archive','acc1','Archive','Archive','archive')", []).unwrap();
-        add_rule(&conn, "rule", "acc1", "Rule", json!([{"field":"from","operator":"equals","value":"sender@example.invalid"}]), json!([{"type":action,"value":"Archive"}]));
-        let target = sync_targets(&conn, "acc1").unwrap().into_iter().find(|f| f.path == "INBOX").unwrap();
+        add_rule(
+            &conn,
+            "rule",
+            "acc1",
+            "Rule",
+            json!([{"field":"from","operator":"equals","value":"sender@example.invalid"}]),
+            json!([{"type":action,"value":"Archive"}]),
+        );
+        let target = sync_targets(&conn, "acc1")
+            .unwrap()
+            .into_iter()
+            .find(|f| f.path == "INBOX")
+            .unwrap();
         let page = [envelope_with_sender(11, "sender@example.invalid", "new")];
-        let (inserted, _) = sync_envelopes_with_reconciliation(&mut conn, "acc1", &target, &page, 1234, Some(&page)).unwrap();
+        let (inserted, _) = sync_envelopes_with_reconciliation(
+            &mut conn,
+            "acc1",
+            &target,
+            &page,
+            1234,
+            Some(&page),
+        )
+        .unwrap();
         assert_eq!(inserted, 1, "overlapping page reinserted {action} message");
         let state: Option<(String, bool, bool)> = conn.query_row("SELECT folder_id,is_read,is_starred FROM emails WHERE message_id='<11@example.invalid>'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().unwrap();
         match action {
@@ -72,7 +91,12 @@ fn review_overlapping_sync_pages_apply_incoming_rules_once() {
             "delete" => assert!(state.is_none(), "second pass resurrected deleted mail"),
             _ => assert_eq!(state.unwrap().0, "archive"),
         }
-        assert_eq!(offline_queue::list_pending_mutations(&conn, "acc1").unwrap().len(), 1);
+        assert_eq!(
+            offline_queue::list_pending_mutations(&conn, "acc1")
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
 
@@ -248,11 +272,7 @@ fn incoming_rule_delete_removes_email_and_queues_remote_mutation() {
 
     // Durable remote intent queued in pending_mutations
     let mutations = offline_queue::list_pending_mutations(&conn, "acc1").unwrap();
-    assert_eq!(
-        mutations.len(),
-        1,
-        "rule deletion discarded remote intent"
-    );
+    assert_eq!(mutations.len(), 1, "rule deletion discarded remote intent");
     assert_eq!(mutations[0].mutation_type, "delete");
     assert_eq!(mutations[0].email_uid, Some(11));
     assert_eq!(mutations[0].folder_path.as_deref(), Some("INBOX"));
@@ -350,11 +370,7 @@ fn incoming_rule_move_updates_folder_and_queues_remote_mutation() {
 
     // Durable remote intent queued in pending_mutations with canonical path
     let mutations = offline_queue::list_pending_mutations(&conn, "acc1").unwrap();
-    assert_eq!(
-        mutations.len(),
-        1,
-        "missing durable remote intent for move"
-    );
+    assert_eq!(mutations.len(), 1, "missing durable remote intent for move");
     assert_eq!(mutations[0].mutation_type, "move");
     assert_eq!(mutations[0].email_uid, Some(11));
     assert_eq!(mutations[0].folder_path.as_deref(), Some("INBOX"));
@@ -432,7 +448,10 @@ fn incoming_rule_move_to_missing_folder_rolls_back_transaction() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(count, 0, "uncommitted envelope persisted after missing target");
+    assert_eq!(
+        count, 0,
+        "uncommitted envelope persisted after missing target"
+    );
 
     // Cursor must NOT advance
     let cursor: i64 = conn
@@ -610,8 +629,11 @@ fn existing_uid_refresh_does_not_reapply_rules() {
     assert!(is_read, "new arrival was not marked read by rule");
 
     // Clear pending mutations to establish a clean state for refresh test
-    conn.execute("DELETE FROM pending_mutations WHERE account_id = 'acc1'", [])
-        .unwrap();
+    conn.execute(
+        "DELETE FROM pending_mutations WHERE account_id = 'acc1'",
+        [],
+    )
+    .unwrap();
 
     // User explicitly marks the email as unread locally
     conn.execute(
@@ -634,7 +656,10 @@ fn existing_uid_refresh_does_not_reapply_rules() {
             .unwrap();
 
     assert_eq!(inserted_refresh, 0);
-    assert!(arrivals_refresh.is_empty(), "existing UID produced arrivals");
+    assert!(
+        arrivals_refresh.is_empty(),
+        "existing UID produced arrivals"
+    );
 
     // The rule must NOT re-run to flip is_read back to 1 on flag refresh
     let is_read_after_refresh: bool = conn
@@ -661,8 +686,11 @@ fn existing_uid_refresh_does_not_reapply_rules() {
 fn historical_envelope_below_highwater_does_not_apply_rules() {
     let mut conn = database();
     // Advance cursor to highwater mark of 100
-    conn.execute("UPDATE folders SET last_synced_uid = 100 WHERE id = 'inbox-1'", [])
-        .unwrap();
+    conn.execute(
+        "UPDATE folders SET last_synced_uid = 100 WHERE id = 'inbox-1'",
+        [],
+    )
+    .unwrap();
 
     // Rule configured to mark read messages from historical sender
     add_rule(
@@ -741,7 +769,10 @@ fn historical_envelope_below_highwater_does_not_apply_rules() {
             |r| r.get(0),
         )
         .unwrap();
-    assert!(new_is_read, "new arrival above highwater did not apply rule");
+    assert!(
+        new_is_read,
+        "new arrival above highwater did not apply rule"
+    );
 
     let new_mutations = offline_queue::list_pending_mutations(&conn, "acc1").unwrap();
     assert_eq!(
@@ -755,8 +786,11 @@ fn historical_envelope_below_highwater_does_not_apply_rules() {
 #[test]
 fn historical_sync_below_highwater_never_pushes_arrivals() {
     let mut conn = database();
-    conn.execute("UPDATE folders SET last_synced_uid = 200 WHERE id = 'inbox-1'", [])
-        .unwrap();
+    conn.execute(
+        "UPDATE folders SET last_synced_uid = 200 WHERE id = 'inbox-1'",
+        [],
+    )
+    .unwrap();
 
     let target = sync_targets(&conn, "acc1")
         .unwrap()

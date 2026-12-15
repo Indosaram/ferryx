@@ -49,7 +49,11 @@ impl AccountProvider {
     /// `/usr/local/bin/codex`, `codex.cmd`). Anything else is not account-routed.
     pub fn from_command(command: &[String]) -> Option<Self> {
         let program = command.first()?.trim();
-        let name = program.rsplit(['/', '\\']).next().unwrap_or(program).to_ascii_lowercase();
+        let name = program
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(program)
+            .to_ascii_lowercase();
         let stem = [".exe", ".cmd", ".bat", ".ps1"]
             .iter()
             .find_map(|suffix| name.strip_suffix(suffix))
@@ -75,8 +79,12 @@ pub enum QuotaStatus {
     /// Probing is off for this profile (Claude's hidden probe is opt-in).
     ProbeDisabled,
     /// The probe stopped at an interactive prompt (auth, trust, consent) and accepted nothing.
-    ProbeBlocked { reason: String },
-    ProbeError { code: String },
+    ProbeBlocked {
+        reason: String,
+    },
+    ProbeError {
+        code: String,
+    },
 }
 
 /// One quota reading of a profile.
@@ -115,7 +123,10 @@ impl QuotaSnapshot {
     /// they were sampled) are kept, so a failed probe never reads as `0.0%`.
     pub fn carrying(previous: Option<&QuotaSnapshot>, status: QuotaStatus, now_ms: u64) -> Self {
         match previous.filter(|snapshot| snapshot.has_numbers()) {
-            Some(previous) => Self { status, ..previous.clone() },
+            Some(previous) => Self {
+                status,
+                ..previous.clone()
+            },
             None => Self::without_numbers(status, now_ms),
         }
     }
@@ -128,8 +139,13 @@ impl QuotaSnapshot {
     /// keeps its numbers.
     pub fn effective(&self, now_ms: u64, cadence_ms: u64) -> Self {
         let stale_after = cadence_ms.saturating_mul(3);
-        if self.status == QuotaStatus::Fresh && now_ms.saturating_sub(self.sampled_at_ms) > stale_after {
-            Self { status: QuotaStatus::Stale, ..self.clone() }
+        if self.status == QuotaStatus::Fresh
+            && now_ms.saturating_sub(self.sampled_at_ms) > stale_after
+        {
+            Self {
+                status: QuotaStatus::Stale,
+                ..self.clone()
+            }
         } else {
             self.clone()
         }
@@ -205,8 +221,16 @@ impl ProbeGate {
         Self::default()
     }
 
-    pub fn try_begin(&self, account_id: &str, now_ms: u64, cadence_ms: u64) -> Result<ProbeTicket<'_>, ProbeSkip> {
-        let mut entries = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    pub fn try_begin(
+        &self,
+        account_id: &str,
+        now_ms: u64,
+        cadence_ms: u64,
+    ) -> Result<ProbeTicket<'_>, ProbeSkip> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = entries.entry(account_id.to_owned()).or_default();
         if entry.in_flight {
             return Err(ProbeSkip::InFlight);
@@ -219,7 +243,10 @@ impl ProbeGate {
         }
         entry.in_flight = true;
         entry.last_started_ms = Some(now_ms);
-        Ok(ProbeTicket { gate: self, account_id: account_id.to_owned() })
+        Ok(ProbeTicket {
+            gate: self,
+            account_id: account_id.to_owned(),
+        })
     }
 }
 
@@ -231,7 +258,11 @@ pub struct ProbeTicket<'a> {
 
 impl Drop for ProbeTicket<'_> {
     fn drop(&mut self) {
-        let mut entries = self.gate.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut entries = self
+            .gate
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = entries.get_mut(&self.account_id) {
             entry.in_flight = false;
         }
@@ -281,7 +312,11 @@ pub const PROBE_SCHEDULER_TICK: std::time::Duration = std::time::Duration::from_
 /// scheduled attempt (`attempted`, by account id) are both at least one provider cadence old. A
 /// profile never read is due at once. Counting attempts keeps a failing probe, which leaves its
 /// last good reading's timestamp in place, from being retried on every tick.
-pub fn due_probe_ids(file: &AgentAccountsFile, attempted: &HashMap<String, u64>, now_ms: u64) -> Vec<String> {
+pub fn due_probe_ids(
+    file: &AgentAccountsFile,
+    attempted: &HashMap<String, u64>,
+    now_ms: u64,
+) -> Vec<String> {
     file.profiles
         .iter()
         .filter(|profile| profile.enabled)
@@ -292,7 +327,10 @@ pub fn due_probe_ids(file: &AgentAccountsFile, attempted: &HashMap<String, u64>,
         .filter(|profile| {
             let cadence = profile.provider.probe_cadence_ms();
             let elapsed = |since: u64| now_ms.saturating_sub(since) >= cadence;
-            profile.last_quota.as_ref().is_none_or(|quota| elapsed(quota.sampled_at_ms))
+            profile
+                .last_quota
+                .as_ref()
+                .is_none_or(|quota| elapsed(quota.sampled_at_ms))
                 && attempted.get(&profile.id).is_none_or(|at| elapsed(*at))
         })
         .map(|profile| profile.id.clone())
@@ -322,7 +360,10 @@ pub fn spawn_account_probe_scheduler(
             let file = match tokio::task::spawn_blocking(move || reader.load()).await {
                 Ok(Ok(file)) => file,
                 Ok(Err(error)) => {
-                    tracing::warn!(code = error.code(), "Scheduled account probe could not read the store");
+                    tracing::warn!(
+                        code = error.code(),
+                        "Scheduled account probe could not read the store"
+                    );
                     continue;
                 }
                 Err(error) => {
@@ -339,7 +380,11 @@ pub fn spawn_account_probe_scheduler(
                 attempted.insert(account_id.clone(), started_ms);
                 let prober = store.clone();
                 let id = account_id.clone();
-                match tokio::task::spawn_blocking(move || probe_profile_blocking(&prober, &id, started_ms)).await {
+                match tokio::task::spawn_blocking(move || {
+                    probe_profile_blocking(&prober, &id, started_ms)
+                })
+                .await
+                {
                     Ok(Ok(snapshot)) => {
                         tracing::debug!(account_id = %account_id, status = ?snapshot.status, "Scheduled account probe finished");
                     }
@@ -361,11 +406,28 @@ mod tests {
 
     #[test]
     fn provider_is_read_from_the_program_name_only() {
-        let command = |parts: &[&str]| parts.iter().map(|part| (*part).to_owned()).collect::<Vec<_>>();
-        assert_eq!(AccountProvider::from_command(&command(&["claude", "--resume"])), Some(AccountProvider::Claude));
-        assert_eq!(AccountProvider::from_command(&command(&["/usr/local/bin/codex"])), Some(AccountProvider::Codex));
-        assert_eq!(AccountProvider::from_command(&command(&[r"C:\npm\codex.cmd"])), Some(AccountProvider::Codex));
-        assert_eq!(AccountProvider::from_command(&command(&["mhc", "claude"])), None);
+        let command = |parts: &[&str]| {
+            parts
+                .iter()
+                .map(|part| (*part).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            AccountProvider::from_command(&command(&["claude", "--resume"])),
+            Some(AccountProvider::Claude)
+        );
+        assert_eq!(
+            AccountProvider::from_command(&command(&["/usr/local/bin/codex"])),
+            Some(AccountProvider::Codex)
+        );
+        assert_eq!(
+            AccountProvider::from_command(&command(&[r"C:\npm\codex.cmd"])),
+            Some(AccountProvider::Codex)
+        );
+        assert_eq!(
+            AccountProvider::from_command(&command(&["mhc", "claude"])),
+            None
+        );
         assert_eq!(AccountProvider::from_command(&[]), None);
     }
 
@@ -391,7 +453,10 @@ mod tests {
         assert_eq!(stale.status, QuotaStatus::Stale);
         assert_eq!(stale.five_hour_remaining_pct, Some(0.0));
         // Exactly three cadences is still fresh.
-        assert_eq!(zero.effective(1_000 + 3 * 300_000, 300_000).status, QuotaStatus::Fresh);
+        assert_eq!(
+            zero.effective(1_000 + 3 * 300_000, 300_000).status,
+            QuotaStatus::Fresh
+        );
     }
 
     #[test]
@@ -404,7 +469,13 @@ mod tests {
             sampled_at_ms: 10,
             status: QuotaStatus::Fresh,
         };
-        let failed = QuotaSnapshot::carrying(Some(&good), QuotaStatus::ProbeError { code: "PROBE_TIMEOUT".into() }, 99);
+        let failed = QuotaSnapshot::carrying(
+            Some(&good),
+            QuotaStatus::ProbeError {
+                code: "PROBE_TIMEOUT".into(),
+            },
+            99,
+        );
         assert_eq!(failed.five_hour_remaining_pct, Some(42.0));
         assert_eq!(failed.sampled_at_ms, 10);
         let none = QuotaSnapshot::carrying(None, QuotaStatus::ProbeError { code: "X".into() }, 99);
@@ -415,15 +486,33 @@ mod tests {
     #[test]
     fn the_gate_allows_one_probe_per_profile_and_cadence() {
         let gate = ProbeGate::new();
-        let ticket = gate.try_begin("a", 1_000, 300_000).expect("first probe runs");
-        assert_eq!(gate.try_begin("a", 1_001, 300_000).err(), Some(ProbeSkip::InFlight));
-        assert!(gate.try_begin("b", 1_001, 300_000).is_ok(), "another profile is independent");
+        let ticket = gate
+            .try_begin("a", 1_000, 300_000)
+            .expect("first probe runs");
+        assert_eq!(
+            gate.try_begin("a", 1_001, 300_000).err(),
+            Some(ProbeSkip::InFlight)
+        );
+        assert!(
+            gate.try_begin("b", 1_001, 300_000).is_ok(),
+            "another profile is independent"
+        );
         drop(ticket);
-        assert_eq!(gate.try_begin("a", 2_000, 300_000).err(), Some(ProbeSkip::TooSoon { retry_at_ms: 301_000 }));
+        assert_eq!(
+            gate.try_begin("a", 2_000, 300_000).err(),
+            Some(ProbeSkip::TooSoon {
+                retry_at_ms: 301_000
+            })
+        );
         assert!(gate.try_begin("a", 301_000, 300_000).is_ok());
     }
 
-    fn profile(id: &str, provider: AccountProvider, opt_in: bool, sampled_at_ms: Option<u64>) -> AgentAccountProfile {
+    fn profile(
+        id: &str,
+        provider: AccountProvider,
+        opt_in: bool,
+        sampled_at_ms: Option<u64>,
+    ) -> AgentAccountProfile {
         AgentAccountProfile {
             id: id.into(),
             provider,
@@ -432,7 +521,10 @@ mod tests {
             claude_usage_probe_opt_in: opt_in,
             home_dir_name: id.into(),
             created_at_ms: 0,
-            last_quota: sampled_at_ms.map(|sampled_at_ms| QuotaSnapshot { sampled_at_ms, ..QuotaSnapshot::unknown(0) }),
+            last_quota: sampled_at_ms.map(|sampled_at_ms| QuotaSnapshot {
+                sampled_at_ms,
+                ..QuotaSnapshot::unknown(0)
+            }),
             quota_blocked_until_ms: None,
         }
     }
@@ -445,35 +537,70 @@ mod tests {
                 profile("codex-a", AccountProvider::Codex, false, Some(base)),
                 profile("claude-off", AccountProvider::Claude, false, None),
                 profile("claude-on", AccountProvider::Claude, true, Some(base)),
-                AgentAccountProfile { enabled: false, ..profile("codex-off", AccountProvider::Codex, false, None) },
+                AgentAccountProfile {
+                    enabled: false,
+                    ..profile("codex-off", AccountProvider::Codex, false, None)
+                },
                 profile("codex-new", AccountProvider::Codex, false, None),
             ],
             fallback_chains: Default::default(),
         };
         let none = HashMap::new();
         // A profile never read is due at once; disabled and non-opted-in Claude profiles never are.
-        assert_eq!(due_probe_ids(&file, &none, base), vec!["codex-new".to_string()]);
+        assert_eq!(
+            due_probe_ids(&file, &none, base),
+            vec!["codex-new".to_string()]
+        );
         // Just under five minutes: Codex is not due yet.
-        assert_eq!(due_probe_ids(&file, &none, base + 299_999), vec!["codex-new".to_string()]);
+        assert_eq!(
+            due_probe_ids(&file, &none, base + 299_999),
+            vec!["codex-new".to_string()]
+        );
         // Five minutes: Codex is due, opted-in Claude still waits for its fifteen.
-        assert_eq!(due_probe_ids(&file, &none, base + 300_000), vec!["codex-a".to_string(), "codex-new".to_string()]);
+        assert_eq!(
+            due_probe_ids(&file, &none, base + 300_000),
+            vec!["codex-a".to_string(), "codex-new".to_string()]
+        );
         assert_eq!(
             due_probe_ids(&file, &none, base + 900_000),
-            vec!["codex-a".to_string(), "claude-on".to_string(), "codex-new".to_string()]
+            vec![
+                "codex-a".to_string(),
+                "claude-on".to_string(),
+                "codex-new".to_string()
+            ]
         );
         // A recent scheduled attempt holds a profile back even when its reading is old.
-        let attempted = HashMap::from([("codex-a".to_string(), base + 800_000), ("codex-new".to_string(), base + 800_000)]);
-        assert_eq!(due_probe_ids(&file, &attempted, base + 900_000), vec!["claude-on".to_string()]);
+        let attempted = HashMap::from([
+            ("codex-a".to_string(), base + 800_000),
+            ("codex-new".to_string(), base + 800_000),
+        ]);
+        assert_eq!(
+            due_probe_ids(&file, &attempted, base + 900_000),
+            vec!["claude-on".to_string()]
+        );
         assert_eq!(
             due_probe_ids(&file, &attempted, base + 1_100_000),
-            vec!["codex-a".to_string(), "claude-on".to_string(), "codex-new".to_string()]
+            vec![
+                "codex-a".to_string(),
+                "claude-on".to_string(),
+                "codex-new".to_string()
+            ]
         );
     }
 
     #[test]
     fn quota_status_serializes_with_a_state_tag() {
-        let value = serde_json::to_value(QuotaStatus::ProbeBlocked { reason: "INTERACTIVE_PROMPT_REQUIRED".into() }).unwrap();
-        assert_eq!(value, serde_json::json!({ "state": "probeBlocked", "reason": "INTERACTIVE_PROMPT_REQUIRED" }));
-        assert_eq!(serde_json::to_value(QuotaStatus::Unknown).unwrap(), serde_json::json!({ "state": "unknown" }));
+        let value = serde_json::to_value(QuotaStatus::ProbeBlocked {
+            reason: "INTERACTIVE_PROMPT_REQUIRED".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({ "state": "probeBlocked", "reason": "INTERACTIVE_PROMPT_REQUIRED" })
+        );
+        assert_eq!(
+            serde_json::to_value(QuotaStatus::Unknown).unwrap(),
+            serde_json::json!({ "state": "unknown" })
+        );
     }
 }

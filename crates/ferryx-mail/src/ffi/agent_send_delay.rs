@@ -188,7 +188,11 @@ pub(crate) fn cancel(conn: &rusqlite::Connection, id: &str) -> Result<bool> {
 
 /// Atomically takes ownership of a due pending row. At most one caller (timer,
 /// scheduler sweep, restart recovery, another process) can ever win.
-fn claim(conn: &rusqlite::Connection, id: &str, now_ms: i64) -> Result<Option<ComposeEmailRequest>> {
+fn claim(
+    conn: &rusqlite::Connection,
+    id: &str,
+    now_ms: i64,
+) -> Result<Option<ComposeEmailRequest>> {
     let json: Option<String> = conn
         .query_row(
             "UPDATE agent_send_queue SET status = 'sending', updated_at = datetime('now')
@@ -310,7 +314,9 @@ pub(crate) async fn run_due(ctx: &Arc<AppCtx>, now_ms: i64) -> Result<usize> {
 
 fn arm_timer(ctx: Arc<AppCtx>, id: String, send_at_ms: i64) {
     let Some(rt) = crate::runtime::runtime() else {
-        log::error!("agent delayed send {id}: tokio runtime unavailable; scheduler sweep will deliver");
+        log::error!(
+            "agent delayed send {id}: tokio runtime unavailable; scheduler sweep will deliver"
+        );
         return;
     };
     rt.spawn(async move {
@@ -346,7 +352,9 @@ fn recover_rows(conn: &rusqlite::Connection) -> Result<Vec<(String, i64)>> {
              RETURNING id, account_id",
         )?;
         let rows = stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
@@ -362,7 +370,9 @@ fn recover_rows(conn: &rusqlite::Connection) -> Result<Vec<(String, i64)>> {
         "SELECT id, send_at_ms FROM agent_send_queue WHERE status = 'pending' ORDER BY send_at_ms, id",
     )?;
     let rows = stmt
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }

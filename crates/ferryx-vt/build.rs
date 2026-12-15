@@ -16,16 +16,20 @@ fn main() {
     let lib_dir = match env::var("FERRYX_GHOSTTY_VT_PREFIX") {
         Ok(prefix) => {
             let lib_dir = PathBuf::from(prefix).join("lib");
-            let (_, stem) = build_ghostty::resolve_static_lib(&lib_dir, &target).unwrap_or_else(|e| fail(&e));
+            let (_, stem) =
+                build_ghostty::resolve_static_lib(&lib_dir, &target).unwrap_or_else(|e| fail(&e));
             println!("cargo:rustc-link-lib=static={stem}");
             lib_dir
         }
         Err(_) => {
-            let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+            let manifest =
+                PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
             let src_tauri = manifest.join("../../src-tauri");
             let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-            let cfg = build_ghostty::build_ghostty_vt_with_target_and_env(&src_tauri, &out, &target, None)
-                .unwrap_or_else(|e| fail(&e));
+            let cfg = build_ghostty::build_ghostty_vt_with_target_and_env(
+                &src_tauri, &out, &target, None,
+            )
+            .unwrap_or_else(|e| fail(&e));
             println!("cargo:rustc-link-lib=static={}", cfg.link_lib_stem);
             println!("cargo:rerun-if-changed=../../src-tauri/vendor/ghostty/build.zig");
             println!("cargo:rerun-if-changed=../../src-tauri/native_terminal/build_ghostty.rs");

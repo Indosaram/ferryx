@@ -6,7 +6,9 @@ use crate::paired_host::path_select::{
     confirm_attach_origin, resolve_attach_base_origin, select_and_reuse_channel, AttachPath,
     CandidatePath, GLOBAL_SESSION_ATTACH_ORIGINS, PATH_PROBE_DEADLINE,
 };
-use crate::remote::attach_client::{attach_opaque_session, load_or_generate_client_attach_identity};
+use crate::remote::attach_client::{
+    attach_opaque_session, load_or_generate_client_attach_identity,
+};
 use crate::remote::attach_crypto::{SecureStream, WebSocketByteStream};
 use crate::remote::attach_identity::AttachIdentity;
 
@@ -98,8 +100,9 @@ pub const ATTACH_KEY_NOT_BOUND: &str = "ATTACH_KEY_NOT_BOUND";
 /// Machines whose host refused this client's attach key since the last successful re-pair.
 /// Account reconciliation treats them as needing a fresh grant even when their enrollment epoch
 /// still matches the inventory, which is the case a re-enrollment-only check could never repair.
-static ATTACH_KEY_REFUSED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(Default::default);
+static ATTACH_KEY_REFUSED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// Woken whenever a host refuses this client's attach key, so the daemon re-pairs right away
 /// instead of waiting for its next periodic reconcile.
@@ -107,7 +110,10 @@ pub(crate) static ATTACH_KEY_REFUSED_WAKE: std::sync::LazyLock<tokio::sync::Noti
     std::sync::LazyLock::new(tokio::sync::Notify::new);
 
 pub(crate) fn note_attach_key_refused(machine_id: &str) {
-    tracing::info!(machine_id, "host refused this client's attach key; queued for re-pairing");
+    tracing::info!(
+        machine_id,
+        "host refused this client's attach key; queued for re-pairing"
+    );
     ATTACH_KEY_REFUSED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -131,8 +137,14 @@ pub(crate) fn clear_attach_key_refused(machine_id: &str) {
         .remove(machine_id);
 }
 
-fn attach_failure(machine_id: &str, error: crate::remote::attach_crypto::AttachError) -> anyhow::Error {
-    if matches!(error, crate::remote::attach_crypto::AttachError::KeyNotBound) {
+fn attach_failure(
+    machine_id: &str,
+    error: crate::remote::attach_crypto::AttachError,
+) -> anyhow::Error {
+    if matches!(
+        error,
+        crate::remote::attach_crypto::AttachError::KeyNotBound
+    ) {
         note_attach_key_refused(machine_id);
         return anyhow::anyhow!(ATTACH_KEY_NOT_BOUND);
     }
@@ -174,7 +186,10 @@ pub(super) fn candidate_names_expected_machine_for_test(
 /// a refused candidate. Nothing in the attach path therefore calls this helper; it is the
 /// test-visible statement of that one rule, used by the tests here and in `path_select`.
 #[cfg(test)]
-pub(crate) fn eligible_candidates(candidates: &[CandidatePath], machine_id: &str) -> Vec<CandidatePath> {
+pub(crate) fn eligible_candidates(
+    candidates: &[CandidatePath],
+    machine_id: &str,
+) -> Vec<CandidatePath> {
     candidates
         .iter()
         .filter(|candidate| candidate_names_expected_machine(candidate, machine_id))
@@ -226,7 +241,10 @@ pub async fn attach_paired_session_with_candidates_and_path(
     identity_dir: &Path,
     options: AttachCandidates<'_>,
 ) -> anyhow::Result<(RelayAttachedStream, AttachPath)> {
-    let AttachCandidates { paths: candidates, http_client: _http_client } = options;
+    let AttachCandidates {
+        paths: candidates,
+        http_client: _http_client,
+    } = options;
     // The RAW pool is kept here on purpose. Filtering up front would make the identity gate
     // unreachable: an all-mismatched pool would look like an empty one, fall through to the
     // relay-only path below, and attach over the relay instead of reporting the mismatch. The
@@ -266,7 +284,11 @@ pub async fn attach_paired_session_with_candidates_and_path(
             discard_ineligible_pin(session_id);
         } else {
             let url = attach_ws_url(&existing, session_id, is_relay);
-            let prologue_session = if is_relay { session_id } else { DIRECT_ATTACH_SESSION_ID };
+            let prologue_session = if is_relay {
+                session_id
+            } else {
+                DIRECT_ATTACH_SESSION_ID
+            };
             // A pinned origin is a CANDIDATE, not a verdict: eligibility is a static inventory
             // fact, while reachability is decided at dial time. Returning the failure here made a
             // stale-but-still-listed direct route fatal - the relay candidate that would have
@@ -331,10 +353,8 @@ pub async fn attach_paired_session_with_candidates_and_path(
         // handshake that legitimately takes longer than that probe, so it keeps the full
         // establishment budget. Racing every candidate under one short probe deadline made a host
         // with a stale direct route fail to attach where the relay-only path used to succeed.
-        let selected = select_and_reuse_channel(
-            candidates,
-            PATH_PROBE_DEADLINE,
-            move |candidate| {
+        let selected =
+            select_and_reuse_channel(candidates, PATH_PROBE_DEADLINE, move |candidate| {
                 let id_clone = Arc::clone(&identity_arc);
                 let pk = pub_key.clone();
                 let m = mid.clone();
@@ -354,25 +374,21 @@ pub async fn attach_paired_session_with_candidates_and_path(
                     let (stream, _) = tokio_tungstenite::connect_async_with_config(url, None, true)
                         .await
                         .map_err(|_| ())?;
-                    let attached = attach_opaque_session(
-                        stream,
-                        &id_clone,
-                        &pk,
-                        &m,
-                        &prologue_session,
-                        &e,
-                    )
-                    .await
-                    .map_err(|error| {
-                        if matches!(error, crate::remote::attach_crypto::AttachError::KeyNotBound) {
-                            key_refusals.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        }
-                    })?;
+                    let attached =
+                        attach_opaque_session(stream, &id_clone, &pk, &m, &prologue_session, &e)
+                            .await
+                            .map_err(|error| {
+                                if matches!(
+                                    error,
+                                    crate::remote::attach_crypto::AttachError::KeyNotBound
+                                ) {
+                                    key_refusals.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                }
+                            })?;
                     Ok((attached, start.elapsed()))
                 }
-            },
-        )
-        .await;
+            })
+            .await;
 
         if let Some(winner) = selected {
             confirm_attach_origin(session_id, &winner.base_origin);
@@ -413,7 +429,11 @@ pub async fn attach_paired_session_with_candidates_and_path(
         .iter()
         .any(|c| c.base_origin == chosen_origin && c.path != AttachPath::Relay);
     let url = attach_ws_url(&chosen_origin, session_id, is_relay);
-    let prologue_session = if is_relay { session_id } else { DIRECT_ATTACH_SESSION_ID };
+    let prologue_session = if is_relay {
+        session_id
+    } else {
+        DIRECT_ATTACH_SESSION_ID
+    };
 
     let (stream, _) = tokio_tungstenite::connect_async_with_config(url, None, true).await?;
     let attached = attach_opaque_session(
@@ -477,7 +497,10 @@ pub async fn attach_relay_session_with_candidates(
         machine_attach_public_key,
         enrollment_epoch,
         identity_dir,
-        AttachCandidates { paths, http_client: None },
+        AttachCandidates {
+            paths,
+            http_client: None,
+        },
     )
     .await
 }
@@ -498,7 +521,10 @@ pub async fn attach_relay_session_with_candidates_and_path(
         machine_attach_public_key,
         enrollment_epoch,
         identity_dir,
-        AttachCandidates { paths, http_client: None },
+        AttachCandidates {
+            paths,
+            http_client: None,
+        },
     )
     .await
 }
@@ -511,9 +537,15 @@ mod key_refusal_tests {
     fn a_refused_attach_key_queues_the_machine_until_it_is_re_paired() {
         let machine = "machine-key-refusal-test";
         assert!(!attach_key_refused(machine));
-        let error = attach_failure(machine, crate::remote::attach_crypto::AttachError::KeyNotBound);
+        let error = attach_failure(
+            machine,
+            crate::remote::attach_crypto::AttachError::KeyNotBound,
+        );
         assert_eq!(error.to_string(), ATTACH_KEY_NOT_BOUND);
-        assert!(attach_key_refused(machine), "the refusal must queue a re-pair");
+        assert!(
+            attach_key_refused(machine),
+            "the refusal must queue a re-pair"
+        );
         clear_attach_key_refused(machine);
         assert!(!attach_key_refused(machine));
     }
@@ -521,7 +553,10 @@ mod key_refusal_tests {
     #[test]
     fn other_attach_failures_do_not_queue_a_re_pair() {
         let machine = "machine-key-refusal-other-test";
-        let error = attach_failure(machine, crate::remote::attach_crypto::AttachError::StreamClosed);
+        let error = attach_failure(
+            machine,
+            crate::remote::attach_crypto::AttachError::StreamClosed,
+        );
         assert_eq!(error.to_string(), "ATTACH_STREAM_CLOSED");
         assert!(!attach_key_refused(machine));
     }
@@ -542,11 +577,17 @@ mod tests {
     #[test]
     fn a_direct_candidate_uses_the_direct_prologue_session_id() {
         assert_eq!(
-            prologue_session_id(&candidate(AttachPath::Direct, "http://127.0.0.1:43821"), "opaque-1"),
+            prologue_session_id(
+                &candidate(AttachPath::Direct, "http://127.0.0.1:43821"),
+                "opaque-1"
+            ),
             DIRECT_ATTACH_SESSION_ID
         );
         assert_eq!(
-            prologue_session_id(&candidate(AttachPath::Relay, "https://relay.example.com"), "opaque-1"),
+            prologue_session_id(
+                &candidate(AttachPath::Relay, "https://relay.example.com"),
+                "opaque-1"
+            ),
             "opaque-1"
         );
     }
@@ -574,7 +615,10 @@ mod tests {
             PATH_PROBE_DEADLINE
         );
         // An origin that is no longer among the candidates still gets a bounded attempt.
-        assert_eq!(pin_budget(&candidates, "http://127.0.0.1:1"), PATH_PROBE_DEADLINE);
+        assert_eq!(
+            pin_budget(&candidates, "http://127.0.0.1:1"),
+            PATH_PROBE_DEADLINE
+        );
     }
 
     #[test]
@@ -604,12 +648,20 @@ mod tests {
         // A direct-only pool: the resolver hands back the same direct route, which is exactly why
         // the caller must not fall through to it.
         assert_eq!(
-            resolve_attach_base_origin(&session, &[candidate(AttachPath::Direct, direct)], "m1", relay),
+            resolve_attach_base_origin(
+                &session,
+                &[candidate(AttachPath::Direct, direct)],
+                "m1",
+                relay
+            ),
             direct
         );
         // Only an empty pool resolves to the relay origin, so falling through there dials the one
         // route that was never attempted.
-        assert_eq!(resolve_attach_base_origin(&session, &[], "m1", relay), relay);
+        assert_eq!(
+            resolve_attach_base_origin(&session, &[], "m1", relay),
+            relay
+        );
         release_attach_origin(&session);
     }
 
@@ -650,7 +702,11 @@ mod tests {
             CandidatePath::new(AttachPath::Relay, "https://relay.test", None),
         ];
         let eligible = eligible_candidates(&candidates, "machine-b");
-        assert_eq!(eligible.len(), 1, "only the relay may survive the identity gate");
+        assert_eq!(
+            eligible.len(),
+            1,
+            "only the relay may survive the identity gate"
+        );
         assert_eq!(eligible[0].base_origin, "https://relay.test");
         assert_eq!(
             eligible_candidates(&candidates, "machine-a").len(),

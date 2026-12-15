@@ -22,14 +22,19 @@ const HELP: &str = "←/→ choose • enter confirm • esc exit";
 
 /// The frozen detector shape.
 pub fn detect_reference_crush_prompt(agent: &str, screen: &str) -> Option<ReferencePrompt> {
-    (agent == REFERENCE_CRUSH_AGENT).then(|| parse_crush_prompt(screen)).flatten().map(|card| card.prompt)
+    (agent == REFERENCE_CRUSH_AGENT)
+        .then(|| parse_crush_prompt(screen))
+        .flatten()
+        .map(|card| card.prompt)
 }
 
 /// The permission dialog, read between its own corners.
 pub fn parse_crush_prompt(screen: &str) -> Option<ScreenPromptCard> {
     let raw = raw_screen_lines(screen);
     let title_row = raw.iter().rposition(|line| line.contains(TITLE))?;
-    let top = raw[..title_row].iter().rposition(|line| line.contains('╭'))?;
+    let top = raw[..title_row]
+        .iter()
+        .rposition(|line| line.contains('╭'))?;
     let top_chars: Vec<char> = raw[top].chars().collect();
     let left = top_chars.iter().position(|c| *c == '╭')?;
     let right = left + top_chars[left..].iter().position(|c| *c == '╮')?;
@@ -53,7 +58,11 @@ pub fn parse_crush_prompt(screen: &str) -> Option<ScreenPromptCard> {
         return None;
     }
     let buttons = inside.len().checked_sub(2)?;
-    let labels: Vec<&str> = inside[buttons].split("  ").map(str::trim).filter(|s| !s.is_empty()).collect();
+    let labels: Vec<&str> = inside[buttons]
+        .split("  ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
     if labels != BUTTONS.iter().map(|(label, _)| *label).collect::<Vec<_>>() {
         return None;
     }
@@ -68,7 +77,10 @@ pub fn parse_crush_prompt(screen: &str) -> Option<ScreenPromptCard> {
         TITLE.to_string(),
         (!body.is_empty()).then_some(body),
         BUTTONS.iter().map(|(label, _)| label.to_string()).collect(),
-        BUTTONS.iter().map(|(_, key)| Some(vec![ReferenceKeyStep::typed(*key)])).collect(),
+        BUTTONS
+            .iter()
+            .map(|(_, key)| Some(vec![ReferenceKeyStep::typed(*key)]))
+            .collect(),
         None,
         // The chosen button is drawn in color only, which the mirror's text does not carry.
         None,
@@ -85,7 +97,10 @@ mod tests {
     const WORKING: &str = include_str!("fixtures/crush/prompt/working.screen");
 
     fn pick(index: u32) -> ReferencePromptAnswer {
-        ReferencePromptAnswer { option_index: Some(index), ..Default::default() }
+        ReferencePromptAnswer {
+            option_index: Some(index),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -97,12 +112,26 @@ mod tests {
             card.prompt.body.as_deref(),
             Some("Tool bash\nPath ~/agent-parity-facts/crush/proj\nDesc create probe file\ntouch parity-probe.txt")
         );
-        let labels: Vec<&str> = card.prompt.options.iter().map(|o| o.label.as_str()).collect();
+        let labels: Vec<&str> = card
+            .prompt
+            .options
+            .iter()
+            .map(|o| o.label.as_str())
+            .collect();
         assert_eq!(labels, vec!["Allow", "Allow for Session", "Deny"]);
         assert_eq!(card.selected_index, None, "the chosen button is color only");
-        assert_eq!(card.answer_steps(&pick(0)).unwrap(), vec![ReferenceKeyStep::typed("a")]);
-        assert_eq!(card.answer_steps(&pick(1)).unwrap(), vec![ReferenceKeyStep::typed("s")]);
-        assert_eq!(card.answer_steps(&pick(2)).unwrap(), vec![ReferenceKeyStep::typed("d")]);
+        assert_eq!(
+            card.answer_steps(&pick(0)).unwrap(),
+            vec![ReferenceKeyStep::typed("a")]
+        );
+        assert_eq!(
+            card.answer_steps(&pick(1)).unwrap(),
+            vec![ReferenceKeyStep::typed("s")]
+        );
+        assert_eq!(
+            card.answer_steps(&pick(2)).unwrap(),
+            vec![ReferenceKeyStep::typed("d")]
+        );
     }
 
     #[test]

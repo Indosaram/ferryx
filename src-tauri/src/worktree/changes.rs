@@ -57,7 +57,10 @@ pub struct CommitOptions {
 
 impl CommitOptions {
     pub fn new(message: impl Into<String>) -> Self {
-        Self { message: message.into(), ..Self::default() }
+        Self {
+            message: message.into(),
+            ..Self::default()
+        }
     }
 }
 
@@ -224,7 +227,9 @@ fn validate_revision_input(value: &str) -> Result<(), GitChangeError> {
         || value.starts_with('-')
         || value.chars().any(|c| c.is_control() || c.is_whitespace())
     {
-        return Err(GitChangeError::InvalidRevision { value: value.into() });
+        return Err(GitChangeError::InvalidRevision {
+            value: value.into(),
+        });
     }
     Ok(())
 }
@@ -234,8 +239,11 @@ fn branch_merge_base(worktree: &Path, base: &str) -> Result<String, GitChangeErr
     validate_revision_input(base)?;
     let invalid = || GitChangeError::InvalidRevision { value: base.into() };
     let commit = format!("{base}^{{commit}}");
-    let resolved = run_git(worktree, &["rev-parse", "--verify", "--quiet", commit.as_str()])
-        .map_err(|_| invalid())?;
+    let resolved = run_git(
+        worktree,
+        &["rev-parse", "--verify", "--quiet", commit.as_str()],
+    )
+    .map_err(|_| invalid())?;
     let resolved = resolved.trim();
     if !is_tree_oid(resolved) {
         return Err(invalid());
@@ -255,7 +263,11 @@ fn verified_tree(worktree: &Path, oid: &str) -> Result<String, GitChangeError> {
         return Err(invalid());
     }
     let tree = format!("{oid}^{{tree}}");
-    run_git(worktree, &["rev-parse", "--verify", "--quiet", tree.as_str()]).map_err(|_| invalid())?;
+    run_git(
+        worktree,
+        &["rev-parse", "--verify", "--quiet", tree.as_str()],
+    )
+    .map_err(|_| invalid())?;
     Ok(oid.to_string())
 }
 
@@ -274,8 +286,11 @@ pub fn git_diff(
         GitDiffScope::Commit { sha } => {
             validate_sha(sha)?;
             let commit = format!("{sha}^{{commit}}");
-            run_git(worktree, &["rev-parse", "--verify", "--quiet", commit.as_str()])
-                .map_err(|_| GitChangeError::InvalidCommit { sha: sha.clone() })?;
+            run_git(
+                worktree,
+                &["rev-parse", "--verify", "--quiet", commit.as_str()],
+            )
+            .map_err(|_| GitChangeError::InvalidCommit { sha: sha.clone() })?;
             args.extend(["show".into(), "--format=".into()]);
             revisions.push(sha.clone());
         }
@@ -292,7 +307,11 @@ pub fn git_diff(
             args.push("diff".into());
         }
     }
-    args.extend(["--no-color".into(), "--no-ext-diff".into(), "--no-textconv".into()]);
+    args.extend([
+        "--no-color".into(),
+        "--no-ext-diff".into(),
+        "--no-textconv".into(),
+    ]);
     args.extend(revisions);
     args.push("--".into());
     args.extend(file.clone());
@@ -320,7 +339,15 @@ const UNTRACKED_PREVIEW_LIMIT: u64 = 1024 * 1024;
 fn untracked_preview(worktree: &Path, file: &str) -> Result<String, GitChangeError> {
     let listed = run_git(
         worktree,
-        &["--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z", "--", file],
+        &[
+            "--literal-pathspecs",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            file,
+        ],
     )?;
     if !listed.split('\0').any(|entry| entry == file) {
         return Ok(String::new());
@@ -403,10 +430,17 @@ fn check_fence(
     expected_head: Option<&str>,
     expected_branch: Option<&str>,
 ) -> Result<Fence, GitChangeError> {
-    let fence = Fence { head: current_head(worktree)?, branch: current_branch(worktree)? };
+    let fence = Fence {
+        head: current_head(worktree)?,
+        branch: current_branch(worktree)?,
+    };
     if let Some(expected) = expected_head {
         let expected = expected.trim();
-        if !fence.head.as_deref().is_some_and(|head| head.eq_ignore_ascii_case(expected)) {
+        if !fence
+            .head
+            .as_deref()
+            .is_some_and(|head| head.eq_ignore_ascii_case(expected))
+        {
             return Err(GitChangeError::HeadMoved {
                 expected: expected.into(),
                 actual: fence.head.clone().unwrap_or_default(),
@@ -445,7 +479,10 @@ fn commit_trailers(options: &CommitOptions) -> Result<Vec<String>, GitChangeErro
     if let Some(model) = model {
         match crate::attribution::public_model(model) {
             Some(public) if public == *model => {
-                args.extend(["--trailer".to_string(), format!("{MODEL_TRAILER}: {public}")]);
+                args.extend([
+                    "--trailer".to_string(),
+                    format!("{MODEL_TRAILER}: {public}"),
+                ]);
             }
             _ => return Err(GitChangeError::InvalidAttribution),
         }
@@ -453,7 +490,11 @@ fn commit_trailers(options: &CommitOptions) -> Result<Vec<String>, GitChangeErro
     Ok(args)
 }
 
-fn run_commit(worktree: &Path, message: &str, trailers: &[String]) -> Result<String, GitChangeError> {
+fn run_commit(
+    worktree: &Path,
+    message: &str,
+    trailers: &[String],
+) -> Result<String, GitChangeError> {
     match run_git(worktree, &["diff", "--cached", "--quiet"]) {
         Ok(_) => return Err(GitChangeError::NothingToCommit),
         Err(WorktreeError::GitError { code: Some(1), .. }) => {}
@@ -462,7 +503,9 @@ fn run_commit(worktree: &Path, message: &str, trailers: &[String]) -> Result<Str
     let mut args: Vec<&str> = vec!["commit", "-q", "-m", message];
     args.extend(trailers.iter().map(String::as_str));
     run_git(worktree, &args)?;
-    Ok(run_git(worktree, &["rev-parse", "HEAD"])?.trim().to_string())
+    Ok(run_git(worktree, &["rev-parse", "HEAD"])?
+        .trim()
+        .to_string())
 }
 
 /// Commits the index and returns the new commit sha. A supplied `expected_head` or
@@ -470,7 +513,11 @@ fn run_commit(worktree: &Path, message: &str, trailers: &[String]) -> Result<Str
 /// [`git_commit_with_receipt`].
 pub fn git_commit(worktree: &Path, options: &CommitOptions) -> Result<String, GitChangeError> {
     let trailers = commit_trailers(options)?;
-    check_fence(worktree, options.expected_head.as_deref(), options.expected_branch.as_deref())?;
+    check_fence(
+        worktree,
+        options.expected_head.as_deref(),
+        options.expected_branch.as_deref(),
+    )?;
     run_commit(worktree, &options.message, &trailers)
 }
 
@@ -503,7 +550,10 @@ struct WriteIntent<'a> {
 
 fn intent_digest(intent: &WriteIntent<'_>) -> String {
     let bytes = serde_json::to_vec(intent).unwrap_or_default();
-    Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// What a receipt row stores in its `worktree_id` string: the checkout it is fenced to, the
@@ -581,8 +631,12 @@ fn claim_receipt(
     match claimed {
         Claimed::Fresh => Ok(None),
         Claimed::Replay(receipt) => Ok(Some(receipt)),
-        Claimed::Conflict => Err(GitChangeError::RequestConflict { request_id: request_id.into() }),
-        Claimed::Unknown => Err(GitChangeError::OutcomeUnknown { request_id: request_id.into() }),
+        Claimed::Conflict => Err(GitChangeError::RequestConflict {
+            request_id: request_id.into(),
+        }),
+        Claimed::Unknown => Err(GitChangeError::OutcomeUnknown {
+            request_id: request_id.into(),
+        }),
     }
 }
 
@@ -690,7 +744,9 @@ pub fn git_commit_with_receipt(
                 return Err(error);
             }
             record_receipt(ledger, &receipt(GitWriteStatus::Unknown, None))?;
-            Err(GitChangeError::OutcomeUnknown { request_id: request_id.into() })
+            Err(GitChangeError::OutcomeUnknown {
+                request_id: request_id.into(),
+            })
         }
     }
 }
@@ -763,11 +819,18 @@ fn plan_push(
     }
     if !destination.starts_with("refs/heads/")
         || destination.contains(':')
-        || destination.chars().any(|c| c.is_control() || c.is_whitespace())
+        || destination
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
     {
         return Err(GitChangeError::InvalidRevision { value: destination });
     }
-    Ok(PushPlan { remote, branch, destination, set_upstream })
+    Ok(PushPlan {
+        remote,
+        branch,
+        destination,
+        set_upstream,
+    })
 }
 
 /// Never forces: no `--force`, no `+` refspec. A GUI-launched Git has no terminal to prompt on,
@@ -786,8 +849,11 @@ fn run_push(worktree: &Path, plan: &PushPlan) -> Result<(), WorktreeError> {
 /// when it has none. A supplied `expected_head` or `expected_branch` is checked first. Never
 /// forces. `request_id` is only honoured by [`git_push_with_receipt`].
 pub fn git_push(worktree: &Path, options: &PushOptions) -> Result<GitPushResult, GitChangeError> {
-    let fence =
-        check_fence(worktree, options.expected_head.as_deref(), options.expected_branch.as_deref())?;
+    let fence = check_fence(
+        worktree,
+        options.expected_head.as_deref(),
+        options.expected_branch.as_deref(),
+    )?;
     let plan = plan_push(worktree, fence.branch, options.remote.as_deref())?;
     run_push(worktree, &plan).map_err(push_error)?;
     Ok(GitPushResult {
@@ -816,7 +882,10 @@ pub fn git_push_with_receipt(
         remote: options.remote.as_deref(),
     });
     if let Some(receipt) = claim_receipt(ledger, request_id, &digest)? {
-        return Ok(GitPushOutcome { receipt, set_upstream: false });
+        return Ok(GitPushOutcome {
+            receipt,
+            set_upstream: false,
+        });
     }
     let planned = check_fence(
         worktree,
@@ -849,7 +918,10 @@ pub fn git_push_with_receipt(
         Ok(()) => {
             let applied = receipt(GitWriteStatus::Applied);
             record_receipt(ledger, &applied)?;
-            Ok(GitPushOutcome { receipt: applied, set_upstream: plan.set_upstream })
+            Ok(GitPushOutcome {
+                receipt: applied,
+                set_upstream: plan.set_upstream,
+            })
         }
         Err(GitChangeError::PushRejected { stderr }) => {
             record_receipt(ledger, &receipt(GitWriteStatus::Rejected))?;
@@ -857,7 +929,9 @@ pub fn git_push_with_receipt(
         }
         Err(_) => {
             record_receipt(ledger, &receipt(GitWriteStatus::Unknown))?;
-            Err(GitChangeError::OutcomeUnknown { request_id: request_id.into() })
+            Err(GitChangeError::OutcomeUnknown {
+                request_id: request_id.into(),
+            })
         }
     }
 }
@@ -889,7 +963,11 @@ mod tests {
         fs::write(repo.join("file.txt"), "first\n").unwrap();
         run_git(&repo, &["add", "file.txt"]).unwrap();
         run_git(&repo, &["commit", "-q", "-m", "base"]).unwrap();
-        run_git(dir.path(), &["init", "-q", "--bare", "-b", "main", "remote.git"]).unwrap();
+        run_git(
+            dir.path(),
+            &["init", "-q", "--bare", "-b", "main", "remote.git"],
+        )
+        .unwrap();
         run_git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
         (dir, repo, bare)
     }
@@ -901,15 +979,21 @@ mod tests {
 
         let working = git_diff(&repo, &GitDiffScope::WorkingTree, None).unwrap();
         assert!(working.contains("+line"), "{working}");
-        assert!(git_diff(&repo, &GitDiffScope::Staged, None).unwrap().is_empty());
+        assert!(git_diff(&repo, &GitDiffScope::Staged, None)
+            .unwrap()
+            .is_empty());
 
         git_stage(&repo, &["file.txt".into()]).unwrap();
         let staged = git_diff(&repo, &GitDiffScope::Staged, Some("file.txt")).unwrap();
         assert!(staged.contains("+line"), "{staged}");
-        assert!(git_diff(&repo, &GitDiffScope::WorkingTree, None).unwrap().is_empty());
+        assert!(git_diff(&repo, &GitDiffScope::WorkingTree, None)
+            .unwrap()
+            .is_empty());
 
         git_unstage(&repo, &["file.txt".into()]).unwrap();
-        assert!(git_diff(&repo, &GitDiffScope::Staged, None).unwrap().is_empty());
+        assert!(git_diff(&repo, &GitDiffScope::Staged, None)
+            .unwrap()
+            .is_empty());
         git_stage(&repo, &["file.txt".into()]).unwrap();
 
         let sha = git_commit(&repo, &CommitOptions::new("msg")).unwrap();
@@ -930,7 +1014,11 @@ mod tests {
         fs::write(repo.join("second.txt"), "two\n").unwrap();
         git_stage(&repo, &["second.txt".into()]).unwrap();
         let second_sha = git_commit(&repo, &CommitOptions::new("second")).unwrap();
-        assert!(!git_push(&repo, &PushOptions::default()).unwrap().set_upstream);
+        assert!(
+            !git_push(&repo, &PushOptions::default())
+                .unwrap()
+                .set_upstream
+        );
         let log = run_git(&bare, &["log", "--format=%H", "main"]).unwrap();
         assert!(log.contains(&second_sha), "{log}");
     }
@@ -942,9 +1030,15 @@ mod tests {
         fs::write(repo.join("dir/new.txt"), "alpha\nbeta").unwrap();
         let patch = git_diff(&repo, &GitDiffScope::WorkingTree, Some("dir/new.txt")).unwrap();
         assert!(patch.contains("+++ b/dir/new.txt"), "{patch}");
-        assert!(patch.contains("@@ -0,0 +1,2 @@\n+alpha\n+beta\n"), "{patch}");
+        assert!(
+            patch.contains("@@ -0,0 +1,2 @@\n+alpha\n+beta\n"),
+            "{patch}"
+        );
         assert!(patch.contains("No newline at end of file"), "{patch}");
-        assert_eq!(run_git(&repo, &["diff", "--cached", "--name-only"]).unwrap(), "");
+        assert_eq!(
+            run_git(&repo, &["diff", "--cached", "--name-only"]).unwrap(),
+            ""
+        );
 
         // Ignored and binary files stay empty; a clean tracked file has no preview either.
         fs::write(repo.join(".gitignore"), "ignored.txt\n").unwrap();
@@ -961,8 +1055,12 @@ mod tests {
         let (_dir, repo, _bare) = repo_with_bare_remote();
         fs::create_dir(repo.join("dir")).unwrap();
         fs::write(repo.join("dir/new.txt"), "fresh\n").unwrap();
-        let paths: Vec<String> =
-            git_changes_status(&repo).unwrap().files.into_iter().map(|f| f.path).collect();
+        let paths: Vec<String> = git_changes_status(&repo)
+            .unwrap()
+            .files
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
         assert_eq!(paths, vec!["dir/new.txt".to_string()]);
         let patch = git_diff(&repo, &GitDiffScope::WorkingTree, Some(&paths[0])).unwrap();
         assert!(patch.contains("+fresh"), "{patch}");
@@ -971,7 +1069,11 @@ mod tests {
     #[test]
     fn changes_status_preserves_utf8_and_space_paths_through_stage_and_diff() {
         let (_dir, repo, _bare) = repo_with_bare_remote();
-        let paths = ["\u{d55c}\u{ae00} \u{d30c}\u{c77c}.txt", "space name.txt", "dir/nested space.txt"];
+        let paths = [
+            "\u{d55c}\u{ae00} \u{d30c}\u{c77c}.txt",
+            "space name.txt",
+            "dir/nested space.txt",
+        ];
         fs::create_dir(repo.join("dir")).unwrap();
         for path in paths {
             fs::write(repo.join(path), "fresh\n").unwrap();
@@ -980,7 +1082,10 @@ mod tests {
         assert!(state.is_dirty);
         assert_eq!(state.files.len(), paths.len());
         for path in paths {
-            assert!(state.files.iter().any(|file| file.path == path && file.status_code == "??"));
+            assert!(state
+                .files
+                .iter()
+                .any(|file| file.path == path && file.status_code == "??"));
             let patch = git_diff(&repo, &GitDiffScope::WorkingTree, Some(path)).unwrap();
             assert!(patch.contains("+fresh"), "{patch}");
             git_stage(&repo, &[path.into()]).unwrap();
@@ -1001,8 +1106,14 @@ mod tests {
         let state = git_changes_status(&repo).unwrap();
         assert!(state.is_dirty);
         assert_eq!(state.files.len(), 2);
-        assert!(state.files.iter().any(|file| file.path == destination && file.status_code == "R "));
-        assert!(state.files.iter().any(|file| file.path == "next file.txt" && file.status_code == "??"));
+        assert!(state
+            .files
+            .iter()
+            .any(|file| file.path == destination && file.status_code == "R "));
+        assert!(state
+            .files
+            .iter()
+            .any(|file| file.path == "next file.txt" && file.status_code == "??"));
         let patch = git_diff(&repo, &GitDiffScope::Staged, Some(destination)).unwrap();
         assert!(!patch.is_empty());
     }
@@ -1010,12 +1121,21 @@ mod tests {
     #[test]
     fn commit_refuses_an_empty_index_or_message() {
         let (_dir, repo, _bare) = repo_with_bare_remote();
-        assert!(matches!(git_commit(&repo, &CommitOptions::new("msg")), Err(GitChangeError::NothingToCommit)));
+        assert!(matches!(
+            git_commit(&repo, &CommitOptions::new("msg")),
+            Err(GitChangeError::NothingToCommit)
+        ));
         fs::write(repo.join("file.txt"), "changed\n").unwrap();
         // Unstaged edits still leave nothing to commit.
-        assert!(matches!(git_commit(&repo, &CommitOptions::new("msg")), Err(GitChangeError::NothingToCommit)));
+        assert!(matches!(
+            git_commit(&repo, &CommitOptions::new("msg")),
+            Err(GitChangeError::NothingToCommit)
+        ));
         git_stage(&repo, &["file.txt".into()]).unwrap();
-        assert!(matches!(git_commit(&repo, &CommitOptions::new("  \n")), Err(GitChangeError::EmptyMessage)));
+        assert!(matches!(
+            git_commit(&repo, &CommitOptions::new("  \n")),
+            Err(GitChangeError::EmptyMessage)
+        ));
     }
 
     #[test]
@@ -1026,14 +1146,23 @@ mod tests {
         for bad in ["../x", "sub/../../x", "..", "", "./", outside.as_str()] {
             let result = git_stage(&repo, &[bad.to_string()]);
             assert!(
-                matches!(result, Err(GitChangeError::Worktree(WorktreeError::InvalidPath { .. }))),
+                matches!(
+                    result,
+                    Err(GitChangeError::Worktree(WorktreeError::InvalidPath { .. }))
+                ),
                 "{bad}: {result:?}"
             );
         }
         assert!(git_diff(&repo, &GitDiffScope::WorkingTree, Some("../x")).is_err());
         assert!(git_unstage(&repo, &["../x".into()]).is_err());
         assert!(matches!(
-            git_diff(&repo, &GitDiffScope::Commit { sha: "--output=/tmp/x".into() }, None),
+            git_diff(
+                &repo,
+                &GitDiffScope::Commit {
+                    sha: "--output=/tmp/x".into()
+                },
+                None
+            ),
             Err(GitChangeError::InvalidCommit { .. })
         ));
         #[cfg(unix)]
@@ -1041,13 +1170,17 @@ mod tests {
             std::os::unix::fs::symlink(dir.path(), repo.join("escape")).unwrap();
             assert!(matches!(
                 git_stage(&repo, &["escape/x".into()]),
-                Err(GitChangeError::Worktree(WorktreeError::PathOutsideWorkspace { .. }))
+                Err(GitChangeError::Worktree(
+                    WorktreeError::PathOutsideWorkspace { .. }
+                ))
             ));
         }
         // Pathspec magic is taken literally, so it cannot widen the selection.
         fs::write(repo.join("file.txt"), "changed\n").unwrap();
         assert!(git_stage(&repo, &[":(top)file.txt".into()]).is_err());
-        assert!(git_diff(&repo, &GitDiffScope::Staged, None).unwrap().is_empty());
+        assert!(git_diff(&repo, &GitDiffScope::Staged, None)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1055,7 +1188,10 @@ mod tests {
         let (_dir, repo, _bare) = repo_with_bare_remote();
         fs::create_dir(repo.join("sub")).unwrap();
         assert_eq!(jailed_path(&repo, "sub/new.txt").unwrap(), "sub/new.txt");
-        assert_eq!(jailed_path(&repo, "fresh/dir/new.txt").unwrap(), "fresh/dir/new.txt");
+        assert_eq!(
+            jailed_path(&repo, "fresh/dir/new.txt").unwrap(),
+            "fresh/dir/new.txt"
+        );
         assert_eq!(jailed_path(&repo, "file.txt").unwrap(), "file.txt");
     }
 
@@ -1064,9 +1200,15 @@ mod tests {
     fn root_with_trailing_backslash_allows_new_nested_dirs() {
         let (_dir, repo, _bare) = repo_with_bare_remote();
         let spelled = PathBuf::from(format!("{}\\", repo.display()));
-        assert_eq!(jailed_path(&spelled, "new\\nested\\file.txt").unwrap(), "new/nested/file.txt");
+        assert_eq!(
+            jailed_path(&spelled, "new\\nested\\file.txt").unwrap(),
+            "new/nested/file.txt"
+        );
         let upper = PathBuf::from(repo.display().to_string().to_uppercase());
-        assert_eq!(jailed_path(&upper, "new/nested/file.txt").unwrap(), "new/nested/file.txt");
+        assert_eq!(
+            jailed_path(&upper, "new/nested/file.txt").unwrap(),
+            "new/nested/file.txt"
+        );
     }
 
     #[test]
@@ -1097,7 +1239,9 @@ mod tests {
             assert!(
                 matches!(
                     result,
-                    Err(GitChangeError::Worktree(WorktreeError::PathOutsideWorkspace { .. }))
+                    Err(GitChangeError::Worktree(
+                        WorktreeError::PathOutsideWorkspace { .. }
+                    ))
                 ),
                 "{bad}: {result:?}"
             );
@@ -1109,7 +1253,11 @@ mod tests {
         let (dir, repo, bare) = repo_with_bare_remote();
         git_push(&repo, &PushOptions::default()).unwrap();
         let other = dir.path().join("other");
-        run_git(dir.path(), &["clone", "-q", bare.to_str().unwrap(), "other"]).unwrap();
+        run_git(
+            dir.path(),
+            &["clone", "-q", bare.to_str().unwrap(), "other"],
+        )
+        .unwrap();
         configure_identity(&other);
         fs::write(other.join("theirs.txt"), "theirs\n").unwrap();
         run_git(&other, &["add", "theirs.txt"]).unwrap();
@@ -1121,7 +1269,10 @@ mod tests {
         git_stage(&repo, &["ours.txt".into()]).unwrap();
         git_commit(&repo, &CommitOptions::new("ours")).unwrap();
         let result = git_push(&repo, &PushOptions::default());
-        assert!(matches!(result, Err(GitChangeError::PushRejected { .. })), "{result:?}");
+        assert!(
+            matches!(result, Err(GitChangeError::PushRejected { .. })),
+            "{result:?}"
+        );
         assert_eq!(run_git(&bare, &["rev-parse", "main"]).unwrap(), remote_head);
     }
 
@@ -1144,8 +1295,17 @@ mod tests {
             "{rejected:?}"
         );
         // A failure with no rejected ref (auth, network) stays a plain Git error.
-        let other = push_error(failed("", "fatal: Authentifizierung fehlgeschlagen [rejected]"));
-        assert!(matches!(other, GitChangeError::Worktree(WorktreeError::GitError { .. })), "{other:?}");
+        let other = push_error(failed(
+            "",
+            "fatal: Authentifizierung fehlgeschlagen [rejected]",
+        ));
+        assert!(
+            matches!(
+                other,
+                GitChangeError::Worktree(WorktreeError::GitError { .. })
+            ),
+            "{other:?}"
+        );
     }
 
     #[test]
@@ -1155,7 +1315,10 @@ mod tests {
         fs::write(dir.path().join("a.txt"), "a\n").unwrap();
         git_stage(dir.path(), &["a.txt".into()]).unwrap();
         git_commit(dir.path(), &CommitOptions::new("a")).unwrap();
-        assert!(matches!(git_push(dir.path(), &PushOptions::default()), Err(GitChangeError::NoRemote)));
+        assert!(matches!(
+            git_push(dir.path(), &PushOptions::default()),
+            Err(GitChangeError::NoRemote)
+        ));
     }
 
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1164,7 +1327,10 @@ mod tests {
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
     fn head(repo: &Path) -> String {
-        run_git(repo, &["rev-parse", "HEAD"]).unwrap().trim().to_string()
+        run_git(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string()
     }
 
     fn commit_file(repo: &Path, name: &str, text: &str, message: &str) -> String {
@@ -1175,22 +1341,28 @@ mod tests {
     }
 
     fn store(dir: &TempDir) -> CompanionStateStore {
-        CompanionStateStore::open(dir.path().join("state").join("team-machine-state.v1.json")).unwrap()
+        CompanionStateStore::open(dir.path().join("state").join("team-machine-state.v1.json"))
+            .unwrap()
     }
 
     fn ledger(store: &CompanionStateStore) -> GitWriteLedger<'_> {
-        GitWriteLedger { store, repo_id: "ws1/feature".into(), now_ms: 1_000 }
+        GitWriteLedger {
+            store,
+            repo_id: "ws1/feature".into(),
+            now_ms: 1_000,
+        }
     }
 
     /// Runs `work` while counting the Git invocations whose argv holds `verb`.
     fn counting<T>(verb: &'static str, work: impl FnOnce() -> T) -> (T, usize) {
         let count = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&count);
-        let observer: crate::worktree::git::GitObserver = Arc::new(move |_: &Path, args: &[&str]| {
-            if args.contains(&verb) {
-                seen.fetch_add(1, Ordering::SeqCst);
-            }
-        });
+        let observer: crate::worktree::git::GitObserver =
+            Arc::new(move |_: &Path, args: &[&str]| {
+                if args.contains(&verb) {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+            });
         let result = crate::worktree::git::with_git_observer(observer, work);
         (result, count.load(Ordering::SeqCst))
     }
@@ -1214,43 +1386,102 @@ mod tests {
         commit_file(&repo, "main-only.txt", "theirs\n", "main moves on");
         run_git(&repo, &["checkout", "-q", "feature"]).unwrap();
 
-        let patch = git_diff(&repo, &GitDiffScope::Branch { base: "main".into() }, None).unwrap();
+        let patch = git_diff(
+            &repo,
+            &GitDiffScope::Branch {
+                base: "main".into(),
+            },
+            None,
+        )
+        .unwrap();
         assert!(patch.contains("+++ b/feature.txt"), "{patch}");
         assert!(patch.contains("+mine"), "{patch}");
         // The base's own later commit is not the branch's change.
         assert!(!patch.contains("main-only.txt"), "{patch}");
-        let one = git_diff(&repo, &GitDiffScope::Branch { base: "main".into() }, Some("file.txt")).unwrap();
+        let one = git_diff(
+            &repo,
+            &GitDiffScope::Branch {
+                base: "main".into(),
+            },
+            Some("file.txt"),
+        )
+        .unwrap();
         assert!(one.is_empty(), "{one}");
 
-        for bad in ["--output=/tmp/pwn", "-p", "", "main\nx", "main x", "no-such-branch"] {
+        for bad in [
+            "--output=/tmp/pwn",
+            "-p",
+            "",
+            "main\nx",
+            "main x",
+            "no-such-branch",
+        ] {
             let result = git_diff(&repo, &GitDiffScope::Branch { base: bad.into() }, None);
-            assert!(matches!(result, Err(GitChangeError::InvalidRevision { .. })), "{bad:?}: {result:?}");
+            assert!(
+                matches!(result, Err(GitChangeError::InvalidRevision { .. })),
+                "{bad:?}: {result:?}"
+            );
         }
     }
 
     #[test]
     fn tree_scope_diffs_snapshot_trees_and_refuses_flag_injection() {
         let (_dir, repo, _bare) = repo_with_bare_remote();
-        let before = run_git(&repo, &["rev-parse", "HEAD^{tree}"]).unwrap().trim().to_string();
+        let before = run_git(&repo, &["rev-parse", "HEAD^{tree}"])
+            .unwrap()
+            .trim()
+            .to_string();
         commit_file(&repo, "file.txt", "first\nsecond\n", "second");
-        let after = run_git(&repo, &["rev-parse", "HEAD^{tree}"]).unwrap().trim().to_string();
+        let after = run_git(&repo, &["rev-parse", "HEAD^{tree}"])
+            .unwrap()
+            .trim()
+            .to_string();
 
-        let scope = GitDiffScope::Tree { from: before.clone(), to: Some(after.clone()) };
+        let scope = GitDiffScope::Tree {
+            from: before.clone(),
+            to: Some(after.clone()),
+        };
         let patch = git_diff(&repo, &scope, None).unwrap();
         assert!(patch.contains("+second"), "{patch}");
         // Without `to`, the snapshot is compared with the working tree.
         fs::write(repo.join("file.txt"), "first\nsecond\nworking\n").unwrap();
-        let live = git_diff(&repo, &GitDiffScope::Tree { from: after.clone(), to: None }, None).unwrap();
-        assert!(live.contains("+working") && !live.contains("+second"), "{live}");
+        let live = git_diff(
+            &repo,
+            &GitDiffScope::Tree {
+                from: after.clone(),
+                to: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(
+            live.contains("+working") && !live.contains("+second"),
+            "{live}"
+        );
 
         let missing = "0".repeat(40);
-        for bad in ["--exec=/bin/sh", "--output=/tmp/pwn", "HEAD", "abc1234", missing.as_str()] {
+        for bad in [
+            "--exec=/bin/sh",
+            "--output=/tmp/pwn",
+            "HEAD",
+            "abc1234",
+            missing.as_str(),
+        ] {
             for scope in [
-                GitDiffScope::Tree { from: bad.into(), to: None },
-                GitDiffScope::Tree { from: before.clone(), to: Some(bad.into()) },
+                GitDiffScope::Tree {
+                    from: bad.into(),
+                    to: None,
+                },
+                GitDiffScope::Tree {
+                    from: before.clone(),
+                    to: Some(bad.into()),
+                },
             ] {
                 let result = git_diff(&repo, &scope, None);
-                assert!(matches!(result, Err(GitChangeError::InvalidRevision { .. })), "{bad}: {result:?}");
+                assert!(
+                    matches!(result, Err(GitChangeError::InvalidRevision { .. })),
+                    "{bad}: {result:?}"
+                );
             }
         }
     }
@@ -1258,11 +1489,23 @@ mod tests {
     #[test]
     fn diff_scope_branch_and_tree_wire_shapes() {
         let branch: GitDiffScope =
-            serde_json::from_value(serde_json::json!({ "kind": "branch", "base": "main" })).unwrap();
-        assert_eq!(branch, GitDiffScope::Branch { base: "main".into() });
+            serde_json::from_value(serde_json::json!({ "kind": "branch", "base": "main" }))
+                .unwrap();
+        assert_eq!(
+            branch,
+            GitDiffScope::Branch {
+                base: "main".into()
+            }
+        );
         let tree: GitDiffScope =
             serde_json::from_value(serde_json::json!({ "kind": "tree", "from": "ab" })).unwrap();
-        assert_eq!(tree, GitDiffScope::Tree { from: "ab".into(), to: None });
+        assert_eq!(
+            tree,
+            GitDiffScope::Tree {
+                from: "ab".into(),
+                to: None
+            }
+        );
         assert!(serde_json::from_value::<GitDiffScope>(
             serde_json::json!({ "kind": "branch", "base": "main", "extra": 1 })
         )
@@ -1293,21 +1536,37 @@ mod tests {
         assert_eq!(first.resulting_head.as_deref(), Some(head(&repo).as_str()));
 
         // The receipt is durable: a fresh handle on the same file replays it too.
-        let reopened = CompanionStateStore::open(dir.path().join("state").join("team-machine-state.v1.json")).unwrap();
-        assert_eq!(git_commit_with_receipt(&repo, &options, &ledger(&reopened)).unwrap(), first);
+        let reopened =
+            CompanionStateStore::open(dir.path().join("state").join("team-machine-state.v1.json"))
+                .unwrap();
+        assert_eq!(
+            git_commit_with_receipt(&repo, &options, &ledger(&reopened)).unwrap(),
+            first
+        );
 
         // Same id, different message: a conflict, and nothing is committed.
         fs::write(repo.join("file.txt"), "first\nmore\nagain\n").unwrap();
         git_stage(&repo, &["file.txt".into()]).unwrap();
         let mut altered = options.clone();
         altered.message = "a different message".into();
-        let (conflict, commits) =
-            counting("commit", || git_commit_with_receipt(&repo, &altered, &ledger(&store)));
-        assert!(matches!(conflict, Err(GitChangeError::RequestConflict { .. })), "{conflict:?}");
+        let (conflict, commits) = counting("commit", || {
+            git_commit_with_receipt(&repo, &altered, &ledger(&store))
+        });
+        assert!(
+            matches!(conflict, Err(GitChangeError::RequestConflict { .. })),
+            "{conflict:?}"
+        );
         assert_eq!(commits, 0);
         assert_eq!(head(&repo), first.resulting_head.clone().unwrap());
         assert!(matches!(
-            git_commit_with_receipt(&repo, &CommitOptions { request_id: None, ..options }, &ledger(&store)),
+            git_commit_with_receipt(
+                &repo,
+                &CommitOptions {
+                    request_id: None,
+                    ..options
+                },
+                &ledger(&store)
+            ),
             Err(GitChangeError::InvalidRequestId)
         ));
     }
@@ -1325,23 +1584,42 @@ mod tests {
             ..receipted_commit(&repo, "req-stale", "stale")
         };
         let (result, commits) = counting("commit", || git_commit(&repo, &stale));
-        assert!(matches!(result, Err(GitChangeError::HeadMoved { ref actual, .. }) if *actual == base), "{result:?}");
+        assert!(
+            matches!(result, Err(GitChangeError::HeadMoved { ref actual, .. }) if *actual == base),
+            "{result:?}"
+        );
         assert_eq!(commits, 0);
-        let (result, commits) = counting("commit", || git_commit_with_receipt(&repo, &stale, &ledger(&store)));
-        assert!(matches!(result, Err(GitChangeError::HeadMoved { .. })), "{result:?}");
+        let (result, commits) = counting("commit", || {
+            git_commit_with_receipt(&repo, &stale, &ledger(&store))
+        });
+        assert!(
+            matches!(result, Err(GitChangeError::HeadMoved { .. })),
+            "{result:?}"
+        );
         assert_eq!(commits, 0);
         let wrong_branch = CommitOptions {
             expected_branch: Some("refs/heads/other".into()),
             ..receipted_commit(&repo, "req-branch", "branch")
         };
         let (result, commits) = counting("commit", || git_commit(&repo, &wrong_branch));
-        assert!(matches!(result, Err(GitChangeError::BranchMoved { ref expected, .. }) if expected == "other"), "{result:?}");
+        assert!(
+            matches!(result, Err(GitChangeError::BranchMoved { ref expected, .. }) if expected == "other"),
+            "{result:?}"
+        );
         assert_eq!(commits, 0);
         assert_eq!(head(&repo), base);
-        assert_eq!(run_git(&repo, &["diff", "--cached", "--name-only"]).unwrap().trim(), "file.txt");
+        assert_eq!(
+            run_git(&repo, &["diff", "--cached", "--name-only"])
+                .unwrap()
+                .trim(),
+            "file.txt"
+        );
 
         // A refused fence releases the claim, so the same id runs once the caller re-reads HEAD.
-        let fixed = CommitOptions { expected_head: Some(base.clone()), ..stale };
+        let fixed = CommitOptions {
+            expected_head: Some(base.clone()),
+            ..stale
+        };
         let receipt = git_commit_with_receipt(&repo, &fixed, &ledger(&store)).unwrap();
         assert_eq!(receipt.status, GitWriteStatus::Applied);
 
@@ -1351,8 +1629,13 @@ mod tests {
             expected_branch: Some("main".into()),
             remote: None,
         };
-        let (result, pushes) = counting("push", || git_push_with_receipt(&repo, &push, &ledger(&store)));
-        assert!(matches!(result, Err(GitChangeError::HeadMoved { .. })), "{result:?}");
+        let (result, pushes) = counting("push", || {
+            git_push_with_receipt(&repo, &push, &ledger(&store))
+        });
+        assert!(
+            matches!(result, Err(GitChangeError::HeadMoved { .. })),
+            "{result:?}"
+        );
         assert_eq!(pushes, 0);
         assert!(run_git(&bare, &["rev-parse", "--verify", "--quiet", "main"]).is_err());
     }
@@ -1369,16 +1652,25 @@ mod tests {
         let mut options = CommitOptions::new("attributed");
         for bad in [
             ("not-a-token".to_string(), None),
-            (TOKEN.to_string(), Some("x\nFerryx-Attribution: forged".to_string())),
+            (
+                TOKEN.to_string(),
+                Some("x\nFerryx-Attribution: forged".to_string()),
+            ),
             (TOKEN.to_string(), Some("two words".to_string())),
         ] {
             options.attribution_trailers = Some(bad);
-            assert!(matches!(git_commit(&repo, &options), Err(GitChangeError::InvalidAttribution)));
+            assert!(matches!(
+                git_commit(&repo, &options),
+                Err(GitChangeError::InvalidAttribution)
+            ));
         }
         options.attribution_trailers = Some((TOKEN.into(), Some("claude-opus-4.5".into())));
         git_commit(&repo, &options).unwrap();
         let body = run_git(&repo, &["log", "-1", "--format=%B"]).unwrap();
-        assert!(body.contains(&format!("Ferryx-Attribution: {TOKEN}")), "{body}");
+        assert!(
+            body.contains(&format!("Ferryx-Attribution: {TOKEN}")),
+            "{body}"
+        );
         assert!(body.contains("Ferryx-Model: claude-opus-4.5"), "{body}");
     }
 
@@ -1403,7 +1695,10 @@ mod tests {
         assert_eq!(first.receipt, second.receipt);
         assert!(first.set_upstream && !second.set_upstream);
         assert_eq!(first.receipt.status, GitWriteStatus::Applied);
-        assert_eq!(first.receipt.remote_ref.as_deref(), Some("origin:refs/heads/main"));
+        assert_eq!(
+            first.receipt.remote_ref.as_deref(),
+            Some("origin:refs/heads/main")
+        );
         assert_eq!(run_git(&bare, &["rev-parse", "main"]).unwrap().trim(), base);
 
         // The remote vanishes: the push fails without a porcelain verdict, so it may or may not
@@ -1415,12 +1710,26 @@ mod tests {
             expected_head: Some(next.clone()),
             ..options.clone()
         };
-        let (result, pushes) = counting("push", || git_push_with_receipt(&repo, &lost, &ledger(&store)));
-        assert!(matches!(result, Err(GitChangeError::OutcomeUnknown { .. })), "{result:?}");
+        let (result, pushes) = counting("push", || {
+            git_push_with_receipt(&repo, &lost, &ledger(&store))
+        });
+        assert!(
+            matches!(result, Err(GitChangeError::OutcomeUnknown { .. })),
+            "{result:?}"
+        );
         assert_eq!(pushes, 1);
-        run_git(dir.path(), &["init", "-q", "--bare", "-b", "main", "remote.git"]).unwrap();
-        let (retry, pushes) = counting("push", || git_push_with_receipt(&repo, &lost, &ledger(&store)));
-        assert!(matches!(retry, Err(GitChangeError::OutcomeUnknown { .. })), "{retry:?}");
+        run_git(
+            dir.path(),
+            &["init", "-q", "--bare", "-b", "main", "remote.git"],
+        )
+        .unwrap();
+        let (retry, pushes) = counting("push", || {
+            git_push_with_receipt(&repo, &lost, &ledger(&store))
+        });
+        assert!(
+            matches!(retry, Err(GitChangeError::OutcomeUnknown { .. })),
+            "{retry:?}"
+        );
         assert_eq!(pushes, 0);
         let row = store.snapshot().unwrap().git_write_receipts["push-2"].clone();
         assert!(row.outcome_unknown);
@@ -1444,11 +1753,18 @@ mod tests {
             trailers: &[],
             remote: None,
         });
-        assert_eq!(claim_receipt(&ledger(&store), "req-crash", &digest).unwrap(), None);
+        assert_eq!(
+            claim_receipt(&ledger(&store), "req-crash", &digest).unwrap(),
+            None
+        );
         for _ in 0..2 {
-            let (result, commits) =
-                counting("commit", || git_commit_with_receipt(&repo, &options, &ledger(&store)));
-            assert!(matches!(result, Err(GitChangeError::OutcomeUnknown { .. })), "{result:?}");
+            let (result, commits) = counting("commit", || {
+                git_commit_with_receipt(&repo, &options, &ledger(&store))
+            });
+            assert!(
+                matches!(result, Err(GitChangeError::OutcomeUnknown { .. })),
+                "{result:?}"
+            );
             assert_eq!(commits, 0);
         }
         assert!(store.snapshot().unwrap().git_write_receipts["req-crash"].outcome_unknown);
@@ -1461,18 +1777,34 @@ mod tests {
         run_git(&repo, &["config", "branch.main.remote", "origin"]).unwrap();
         run_git(&repo, &["config", "branch.main.merge", "refs/notes/ferryx"]).unwrap();
         let (result, pushes) = counting("push", || git_push(&repo, &PushOptions::default()));
-        assert!(matches!(result, Err(GitChangeError::InvalidRevision { .. })), "{result:?}");
+        assert!(
+            matches!(result, Err(GitChangeError::InvalidRevision { .. })),
+            "{result:?}"
+        );
         assert_eq!(pushes, 0);
-        assert!(run_git(&bare, &["for-each-ref", "refs/notes"]).unwrap().trim().is_empty());
-        let hostile = PushOptions { remote: Some("--upload-pack=touch /tmp/pwn".into()), ..PushOptions::default() };
-        assert!(matches!(git_push(&repo, &hostile), Err(GitChangeError::InvalidRevision { .. })));
+        assert!(run_git(&bare, &["for-each-ref", "refs/notes"])
+            .unwrap()
+            .trim()
+            .is_empty());
+        let hostile = PushOptions {
+            remote: Some("--upload-pack=touch /tmp/pwn".into()),
+            ..PushOptions::default()
+        };
+        assert!(matches!(
+            git_push(&repo, &hostile),
+            Err(GitChangeError::InvalidRevision { .. })
+        ));
         run_git(&repo, &["config", "--unset", "branch.main.merge"]).unwrap();
         run_git(&repo, &["config", "--unset", "branch.main.remote"]).unwrap();
 
         // A rejected push is recorded; its replay returns the rejection without pushing.
         git_push(&repo, &PushOptions::default()).unwrap();
         let other = dir.path().join("other");
-        run_git(dir.path(), &["clone", "-q", bare.to_str().unwrap(), "other"]).unwrap();
+        run_git(
+            dir.path(),
+            &["clone", "-q", bare.to_str().unwrap(), "other"],
+        )
+        .unwrap();
         configure_identity(&other);
         commit_file(&other, "theirs.txt", "theirs\n", "theirs");
         run_git(&other, &["push", "-q", "origin", "main"]).unwrap();
@@ -1484,8 +1816,13 @@ mod tests {
             remote: None,
         };
         let rejected = git_push_with_receipt(&repo, &options, &ledger(&store));
-        assert!(matches!(rejected, Err(GitChangeError::PushRejected { .. })), "{rejected:?}");
-        let (replay, pushes) = counting("push", || git_push_with_receipt(&repo, &options, &ledger(&store)));
+        assert!(
+            matches!(rejected, Err(GitChangeError::PushRejected { .. })),
+            "{rejected:?}"
+        );
+        let (replay, pushes) = counting("push", || {
+            git_push_with_receipt(&repo, &options, &ledger(&store))
+        });
         assert_eq!(replay.unwrap().receipt.status, GitWriteStatus::Rejected);
         assert_eq!(pushes, 0);
     }

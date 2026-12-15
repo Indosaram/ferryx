@@ -230,9 +230,7 @@ impl BrowserRemoteService {
         *self.snapshot_source.write() = snapshot_source;
     }
 
-    pub fn frame_broadcaster(
-        &self,
-    ) -> &FrameBroadcasters {
+    pub fn frame_broadcaster(&self) -> &FrameBroadcasters {
         &self.frame_broadcaster
     }
 
@@ -941,7 +939,15 @@ impl BrowserRemoteService {
         &self,
         params: CommandGuardParams<'_>,
     ) -> Result<(), RemoteServiceError> {
-        let CommandGuardParams { browser_id, lease_epoch, device_id, connection_id, instance_id, desktop_epoch, generation } = params;
+        let CommandGuardParams {
+            browser_id,
+            lease_epoch,
+            device_id,
+            connection_id,
+            instance_id,
+            desktop_epoch,
+            generation,
+        } = params;
         // 1. Lease guard
         self.driver_broker
             .validate_lease(browser_id, lease_epoch, device_id, connection_id)
@@ -1095,30 +1101,70 @@ mod tests {
 
         // 1. Valid command guard passes
         assert!(service
-            .execute_command_guard(crate::browser::remote_service::CommandGuardParams { browser_id: &b1, lease_epoch: lease.lease_epoch, device_id: "dev1", connection_id: "conn1", instance_id: &instance_id, desktop_epoch, generation })
+            .execute_command_guard(crate::browser::remote_service::CommandGuardParams {
+                browser_id: &b1,
+                lease_epoch: lease.lease_epoch,
+                device_id: "dev1",
+                connection_id: "conn1",
+                instance_id: &instance_id,
+                desktop_epoch,
+                generation
+            })
             .is_ok());
 
         // 2. Stale lease epoch rejected
         assert!(matches!(
-            service.execute_command_guard(crate::browser::remote_service::CommandGuardParams { browser_id: &b1, lease_epoch: lease.lease_epoch + 1, device_id: "dev1", connection_id: "conn1", instance_id: &instance_id, desktop_epoch, generation }),
+            service.execute_command_guard(crate::browser::remote_service::CommandGuardParams {
+                browser_id: &b1,
+                lease_epoch: lease.lease_epoch + 1,
+                device_id: "dev1",
+                connection_id: "conn1",
+                instance_id: &instance_id,
+                desktop_epoch,
+                generation
+            }),
             Err(RemoteServiceError::StaleLease)
         ));
 
         // 3. Stale instance ID rejected
         assert!(matches!(
-            service.execute_command_guard(crate::browser::remote_service::CommandGuardParams { browser_id: &b1, lease_epoch: lease.lease_epoch, device_id: "dev1", connection_id: "conn1", instance_id: "wrong-instance-id", desktop_epoch, generation }),
+            service.execute_command_guard(crate::browser::remote_service::CommandGuardParams {
+                browser_id: &b1,
+                lease_epoch: lease.lease_epoch,
+                device_id: "dev1",
+                connection_id: "conn1",
+                instance_id: "wrong-instance-id",
+                desktop_epoch,
+                generation
+            }),
             Err(RemoteServiceError::StaleInstance)
         ));
 
         // 4. Stale desktop epoch rejected
         assert!(matches!(
-            service.execute_command_guard(crate::browser::remote_service::CommandGuardParams { browser_id: &b1, lease_epoch: lease.lease_epoch, device_id: "dev1", connection_id: "conn1", instance_id: &instance_id, desktop_epoch: desktop_epoch + 1, generation }),
+            service.execute_command_guard(crate::browser::remote_service::CommandGuardParams {
+                browser_id: &b1,
+                lease_epoch: lease.lease_epoch,
+                device_id: "dev1",
+                connection_id: "conn1",
+                instance_id: &instance_id,
+                desktop_epoch: desktop_epoch + 1,
+                generation
+            }),
             Err(RemoteServiceError::StaleLease)
         ));
 
         // 5. Stale document generation rejected
         assert!(matches!(
-            service.execute_command_guard(crate::browser::remote_service::CommandGuardParams { browser_id: &b1, lease_epoch: lease.lease_epoch, device_id: "dev1", connection_id: "conn1", instance_id: &instance_id, desktop_epoch, generation: generation + 1 }),
+            service.execute_command_guard(crate::browser::remote_service::CommandGuardParams {
+                browser_id: &b1,
+                lease_epoch: lease.lease_epoch,
+                device_id: "dev1",
+                connection_id: "conn1",
+                instance_id: &instance_id,
+                desktop_epoch,
+                generation: generation + 1
+            }),
             Err(RemoteServiceError::StaleGeneration)
         ));
     }
@@ -1206,7 +1252,10 @@ mod tests {
         assert_eq!(next_frame, Some(frame3));
 
         let frame4 = vec![10, 11, 12];
-        assert!(service.admit_frame(&b1, 4, frame4.clone()).unwrap().is_empty());
+        assert!(service
+            .admit_frame(&b1, 4, frame4.clone())
+            .unwrap()
+            .is_empty());
         assert_eq!(service.acknowledge_frame(&b1, &sub1, 1), None);
         assert_eq!(service.acknowledge_frame(&b1, &sub1, 3), Some(frame4));
 
@@ -1223,12 +1272,24 @@ mod tests {
         let second = service.subscribe(&browser_id, "dev2", "v2").unwrap();
         let mut frames = service.subscribe_frames(&browser_id);
         assert!(service.unsubscribe(&browser_id, &first));
-        assert!(matches!(frames.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
+        assert!(matches!(
+            frames.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
         assert!(service.unsubscribe(&browser_id, &second));
-        assert!(matches!(frames.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Closed)));
+        assert!(matches!(
+            frames.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed)
+        ));
         let third = service.subscribe(&browser_id, "dev1", "v3").unwrap();
         let mut replacement = service.subscribe_frames(&browser_id);
-        service.frame_broadcaster.lock().get(&browser_id).unwrap().send(vec![7]).unwrap();
+        service
+            .frame_broadcaster
+            .lock()
+            .get(&browser_id)
+            .unwrap()
+            .send(vec![7])
+            .unwrap();
         assert_eq!(replacement.try_recv().unwrap(), vec![7]);
         assert!(service.unsubscribe(&browser_id, &third));
     }
@@ -1422,7 +1483,10 @@ mod tests {
         // finished with producer_active and moved on toward subscribers.
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         while service.active_capture_count() != 0 {
-            assert!(Instant::now() < deadline, "stop never updated producer_active");
+            assert!(
+                Instant::now() < deadline,
+                "stop never updated producer_active"
+            );
             std::thread::yield_now();
         }
 
@@ -1629,14 +1693,14 @@ mod tests {
         };
 
         let (service, b1) = create_test_service();
-        let source = Arc::new(FakeBrowserSnapshotSource::new(
-            FakeSnapshotBehavior::Fixed(BrowserSnapshot::new(
+        let source = Arc::new(FakeBrowserSnapshotSource::new(FakeSnapshotBehavior::Fixed(
+            BrowserSnapshot::new(
                 sample_valid_jpeg_bytes(),
                 SnapshotFormat::Jpeg { quality: 70 },
                 800,
                 600,
-            )),
-        ));
+            ),
+        )));
         service.set_snapshot_source(source);
 
         let mut frame_rx = service.subscribe_frames(&b1);

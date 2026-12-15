@@ -30,7 +30,8 @@ impl RecoveryScheduler {
         for r in &faulted {
             if !st.sent.contains_key(r) && inc.done.remove(r) {
                 inc.attempts += 1;
-                inc.hold.insert(r.clone(), now + backoff_ms(rules, inc.attempts as usize));
+                inc.hold
+                    .insert(r.clone(), now + backoff_ms(rules, inc.attempts as usize));
             }
         }
         // Silent sessions stay unresolved and are retried, never counted as resumed; one that
@@ -74,7 +75,9 @@ impl RecoveryScheduler {
             }
             // Not observed this pass: judge it when it is.
             let Some(o) = obs.get(&r) else { continue };
-            let Some(sent_at) = st.sent.remove(&r) else { continue };
+            let Some(sent_at) = st.sent.remove(&r) else {
+                continue;
+            };
             if faulted.contains(&r) {
                 inc.failed_try_ms = Some(sent_at);
                 inc.succeeded = false;
@@ -100,7 +103,10 @@ impl RecoveryScheduler {
             }
         }
         if inc.escalated.is_none() {
-            let summary = format!("Retrying {} after upstream errors", sessions(inc.ever.len()));
+            let summary = format!(
+                "Retrying {} after upstream errors",
+                sessions(inc.ever.len())
+            );
             self.row(inc, ActionKind::Retried, summary, true, now).await;
         }
         if !inc.succeeded && !st.sent.contains_key(&inc.primary) {
@@ -168,18 +174,23 @@ impl RecoveryScheduler {
                 let resumed = inc.done.iter().filter(|r| st.present.contains(*r)).count();
                 let here = inc.ever.iter().filter(|r| st.present.contains(*r)).count();
                 if resumed == 0 && here > 0 {
-                    let summary =
-                        format!("{} recovered from upstream errors on their own", sessions(here));
-                    self.row(inc, ActionKind::Finished, summary, false, now).await;
+                    let summary = format!(
+                        "{} recovered from upstream errors on their own",
+                        sessions(here)
+                    );
+                    self.row(inc, ActionKind::Finished, summary, false, now)
+                        .await;
                 } else if resumed == 0 {
                     let summary = format!(
                         "{} ended before they could be resumed",
                         sessions(inc.ever.len())
                     );
-                    self.row(inc, ActionKind::Finished, summary, false, now).await;
+                    self.row(inc, ActionKind::Finished, summary, false, now)
+                        .await;
                 } else {
                     let summary = format!("Resumed {} after upstream errors", sessions(resumed));
-                    self.row(inc, ActionKind::Resumed, summary, false, now).await;
+                    self.row(inc, ActionKind::Resumed, summary, false, now)
+                        .await;
                 }
                 self.finish(inc);
             }
@@ -222,7 +233,8 @@ impl RecoveryScheduler {
                 "Upstream errors outlasted the retry budget for {}; asked the owner",
                 sessions(n)
             );
-            self.row(inc, ActionKind::Escalated, summary, true, now).await;
+            self.row(inc, ActionKind::Escalated, summary, true, now)
+                .await;
         }
     }
 
@@ -241,7 +253,8 @@ impl RecoveryScheduler {
                 return;
             }
             let summary = format!("{} hit its usage limit and has ended", inc.title);
-            self.row(inc, ActionKind::Finished, summary, false, now).await;
+            self.row(inc, ActionKind::Finished, summary, false, now)
+                .await;
             self.finish(inc);
             return;
         };
@@ -268,7 +281,8 @@ impl RecoveryScheduler {
                 }
             } else if o.progress {
                 let summary = format!("Resumed {title} after the usage limit reset");
-                self.row(inc, ActionKind::Resumed, summary, false, now).await;
+                self.row(inc, ActionKind::Resumed, summary, false, now)
+                    .await;
                 self.finish(inc);
                 return;
             } else {
@@ -289,7 +303,8 @@ impl RecoveryScheduler {
             }
         } else if !matches!(o.kind, HealthKind::Quota { .. }) {
             let summary = format!("{title} recovered from its usage limit on its own");
-            self.row(inc, ActionKind::Finished, summary, false, now).await;
+            self.row(inc, ActionKind::Finished, summary, false, now)
+                .await;
             self.finish(inc);
             return;
         }
@@ -316,7 +331,8 @@ impl RecoveryScheduler {
             if st.gone(&inc.primary, now, confirm_ms(rules)) {
                 if !inc.last_row.is_empty() {
                     let summary = format!("{} ended while being recovered", inc.title);
-                    self.row(inc, ActionKind::Finished, summary, false, now).await;
+                    self.row(inc, ActionKind::Finished, summary, false, now)
+                        .await;
                 }
                 self.finish(inc);
             }
@@ -335,15 +351,15 @@ impl RecoveryScheduler {
             if restarts == 0 {
                 if !inc.last_row.is_empty() {
                     let summary = format!("{title} recovered from its stall on its own");
-                    self.row(inc, ActionKind::Finished, summary, false, now).await;
+                    self.row(inc, ActionKind::Finished, summary, false, now)
+                        .await;
                 }
                 self.finish(inc);
-            } else if o.session.state != "working"
-                || moved_on
-                || o.session.pending_prompt.is_some()
+            } else if o.session.state != "working" || moved_on || o.session.pending_prompt.is_some()
             {
                 let summary = format!("Restarted stalled {title}; it is working again");
-                self.row(inc, ActionKind::Resumed, summary, false, now).await;
+                self.row(inc, ActionKind::Resumed, summary, false, now)
+                    .await;
                 self.finish(inc);
             }
             return;
@@ -360,7 +376,8 @@ impl RecoveryScheduler {
                 inc.restarts = restarts + 1;
                 inc.last_restart_ms = now;
                 let summary = format!("Cancelled and resumed stalled {title}");
-                self.row(inc, ActionKind::Cancelled, summary, true, now).await;
+                self.row(inc, ActionKind::Cancelled, summary, true, now)
+                    .await;
             } else {
                 inc.attempts += 1;
                 inc.next_at_ms = now + backoff_ms(rules, inc.attempts as usize);
@@ -379,6 +396,7 @@ impl RecoveryScheduler {
             now,
         );
         let summary = format!("{title} stalled again after a restart; asked the owner");
-        self.row(inc, ActionKind::Escalated, summary, true, now).await;
+        self.row(inc, ActionKind::Escalated, summary, true, now)
+            .await;
     }
 }

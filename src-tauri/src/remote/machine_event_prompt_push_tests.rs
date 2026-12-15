@@ -279,9 +279,15 @@ async fn a_non_owner_machine_socket_gets_the_panel_transition_without_a_prompt_b
     let frame = next_frame_of(&mut socket, "panel.session").await;
     assert_eq!(frame["state"], "blocked");
     assert_eq!(frame["promptId"], "p1");
-    assert!(frame["sessionRef"].as_str().unwrap().ends_with(":machine-session"));
+    assert!(frame["sessionRef"]
+        .as_str()
+        .unwrap()
+        .ends_with(":machine-session"));
     assert!(frame.get("session").is_none(), "{frame}");
-    assert!(frame.get("question").is_none() && frame.get("body").is_none(), "{frame}");
+    assert!(
+        frame.get("question").is_none() && frame.get("body").is_none(),
+        "{frame}"
+    );
 
     drop(socket);
     fixture.stop().await;
@@ -347,11 +353,17 @@ async fn an_owner_socket_gets_decision_action_and_rules_frames_within_two_second
 
     let decision = escalation();
     crate::hub_runtime::publish_panel_decision(&decision.session_ref, Some(&decision));
-    let frame = tokio::time::timeout(Duration::from_secs(2), next_frame_of(&mut socket, "panel.decision"))
-        .await
-        .expect("the decision frame arrives within two seconds");
+    let frame = tokio::time::timeout(
+        Duration::from_secs(2),
+        next_frame_of(&mut socket, "panel.decision"),
+    )
+    .await
+    .expect("the decision frame arrives within two seconds");
     assert_eq!(frame["sessionRef"], "mac:s1");
-    assert_eq!(frame["decision"]["prompt"]["question"], "Run the migration?");
+    assert_eq!(
+        frame["decision"]["prompt"]["question"],
+        "Run the migration?"
+    );
     assert_eq!(frame["decision"]["recommendedIndex"], 1);
 
     crate::hub_runtime::publish_panel_decision(&SessionRef::new("mac", "s1"), None);
@@ -375,7 +387,9 @@ async fn an_owner_socket_gets_decision_action_and_rules_frames_within_two_second
     let frame = next_frame_of(&mut socket, "panel.action").await;
     assert_eq!(frame["action"]["incidentKey"], "proxy-502");
 
-    crate::hub_runtime::publish_panel_rules(&ferryx_hub::supervisor::panel_contract::default_rules());
+    crate::hub_runtime::publish_panel_rules(
+        &ferryx_hub::supervisor::panel_contract::default_rules(),
+    );
     let frame = next_frame_of(&mut socket, "panel.rules").await;
     assert_eq!(frame["rules"].as_array().unwrap().len(), 4);
 
@@ -398,7 +412,11 @@ async fn a_non_owner_socket_never_gets_a_decision_frame_with_its_question() {
     let other_id = state.auth_manager.validate_token(&other_token).unwrap().id;
     // Agent control admits the first device only; the second is a machine device it excludes.
     state.agent_control_policy.set_enabled(true);
-    state.agent_control_policy.restrict_to([state.auth_manager.validate_token(&owner_token).unwrap().id]);
+    state.agent_control_policy.restrict_to([state
+        .auth_manager
+        .validate_token(&owner_token)
+        .unwrap()
+        .id]);
     assert!(!state.agent_control_policy.permits(&other_id));
     let mut owner = fixture.events_socket(&owner_token).await;
     let mut other = fixture.events_socket(&other_token).await;
@@ -414,8 +432,12 @@ async fn a_non_owner_socket_never_gets_a_decision_frame_with_its_question() {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let message = other.next().await.unwrap().unwrap();
-            let Ok(text) = message.to_text() else { continue };
-            let Ok(event) = serde_json::from_str::<Value>(text) else { continue };
+            let Ok(text) = message.to_text() else {
+                continue;
+            };
+            let Ok(event) = serde_json::from_str::<Value>(text) else {
+                continue;
+            };
             assert!(!text.contains("Run the migration?"), "{text}");
             let kind = event["type"].as_str().unwrap_or_default().to_owned();
             seen.push(kind.clone());
@@ -426,7 +448,10 @@ async fn a_non_owner_socket_never_gets_a_decision_frame_with_its_question() {
     })
     .await
     .expect("the non-owner socket still gets the slim panel.session frame");
-    assert!(!seen.iter().any(|kind| kind == "panel.decision"), "{seen:?}");
+    assert!(
+        !seen.iter().any(|kind| kind == "panel.decision"),
+        "{seen:?}"
+    );
 
     drop((owner, other));
     fixture.stop().await;
@@ -453,8 +478,12 @@ async fn disabling_agent_control_stops_owner_frames_on_an_open_socket_at_once() 
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let message = socket.next().await.unwrap().unwrap();
-            let Ok(text) = message.to_text() else { continue };
-            let Ok(event) = serde_json::from_str::<Value>(text) else { continue };
+            let Ok(text) = message.to_text() else {
+                continue;
+            };
+            let Ok(event) = serde_json::from_str::<Value>(text) else {
+                continue;
+            };
             assert!(!text.contains("Run the migration?"), "{text}");
             let kind = event["type"].as_str().unwrap_or_default().to_owned();
             seen.push(kind.clone());
@@ -466,7 +495,10 @@ async fn disabling_agent_control_stops_owner_frames_on_an_open_socket_at_once() 
     })
     .await
     .expect("the demoted socket still gets the slim panel.session frame");
-    assert!(!seen.iter().any(|kind| kind == "panel.decision"), "{seen:?}");
+    assert!(
+        !seen.iter().any(|kind| kind == "panel.decision"),
+        "{seen:?}"
+    );
 
     drop(socket);
     fixture.stop().await;
@@ -483,11 +515,17 @@ async fn an_owner_transition_whose_session_cannot_be_read_is_a_resync_not_a_sess
 
     // No pane backs this session, so the owner's fleet read fails.
     state.agent_events.publish(draft("ghost-session", "p1"));
-    let frame = tokio::time::timeout(Duration::from_secs(2), next_frame_of(&mut socket, "panel.resync"))
-        .await
-        .expect("the resync arrives within two seconds");
+    let frame = tokio::time::timeout(
+        Duration::from_secs(2),
+        next_frame_of(&mut socket, "panel.resync"),
+    )
+    .await
+    .expect("the resync arrives within two seconds");
     assert_eq!(frame["reason"], "sessionUnavailable");
-    assert!(frame["sessionRef"].as_str().unwrap().ends_with(":ghost-session"));
+    assert!(frame["sessionRef"]
+        .as_str()
+        .unwrap()
+        .ends_with(":ghost-session"));
 
     drop(socket);
     fixture.stop().await;
@@ -495,7 +533,10 @@ async fn an_owner_transition_whose_session_cannot_be_read_is_a_resync_not_a_sess
 
 /// A device from an account grant the account vouched was requested by `machine_id`, an
 /// enrolled machine of this account: a standby desktop paired to the holder.
-fn account_peer_token(state: &crate::remote::state::RemoteGatewayState, machine_id: &str) -> String {
+fn account_peer_token(
+    state: &crate::remote::state::RemoteGatewayState,
+    machine_id: &str,
+) -> String {
     let auth = &state.auth_manager;
     let pairing = format!("peer-grant-{machine_id}");
     auth.register_account_machine_capability(
@@ -526,8 +567,12 @@ where
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let message = socket.next().await.unwrap().unwrap();
-            let Ok(text) = message.to_text() else { continue };
-            let Ok(event) = serde_json::from_str::<Value>(text) else { continue };
+            let Ok(text) = message.to_text() else {
+                continue;
+            };
+            let Ok(event) = serde_json::from_str::<Value>(text) else {
+                continue;
+            };
             assert!(!text.contains(secret), "{text}");
             let kind = event["type"].as_str().unwrap_or_default().to_owned();
             seen.push(kind.clone());
@@ -558,16 +603,25 @@ async fn an_account_machine_peer_socket_gets_owner_panel_frames_with_agent_contr
     let decision = escalation();
     crate::hub_runtime::publish_panel_decision(&decision.session_ref, Some(&decision));
     let frame = next_frame_of(&mut peer, "panel.decision").await;
-    assert_eq!(frame["decision"]["prompt"]["question"], "Run the migration?");
+    assert_eq!(
+        frame["decision"]["prompt"]["question"],
+        "Run the migration?"
+    );
     // An owner's transition reads the session to attach its body; with no pane behind it that
     // read fails, so the owner path answers with a resync where a non-owner gets the slim frame.
     state.agent_events.publish(draft("ghost-session", "p1"));
     let frame = next_frame_of(&mut peer, "panel.resync").await;
     assert_eq!(frame["reason"], "sessionUnavailable");
-    assert!(frame["sessionRef"].as_str().unwrap().ends_with(":ghost-session"));
+    assert!(frame["sessionRef"]
+        .as_str()
+        .unwrap()
+        .ends_with(":ghost-session"));
 
     let seen = kinds_until(&mut phone, "panel.session", "Run the migration?").await;
-    assert!(!seen.iter().any(|kind| kind == "panel.decision"), "{seen:?}");
+    assert!(
+        !seen.iter().any(|kind| kind == "panel.decision"),
+        "{seen:?}"
+    );
 
     drop((peer, phone));
     fixture.stop().await;
@@ -579,7 +633,11 @@ async fn an_excluded_account_machine_peer_socket_gets_no_owner_panel_frames() {
     let (fixture, _) = fixture(DeviceAccessScope::Machine).await;
     let state = fixture.owner.remote_state().clone();
     let excluded_token = account_peer_token(&state, "mach-excluded");
-    let excluded_id = state.auth_manager.validate_token(&excluded_token).unwrap().id;
+    let excluded_id = state
+        .auth_manager
+        .validate_token(&excluded_token)
+        .unwrap()
+        .id;
     state.agent_control_policy.exclude([excluded_id.clone()]);
     let mut excluded = fixture.events_socket(&excluded_token).await;
     wait_for_boundary(&mut excluded).await;
@@ -600,13 +658,21 @@ async fn an_excluded_account_machine_peer_socket_gets_no_owner_panel_frames() {
     .expect("the excluded socket handles the decision frame");
     state.agent_events.publish(draft("ghost-session", "p1"));
     let seen = kinds_until(&mut excluded, "panel.session", "Run the migration?").await;
-    assert!(!seen.iter().any(|kind| kind == "panel.decision" || kind == "panel.resync"), "{seen:?}");
+    assert!(
+        !seen
+            .iter()
+            .any(|kind| kind == "panel.decision" || kind == "panel.resync"),
+        "{seen:?}"
+    );
 
     drop(excluded);
     fixture.stop().await;
 }
 
-fn history_event(session: &str, seq: &str) -> crate::remote::reference_chat::types::ReferenceHistoryEvent {
+fn history_event(
+    session: &str,
+    seq: &str,
+) -> crate::remote::reference_chat::types::ReferenceHistoryEvent {
     use crate::remote::reference_chat::types::{ReferenceHistoryEvent, ReferenceTargetRef};
     use crate::scoped_contracts::{Epoch, TargetRef};
     ReferenceHistoryEvent::ReferenceHistoryChanged {
@@ -714,7 +780,10 @@ async fn a_machine_scope_events_socket_receives_the_history_frame() {
     assert_eq!(pushed["type"], "referenceHistoryChanged");
     assert_eq!(pushed["target"]["backendSessionId"], "machine-session");
     assert_eq!(pushed["changeSeq"], "4");
-    assert!(pushed.get("payload").is_none(), "the contract frame is not wrapped");
+    assert!(
+        pushed.get("payload").is_none(),
+        "the contract frame is not wrapped"
+    );
     assert!(pushed.get("path").is_none());
 
     socket.close(None).await.unwrap();

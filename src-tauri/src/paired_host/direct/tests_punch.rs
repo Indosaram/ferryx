@@ -17,7 +17,10 @@ async fn test_fake_stun_event_driven() {
 
         let server_task = tokio::spawn(async move {
             let mut buf = [0u8; 128];
-            let (len, client_addr) = server_sock.recv_from(&mut buf).await.expect("recv STUN req");
+            let (len, client_addr) = server_sock
+                .recv_from(&mut buf)
+                .await
+                .expect("recv STUN req");
             assert_eq!(len, 20);
 
             let tx_id = &buf[8..20];
@@ -86,8 +89,10 @@ async fn test_nonce_punch_mutual_confirmation() {
         let nonce_a = [1u8; 32];
         let nonce_b = [2u8; 32];
 
-        let punch_a = execute_nonce_punch(&sock_a, addr_b, nonce_a, nonce_b, Duration::from_secs(3));
-        let punch_b = execute_nonce_punch(&sock_b, addr_a, nonce_b, nonce_a, Duration::from_secs(3));
+        let punch_a =
+            execute_nonce_punch(&sock_a, addr_b, nonce_a, nonce_b, Duration::from_secs(3));
+        let punch_b =
+            execute_nonce_punch(&sock_b, addr_a, nonce_b, nonce_a, Duration::from_secs(3));
 
         let (res_a, res_b) = tokio::join!(punch_a, punch_b);
         res_a.expect("punch a failed");
@@ -101,7 +106,9 @@ async fn test_nonce_punch_mutual_confirmation() {
 async fn test_nonce_punch_unreachable_timeout() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind sock");
-        let silent_peer = UdpSocket::bind("127.0.0.1:0").await.expect("bind silent peer");
+        let silent_peer = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent peer");
         let silent_addr = match silent_peer.local_addr().expect("silent addr") {
             SocketAddr::V4(v4) => v4,
             _ => panic!("expected ipv4"),
@@ -158,7 +165,10 @@ async fn test_oversized_non_punch_packet_transition() {
 
         let mut recv_buf = [0u8; 256];
         loop {
-            let (len, from) = sock_a.recv_from(&mut recv_buf).await.expect("recv from sock_a");
+            let (len, from) = sock_a
+                .recv_from(&mut recv_buf)
+                .await
+                .expect("recv from sock_a");
             if from == SocketAddr::V4(addr_b)
                 && len == PUNCH_PACKET_LEN
                 && recv_buf[0..8] == PUNCH_MAGIC
@@ -176,10 +186,7 @@ async fn test_oversized_non_punch_packet_transition() {
             .await
             .expect("send simulated quic");
 
-        let sock_b = task_b
-            .await
-            .expect("task b join")
-            .expect("task b punch");
+        let sock_b = task_b.await.expect("task b join").expect("task b punch");
 
         let mut quic_buf = vec![0u8; 2048];
         let (recv_len, from) = sock_b

@@ -389,7 +389,10 @@ mod tests {
             );
         }
         assert!(prompt.contains(&format!("ref={CLAIM_REF} unattested ")));
-        assert!(prompt.contains("ref=screen:rev7 unattested "), "screen text is never evidence");
+        assert!(
+            prompt.contains("ref=screen:rev7 unattested "),
+            "screen text is never evidence"
+        );
         assert!(!prompt.contains(&format!("ref={CLAIM_REF} attested ")));
         assert!(prompt.starts_with(&format!("<{OWNERSHIP_TAG}>")));
         assert!(prompt.contains("- id=r1 status=met"));

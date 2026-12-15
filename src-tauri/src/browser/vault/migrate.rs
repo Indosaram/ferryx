@@ -39,10 +39,7 @@ pub enum MigrationStatus {
         backup_path: PathBuf,
     },
     /// Migration aborted without renaming `vault.json`; legacy store remains active as fallback.
-    Failed {
-        code: &'static str,
-        reason: String,
-    },
+    Failed { code: &'static str, reason: String },
 }
 
 /// Opened `VaultStore` paired with its migration status.
@@ -70,7 +67,10 @@ pub fn open_or_migrate_with_owner(
     let store = VaultStore::connect(owner)?;
     let legacy_path = legacy_dir.join(STORE_FILE);
     if !legacy_path.exists() {
-        return Ok(MigrationOutcome { store, status: MigrationStatus::NoLegacyStore });
+        return Ok(MigrationOutcome {
+            store,
+            status: MigrationStatus::NoLegacyStore,
+        });
     }
 
     let records = match decrypt_all_strict(legacy_dir, legacy_keystore).and_then(|records| {
@@ -96,7 +96,10 @@ pub fn open_or_migrate_with_owner(
     };
     Ok(MigrationOutcome {
         store,
-        status: MigrationStatus::Migrated { migrated_count: records.len(), backup_path },
+        status: MigrationStatus::Migrated {
+            migrated_count: records.len(),
+            backup_path,
+        },
     })
 }
 
@@ -142,9 +145,14 @@ fn abort_to_legacy_fallback(
     match LegacyStore::load_fallback(legacy_dir, legacy_keystore) {
         Ok(fallback) => Ok(MigrationOutcome {
             store: VaultStore::from_legacy(fallback),
-            status: MigrationStatus::Failed { code: MIGRATION_FAILED, reason },
+            status: MigrationStatus::Failed {
+                code: MIGRATION_FAILED,
+                reason,
+            },
         }),
-        Err(_) => Err(VaultError::MigrationFailed(format!("{MIGRATION_FAILED}: {reason}"))),
+        Err(_) => Err(VaultError::MigrationFailed(format!(
+            "{MIGRATION_FAILED}: {reason}"
+        ))),
     }
 }
 

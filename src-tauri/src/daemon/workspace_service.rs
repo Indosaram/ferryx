@@ -221,8 +221,13 @@ impl DaemonWorkspaceService {
             .try_lock_until(deadline)
             .ok_or("TIMEOUT")?;
         let mut catalog = self.catalog()?;
-        if !catalog.workspaces.contains_key(workspace) && !catalog.desktop_local_projects.iter().flatten()
-            .any(|member| member.workspace_id == workspace) {
+        if !catalog.workspaces.contains_key(workspace)
+            && !catalog
+                .desktop_local_projects
+                .iter()
+                .flatten()
+                .any(|member| member.workspace_id == workspace)
+        {
             return Err("PROJECT_NOT_FOUND".into());
         }
         if catalog.worktree_observations.get(workspace) != Some(&digest) {
@@ -294,12 +299,23 @@ impl DaemonWorkspaceService {
         WorkspaceRegistry::validate_workspace_id(workspace).map_err(|_| "INVALID_REQUEST")?;
         let catalog = self.catalog()?;
         let saved;
-        let row = if let Some(row) = catalog.workspaces.get(workspace) { row } else {
-            if mirror { return Err("PROJECT_NOT_FOUND".into()); }
-            let member = catalog.desktop_local_projects.iter().flatten()
-                .find(|member| member.workspace_id == workspace).ok_or("PROJECT_NOT_FOUND")?;
-            saved = CatalogRow { repo_root: member.repo_root.clone(), mirror_exposed: false,
-                availability: Availability::Invalid };
+        let row = if let Some(row) = catalog.workspaces.get(workspace) {
+            row
+        } else {
+            if mirror {
+                return Err("PROJECT_NOT_FOUND".into());
+            }
+            let member = catalog
+                .desktop_local_projects
+                .iter()
+                .flatten()
+                .find(|member| member.workspace_id == workspace)
+                .ok_or("PROJECT_NOT_FOUND")?;
+            saved = CatalogRow {
+                repo_root: member.repo_root.clone(),
+                mirror_exposed: false,
+                availability: Availability::Invalid,
+            };
             &saved
         };
         if mirror && !row.mirror_exposed {
@@ -328,7 +344,10 @@ impl DaemonWorkspaceService {
     /// `unregister` publish both under it, so the answer is one consistent state.
     fn registered_unchanged(&self, workspace_id: &str, canonical: &Path) -> bool {
         let top_level = canonical.join(".git").exists()
-            || !canonical.ancestors().skip(1).any(|dir| dir.join(".git").exists());
+            || !canonical
+                .ancestors()
+                .skip(1)
+                .any(|dir| dir.join(".git").exists());
         if !top_level {
             return false;
         }
@@ -348,7 +367,9 @@ impl DaemonWorkspaceService {
 
     pub fn register(&self, workspace_id: &str, repo_root: &str) -> Result<(), String> {
         #[cfg(test)]
-        if let Some(probe) = self.transaction_probe.read().clone() { probe("registerWorkspace"); }
+        if let Some(probe) = self.transaction_probe.read().clone() {
+            probe("registerWorkspace");
+        }
         let gate_key = workspace_id;
         let workspace_id =
             WorkspaceRegistry::validate_workspace_id(workspace_id).map_err(|e| e.to_string())?;
@@ -400,7 +421,11 @@ impl DaemonWorkspaceService {
                 availability: Availability::Ready,
             },
         );
-        candidate.ownership.entry(workspace_id.into()).or_default().desktop = true;
+        candidate
+            .ownership
+            .entry(workspace_id.into())
+            .or_default()
+            .desktop = true;
         candidate.revision.0 = candidate
             .revision
             .0
@@ -440,8 +465,10 @@ impl DaemonWorkspaceService {
             if validated != project.workspace_id || validated == "default" {
                 return Err("INVALID_REQUEST".into());
             }
-            if !ids.insert(project.workspace_id.clone()) || !project.repo_root.is_absolute()
-                || project.repo_root.parent().is_none() {
+            if !ids.insert(project.workspace_id.clone())
+                || !project.repo_root.is_absolute()
+                || project.repo_root.parent().is_none()
+            {
                 return Err("INVALID_REQUEST".into());
             }
             // Membership is the desktop's list; validation only decides which root is
@@ -451,26 +478,44 @@ impl DaemonWorkspaceService {
             // one bad project can never freeze the whole list.
             let validated_root = fs::canonicalize(&project.repo_root).ok().filter(|root| {
                 WorktreeManager::try_new(root).is_ok_and(|manager| manager.repo_root() == root)
-                    && candidate.workspaces.get(&project.workspace_id)
+                    && candidate
+                        .workspaces
+                        .get(&project.workspace_id)
                         .is_none_or(|row| &row.repo_root == root)
             });
             if let Some(root) = validated_root {
                 project.repo_root = root;
             } else if let Some(row) = candidate.workspaces.get(&project.workspace_id) {
                 project.repo_root = row.repo_root.clone();
-            } else if let Some(previous) = candidate.desktop_local_projects.iter().flatten()
-                .find(|member| member.workspace_id == project.workspace_id) {
+            } else if let Some(previous) = candidate
+                .desktop_local_projects
+                .iter()
+                .flatten()
+                .find(|member| member.workspace_id == project.workspace_id)
+            {
                 project.repo_root = previous.repo_root.clone();
             }
             members.push(project);
         }
-        if candidate.desktop_local_projects.as_ref() == Some(&members) { return Ok(()); }
-        for owner in candidate.ownership.values_mut() { owner.desktop = false; }
+        if candidate.desktop_local_projects.as_ref() == Some(&members) {
+            return Ok(());
+        }
+        for owner in candidate.ownership.values_mut() {
+            owner.desktop = false;
+        }
         for member in &members {
-            candidate.ownership.entry(member.workspace_id.clone()).or_default().desktop = true;
+            candidate
+                .ownership
+                .entry(member.workspace_id.clone())
+                .or_default()
+                .desktop = true;
         }
         candidate.desktop_local_projects = Some(members);
-        candidate.revision.0 = candidate.revision.0.checked_add(1).ok_or("CAPACITY_EXCEEDED")?;
+        candidate.revision.0 = candidate
+            .revision
+            .0
+            .checked_add(1)
+            .ok_or("CAPACITY_EXCEEDED")?;
         if let Err(error) = workspace_catalog::persist(&self.catalog_path, &candidate) {
             *self.catalog.lock() = Err("MACHINE_SERVICE_UNAVAILABLE".into());
             return Err(error);
@@ -478,8 +523,13 @@ impl DaemonWorkspaceService {
         let revision = candidate.revision.0;
         *self.catalog.lock() = Ok(candidate);
         self.registry.bump_revision();
-        self.machine_events.publish_revision(revision, "inventoryInvalidated", None, None,
-            serde_json::json!({"desktopLocalSnapshotExists": true}));
+        self.machine_events.publish_revision(
+            revision,
+            "inventoryInvalidated",
+            None,
+            None,
+            serde_json::json!({"desktopLocalSnapshotExists": true}),
+        );
         Ok(())
     }
 
@@ -526,7 +576,9 @@ impl DesktopStreamGuard {
             if let Err(error) = crate::ipc::run_blocking(move || {
                 service.desktop_stream_closed();
                 Ok(())
-            }).await {
+            })
+            .await
+            {
                 tracing::warn!(%error, "Desktop sidebar close task failed");
             }
         }
@@ -535,7 +587,9 @@ impl DesktopStreamGuard {
 
 impl Drop for DesktopStreamGuard {
     fn drop(&mut self) {
-        let Some(service) = self.0.take() else { return; };
+        let Some(service) = self.0.take() else {
+            return;
+        };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 runtime.spawn_blocking(move || service.desktop_stream_closed());
@@ -563,7 +617,11 @@ impl DaemonWorkspaceService {
             .find(|(_, row)| row.repo_root == manager.repo_root())
         {
             let id = id.clone();
-            if !candidate.ownership.get(&id).is_some_and(|owner| owner.machine) {
+            if !candidate
+                .ownership
+                .get(&id)
+                .is_some_and(|owner| owner.machine)
+            {
                 candidate.ownership.entry(id.clone()).or_default().machine = true;
                 if let Err(error) = workspace_catalog::persist(&self.catalog_path, &candidate) {
                     *state = Err("MACHINE_SERVICE_UNAVAILABLE".into());
@@ -624,7 +682,10 @@ impl DaemonWorkspaceService {
             removed |= projects.len() != before;
         }
         removed |= candidate.ownership.remove(workspace_id).is_some();
-        removed |= candidate.worktree_observations.remove(workspace_id).is_some();
+        removed |= candidate
+            .worktree_observations
+            .remove(workspace_id)
+            .is_some();
         if !removed {
             return Ok(());
         }
@@ -695,9 +756,15 @@ mod catalog_tests {
             );
             let manager = registry.manager("ws-m").unwrap();
             assert_eq!(manager.repo_root(), repo);
-            assert!(manager.is_git_backed(), "the unprobed manager probes Git on first use");
+            assert!(
+                manager.is_git_backed(),
+                "the unprobed manager probes Git on first use"
+            );
             service.resolve_boot_availability();
-            assert!(registry.contains("ws-m"), "the scan keeps a root that still resolves");
+            assert!(
+                registry.contains("ws-m"),
+                "the scan keeps a root that still resolves"
+            );
             Ok(())
         })
         .await
@@ -763,7 +830,10 @@ mod catalog_tests {
                 "only persisted-Ready mirror rows are listed"
             );
             let loaded = service.catalog().unwrap();
-            assert_eq!(loaded.workspaces["ws-0"].availability, Availability::Invalid);
+            assert_eq!(
+                loaded.workspaces["ws-0"].availability,
+                Availability::Invalid
+            );
             assert_eq!(loaded.workspaces["gone"].availability, Availability::Ready);
 
             service.unregister("ws-2").unwrap();
@@ -773,12 +843,23 @@ mod catalog_tests {
             let resolved = service.catalog().unwrap();
             for index in (0..30).filter(|index| *index != 2) {
                 let id = format!("ws-{index}");
-                assert_eq!(resolved.workspaces[&id].availability, Availability::Ready, "{id}");
-                assert_eq!(registry.contains(&id), index % 2 == 0, "{id} mirror publication");
+                assert_eq!(
+                    resolved.workspaces[&id].availability,
+                    Availability::Ready,
+                    "{id}"
+                );
+                assert_eq!(
+                    registry.contains(&id),
+                    index % 2 == 0,
+                    "{id} mirror publication"
+                );
             }
             assert!(!resolved.workspaces.contains_key("ws-2"));
             assert!(!registry.contains("ws-2"), "a removal during the scan wins");
-            assert_eq!(resolved.workspaces["gone"].availability, Availability::Missing);
+            assert_eq!(
+                resolved.workspaces["gone"].availability,
+                Availability::Missing
+            );
             assert!(!registry.contains("gone"));
             let revision = registry.revision();
             service.resolve_boot_availability();
@@ -804,12 +885,19 @@ mod catalog_tests {
                 if registered {
                     service.register("ws", project.to_str().unwrap()).unwrap();
                 }
-                service.sync_desktop_local_projects(vec![workspace_catalog::DesktopLocalProject {
-                    workspace_id: "ws".into(),
-                    repo_root: project,
-                }]).unwrap();
-                service.observe_worktrees("ws", "digest".into(),
-                    std::time::Instant::now() + std::time::Duration::from_secs(5)).unwrap();
+                service
+                    .sync_desktop_local_projects(vec![workspace_catalog::DesktopLocalProject {
+                        workspace_id: "ws".into(),
+                        repo_root: project,
+                    }])
+                    .unwrap();
+                service
+                    .observe_worktrees(
+                        "ws",
+                        "digest".into(),
+                        std::time::Instant::now() + std::time::Duration::from_secs(5),
+                    )
+                    .unwrap();
                 let manager = service.worktree_manager("ws", false).unwrap();
                 // Also verify registry cleanup for a desktop-only catalog member.
                 registry.publish("ws".into(), manager);
@@ -818,7 +906,10 @@ mod catalog_tests {
 
                 service.unregister("ws").unwrap();
 
-                assert_eq!(service.worktree_manager("ws", false).err().as_deref(), Some("PROJECT_NOT_FOUND"));
+                assert_eq!(
+                    service.worktree_manager("ws", false).err().as_deref(),
+                    Some("PROJECT_NOT_FOUND")
+                );
                 assert!(!registry.contains("ws"));
                 let disk = workspace_catalog::load(&path).unwrap();
                 assert_eq!(disk.revision.0, revision + 1);
@@ -831,15 +922,23 @@ mod catalog_tests {
                 assert_eq!(event["workspaceId"], "ws");
                 service.unregister("ws").unwrap();
                 assert_eq!(service.catalog().unwrap().revision.0, revision + 1);
-                assert!(matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
+                assert!(matches!(
+                    events.try_recv(),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                ));
                 let restarted = DaemonWorkspaceService::new(WorkspaceRegistry::new(), path);
-                assert_eq!(restarted.worktree_manager("ws", false).err().as_deref(), Some("PROJECT_NOT_FOUND"));
+                assert_eq!(
+                    restarted.worktree_manager("ws", false).err().as_deref(),
+                    Some("PROJECT_NOT_FOUND")
+                );
                 drop(restarted);
                 drop(service);
                 root.close().unwrap();
             }
             Ok(())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -850,9 +949,13 @@ mod catalog_tests {
                 let path = root.path().join("data/catalog");
                 let mut catalog = Catalog::default();
                 if observation_only {
-                    catalog.worktree_observations.insert("ws".into(), "digest".into());
+                    catalog
+                        .worktree_observations
+                        .insert("ws".into(), "digest".into());
                 } else {
-                    catalog.ownership.insert("ws".into(), workspace_catalog::Ownership::default());
+                    catalog
+                        .ownership
+                        .insert("ws".into(), workspace_catalog::Ownership::default());
                 }
                 workspace_catalog::persist(&path, &catalog).unwrap();
                 let service = DaemonWorkspaceService::new(WorkspaceRegistry::new(), path.clone());
@@ -865,12 +968,17 @@ mod catalog_tests {
                 assert_eq!(events.try_recv().unwrap()["type"], "projectRemoved");
                 service.unregister("ws").unwrap();
                 assert_eq!(service.catalog().unwrap().revision.0, 1);
-                assert!(matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
+                assert!(matches!(
+                    events.try_recv(),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                ));
                 drop(service);
                 root.close().unwrap();
             }
             Ok(())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
     #[tokio::test]
     async fn r28_rust_one_unvalidatable_member_does_not_freeze_desktop_membership() {
@@ -881,22 +989,45 @@ mod catalog_tests {
             let added = home.join("added");
             fs::create_dir(&scratch).unwrap();
             fs::create_dir(&added).unwrap();
-            let service = DaemonWorkspaceService::new(WorkspaceRegistry::new(), home.join("data/catalog"));
-            let member = |id: &str, path: &std::path::Path| workspace_catalog::DesktopLocalProject {
-                workspace_id: id.into(), repo_root: path.to_path_buf(),
-            };
-            service.sync_desktop_local_projects(vec![member("scratch", &scratch)]).unwrap();
+            let service =
+                DaemonWorkspaceService::new(WorkspaceRegistry::new(), home.join("data/catalog"));
+            let member =
+                |id: &str, path: &std::path::Path| workspace_catalog::DesktopLocalProject {
+                    workspace_id: id.into(),
+                    repo_root: path.to_path_buf(),
+                };
+            service
+                .sync_desktop_local_projects(vec![member("scratch", &scratch)])
+                .unwrap();
             // A Git repository appears above the plain folder, so it no longer validates.
-            let status = std::process::Command::new("git").arg("init").arg("-q").arg(&home).status().unwrap();
+            let status = std::process::Command::new("git")
+                .arg("init")
+                .arg("-q")
+                .arg(&home)
+                .status()
+                .unwrap();
             assert!(status.success());
-            service.sync_desktop_local_projects(vec![member("scratch", &scratch), member("added", &added)]).unwrap();
+            service
+                .sync_desktop_local_projects(vec![
+                    member("scratch", &scratch),
+                    member("added", &added),
+                ])
+                .unwrap();
             let members = service.catalog().unwrap().desktop_local_projects.unwrap();
-            assert_eq!(members.iter().map(|m| m.workspace_id.as_str()).collect::<Vec<_>>(), vec!["scratch", "added"]);
+            assert_eq!(
+                members
+                    .iter()
+                    .map(|m| m.workspace_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["scratch", "added"]
+            );
             assert_eq!(members[0].repo_root, scratch);
             drop(service);
             root.close().unwrap();
             Ok(())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -909,9 +1040,12 @@ mod catalog_tests {
             let service = DaemonWorkspaceService::new(WorkspaceRegistry::new(), path.clone());
             service.register("legacy", plain.to_str().unwrap()).unwrap();
             let members = vec![workspace_catalog::DesktopLocalProject {
-                workspace_id: "offline".into(), repo_root: root.path().join("absent/repo"),
+                workspace_id: "offline".into(),
+                repo_root: root.path().join("absent/repo"),
             }];
-            service.sync_desktop_local_projects(members.clone()).unwrap();
+            service
+                .sync_desktop_local_projects(members.clone())
+                .unwrap();
             let revision = service.catalog().unwrap().revision;
             service.sync_desktop_local_projects(members).unwrap();
             assert_eq!(service.catalog().unwrap().revision, revision);
@@ -925,27 +1059,42 @@ mod catalog_tests {
             drop(restarted);
             root.close().unwrap();
             Ok(())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
     async fn desktop_snapshot_rejects_remote_duplicate_and_placeholder_without_mutation() {
         crate::ipc::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
-            let service = DaemonWorkspaceService::new(WorkspaceRegistry::new(), root.path().join("data/catalog"));
+            let service = DaemonWorkspaceService::new(
+                WorkspaceRegistry::new(),
+                root.path().join("data/catalog"),
+            );
             for id in ["ssh:remote", "daemon:remote", "default"] {
-                assert!(service.sync_desktop_local_projects(vec![workspace_catalog::DesktopLocalProject {
-                    workspace_id: id.into(), repo_root: root.path().join("missing"),
-                }]).is_err());
+                assert!(service
+                    .sync_desktop_local_projects(vec![workspace_catalog::DesktopLocalProject {
+                        workspace_id: id.into(),
+                        repo_root: root.path().join("missing"),
+                    }])
+                    .is_err());
             }
-            let member = workspace_catalog::DesktopLocalProject { workspace_id: "a".into(), repo_root: root.path().join("missing") };
-            assert!(service.sync_desktop_local_projects(vec![member.clone(), member]).is_err());
+            let member = workspace_catalog::DesktopLocalProject {
+                workspace_id: "a".into(),
+                repo_root: root.path().join("missing"),
+            };
+            assert!(service
+                .sync_desktop_local_projects(vec![member.clone(), member])
+                .is_err());
             assert!(service.catalog().unwrap().desktop_local_projects.is_none());
             assert_eq!(service.catalog().unwrap().revision.0, 0);
             drop(service);
             root.close().unwrap();
             Ok(())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -979,7 +1128,9 @@ mod catalog_tests {
             progress.unwrap().unwrap();
             assert!(worker_service.registry.contains("other"));
             Ok(())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         drop(service);
         crate::ipc::run_blocking(move || {
             root.close().unwrap();

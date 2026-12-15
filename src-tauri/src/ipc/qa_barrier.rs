@@ -47,12 +47,18 @@ pub async fn cmd_qa_native_recovery_snapshot<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
     mut snapshot: Value,
 ) -> Result<(), crate::ipc::IpcError> {
-    let channel = active_channel().ok_or_else(|| crate::ipc::IpcError::new(
-        crate::ipc::IpcErrorCode::IoError, "QA channel is inactive"))?;
+    let channel = active_channel().ok_or_else(|| {
+        crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::IoError, "QA channel is inactive")
+    })?;
     if let Ok(pos) = window.inner_position() {
         let origin = json!({ "x": pos.x as f64, "y": pos.y as f64 });
-        if let Some(bounds) = snapshot.get_mut("paneBounds").and_then(Value::as_object_mut) {
-            bounds.entry("windowOrigin").or_insert_with(|| origin.clone());
+        if let Some(bounds) = snapshot
+            .get_mut("paneBounds")
+            .and_then(Value::as_object_mut)
+        {
+            bounds
+                .entry("windowOrigin")
+                .or_insert_with(|| origin.clone());
         }
         if let Some(bounds) = snapshot
             .get_mut("snapshot")
@@ -68,14 +74,16 @@ pub async fn cmd_qa_native_recovery_snapshot<R: tauri::Runtime>(
             Some("response") => channel.write_requested_snapshot_response(snapshot),
             _ => channel.write_native_recovery_snapshot(snapshot),
         }
-    }).await
+    })
+    .await
 }
 
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
 #[tauri::command]
 pub async fn cmd_qa_native_recovery_event(event: Value) -> Result<Value, crate::ipc::IpcError> {
-    let channel = active_channel().ok_or_else(|| crate::ipc::IpcError::new(
-        crate::ipc::IpcErrorCode::IoError, "QA channel is inactive"))?;
+    let channel = active_channel().ok_or_else(|| {
+        crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::IoError, "QA channel is inactive")
+    })?;
     crate::ipc::run_blocking(move || channel.append_native_recovery_event(event)).await
 }
 
@@ -84,9 +92,13 @@ mod native_persist_receipt_tests {
     use super::*;
     fn tuple() -> crate::daemon::protocol::PaneAttachTuple {
         crate::daemon::protocol::PaneAttachTuple {
-            backend_session_id: "backend".into(), incarnation: Some("incarnation".into()),
-            daemon_epoch: "epoch".into(), frontend_session_id: "frontend".into(),
-            pane_identity: "pane".into(), binding_key: "binding".into(), attempt_generation: 2,
+            backend_session_id: "backend".into(),
+            incarnation: Some("incarnation".into()),
+            daemon_epoch: "epoch".into(),
+            frontend_session_id: "frontend".into(),
+            pane_identity: "pane".into(),
+            binding_key: "binding".into(),
+            attempt_generation: 2,
         }
     }
     fn channel(root: &std::path::Path) -> QaBarrierChannel {
@@ -101,13 +113,17 @@ mod native_persist_receipt_tests {
         let channel = channel(root.path());
         std::fs::create_dir(root.path().join("receipts")).unwrap();
         channel.append_native_binding_persisted(&tuple()).unwrap();
-        let bytes = std::fs::read_to_string(root.path().join("receipts/native-events.jsonl")).unwrap();
+        let bytes =
+            std::fs::read_to_string(root.path().join("receipts/native-events.jsonl")).unwrap();
         let receipt: Value = serde_json::from_str(bytes.trim()).unwrap();
         assert_eq!(receipt["runId"], "run");
         assert_eq!(receipt["operationId"], "operation");
         assert_eq!(receipt["producerPid"], std::process::id());
         assert_eq!(receipt["kind"], "binding-persisted");
-        assert_eq!(receipt["attachTuple"], serde_json::to_value(tuple()).unwrap());
+        assert_eq!(
+            receipt["attachTuple"],
+            serde_json::to_value(tuple()).unwrap()
+        );
     }
     #[test]
     fn current_snapshot_is_atomic_and_contains_measured_fields_and_full_tuple() {
@@ -120,7 +136,10 @@ mod native_persist_receipt_tests {
             "paneBounds": { "x": 0.0, "y": 0.0, "width": 80.0, "height": 24.0, "scaleFactor": 2.0,
                 "inputPoint": { "x": 40.0, "y": 50.0 }, "focusedInputPoint": { "x": 38.0, "y": 48.0 } } });
         channel.write_native_recovery_snapshot(snapshot).unwrap();
-        let receipt: Value = serde_json::from_slice(&std::fs::read(root.path().join("receipts/native-current.json")).unwrap()).unwrap();
+        let receipt: Value = serde_json::from_slice(
+            &std::fs::read(root.path().join("receipts/native-current.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(receipt["runId"], "run");
         assert_eq!(receipt["operationId"], "operation");
         assert_eq!(receipt["attachTuple"]["backendSessionId"], "backend");
@@ -147,7 +166,8 @@ mod native_persist_receipt_tests {
         let event = json!({ "kind": "attach-complete", "attachTuple": serde_json::to_value(tuple()).unwrap(),
             "producerComponent": "native-frontend-attach", "payload": { "sessionId": "backend" } });
         channel.append_native_recovery_event(event).unwrap();
-        let line = std::fs::read_to_string(root.path().join("receipts/native-events.jsonl")).unwrap();
+        let line =
+            std::fs::read_to_string(root.path().join("receipts/native-events.jsonl")).unwrap();
         let receipt: Value = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(receipt["kind"], "attach-complete");
         assert_eq!(receipt["attachTuple"]["attemptGeneration"], 2);
@@ -158,15 +178,31 @@ mod native_persist_receipt_tests {
         let root = tempfile::tempdir().unwrap();
         let channel = channel(root.path());
         std::fs::create_dir(root.path().join("receipts")).unwrap();
-        let first = channel.append_native_recovery_event(json!({ "kind": "focus", "attachTuple": serde_json::to_value(tuple()).unwrap(),
-            "producerComponent": "native-frontend-focus" })).unwrap();
+        let first = channel
+            .append_native_recovery_event(
+                json!({ "kind": "focus", "attachTuple": serde_json::to_value(tuple()).unwrap(),
+            "producerComponent": "native-frontend-focus" }),
+            )
+            .unwrap();
         let second = channel.append_native_recovery_event(json!({ "kind": "output-published", "attachTuple": serde_json::to_value(tuple()).unwrap(),
             "producerComponent": "native-frontend-terminal-output" })).unwrap();
-        assert_eq!(first["path"], root.path().join("receipts/native-events.jsonl").to_string_lossy().as_ref());
+        assert_eq!(
+            first["path"],
+            root.path()
+                .join("receipts/native-events.jsonl")
+                .to_string_lossy()
+                .as_ref()
+        );
         assert_eq!(first["lineIndex"], 0);
         assert_eq!(second["lineIndex"], 1);
         assert_eq!(second["event"]["kind"], "output-published");
-        assert_eq!(std::fs::read_to_string(root.path().join("receipts/native-events.jsonl")).unwrap().lines().count(), 2);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("receipts/native-events.jsonl"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
     }
     #[test]
     fn snapshot_missing_separate_active_or_focused_point_is_refused() {
@@ -185,14 +221,18 @@ mod native_persist_receipt_tests {
         let channel = channel(root.path());
         assert!(channel.append_native_binding_persisted(&tuple()).is_err());
         std::fs::create_dir(root.path().join("receipts")).unwrap();
-        let mut incomplete = tuple(); incomplete.incarnation = None;
-        assert!(channel.append_native_binding_persisted(&incomplete).is_err());
+        let mut incomplete = tuple();
+        incomplete.incarnation = None;
+        assert!(channel
+            .append_native_binding_persisted(&incomplete)
+            .is_err());
         assert!(!root.path().join("receipts/native-events.jsonl").exists());
     }
     #[test]
     fn absent_operation_is_not_acknowledged() {
         let root = tempfile::tempdir().unwrap();
-        let mut channel = channel(root.path()); channel.operation_nonce = None;
+        let mut channel = channel(root.path());
+        channel.operation_nonce = None;
         assert!(channel.append_native_binding_persisted(&tuple()).is_err());
     }
     fn snapshot_request(channel: &QaBarrierChannel, id: &str, pane: &str) -> Value {
@@ -200,15 +240,22 @@ mod native_persist_receipt_tests {
         target["paneIdentity"] = json!(pane);
         let request = json!({ "runId": "run", "operationId": "operation", "requestId": id,
             "attachTuple": target, "timeoutMs": 5000 });
-        write_json_atomic(channel.dir(), &format!("native-snapshot-{id}.request.json"), &request).unwrap();
+        write_json_atomic(
+            channel.dir(),
+            &format!("native-snapshot-{id}.request.json"),
+            &request,
+        )
+        .unwrap();
         request
     }
     #[test]
     fn requested_snapshots_keep_exact_target_responses_independent() {
         let root = tempfile::tempdir().unwrap();
         let channel = channel(root.path());
-        for (id, pane) in [("00000000-0000-4000-8000-000000000001", "first"),
-            ("00000000-0000-4000-8000-000000000002", "second")] {
+        for (id, pane) in [
+            ("00000000-0000-4000-8000-000000000001", "first"),
+            ("00000000-0000-4000-8000-000000000002", "second"),
+        ] {
             let mut response = snapshot_request(&channel, id, pane);
             response["status"] = json!("ok");
             response["snapshot"] = json!({ "attachTuple": response["attachTuple"], "producerComponent": "native-frontend-snapshot",
@@ -216,12 +263,24 @@ mod native_persist_receipt_tests {
                 "focus": { "focused": false, "paneIdentity": "actual", "inputPoint": { "x": 40, "y": 50 } },
                 "paneBounds": { "x": 0, "y": 0, "width": 80, "height": 60, "scaleFactor": 1,
                     "inputPoint": { "x": 20, "y": 30 }, "focusedInputPoint": { "x": 40, "y": 50 } } });
-            channel.write_requested_snapshot_response(response.clone()).unwrap();
+            channel
+                .write_requested_snapshot_response(response.clone())
+                .unwrap();
             assert!(channel.write_requested_snapshot_response(response).is_err());
         }
-        for (id, pane) in [("00000000-0000-4000-8000-000000000001", "first"),
-            ("00000000-0000-4000-8000-000000000002", "second")] {
-            let packet: Value = serde_json::from_slice(&std::fs::read(channel.dir().join(format!("native-snapshot-{id}.response.json"))).unwrap()).unwrap();
+        for (id, pane) in [
+            ("00000000-0000-4000-8000-000000000001", "first"),
+            ("00000000-0000-4000-8000-000000000002", "second"),
+        ] {
+            let packet: Value = serde_json::from_slice(
+                &std::fs::read(
+                    channel
+                        .dir()
+                        .join(format!("native-snapshot-{id}.response.json")),
+                )
+                .unwrap(),
+            )
+            .unwrap();
             assert_eq!(packet["attachTuple"]["paneIdentity"], pane);
             assert_eq!(packet["snapshot"]["focus"]["paneIdentity"], "actual");
             assert_eq!(packet["requestId"], id);
@@ -242,7 +301,15 @@ mod native_persist_receipt_tests {
             assert!(channel.write_requested_snapshot_response(foreign).is_err());
         }
         channel.write_requested_snapshot_response(response).unwrap();
-        let packet: Value = serde_json::from_slice(&std::fs::read(channel.dir().join(format!("native-snapshot-{id}.response.json"))).unwrap()).unwrap();
+        let packet: Value = serde_json::from_slice(
+            &std::fs::read(
+                channel
+                    .dir()
+                    .join(format!("native-snapshot-{id}.response.json")),
+            )
+            .unwrap(),
+        )
+        .unwrap();
         assert_eq!(packet["status"], "refused");
         assert_eq!(packet["code"], "SNAPSHOT_TIMEOUT");
     }
@@ -250,11 +317,21 @@ mod native_persist_receipt_tests {
     fn old_listener_cleanup_cannot_remove_new_ready_listener() {
         let root = tempfile::tempdir().unwrap();
         let channel = channel(root.path());
-        channel.snapshot_listener_ready(&json!({ "qaSnapshotAction": "ready", "listenerId": "new" })).unwrap();
-        channel.snapshot_listener_ready(&json!({ "qaSnapshotAction": "unready", "listenerId": "old" })).unwrap();
-        assert!(channel.correlated_control("native-snapshot", "listener-ready.json").is_some());
-        channel.snapshot_listener_ready(&json!({ "qaSnapshotAction": "unready", "listenerId": "new" })).unwrap();
-        assert!(channel.correlated_control("native-snapshot", "listener-ready.json").is_none());
+        channel
+            .snapshot_listener_ready(&json!({ "qaSnapshotAction": "ready", "listenerId": "new" }))
+            .unwrap();
+        channel
+            .snapshot_listener_ready(&json!({ "qaSnapshotAction": "unready", "listenerId": "old" }))
+            .unwrap();
+        assert!(channel
+            .correlated_control("native-snapshot", "listener-ready.json")
+            .is_some());
+        channel
+            .snapshot_listener_ready(&json!({ "qaSnapshotAction": "unready", "listenerId": "new" }))
+            .unwrap();
+        assert!(channel
+            .correlated_control("native-snapshot", "listener-ready.json")
+            .is_none());
     }
     #[test]
     fn concurrent_appends_are_complete_lines() {
@@ -267,14 +344,18 @@ mod native_persist_receipt_tests {
                 scope.spawn(move || channel.append_native_binding_persisted(&tuple()).unwrap());
             }
         });
-        let bytes = std::fs::read_to_string(root.path().join("receipts/native-events.jsonl")).unwrap();
+        let bytes =
+            std::fs::read_to_string(root.path().join("receipts/native-events.jsonl")).unwrap();
         assert_eq!(bytes.lines().count(), 4);
         for line in bytes.lines() {
             let receipt: Value = serde_json::from_str(line).unwrap();
-            assert_eq!(receipt["attachTuple"], serde_json::to_value(tuple()).unwrap());
+            assert_eq!(
+                receipt["attachTuple"],
+                serde_json::to_value(tuple()).unwrap()
+            );
         }
     }
- 
+
     #[test]
     fn snapshot_validation_accepts_window_origin() {
         let root = tempfile::tempdir().unwrap();
@@ -327,8 +408,9 @@ mod native_persist_receipt_tests {
 pub async fn cmd_qa_native_binding_persisted(
     attach_tuple: crate::daemon::protocol::PaneAttachTuple,
 ) -> Result<(), crate::ipc::IpcError> {
-    let channel = active_channel().ok_or_else(|| crate::ipc::IpcError::new(
-        crate::ipc::IpcErrorCode::IoError, "QA channel is inactive"))?;
+    let channel = active_channel().ok_or_else(|| {
+        crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::IoError, "QA channel is inactive")
+    })?;
     crate::ipc::run_blocking(move || channel.append_native_binding_persisted(&attach_tuple)).await
 }
 /// Runner contract: the operation nonce is handed to the product through the
@@ -475,7 +557,8 @@ pub fn parse_fixture_kinds(raw: Option<&str>) -> Result<Vec<QaFixtureKind>, Stri
         if name.is_empty() {
             continue;
         }
-        let kind = QaFixtureKind::parse(name).ok_or_else(|| format!("unknown fixture kind '{name}'"))?;
+        let kind =
+            QaFixtureKind::parse(name).ok_or_else(|| format!("unknown fixture kind '{name}'"))?;
         if !kinds.contains(&kind) {
             kinds.push(kind);
         }
@@ -729,7 +812,11 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn write_json_atomic(dir: &std::path::Path, file: &str, value: &Value) -> std::io::Result<()> {
+pub(crate) fn write_json_atomic(
+    dir: &std::path::Path,
+    file: &str,
+    value: &Value,
+) -> std::io::Result<()> {
     let tmp = dir.join(format!(".{file}.tmp-{}", std::process::id()));
     std::fs::write(&tmp, serde_json::to_vec_pretty(value).unwrap_or_default())?;
     std::fs::rename(tmp, dir.join(file))
@@ -737,109 +824,229 @@ pub(crate) fn write_json_atomic(dir: &std::path::Path, file: &str, value: &Value
 
 impl QaBarrierChannel {
     fn snapshot_listener_ready(&self, observation: &Value) -> Result<(), crate::ipc::IpcError> {
-        let _guard = NATIVE_EVENT_WRITE.lock().map_err(|_| crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::IoError, "Snapshot listener writer poisoned"))?;
+        let _guard = NATIVE_EVENT_WRITE.lock().map_err(|_| {
+            crate::ipc::IpcError::new(
+                crate::ipc::IpcErrorCode::IoError,
+                "Snapshot listener writer poisoned",
+            )
+        })?;
         if observation["qaSnapshotAction"] == "unready" {
-            if self.correlated_control("native-snapshot", "listener-ready.json")
-                .is_some_and(|current| current["listenerId"] == observation["listenerId"]) {
+            if self
+                .correlated_control("native-snapshot", "listener-ready.json")
+                .is_some_and(|current| current["listenerId"] == observation["listenerId"])
+            {
                 std::fs::remove_file(self.dir.join("native-snapshot.listener-ready.json"))
-                    .map_err(|error| crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::IoError, error.to_string()))?;
+                    .map_err(|error| {
+                        crate::ipc::IpcError::new(
+                            crate::ipc::IpcErrorCode::IoError,
+                            error.to_string(),
+                        )
+                    })?;
             }
             return Ok(());
         }
-        write_json_atomic(&self.dir, "native-snapshot.listener-ready.json", &json!({
-            "runId": self.run_id, "operationId": self.operation_id(), "producerPid": self.pid,
-            "listenerId": observation["listenerId"],
-        })).map_err(|error| crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::IoError, error.to_string()))
+        write_json_atomic(
+            &self.dir,
+            "native-snapshot.listener-ready.json",
+            &json!({
+                "runId": self.run_id, "operationId": self.operation_id(), "producerPid": self.pid,
+                "listenerId": observation["listenerId"],
+            }),
+        )
+        .map_err(|error| {
+            crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::IoError, error.to_string())
+        })
     }
 
     fn snapshot_response_path(&self, request: &Value) -> Option<PathBuf> {
         let id = request.get("requestId")?.as_str()?;
-        if uuid::Uuid::parse_str(id).ok()?.to_string() != id { return None; }
+        if uuid::Uuid::parse_str(id).ok()?.to_string() != id {
+            return None;
+        }
         Some(self.dir.join(format!("native-snapshot-{id}.response.json")))
     }
 
-    fn write_requested_snapshot_response(&self, response: Value) -> Result<(), crate::ipc::IpcError> {
-        let error = |message: &str| crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::IoError, message);
-        let id = response.get("requestId").and_then(Value::as_str).ok_or_else(|| error("Snapshot request ID absent"))?;
-        if uuid::Uuid::parse_str(id).ok().map(|value| value.to_string()).as_deref() != Some(id) {
+    fn write_requested_snapshot_response(
+        &self,
+        response: Value,
+    ) -> Result<(), crate::ipc::IpcError> {
+        let error =
+            |message: &str| crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::IoError, message);
+        let id = response
+            .get("requestId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| error("Snapshot request ID absent"))?;
+        if uuid::Uuid::parse_str(id)
+            .ok()
+            .map(|value| value.to_string())
+            .as_deref()
+            != Some(id)
+        {
             return Err(error("Invalid snapshot request ID"));
         }
-        let request = self.correlated_control(&format!("native-snapshot-{id}"), "request.json")
+        let request = self
+            .correlated_control(&format!("native-snapshot-{id}"), "request.json")
             .ok_or_else(|| error("Snapshot request is absent or foreign"))?;
-        let path = self.snapshot_response_path(&request).ok_or_else(|| error("Invalid snapshot request ID"))?;
-        if response["runId"] != request["runId"] || response["operationId"] != request["operationId"] ||
-            response["requestId"] != request["requestId"] || response["attachTuple"] != request["attachTuple"] {
+        let path = self
+            .snapshot_response_path(&request)
+            .ok_or_else(|| error("Invalid snapshot request ID"))?;
+        if response["runId"] != request["runId"]
+            || response["operationId"] != request["operationId"]
+            || response["requestId"] != request["requestId"]
+            || response["attachTuple"] != request["attachTuple"]
+        {
             return Err(error("Snapshot response correlation mismatch"));
         }
-        let _guard = NATIVE_EVENT_WRITE.lock().map_err(|_| error("Snapshot response writer poisoned"))?;
-        if path.exists() { return Err(error("Snapshot request already settled")); }
+        let _guard = NATIVE_EVENT_WRITE
+            .lock()
+            .map_err(|_| error("Snapshot response writer poisoned"))?;
+        if path.exists() {
+            return Err(error("Snapshot request already settled"));
+        }
         if response["status"] == "ok" {
             self.validate_native_tuple(&request["attachTuple"])?;
             let snapshot = &response["snapshot"];
-            if snapshot["attachTuple"] != request["attachTuple"] ||
-                snapshot["focus"]["paneIdentity"].as_str().is_none_or(str::is_empty) ||
-                snapshot["focus"]["inputPoint"].get("x").and_then(Value::as_f64).is_none() ||
-                snapshot["focus"]["inputPoint"].get("y").and_then(Value::as_f64).is_none() ||
-                snapshot["focus"]["inputPoint"] != snapshot["paneBounds"]["focusedInputPoint"] ||
-                snapshot["target"]["inputPoint"] != snapshot["paneBounds"]["inputPoint"] ||
-                snapshot["focus"]["focused"].as_bool() != Some(snapshot["focus"]["paneIdentity"] == request["attachTuple"]["paneIdentity"]) {
-                return Err(error("Snapshot lacks exact target or measured focus identity"));
+            if snapshot["attachTuple"] != request["attachTuple"]
+                || snapshot["focus"]["paneIdentity"]
+                    .as_str()
+                    .is_none_or(str::is_empty)
+                || snapshot["focus"]["inputPoint"]
+                    .get("x")
+                    .and_then(Value::as_f64)
+                    .is_none()
+                || snapshot["focus"]["inputPoint"]
+                    .get("y")
+                    .and_then(Value::as_f64)
+                    .is_none()
+                || snapshot["focus"]["inputPoint"] != snapshot["paneBounds"]["focusedInputPoint"]
+                || snapshot["target"]["inputPoint"] != snapshot["paneBounds"]["inputPoint"]
+                || snapshot["focus"]["focused"].as_bool()
+                    != Some(
+                        snapshot["focus"]["paneIdentity"] == request["attachTuple"]["paneIdentity"],
+                    )
+            {
+                return Err(error(
+                    "Snapshot lacks exact target or measured focus identity",
+                ));
             }
             // Apply the same strict point/bounds gates without touching the
             // legacy last-writer file. Request responses are independent.
             self.validate_recovery_snapshot(snapshot)?;
-        } else if response["status"] != "refused" || response["code"].as_str().is_none_or(str::is_empty) {
+        } else if response["status"] != "refused"
+            || response["code"].as_str().is_none_or(str::is_empty)
+        {
             return Err(error("Snapshot response requires success or typed refusal"));
         }
         let mut packet = response;
         packet["producerPid"] = json!(self.pid);
         packet["producer"] = json!(PRODUCER_ID);
-        packet.as_object_mut().ok_or_else(|| error("Invalid snapshot response"))?.remove("qaSnapshotAction");
-        write_json_atomic(&self.dir, path.file_name().and_then(|name| name.to_str()).ok_or_else(|| error("Invalid snapshot path"))?, &packet)
-            .map_err(|cause| error(&cause.to_string()))
+        packet
+            .as_object_mut()
+            .ok_or_else(|| error("Invalid snapshot response"))?
+            .remove("qaSnapshotAction");
+        write_json_atomic(
+            &self.dir,
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| error("Invalid snapshot path"))?,
+            &packet,
+        )
+        .map_err(|cause| error(&cause.to_string()))
     }
 
     fn validate_native_tuple(&self, tuple: &Value) -> Result<String, crate::ipc::IpcError> {
         use crate::ipc::{IpcError, IpcErrorCode};
         let error = |message: String| IpcError::new(IpcErrorCode::IoError, message);
-        let operation = self.operation_id().ok_or_else(|| error("QA operation is absent".into()))?;
-        let fields = ["backendSessionId", "incarnation", "daemonEpoch", "frontendSessionId", "paneIdentity", "bindingKey", "attemptGeneration"];
-        if fields.iter().any(|field| tuple.get(field).is_none_or(Value::is_null)) ||
-            fields[..6].iter().any(|field| tuple.get(field).and_then(Value::as_str).is_none_or(str::is_empty)) ||
-            tuple.get("attemptGeneration").and_then(Value::as_u64).is_none() {
-            return Err(error("Native QA observation requires the complete seven-field attach tuple".into()));
+        let operation = self
+            .operation_id()
+            .ok_or_else(|| error("QA operation is absent".into()))?;
+        let fields = [
+            "backendSessionId",
+            "incarnation",
+            "daemonEpoch",
+            "frontendSessionId",
+            "paneIdentity",
+            "bindingKey",
+            "attemptGeneration",
+        ];
+        if fields
+            .iter()
+            .any(|field| tuple.get(field).is_none_or(Value::is_null))
+            || fields[..6].iter().any(|field| {
+                tuple
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+            })
+            || tuple
+                .get("attemptGeneration")
+                .and_then(Value::as_u64)
+                .is_none()
+        {
+            return Err(error(
+                "Native QA observation requires the complete seven-field attach tuple".into(),
+            ));
         }
         if self.dir.file_name().and_then(|name| name.to_str()) != Some("barriers") {
-            return Err(error("Native QA observation requires the isolated barriers directory".into()));
+            return Err(error(
+                "Native QA observation requires the isolated barriers directory".into(),
+            ));
         }
         Ok(operation)
     }
 
     fn native_receipts_dir(&self) -> Result<PathBuf, crate::ipc::IpcError> {
         use crate::ipc::{IpcError, IpcErrorCode};
-        let parent = self.dir.parent().ok_or_else(|| IpcError::new(IpcErrorCode::IoError, "QA profile is absent"))?;
+        let parent = self
+            .dir
+            .parent()
+            .ok_or_else(|| IpcError::new(IpcErrorCode::IoError, "QA profile is absent"))?;
         Ok(parent.join("receipts"))
     }
 
     fn validate_recovery_snapshot(&self, snapshot: &Value) -> Result<(), crate::ipc::IpcError> {
         use crate::ipc::{IpcError, IpcErrorCode};
         let error = |message: String| IpcError::new(IpcErrorCode::IoError, message);
-        let tuple = snapshot.get("attachTuple").ok_or_else(|| error("Native snapshot attach tuple is absent".into()))?;
+        let tuple = snapshot
+            .get("attachTuple")
+            .ok_or_else(|| error("Native snapshot attach tuple is absent".into()))?;
         self.validate_native_tuple(tuple)?;
         let target = snapshot.get("target").and_then(|v| v.get("inputPoint"));
         let bounds = snapshot.get("paneBounds");
         let focus = snapshot.get("focus");
-        let point = |value: Option<&Value>| value.is_some_and(|p| p.get("x").and_then(Value::as_f64).is_some() && p.get("y").and_then(Value::as_f64).is_some());
-        let bounds_valid = bounds.is_some_and(|b| ["x", "y", "width", "height", "scaleFactor"].iter().all(|k| b.get(*k).and_then(Value::as_f64).is_some()));
-        if !point(target) || !bounds_valid || !focus.is_some_and(|f| f.get("focused").and_then(Value::as_bool).is_some()) ||
-            !point(bounds.and_then(|b| b.get("inputPoint"))) || !point(bounds.and_then(|b| b.get("focusedInputPoint"))) {
+        let point = |value: Option<&Value>| {
+            value.is_some_and(|p| {
+                p.get("x").and_then(Value::as_f64).is_some()
+                    && p.get("y").and_then(Value::as_f64).is_some()
+            })
+        };
+        let bounds_valid = bounds.is_some_and(|b| {
+            ["x", "y", "width", "height", "scaleFactor"]
+                .iter()
+                .all(|k| b.get(*k).and_then(Value::as_f64).is_some())
+        });
+        if !point(target)
+            || !bounds_valid
+            || !focus.is_some_and(|f| f.get("focused").and_then(Value::as_bool).is_some())
+            || !point(bounds.and_then(|b| b.get("inputPoint")))
+            || !point(bounds.and_then(|b| b.get("focusedInputPoint")))
+        {
             return Err(error("Native snapshot requires measured target, active pane and focused pane input points, pane bounds and focus state".into()));
         }
-        if focus.and_then(|f| f.get("focused")).and_then(Value::as_bool) == Some(true) &&
-            !point(focus.and_then(|f| f.get("inputPoint"))) {
-            return Err(error("Focused native pane requires its measured focus input point".into()));
+        if focus
+            .and_then(|f| f.get("focused"))
+            .and_then(Value::as_bool)
+            == Some(true)
+            && !point(focus.and_then(|f| f.get("inputPoint")))
+        {
+            return Err(error(
+                "Focused native pane requires its measured focus input point".into(),
+            ));
         }
-        snapshot.get("producerComponent").and_then(Value::as_str).filter(|v| !v.is_empty())
+        snapshot
+            .get("producerComponent")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
             .ok_or_else(|| error("Native snapshot producer component is absent".into()))?;
         Ok(())
     }
@@ -850,39 +1057,73 @@ impl QaBarrierChannel {
         let operation = self.validate_native_tuple(tuple)?;
         let focus = snapshot.get("focus");
         let component = &snapshot["producerComponent"];
-        let error = |message: String| crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::IoError, message);
+        let error =
+            |message: String| crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::IoError, message);
         let payload = json!({ "runId": self.run_id, "operationId": operation,
             "producer": PRODUCER_ID, "producerPid": self.pid,
             "producerComponent": component, "kind": "current-binding",
             "attachTuple": tuple, "target": snapshot["target"], "focus": focus.unwrap(), "paneBounds": snapshot["paneBounds"] });
-        let _guard = NATIVE_EVENT_WRITE.lock().map_err(|_| error("Native receipt writer poisoned".into()))?;
-        write_json_atomic(&self.native_receipts_dir().map_err(|e| error(e.to_string()))?, "native-current.json", &payload)
-            .map_err(|cause| error(cause.to_string()))
+        let _guard = NATIVE_EVENT_WRITE
+            .lock()
+            .map_err(|_| error("Native receipt writer poisoned".into()))?;
+        write_json_atomic(
+            &self
+                .native_receipts_dir()
+                .map_err(|e| error(e.to_string()))?,
+            "native-current.json",
+            &payload,
+        )
+        .map_err(|cause| error(cause.to_string()))
     }
 
     fn append_native_recovery_event(&self, event: Value) -> Result<Value, crate::ipc::IpcError> {
         use crate::ipc::{IpcError, IpcErrorCode};
         use std::io::Write;
         let error = |message: String| IpcError::new(IpcErrorCode::IoError, message);
-        let kind = event.get("kind").and_then(Value::as_str).filter(|v| !v.is_empty())
+        let kind = event
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
             .ok_or_else(|| error("Native event kind is absent".into()))?;
-        let tuple = event.get("attachTuple").ok_or_else(|| error("Native event attach tuple is absent".into()))?;
+        let tuple = event
+            .get("attachTuple")
+            .ok_or_else(|| error("Native event attach tuple is absent".into()))?;
         let operation = self.validate_native_tuple(tuple)?;
-        let component = event.get("producerComponent").and_then(Value::as_str).filter(|v| !v.is_empty())
+        let component = event
+            .get("producerComponent")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
             .ok_or_else(|| error("Native event producer component is absent".into()))?;
-        let path = self.native_receipts_dir().map_err(|e| error(e.to_string()))?.join("native-events.jsonl");
-        let _guard = NATIVE_EVENT_WRITE.lock().map_err(|_| error("Native receipt writer poisoned".into()))?;
-        let mut file = std::fs::OpenOptions::new().read(true).append(true).create(true)
-            .open(&path).map_err(|cause| error(cause.to_string()))?;
+        let path = self
+            .native_receipts_dir()
+            .map_err(|e| error(e.to_string()))?
+            .join("native-events.jsonl");
+        let _guard = NATIVE_EVENT_WRITE
+            .lock()
+            .map_err(|_| error("Native receipt writer poisoned".into()))?;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(&path)
+            .map_err(|cause| error(cause.to_string()))?;
         let mut existing = String::new();
-        std::io::Read::read_to_string(&mut file, &mut existing).map_err(|cause| error(cause.to_string()))?;
+        std::io::Read::read_to_string(&mut file, &mut existing)
+            .map_err(|cause| error(cause.to_string()))?;
         let line_index = existing.lines().count();
         let mut payload = json!({ "runId": self.run_id, "operationId": operation,
             "producer": PRODUCER_ID, "producerPid": self.pid, "producerComponent": component,
             "kind": kind, "attachTuple": tuple, "payload": event.get("payload"),
             "lineIndex": line_index });
         if let Some(obj) = payload.as_object_mut() {
-            for key in ["active", "outcome", "attempt", "bytes", "mutationId", "target"] {
+            for key in [
+                "active",
+                "outcome",
+                "attempt",
+                "bytes",
+                "mutationId",
+                "target",
+            ] {
                 if let Some(val) = event.get(key) {
                     obj.insert(key.to_string(), val.clone());
                 }
@@ -894,8 +1135,10 @@ impl QaBarrierChannel {
             }
         }
         use std::io::Seek;
-        file.seek(std::io::SeekFrom::End(0)).map_err(|cause| error(cause.to_string()))?;
-        file.write_all(format!("{payload}\n").as_bytes()).map_err(|cause| error(cause.to_string()))?;
+        file.seek(std::io::SeekFrom::End(0))
+            .map_err(|cause| error(cause.to_string()))?;
+        file.write_all(format!("{payload}\n").as_bytes())
+            .map_err(|cause| error(cause.to_string()))?;
         file.sync_all().map_err(|cause| error(cause.to_string()))?;
         Ok(json!({ "path": path, "lineIndex": line_index, "event": payload }))
     }
@@ -907,25 +1150,50 @@ impl QaBarrierChannel {
         use crate::ipc::{IpcError, IpcErrorCode};
         use std::io::Write;
         let error = |message: String| IpcError::new(IpcErrorCode::IoError, message);
-        let operation = self.operation_id().ok_or_else(|| error("QA operation is absent".into()))?;
-        if [&tuple.backend_session_id, &tuple.daemon_epoch, &tuple.frontend_session_id,
-            &tuple.pane_identity, &tuple.binding_key].iter().any(|value| value.trim().is_empty()) ||
-            tuple.incarnation.as_ref().map_or(true, |value| value.trim().is_empty()) {
-            return Err(error("Native receipt requires the complete attach tuple".into()));
+        let operation = self
+            .operation_id()
+            .ok_or_else(|| error("QA operation is absent".into()))?;
+        if [
+            &tuple.backend_session_id,
+            &tuple.daemon_epoch,
+            &tuple.frontend_session_id,
+            &tuple.pane_identity,
+            &tuple.binding_key,
+        ]
+        .iter()
+        .any(|value| value.trim().is_empty())
+            || tuple
+                .incarnation
+                .as_ref()
+                .map_or(true, |value| value.trim().is_empty())
+        {
+            return Err(error(
+                "Native receipt requires the complete attach tuple".into(),
+            ));
         }
         if self.dir.file_name().and_then(|name| name.to_str()) != Some("barriers") {
-            return Err(error("Native receipt requires the isolated barriers directory".into()));
+            return Err(error(
+                "Native receipt requires the isolated barriers directory".into(),
+            ));
         }
-        let parent = self.dir.parent().ok_or_else(|| error("QA profile is absent".into()))?;
-        let _guard = NATIVE_EVENT_WRITE.lock().map_err(|_| error("Native receipt writer poisoned".into()))?;
+        let parent = self
+            .dir
+            .parent()
+            .ok_or_else(|| error("QA profile is absent".into()))?;
+        let _guard = NATIVE_EVENT_WRITE
+            .lock()
+            .map_err(|_| error("Native receipt writer poisoned".into()))?;
         let payload = json!({ "runId": self.run_id, "operationId": operation,
             "producer": PRODUCER_ID, "producerPid": self.pid,
             "producerComponent": "native-persistence-completion", "kind": "binding-persisted",
             "attachTuple": tuple });
-        let mut file = std::fs::OpenOptions::new().append(true).create(true)
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
             .open(parent.join("receipts").join("native-events.jsonl"))
             .map_err(|cause| error(cause.to_string()))?;
-        file.write_all(format!("{payload}\n").as_bytes()).map_err(|cause| error(cause.to_string()))?;
+        file.write_all(format!("{payload}\n").as_bytes())
+            .map_err(|cause| error(cause.to_string()))?;
         file.sync_all().map_err(|cause| error(cause.to_string()))?;
         Ok(())
     }
@@ -1054,12 +1322,10 @@ impl QaBarrierChannel {
     /// Checks if an armed barrier targets a specific backend session ID.
     /// Explicitly rejects None => false: missing targetBackendSessionId does NOT match any pane!
     pub fn matches_target_session(&self, barrier_name: &str, session_id: &str) -> bool {
-        match self
-            .arms
-            .lock()
-            .ok()
-            .and_then(|a| a.get(barrier_name).and_then(|s| s.target_backend_session_id.clone()))
-        {
+        match self.arms.lock().ok().and_then(|a| {
+            a.get(barrier_name)
+                .and_then(|s| s.target_backend_session_id.clone())
+        }) {
             Some(ref target) => target == session_id,
             None => false,
         }
@@ -1267,7 +1533,11 @@ impl QaBarrierChannel {
                         "reason": "run-or-operation-identity-mismatch",
                     });
                     let _ = crate::ipc::run_blocking(move || {
-                        Ok(write_json_atomic(&rejected_dir, &rejected_file, &rejected_value))
+                        Ok(write_json_atomic(
+                            &rejected_dir,
+                            &rejected_file,
+                            &rejected_value,
+                        ))
                     })
                     .await;
                 }
@@ -1288,13 +1558,7 @@ impl QaBarrierChannel {
         })
     }
 
-    pub(crate) fn write_held(
-        &self,
-        spec: &ArmSpec,
-        session_id: &str,
-        stage: &str,
-        extra: Value,
-    ) {
+    pub(crate) fn write_held(&self, spec: &ArmSpec, session_id: &str, stage: &str, extra: Value) {
         let mut payload = self.correlation(spec);
         payload["name"] = json!(spec.name);
         payload["sessionId"] = json!(session_id);
@@ -1345,7 +1609,10 @@ impl QaBarrierChannel {
             }
         }
         use std::io::Write as _;
-        let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
         else {
             return;
         };
@@ -1631,7 +1898,9 @@ pub async fn collect_gui_fixture_sessions<H: SurfaceHostObservations>(
         if let Some(refusal) = classification.refusal {
             inventory.refused.push(format!(
                 "{session_id}: intended {} refused: {refusal}",
-                intended.map(QaFixtureKind::as_str).unwrap_or("observed-kind")
+                intended
+                    .map(QaFixtureKind::as_str)
+                    .unwrap_or("observed-kind")
             ));
         }
         inventory.sessions.push(QaFixtureSession {
@@ -1940,61 +2209,118 @@ pub fn start_gui_boot_channel<R: tauri::Runtime>(
     let snapshot_app = app.clone();
     // QA-only file controls already use a bounded private watch. Keep all disk
     // access on this dedicated thread, never on the GUI/Tokio runtime threads.
-    if let Err(error) = std::thread::Builder::new().name("ferryx-qa-snapshot".into()).spawn(move || {
-        use tauri::Emitter;
-        let mut seen = std::collections::HashSet::new();
-        let mut pending = HashMap::new();
-        while active_channel().is_some_and(|c| Arc::ptr_eq(&c, &snapshot_channel)) && snapshot_channel.dir.exists() {
-            if let Ok(entries) = std::fs::read_dir(&snapshot_channel.dir) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let Some(name) = name.to_str().and_then(|name| name.strip_suffix(".request.json")) else { continue; };
-                    if !name.starts_with("native-snapshot-") || seen.contains(name) { continue; }
-                    let Some(request) = snapshot_channel.correlated_control(name, "request.json") else { continue; };
-                    let Some(path) = snapshot_channel.snapshot_response_path(&request) else { continue; };
-                    if name != format!("native-snapshot-{}", request["requestId"].as_str().unwrap_or_default()) { continue; }
-                    seen.insert(name.to_string());
-                    if !path.exists() {
-                        let budget = request["timeoutMs"].as_u64().filter(|ms| (1..=5_000).contains(ms));
-                        let valid = budget.is_some() && snapshot_channel.validate_native_tuple(&request["attachTuple"]).is_ok();
-                        pending.insert(name.to_string(), (request, path, std::time::Instant::now() + std::time::Duration::from_millis(budget.unwrap_or(1)), valid, false));
+    if let Err(error) = std::thread::Builder::new()
+        .name("ferryx-qa-snapshot".into())
+        .spawn(move || {
+            use tauri::Emitter;
+            let mut seen = std::collections::HashSet::new();
+            let mut pending = HashMap::new();
+            while active_channel().is_some_and(|c| Arc::ptr_eq(&c, &snapshot_channel))
+                && snapshot_channel.dir.exists()
+            {
+                if let Ok(entries) = std::fs::read_dir(&snapshot_channel.dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let Some(name) = name
+                            .to_str()
+                            .and_then(|name| name.strip_suffix(".request.json"))
+                        else {
+                            continue;
+                        };
+                        if !name.starts_with("native-snapshot-") || seen.contains(name) {
+                            continue;
+                        }
+                        let Some(request) =
+                            snapshot_channel.correlated_control(name, "request.json")
+                        else {
+                            continue;
+                        };
+                        let Some(path) = snapshot_channel.snapshot_response_path(&request) else {
+                            continue;
+                        };
+                        if name
+                            != format!(
+                                "native-snapshot-{}",
+                                request["requestId"].as_str().unwrap_or_default()
+                            )
+                        {
+                            continue;
+                        }
+                        seen.insert(name.to_string());
+                        if !path.exists() {
+                            let budget = request["timeoutMs"]
+                                .as_u64()
+                                .filter(|ms| (1..=5_000).contains(ms));
+                            let valid = budget.is_some()
+                                && snapshot_channel
+                                    .validate_native_tuple(&request["attachTuple"])
+                                    .is_ok();
+                            pending.insert(
+                                name.to_string(),
+                                (
+                                    request,
+                                    path,
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_millis(budget.unwrap_or(1)),
+                                    valid,
+                                    false,
+                                ),
+                            );
+                        }
                     }
                 }
+                let ready = snapshot_channel
+                    .correlated_control("native-snapshot", "listener-ready.json")
+                    .is_some_and(|value| {
+                        value["producerPid"].as_u64() == Some(snapshot_channel.pid as u64)
+                    });
+                pending.retain(|_, (request, path, deadline, valid, dispatched)| {
+                    if path.exists() {
+                        return false;
+                    }
+                    if !*valid || std::time::Instant::now() >= *deadline {
+                        let mut response = request.clone();
+                        response["qaSnapshotAction"] = json!("response");
+                        response["status"] = json!("refused");
+                        response["code"] = json!(if *valid {
+                            "SNAPSHOT_TIMEOUT"
+                        } else {
+                            "SNAPSHOT_REQUEST_INVALID"
+                        });
+                        if let Err(error) =
+                            snapshot_channel.write_requested_snapshot_response(response)
+                        {
+                            eprintln!("FERRYX_QA_SNAPSHOT_SETTLEMENT_FAILED: {error}");
+                        }
+                        return false;
+                    }
+                    if ready && !*dispatched {
+                        match snapshot_app.emit("native_qa_snapshot_request", request.clone()) {
+                            Ok(()) => *dispatched = true,
+                            Err(error) => eprintln!("FERRYX_QA_SNAPSHOT_DISPATCH_FAILED: {error}"),
+                        }
+                    }
+                    true
+                });
+                std::thread::sleep(std::time::Duration::from_millis(RELEASE_POLL_MS));
             }
-            let ready = snapshot_channel.correlated_control("native-snapshot", "listener-ready.json")
-                .is_some_and(|value| value["producerPid"].as_u64() == Some(snapshot_channel.pid as u64));
-            pending.retain(|_, (request, path, deadline, valid, dispatched)| {
-                if path.exists() { return false; }
-                if !*valid || std::time::Instant::now() >= *deadline {
-                    let mut response = request.clone();
+            for (_, (request, path, _, valid, _)) in pending {
+                if !path.exists() {
+                    let mut response = request;
                     response["qaSnapshotAction"] = json!("response");
                     response["status"] = json!("refused");
-                    response["code"] = json!(if *valid { "SNAPSHOT_TIMEOUT" } else { "SNAPSHOT_REQUEST_INVALID" });
-                    if let Err(error) = snapshot_channel.write_requested_snapshot_response(response) {
-                        eprintln!("FERRYX_QA_SNAPSHOT_SETTLEMENT_FAILED: {error}");
-                    }
-                    return false;
+                    response["code"] = json!(if valid {
+                        "SNAPSHOT_TIMEOUT"
+                    } else {
+                        "SNAPSHOT_REQUEST_INVALID"
+                    });
+                    let _ = snapshot_channel.write_requested_snapshot_response(response);
                 }
-                if ready && !*dispatched {
-                    match snapshot_app.emit("native_qa_snapshot_request", request.clone()) {
-                        Ok(()) => *dispatched = true,
-                        Err(error) => eprintln!("FERRYX_QA_SNAPSHOT_DISPATCH_FAILED: {error}"),
-                    }
-                }
-                true
-            });
-            std::thread::sleep(std::time::Duration::from_millis(RELEASE_POLL_MS));
-        }
-        for (_, (request, path, _, valid, _)) in pending {
-            if !path.exists() {
-                let mut response = request;
-                response["qaSnapshotAction"] = json!("response");
-                response["status"] = json!("refused");
-                response["code"] = json!(if valid { "SNAPSHOT_TIMEOUT" } else { "SNAPSHOT_REQUEST_INVALID" });
-                let _ = snapshot_channel.write_requested_snapshot_response(response);
             }
-        }
-    }) { eprintln!("FERRYX_QA_SNAPSHOT_WATCH_UNSTARTED: {error}"); }
+        })
+    {
+        eprintln!("FERRYX_QA_SNAPSHOT_WATCH_UNSTARTED: {error}");
+    }
     // The runner's fixture request travels in the same private env as the channel
     // itself. A name this lane does not know constructs nothing and is reported: a
     // runner typo must fail loudly rather than build a half fixture that then
@@ -2072,7 +2398,10 @@ pub const ACTIVATE_TAB_EVENT: &str = "native_qa_activate_tab_request";
 const ACTIVATE_TAB_ATTACH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-fn spawn_activate_tab_watcher<R: tauri::Runtime>(channel: Arc<QaBarrierChannel>, app: tauri::AppHandle<R>) {
+fn spawn_activate_tab_watcher<R: tauri::Runtime>(
+    channel: Arc<QaBarrierChannel>,
+    app: tauri::AppHandle<R>,
+) {
     use tauri::{Emitter, Manager};
     let spawned = std::thread::Builder::new().name("ferryx-qa-activate-tab".to_string()).spawn(move || {
         let mut serviced: Option<String> = None;
@@ -2296,7 +2625,9 @@ async fn create_gui_fixture_sessions(
         match register_fixture_workspace(client, fixture_root, deadline).await {
             Err(error) => {
                 for kind in &constructible {
-                    creation.failures.push(format!("{}: {error}", kind.as_str()));
+                    creation
+                        .failures
+                        .push(format!("{}: {error}", kind.as_str()));
                 }
             }
             Ok(cwd) => {
@@ -2317,7 +2648,9 @@ async fn create_gui_fixture_sessions(
                     };
                     match created {
                         Ok(session_id) => creation.assignments.push((session_id, *kind)),
-                        Err(error) => creation.failures.push(format!("{}: {error}", kind.as_str())),
+                        Err(error) => creation
+                            .failures
+                            .push(format!("{}: {error}", kind.as_str())),
                     }
                 }
             }
@@ -2368,7 +2701,19 @@ async fn create_plain_fixture_session(
 ) -> Result<String, String> {
     let spawned = tokio::time::timeout_at(
         deadline,
-        client.spawn_terminal_with_startup(uuid::Uuid::new_v4().to_string(), FIXTURE_WORKSPACE_ID.to_string(), crate::daemon::session_service::SpawnOptions { worktree: None, cwd: Some(cwd.to_string()), cols: FIXTURE_COLS, rows: FIXTURE_ROWS, shell: None }, None, None),
+        client.spawn_terminal_with_startup(
+            uuid::Uuid::new_v4().to_string(),
+            FIXTURE_WORKSPACE_ID.to_string(),
+            crate::daemon::session_service::SpawnOptions {
+                worktree: None,
+                cwd: Some(cwd.to_string()),
+                cols: FIXTURE_COLS,
+                rows: FIXTURE_ROWS,
+                shell: None,
+            },
+            None,
+            None,
+        ),
     )
     .await
     .map_err(|_| "daemon spawn timed out".to_string())?
@@ -2399,9 +2744,7 @@ async fn create_stopped_fixture_session(
         match client.describe_session(&session_id).await {
             Ok(details) if details.kernel_stopped == Some(true) => return Ok(session_id),
             Ok(_) => {}
-            Err(error) => {
-                return Err(format!("fixture stop verification failed: {error:?}"))
-            }
+            Err(error) => return Err(format!("fixture stop verification failed: {error:?}")),
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(
@@ -2526,10 +2869,9 @@ pub(crate) async fn write_held_off_runtime(
     let session_id = session_id.to_string();
     let stage = stage.to_string();
     // `write_held` returns `()` and already discards its own write error.
-    let _ = tokio::task::spawn_blocking(move || {
-        channel.write_held(&spec, &session_id, &stage, extra)
-    })
-    .await;
+    let _ =
+        tokio::task::spawn_blocking(move || channel.write_held(&spec, &session_id, &stage, extra))
+            .await;
 }
 
 /// Off-runtime arm binding. A failed blocking hop is reported as a refusal
@@ -2658,8 +3000,15 @@ pub(crate) async fn hold_backend_write_barrier(
     // the bind is adopted here, once, the first time a write reaches an
     // armed-but-unbound barrier. An adoption that cannot be correlated reports
     // itself and leaves the barrier on its operation-nonce path unchanged.
-    if spec.target_backend_session_id.as_deref().map_or(true, str::is_empty) {
-        if adopt_runner_bind_off_runtime(channel, WRITE_BARRIER).await.is_ok() {
+    if spec
+        .target_backend_session_id
+        .as_deref()
+        .map_or(true, str::is_empty)
+    {
+        if adopt_runner_bind_off_runtime(channel, WRITE_BARRIER)
+            .await
+            .is_ok()
+        {
             if let Some(adopted) = channel.spec(WRITE_BARRIER) {
                 spec = adopted;
             }
@@ -2823,9 +3172,8 @@ async fn append_backend_write_settlement(
 /// "deferred-to-task-10"` and `presentationEvidence: "coordinator-consumed"`.
 pub fn run_diagnostic_classifier_headless() -> i32 {
     let args: Vec<String> = std::env::args().collect();
-    let headless_argv = args.len() == 3
-        && args[1] == "diagnostic-classifier"
-        && args[2] == "--headless";
+    let headless_argv =
+        args.len() == 3 && args[1] == "diagnostic-classifier" && args[2] == "--headless";
     if !headless_argv {
         eprintln!(
             "FERRYX_QA_INVALID_INVOCATION: expected exactly `diagnostic-classifier --headless`"
@@ -2866,7 +3214,10 @@ pub fn run_diagnostic_classifier_headless() -> i32 {
     match run_headless_stages(&channel, write_session, presentation_session) {
         Ok(summary) => {
             deactivate();
-            println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&summary).unwrap_or_default()
+            );
             0
         }
         Err(error) => {
@@ -2993,7 +3344,11 @@ pub struct QaWriteAckHold {
 impl QaWriteAckHold {
     pub fn new() -> Self {
         let (applied_tx, _) = tokio::sync::broadcast::channel(64);
-        Self { armed: Mutex::new(HashMap::new()), seq: std::sync::atomic::AtomicU64::new(0), applied_tx }
+        Self {
+            armed: Mutex::new(HashMap::new()),
+            seq: std::sync::atomic::AtomicU64::new(0),
+            applied_tx,
+        }
     }
 
     pub fn arm(&self, session_id: &str) {
@@ -3004,7 +3359,11 @@ impl QaWriteAckHold {
 
     /// Releases (and disarms) a held acknowledgement. Returns false when nothing was armed.
     pub fn release(&self, session_id: &str) -> bool {
-        let release = self.armed.lock().ok().and_then(|mut armed| armed.remove(session_id));
+        let release = self
+            .armed
+            .lock()
+            .ok()
+            .and_then(|mut armed| armed.remove(session_id));
         match release {
             Some(notify) => {
                 notify.notify_one();
@@ -3023,7 +3382,10 @@ impl QaWriteAckHold {
     pub fn applied(&self, session_id: &str) -> Option<Arc<tokio::sync::Notify>> {
         let release = self.armed.lock().ok()?.get(session_id).cloned()?;
         let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        let _ = self.applied_tx.send(QaWriteApplied { session_id: session_id.to_string(), seq });
+        let _ = self.applied_tx.send(QaWriteApplied {
+            session_id: session_id.to_string(),
+            seq,
+        });
         if let Some(channel) = active_channel() {
             channel.emit_write_applied(session_id, seq);
         }
@@ -3048,19 +3410,25 @@ pub fn write_ack_hold() -> &'static QaWriteAckHold {
 /// it while the daemon runs (`<barrier>/daemon-listener-stall.arm.json`), so it is read on every
 /// connection rather than only by the startup scan; an arm from another run is ignored.
 pub(crate) fn pending_listener_stall(dir: &std::path::Path, run_id: &str) -> Option<ArmSpec> {
-    let text = std::fs::read_to_string(dir.join(format!("{LISTENER_STALL_BARRIER}.arm.json"))).ok()?;
+    let text =
+        std::fs::read_to_string(dir.join(format!("{LISTENER_STALL_BARRIER}.arm.json"))).ok()?;
     let spec: ArmSpec = serde_json::from_str(&text).ok()?;
-    if spec.name != LISTENER_STALL_BARRIER || spec.run_id != run_id || spec.operation_id.trim().is_empty() {
+    if spec.name != LISTENER_STALL_BARRIER
+        || spec.run_id != run_id
+        || spec.operation_id.trim().is_empty()
+    {
         return None;
     }
-    let released = std::fs::read_to_string(dir.join(format!("{LISTENER_STALL_BARRIER}.release.json")))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .is_some_and(|control| {
-            control.get("name").and_then(Value::as_str) == Some(LISTENER_STALL_BARRIER)
-                && control.get("runId").and_then(Value::as_str) == Some(run_id)
-                && control.get("operationId").and_then(Value::as_str) == Some(spec.operation_id.as_str())
-        });
+    let released =
+        std::fs::read_to_string(dir.join(format!("{LISTENER_STALL_BARRIER}.release.json")))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .is_some_and(|control| {
+                control.get("name").and_then(Value::as_str) == Some(LISTENER_STALL_BARRIER)
+                    && control.get("runId").and_then(Value::as_str) == Some(run_id)
+                    && control.get("operationId").and_then(Value::as_str)
+                        == Some(spec.operation_id.as_str())
+            });
     (!released).then_some(spec)
 }
 
@@ -3070,11 +3438,26 @@ pub(crate) fn pending_listener_stall(dir: &std::path::Path, run_id: &str) -> Opt
 pub async fn hold_listener_stall(channel: &Arc<QaBarrierChannel>) -> Option<ReleaseOutcome> {
     let dir = channel.dir.clone();
     let run_id = channel.run_id.clone();
-    let spec = crate::ipc::run_blocking(move || Ok(pending_listener_stall(&dir, &run_id))).await.ok()??;
+    let spec = crate::ipc::run_blocking(move || Ok(pending_listener_stall(&dir, &run_id)))
+        .await
+        .ok()??;
     // Held record and receipt are file writes: keep them off this runtime worker.
-    write_held_off_runtime(channel, &spec, "", "handshake-stalled", json!({ "deadlineMs": spec.deadline_ms })).await;
+    write_held_off_runtime(
+        channel,
+        &spec,
+        "",
+        "handshake-stalled",
+        json!({ "deadlineMs": spec.deadline_ms }),
+    )
+    .await;
     let outcome = channel.wait_for_release(&spec).await;
-    append_receipt_off_runtime(channel, LISTENER_STALL_BARRIER, &spec.operation_id, json!({ "outcome": outcome.as_str() })).await;
+    append_receipt_off_runtime(
+        channel,
+        LISTENER_STALL_BARRIER,
+        &spec.operation_id,
+        json!({ "outcome": outcome.as_str() }),
+    )
+    .await;
     Some(outcome)
 }
 
@@ -3116,51 +3499,96 @@ mod write_ack_hold_tests {
         let kind = QaFixtureKind::parse(LISTENER_STALL_BARRIER).unwrap();
         assert_eq!(kind, QaFixtureKind::DaemonListenerStall);
         assert_eq!(kind.as_str(), LISTENER_STALL_BARRIER);
-        assert!(matches!(kind.creation(), FixtureCreation::Unsupported(hook) if hook.contains("daemon-listener-stall.arm.json")));
+        assert!(
+            matches!(kind.creation(), FixtureCreation::Unsupported(hook) if hook.contains("daemon-listener-stall.arm.json"))
+        );
     }
 
-    fn write_control(dir: &std::path::Path, suffix: &str, run_id: &str, operation_id: &str, extra: Value) {
-        let mut value = json!({ "name": LISTENER_STALL_BARRIER, "runId": run_id, "operationId": operation_id });
+    fn write_control(
+        dir: &std::path::Path,
+        suffix: &str,
+        run_id: &str,
+        operation_id: &str,
+        extra: Value,
+    ) {
+        let mut value =
+            json!({ "name": LISTENER_STALL_BARRIER, "runId": run_id, "operationId": operation_id });
         if let (Value::Object(base), Value::Object(add)) = (&mut value, extra) {
             base.extend(add);
         }
-        std::fs::write(dir.join(format!("{LISTENER_STALL_BARRIER}.{suffix}")), value.to_string()).unwrap();
+        std::fs::write(
+            dir.join(format!("{LISTENER_STALL_BARRIER}.{suffix}")),
+            value.to_string(),
+        )
+        .unwrap();
     }
 
     #[test]
     fn listener_stall_is_armed_only_by_this_run_and_until_its_release() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
-        assert!(pending_listener_stall(dir, "run-1").is_none(), "no arm, no stall");
+        assert!(
+            pending_listener_stall(dir, "run-1").is_none(),
+            "no arm, no stall"
+        );
         write_control(dir, "arm.json", "run-OTHER", "op-1", json!({}));
-        assert!(pending_listener_stall(dir, "run-1").is_none(), "another run's arm is ignored");
-        write_control(dir, "arm.json", "run-1", "op-1", json!({ "deadlineMs": 90_000 }));
+        assert!(
+            pending_listener_stall(dir, "run-1").is_none(),
+            "another run's arm is ignored"
+        );
+        write_control(
+            dir,
+            "arm.json",
+            "run-1",
+            "op-1",
+            json!({ "deadlineMs": 90_000 }),
+        );
         let spec = pending_listener_stall(dir, "run-1").expect("armed");
         assert_eq!(spec.deadline_ms, 90_000);
         write_control(dir, "release.json", "run-1", "op-OTHER", json!({}));
-        assert!(pending_listener_stall(dir, "run-1").is_some(), "a wrong-operation release does not disarm");
+        assert!(
+            pending_listener_stall(dir, "run-1").is_some(),
+            "a wrong-operation release does not disarm"
+        );
         write_control(dir, "release.json", "run-1", "op-1", json!({}));
-        assert!(pending_listener_stall(dir, "run-1").is_none(), "the matching release ends the stall");
+        assert!(
+            pending_listener_stall(dir, "run-1").is_none(),
+            "the matching release ends the stall"
+        );
     }
 
     #[tokio::test]
     async fn listener_stall_holds_the_handshake_until_release() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().to_path_buf();
-        write_control(&dir, "arm.json", "run-1", "op-1", json!({ "deadlineMs": 10_000 }));
+        write_control(
+            &dir,
+            "arm.json",
+            "run-1",
+            "op-1",
+            json!({ "deadlineMs": 10_000 }),
+        );
         let channel = Arc::new(QaBarrierChannel::new(dir.clone(), "run-1".to_string()));
         let mut held = channel.subscribe_held();
         let gate = tokio::spawn({
             let channel = Arc::clone(&channel);
             async move { hold_listener_stall(&channel).await }
         });
-        let event = tokio::time::timeout(std::time::Duration::from_secs(5), held.recv()).await.unwrap().unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), held.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(event.name, LISTENER_STALL_BARRIER);
         assert_eq!(event.stage, "handshake-stalled");
-        assert!(dir.join(format!("{LISTENER_STALL_BARRIER}.held.json")).exists());
+        assert!(dir
+            .join(format!("{LISTENER_STALL_BARRIER}.held.json"))
+            .exists());
         assert!(!gate.is_finished(), "nothing released the stall yet");
         write_control(&dir, "release.json", "run-1", "op-1", json!({}));
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), gate).await.unwrap().unwrap();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), gate)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(outcome, Some(ReleaseOutcome::Released));
         // Released: later connections pass straight through.
         assert_eq!(hold_listener_stall(&channel).await, None);
@@ -3182,13 +3610,22 @@ mod write_ack_hold_tests {
         let mut applied = hold.subscribe_applied();
         let release = hold.applied("s1").expect("armed write must be held");
         let event = applied.recv().await.unwrap();
-        assert_eq!(event, QaWriteApplied { session_id: "s1".into(), seq: 1 });
+        assert_eq!(
+            event,
+            QaWriteApplied {
+                session_id: "s1".into(),
+                seq: 1
+            }
+        );
         // Other sessions are untouched.
         assert!(hold.applied("s2").is_none());
         let parked = tokio::spawn(async move { release.notified().await });
         assert!(!parked.is_finished());
         assert!(hold.release("s1"));
-        tokio::time::timeout(std::time::Duration::from_secs(5), parked).await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+            .await
+            .unwrap()
+            .unwrap();
         // Release disarms: the next write passes straight through.
         assert!(hold.applied("s1").is_none());
     }
@@ -3199,7 +3636,9 @@ mod write_ack_hold_tests {
         hold.arm("s1");
         let release = hold.applied("s1").unwrap();
         assert!(hold.release("s1"));
-        tokio::time::timeout(std::time::Duration::from_secs(5), release.notified()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), release.notified())
+            .await
+            .unwrap();
     }
 }
 
@@ -3256,7 +3695,12 @@ mod tests {
         let dir = root.path().join("barriers");
         std::fs::create_dir_all(&dir).unwrap();
         arm(&dir, WRITE_BARRIER, TEST_RUN_ID, TEST_OPERATION_ID);
-        arm(&dir, PRESENTATION_BARRIER, "qa-run-OTHER", TEST_OPERATION_ID);
+        arm(
+            &dir,
+            PRESENTATION_BARRIER,
+            "qa-run-OTHER",
+            TEST_OPERATION_ID,
+        );
 
         let channel = QaBarrierChannel::new(dir.clone(), TEST_RUN_ID.to_string());
         let (acked, rejected) = channel.scan_and_ack_arms();
@@ -3274,7 +3718,9 @@ mod tests {
         assert_eq!(ack["operationId"], json!(TEST_OPERATION_ID));
         assert_eq!(ack["producer"], json!(PRODUCER_ID));
         assert!(ack["producerPid"].as_u64().is_some());
-        assert!(!dir.join(format!("{PRESENTATION_BARRIER}.armed-ack.json")).exists());
+        assert!(!dir
+            .join(format!("{PRESENTATION_BARRIER}.armed-ack.json"))
+            .exists());
         // The rejected arm is not registered, so it can never be held.
         assert!(channel.spec(PRESENTATION_BARRIER).is_none());
     }
@@ -3292,18 +3738,21 @@ mod tests {
         let spec = channel.spec(WRITE_BARRIER).unwrap();
 
         release(&dir, WRITE_BARRIER, TEST_RUN_ID, "qa-op-OTHER");
-        let held = tokio::task::spawn(async move {
-            channel.wait_for_release(&spec).await
-        });
+        let held = tokio::task::spawn(async move { channel.wait_for_release(&spec).await });
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(!held.is_finished(), "wrong-operation release must be ignored");
+        assert!(
+            !held.is_finished(),
+            "wrong-operation release must be ignored"
+        );
         release(&dir, WRITE_BARRIER, TEST_RUN_ID, TEST_OPERATION_ID);
         assert_eq!(
             held.await.unwrap(),
             ReleaseOutcome::Released,
             "correlated release must settle the hold"
         );
-        assert!(dir.join(format!("{WRITE_BARRIER}.rejected-control.json")).exists());
+        assert!(dir
+            .join(format!("{WRITE_BARRIER}.rejected-control.json"))
+            .exists());
     }
 
     // Bounded cancellation: without a release the hold returns at the arm
@@ -3380,14 +3829,20 @@ mod tests {
         assert!(QaBarrierChannel::from_env_values("", TEST_RUN_ID, None).is_err());
         assert!(QaBarrierChannel::from_env_values(dir_str, "", None).is_err());
         // A dir the runner never created is refused rather than installed.
-        assert!(QaBarrierChannel::from_env_values("/definitely/not/a/barrier/dir", TEST_RUN_ID, None).is_err());
+        assert!(QaBarrierChannel::from_env_values(
+            "/definitely/not/a/barrier/dir",
+            TEST_RUN_ID,
+            None
+        )
+        .is_err());
         // A non-empty operation nonce is mandatory once the key is present.
         assert!(QaBarrierChannel::from_env_values(dir_str, TEST_RUN_ID, Some("   ")).is_err());
 
         // Runner env present: installed, and the env nonce is the correlation
         // identity for a scenario that pre-arms no barrier.
-        let channel = QaBarrierChannel::from_env_values(dir_str, TEST_RUN_ID, Some(TEST_OPERATION_ID))
-            .expect("runner env installs the channel");
+        let channel =
+            QaBarrierChannel::from_env_values(dir_str, TEST_RUN_ID, Some(TEST_OPERATION_ID))
+                .expect("runner env installs the channel");
         assert_eq!(channel.run_id(), TEST_RUN_ID);
         assert_eq!(channel.operation_id(), Some(TEST_OPERATION_ID.to_string()));
         assert_eq!(channel.producer_pid(), std::process::id());
@@ -3463,9 +3918,15 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1]["sessionId"], json!("pty-real-1"));
         assert_eq!(lines[1]["fixtureKind"], json!("gui-session-inventory"));
-        assert_eq!(lines[1]["sessions"][0]["backendSessionId"], json!("pty-real-1"));
+        assert_eq!(
+            lines[1]["sessions"][0]["backendSessionId"],
+            json!("pty-real-1")
+        );
         assert_eq!(lines[1]["sessions"][0]["kind"], json!("idle"));
-        assert_eq!(lines[1]["sessions"][1]["ownershipReceipt"]["incarnation"], json!("inc-2"));
+        assert_eq!(
+            lines[1]["sessions"][1]["ownershipReceipt"]["incarnation"],
+            json!("inc-2")
+        );
         assert_eq!(lines[1]["sessions"][2]["kind"], json!("externally-stopped"));
         assert_eq!(lines[1]["sessions"][2]["stopProbeState"], json!("stopped"));
         // Only the externally-stopped session carries a stop probe, so the
@@ -3640,19 +4101,21 @@ mod tests {
     // turn the verdict positive.
     #[test]
     fn daemon_facts_are_only_reported_when_observed() {
-        let older_daemon = crate::daemon::protocol::DaemonSessionDetails::new(crate::daemon::protocol::DaemonSessionDetailsParams {
-            session_id: "backend-1".into(),
-            workspace_id: None,
-            worktree: None,
-            cwd: None,
-            cols: 80,
-            rows: 24,
-            running: true,
-            start_sequence: None,
-            end_sequence: None,
-            last_output_age_ms: None,
-            suspended: false,
-        });
+        let older_daemon = crate::daemon::protocol::DaemonSessionDetails::new(
+            crate::daemon::protocol::DaemonSessionDetailsParams {
+                session_id: "backend-1".into(),
+                workspace_id: None,
+                worktree: None,
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                running: true,
+                start_sequence: None,
+                end_sequence: None,
+                last_output_age_ms: None,
+                suspended: false,
+            },
+        );
         let unobserved = daemon_liveness_from_details(&older_daemon, None);
         assert!(unobserved.observed);
         assert_eq!(unobserved.reader_paused, None);
@@ -3723,10 +4186,16 @@ mod tests {
     // is not must report its own hook, never a session this lane cannot attest.
     #[test]
     fn unconstructible_fixture_kinds_report_a_hook_instead_of_a_session() {
-        assert_eq!(QaFixtureKind::Source.creation(), FixtureCreation::PlainSpawn);
+        assert_eq!(
+            QaFixtureKind::Source.creation(),
+            FixtureCreation::PlainSpawn
+        );
         assert_eq!(QaFixtureKind::Idle.creation(), FixtureCreation::PlainSpawn);
         // `created` is the only kind with local-split-create provenance.
-        assert_eq!(QaFixtureKind::Created.creation(), FixtureCreation::LocalSplit);
+        assert_eq!(
+            QaFixtureKind::Created.creation(),
+            FixtureCreation::LocalSplit
+        );
         // `externally-stopped` is constructible: a plain spawn whose process is then
         // really stopped through the PTY signal path, which never touches the
         // suspension ownership ledger and so is honestly unowned.
@@ -3743,7 +4212,10 @@ mod tests {
             }
         }
         assert!(hooks.iter().all(|hook| !hook.is_empty()));
-        assert_ne!(hooks[0], hooks[1], "each unsupported kind names its own hook");
+        assert_ne!(
+            hooks[0], hooks[1],
+            "each unsupported kind names its own hook"
+        );
     }
 
     // The kind claims: an observation the daemon really reported outranks an
@@ -3753,19 +4225,21 @@ mod tests {
     #[test]
     fn fixture_kind_claims_follow_the_daemons_own_reply() {
         let base = || {
-            crate::daemon::protocol::DaemonSessionDetails::new(crate::daemon::protocol::DaemonSessionDetailsParams {
-                session_id: "backend-1".into(),
-                workspace_id: None,
-                worktree: None,
-                cwd: None,
-                cols: 80,
-                rows: 24,
-                running: true,
-                start_sequence: None,
-                end_sequence: None,
-                last_output_age_ms: None,
-                suspended: false,
-            })
+            crate::daemon::protocol::DaemonSessionDetails::new(
+                crate::daemon::protocol::DaemonSessionDetailsParams {
+                    session_id: "backend-1".into(),
+                    workspace_id: None,
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    running: true,
+                    start_sequence: None,
+                    end_sequence: None,
+                    last_output_age_ms: None,
+                    suspended: false,
+                },
+            )
         };
         let idle_facts = || crate::daemon::protocol::DaemonSessionDetails {
             reader_paused: Some(false),
@@ -3780,11 +4254,8 @@ mod tests {
             registry_suspended: Some(false),
             ..base()
         };
-        let external = classify_fixture_session(
-            &stopped_and_unowned,
-            None,
-            Some(QaFixtureKind::Created),
-        );
+        let external =
+            classify_fixture_session(&stopped_and_unowned, None, Some(QaFixtureKind::Created));
         assert_eq!(external.kind, "externally-stopped");
         assert_eq!(external.stop_probe_state, Some("stopped"));
         assert_eq!(external.basis, FixtureKindBasis::KernelStopUnowned);
@@ -3853,7 +4324,10 @@ mod tests {
             Some(QaFixtureKind::Idle),
         );
         assert_eq!(with_host.kind, "idle");
-        assert_eq!(with_host.basis, FixtureKindBasis::DaemonIdleFactsAndSurfaceHost);
+        assert_eq!(
+            with_host.basis,
+            FixtureKindBasis::DaemonIdleFactsAndSurfaceHost
+        );
 
         // 4. `created` is claimed only from this boot's own split-create
         //    provenance. With no intention at all the session is reported as the
@@ -3911,9 +4385,15 @@ mod tests {
         let lines = read_lines(&dir, "fixture-setup");
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["sessionId"], json!("pty-real-1"));
-        assert_eq!(lines[0]["fixtureKindsRequested"], json!(["source", "adopted"]));
+        assert_eq!(
+            lines[0]["fixtureKindsRequested"],
+            json!(["source", "adopted"])
+        );
         assert_eq!(lines[0]["fixtureKindsClaimed"], json!(["source"]));
-        assert_eq!(lines[0]["fixtureKindsUnsupported"][0]["kind"], json!("adopted"));
+        assert_eq!(
+            lines[0]["fixtureKindsUnsupported"][0]["kind"],
+            json!("adopted")
+        );
         assert_eq!(
             lines[0]["fixtureKindsUnsupported"][0]["hook"],
             json!("needs a real retained handover")
@@ -4005,7 +4485,11 @@ mod tests {
             &creation,
         )
         .await;
-        assert!(inventory.refused.is_empty(), "refused: {:?}", inventory.refused);
+        assert!(
+            inventory.refused.is_empty(),
+            "refused: {:?}",
+            inventory.refused
+        );
         assert!(inventory.not_running.is_empty());
         assert_eq!(inventory.sessions.len(), 3);
 
@@ -4077,7 +4561,10 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["stage"], json!("backend_write_settled"));
         assert_eq!(lines[0]["daemonFacts"], Value::Null);
-        assert_eq!(lines[0]["stageProgress"]["backendWriteCompleted"], json!(true));
+        assert_eq!(
+            lines[0]["stageProgress"]["backendWriteCompleted"],
+            json!(true)
+        );
         assert_eq!(lines[0]["classifierVerdict"], json!("Unknown"));
         assert_eq!(lines[0]["evidenceMissing"], json!(true));
         let missing = lines[0]["evidenceMissingFields"].as_array().unwrap();

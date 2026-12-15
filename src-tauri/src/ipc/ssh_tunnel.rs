@@ -187,9 +187,12 @@ impl TunnelDaemon for crate::daemon::client::DaemonClient {
                     match self.send_request(DaemonRequest::GetCapabilities).await? {
                         // The GUI's control connection is the local daemon; a gateway
                         // connection supplies its own `TunnelDaemon` implementation.
-                        DaemonResponse::CapabilitiesOk { capabilities } => Ok(
-                            TunnelReply::Capabilities { capabilities, route: TunnelRoute::Local },
-                        ),
+                        DaemonResponse::CapabilitiesOk { capabilities } => {
+                            Ok(TunnelReply::Capabilities {
+                                capabilities,
+                                route: TunnelRoute::Local,
+                            })
+                        }
                         _ => Err(IpcError::internal(
                             "Daemon answered a capabilities request unexpectedly",
                         )),
@@ -199,16 +202,18 @@ impl TunnelDaemon for crate::daemon::client::DaemonClient {
                 TunnelCall::Start(request) => {
                     Ok(TunnelReply::Start(self.tunnel_start(request).await?))
                 }
-                TunnelCall::Stop(request) => Ok(TunnelReply::Stop(self.tunnel_stop(request).await?)),
+                TunnelCall::Stop(request) => {
+                    Ok(TunnelReply::Stop(self.tunnel_stop(request).await?))
+                }
                 TunnelCall::InvalidateHost(request) => Ok(TunnelReply::Invalidated(
                     self.tunnel_invalidate_host(request).await?,
                 )),
-                TunnelCall::ForgetHost(request) => {
-                    Ok(TunnelReply::Forgotten(self.tunnel_forget_host(request).await?))
-                }
-                TunnelCall::SpecsSave(request) => {
-                    Ok(TunnelReply::SpecsSaved(self.tunnel_specs_save(request).await?))
-                }
+                TunnelCall::ForgetHost(request) => Ok(TunnelReply::Forgotten(
+                    self.tunnel_forget_host(request).await?,
+                )),
+                TunnelCall::SpecsSave(request) => Ok(TunnelReply::SpecsSaved(
+                    self.tunnel_specs_save(request).await?,
+                )),
                 TunnelCall::SpecsReset => {
                     Ok(TunnelReply::SpecsReset(self.tunnel_specs_reset().await?))
                 }
@@ -227,7 +232,10 @@ async fn capability_state<C: TunnelDaemon + ?Sized>(
     client: &C,
 ) -> Result<(Vec<String>, TunnelRoute), IpcError> {
     match client.call(TunnelCall::Capabilities).await? {
-        TunnelReply::Capabilities { capabilities, route } => Ok((capabilities, route)),
+        TunnelReply::Capabilities {
+            capabilities,
+            route,
+        } => Ok((capabilities, route)),
         _ => Err(unexpected("a capabilities request")),
     }
 }
@@ -362,10 +370,8 @@ fn map_reset_error(error: IpcError) -> IpcError {
         .and_then(|details| details.get("reason"))
         .and_then(serde_json::Value::as_str);
     match reason {
-        Some(STORE_NOT_CORRUPT) => {
-            IpcError::new(IpcErrorCode::RequestConflict, error.message)
-                .with_details(serde_json::json!({ "reason": STORE_NOT_CORRUPT }))
-        }
+        Some(STORE_NOT_CORRUPT) => IpcError::new(IpcErrorCode::RequestConflict, error.message)
+            .with_details(serde_json::json!({ "reason": STORE_NOT_CORRUPT })),
         _ => error,
     }
 }
@@ -449,10 +455,7 @@ pub fn host_identity(host: &SshHost) -> TunnelHostIdentity {
 /// The post-mutation tuple when it differs from the stored one. `None` covers an
 /// unchanged identity (label/shell edit) and a host that did not exist before, where
 /// there is nothing to tear down.
-pub fn changed_identity(
-    previous: Option<&SshHost>,
-    next: &SshHost,
-) -> Option<TunnelHostIdentity> {
+pub fn changed_identity(previous: Option<&SshHost>, next: &SshHost) -> Option<TunnelHostIdentity> {
     let previous = previous?;
     (host_identity(previous) != host_identity(next)).then(|| host_identity(next))
 }
@@ -529,7 +532,9 @@ pub async fn coordinate_host_forget<C: TunnelDaemon + ?Sized>(
         tracing::debug!(host_id = %host_id, code = ?refusal.code, "Skipping tunnel forget for a host delete");
         return None;
     }
-    let request = crate::daemon::protocol::TunnelForgetHostRequest { host_id: host_id.to_string() };
+    let request = crate::daemon::protocol::TunnelForgetHostRequest {
+        host_id: host_id.to_string(),
+    };
     match client.call(TunnelCall::ForgetHost(request)).await {
         Ok(TunnelReply::Forgotten(response)) => Some(response.removed),
         Ok(_) => None,
@@ -580,7 +585,10 @@ pub async fn retry_pending_compensations<C: TunnelDaemon + ?Sized>(
     };
     let mut healed = 0;
     for (host_id, identity) in outstanding {
-        if invalidate_after_identity_change(client, &host_id, identity).await.is_ok() {
+        if invalidate_after_identity_change(client, &host_id, identity)
+            .await
+            .is_ok()
+        {
             pending
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
@@ -644,7 +652,10 @@ pub async fn retry_pending_compensations_now<C: TunnelDaemon + ?Sized>(client: &
         .collect();
     let mut healed = 0;
     for (host_id, identity) in outstanding {
-        if invalidate_after_identity_change(client, &host_id, identity).await.is_ok() {
+        if invalidate_after_identity_change(client, &host_id, identity)
+            .await
+            .is_ok()
+        {
             pending_compensations()
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
@@ -693,7 +704,13 @@ pub async fn cmd_ssh_tunnel_invalidate_host(
     host_revision: u64,
     identity: Option<TunnelHostIdentity>,
 ) -> Result<crate::daemon::protocol::TunnelInvalidateHostResponse, IpcError> {
-    invalidate_host_with(daemon_client.inner().as_ref(), host_id, host_revision, identity).await
+    invalidate_host_with(
+        daemon_client.inner().as_ref(),
+        host_id,
+        host_revision,
+        identity,
+    )
+    .await
 }
 
 #[cfg(feature = "desktop")]
@@ -762,7 +779,11 @@ mod tests {
         }
 
         fn without_capability() -> Self {
-            Self { capabilities: Vec::new(), route: Some(TunnelRoute::Local), ..Self::default() }
+            Self {
+                capabilities: Vec::new(),
+                route: Some(TunnelRoute::Local),
+                ..Self::default()
+            }
         }
 
         fn calls(&self) -> Vec<TunnelCall> {
@@ -851,7 +872,9 @@ mod tests {
                             revisions.insert(request.host_id.clone(), next);
                             next
                         };
-                        Ok(TunnelReply::Invalidated(TunnelInvalidateHostResponse { revision: bumped }))
+                        Ok(TunnelReply::Invalidated(TunnelInvalidateHostResponse {
+                            revision: bumped,
+                        }))
                     }
                     TunnelCall::ForgetHost(request) => {
                         if let Some(error) = self.forget_error.lock().unwrap().clone() {
@@ -862,9 +885,11 @@ mod tests {
                             removed: if removed.is_some() { 1 } else { 0 },
                         }))
                     }
-                    TunnelCall::SpecsSave(request) => Ok(TunnelReply::SpecsSaved(
-                        TunnelSpecsSaveResponse { definitions_revision: request.specs.len() as u64 },
-                    )),
+                    TunnelCall::SpecsSave(request) => {
+                        Ok(TunnelReply::SpecsSaved(TunnelSpecsSaveResponse {
+                            definitions_revision: request.specs.len() as u64,
+                        }))
+                    }
                     TunnelCall::SpecsReset => match self.reset.lock().unwrap().take() {
                         Some(outcome) => outcome.map(TunnelReply::SpecsReset),
                         None => Ok(TunnelReply::SpecsReset(TunnelSpecsResetResponse {
@@ -877,7 +902,10 @@ mod tests {
     }
 
     fn fake_view(request: &TunnelStartRequest) -> TunnelView {
-        let spec = request.spec.clone().expect("the fake start needs an inline spec");
+        let spec = request
+            .spec
+            .clone()
+            .expect("the fake start needs an inline spec");
         TunnelView {
             spec_id: spec.id.clone(),
             runtime_id: Some(TunnelRuntimeId("runtime-1".into())),
@@ -947,7 +975,10 @@ mod tests {
         let details = error.details.expect("structured refusal");
         assert_eq!(details["failureCode"], PORT_IN_USE);
         assert_eq!(details["localPort"], serde_json::json!(5433));
-        assert!(fake.calls().is_empty(), "pre-validation must not forward anything");
+        assert!(
+            fake.calls().is_empty(),
+            "pre-validation must not forward anything"
+        );
     }
 
     // (b) Every host-mutation row: counted calls, not beliefs.
@@ -994,7 +1025,9 @@ mod tests {
         }
 
         // b3: a delete forgets the host's definitions exactly once.
-        let removed = coordinate_host_forget(&fake, "host-a").await.expect("the forget lands");
+        let removed = coordinate_host_forget(&fake, "host-a")
+            .await
+            .expect("the forget lands");
         assert_eq!(removed, 1);
         assert_eq!(fake.forgets().len(), 1);
         assert_eq!(fake.forgets()[0].host_id, "host-a");
@@ -1002,7 +1035,10 @@ mod tests {
         // b4: a bulk write that changes one hostname invalidates exactly that host once.
         let mut imported = host("host-a");
         imported.hostname = "imported.internal".into();
-        let changed = changed_identities(&[host("host-a"), host("host-b")], &[imported, host("host-b")]);
+        let changed = changed_identities(
+            &[host("host-a"), host("host-b")],
+            &[imported, host("host-b")],
+        );
         assert_eq!(changed.len(), 1);
         assert_eq!(changed[0].0, "host-a");
         let before = fake.invalidations().len();
@@ -1026,7 +1062,10 @@ mod tests {
             .expect("the compensation lands");
         let invalidations = fake.invalidations();
         assert_eq!(invalidations.len(), before + 1);
-        assert_eq!(invalidations.last().unwrap().identity.as_ref(), Some(&on_disk));
+        assert_eq!(
+            invalidations.last().unwrap().identity.as_ref(),
+            Some(&on_disk)
+        );
         assert!(revision > 0);
         assert!(pending.lock().unwrap().is_empty());
 
@@ -1035,7 +1074,9 @@ mod tests {
         fake.fail_next_invalidate.store(true, Ordering::SeqCst);
         let stranded = host_identity(&host("host-a"));
         assert!(
-            compensate_failed_write(&fake, "host-a", stranded.clone(), &pending).await.is_err()
+            compensate_failed_write(&fake, "host-a", stranded.clone(), &pending)
+                .await
+                .is_err()
         );
         assert_eq!(pending.lock().unwrap().get("host-a"), Some(&stranded));
         fake.revisions.lock().unwrap().insert("host-a".into(), 9);
@@ -1060,12 +1101,17 @@ mod tests {
             spec_id: None,
             host_revision: Some(1),
         };
-        let error = start_with(&fake, request).await.expect_err("Windows has no tunnels");
+        let error = start_with(&fake, request)
+            .await
+            .expect_err("Windows has no tunnels");
         assert_eq!(error.code, IpcErrorCode::Unsupported);
         let details = error.details.expect("structured refusal");
         assert_eq!(details["failureCode"], UNSUPPORTED_PLATFORM);
         assert_eq!(details["platform"], "windows");
-        assert!(fake.calls().is_empty(), "the platform refusal precedes any daemon query");
+        assert!(
+            fake.calls().is_empty(),
+            "the platform refusal precedes any daemon query"
+        );
     }
 
     // (d) The target-independent precedence oracle: swapping platform and capability
@@ -1088,7 +1134,10 @@ mod tests {
             super::refuse_platform_before_capability(TunnelPlatform::Unix, &advertising),
             None
         );
-        assert_eq!(platform_refusal(TunnelPlatform::Windows), Some(Refusal::UnsupportedPlatform));
+        assert_eq!(
+            platform_refusal(TunnelPlatform::Windows),
+            Some(Refusal::UnsupportedPlatform)
+        );
         assert_eq!(platform_refusal(TunnelPlatform::Unix), None);
         assert_eq!(
             super::refuse_platform_before_capability(TunnelPlatform::Unix, &[]),
@@ -1135,9 +1184,14 @@ mod tests {
         assert_eq!(start.view.local_port, 5433);
         assert_eq!(start.accepted_revision, 1);
 
-        let stop = stop_with(&fake, TunnelStopRequest { runtime_id: "runtime-1".into() })
-            .await
-            .expect("stop maps");
+        let stop = stop_with(
+            &fake,
+            TunnelStopRequest {
+                runtime_id: "runtime-1".into(),
+            },
+        )
+        .await
+        .expect("stop maps");
         assert!(stop.stopped);
 
         let invalidated = invalidate_host_with(
@@ -1155,19 +1209,26 @@ mod tests {
             .expect("save maps");
         assert_eq!(saved.definitions_revision, 1);
 
-        let forgotten = forget_host_with(&fake, "host-a".to_string()).await.expect("forget maps");
+        let forgotten = forget_host_with(&fake, "host-a".to_string())
+            .await
+            .expect("forget maps");
         assert_eq!(forgotten.removed, 1);
 
         *fake.reset.lock().unwrap() = Some(Ok(TunnelSpecsResetResponse {
             quarantined_path: Some("/data/ssh_tunnels.corrupt-1.json".into()),
         }));
         let reset = specs_reset_with(&fake).await.expect("reset maps");
-        assert_eq!(reset.quarantined_path.as_deref(), Some("/data/ssh_tunnels.corrupt-1.json"));
+        assert_eq!(
+            reset.quarantined_path.as_deref(),
+            Some("/data/ssh_tunnels.corrupt-1.json")
+        );
 
         // All seven refuse on an old daemon, and no verb is forwarded: gating only
         // start would leave list/save writing a file that daemon never reads.
         let old = FakeDaemon::without_capability();
-        let list_error = list_with(&old).await.expect_err("no capability, no tunnels");
+        let list_error = list_with(&old)
+            .await
+            .expect_err("no capability, no tunnels");
         assert_eq!(list_error.code, IpcErrorCode::UnsupportedCapability);
         assert_eq!(
             start_with(
@@ -1185,18 +1246,29 @@ mod tests {
             IpcErrorCode::UnsupportedCapability
         );
         assert_eq!(
-            stop_with(&old, TunnelStopRequest { runtime_id: "r".into() })
+            stop_with(
+                &old,
+                TunnelStopRequest {
+                    runtime_id: "r".into()
+                }
+            )
+            .await
+            .unwrap_err()
+            .code,
+            IpcErrorCode::UnsupportedCapability
+        );
+        assert_eq!(
+            invalidate_host_with(&old, "host-a".to_string(), 1, None)
                 .await
                 .unwrap_err()
                 .code,
             IpcErrorCode::UnsupportedCapability
         );
         assert_eq!(
-            invalidate_host_with(&old, "host-a".to_string(), 1, None).await.unwrap_err().code,
-            IpcErrorCode::UnsupportedCapability
-        );
-        assert_eq!(
-            forget_host_with(&old, "host-a".to_string()).await.unwrap_err().code,
+            forget_host_with(&old, "host-a".to_string())
+                .await
+                .unwrap_err()
+                .code,
             IpcErrorCode::UnsupportedCapability
         );
         assert_eq!(
@@ -1211,7 +1283,9 @@ mod tests {
             IpcErrorCode::UnsupportedCapability
         );
         assert!(
-            old.calls().iter().all(|call| matches!(call, TunnelCall::Capabilities)),
+            old.calls()
+                .iter()
+                .all(|call| matches!(call, TunnelCall::Capabilities)),
             "a refused command forwards no verb"
         );
     }
@@ -1224,7 +1298,10 @@ mod tests {
         // f1: capability absent (old daemon, Windows) - coordination is skipped and the
         // mutation succeeds.
         let old = FakeDaemon::without_capability();
-        assert_eq!(coordinate_identity_change(&old, "host-a", identity.clone()).await, None);
+        assert_eq!(
+            coordinate_identity_change(&old, "host-a", identity.clone()).await,
+            None
+        );
         assert!(old.invalidations().is_empty());
         assert_eq!(coordinate_host_forget(&old, "host-a").await, None);
         assert!(old.forgets().is_empty());
@@ -1238,8 +1315,15 @@ mod tests {
         );
         *failing.forget_error.lock().unwrap() =
             Some(IpcError::new(IpcErrorCode::IoError, "daemon busy"));
-        assert_eq!(coordinate_identity_change(&failing, "host-a", identity.clone()).await, None);
-        assert_eq!(failing.invalidations().len(), 1, "one attempt, then give up");
+        assert_eq!(
+            coordinate_identity_change(&failing, "host-a", identity.clone()).await,
+            None
+        );
+        assert_eq!(
+            failing.invalidations().len(),
+            1,
+            "one attempt, then give up"
+        );
         assert_eq!(coordinate_host_forget(&failing, "host-a").await, None);
         assert_eq!(failing.forgets().len(), 1);
 
@@ -1247,7 +1331,10 @@ mod tests {
         // returned, so the tunnels of that host are torn down.
         let working = FakeDaemon::advertised();
         working.revisions.lock().unwrap().insert("host-a".into(), 7);
-        assert_eq!(coordinate_identity_change(&working, "host-a", identity.clone()).await, Some(8));
+        assert_eq!(
+            coordinate_identity_change(&working, "host-a", identity.clone()).await,
+            Some(8)
+        );
         assert_eq!(working.invalidations()[0].host_revision, 7);
         assert_eq!(coordinate_host_forget(&working, "host-a").await, Some(1));
 
@@ -1258,7 +1345,10 @@ mod tests {
             route: Some(TunnelRoute::RemoteGateway),
             ..FakeDaemon::default()
         };
-        assert_eq!(coordinate_identity_change(&gateway, "host-a", identity).await, None);
+        assert_eq!(
+            coordinate_identity_change(&gateway, "host-a", identity).await,
+            None
+        );
         assert!(gateway.invalidations().is_empty());
         assert_eq!(
             list_with(&gateway).await.unwrap_err().details.unwrap()["reason"],
@@ -1294,7 +1384,9 @@ mod tests {
             "tunnel store parses",
         )
         .with_details(serde_json::json!({ "reason": STORE_NOT_CORRUPT }))));
-        let error = specs_reset_with(&refusing).await.expect_err("a healthy file is not reset");
+        let error = specs_reset_with(&refusing)
+            .await
+            .expect_err("a healthy file is not reset");
         assert_eq!(error.code, IpcErrorCode::RequestConflict);
         assert_eq!(error.details.unwrap()["reason"], STORE_NOT_CORRUPT);
     }
@@ -1320,7 +1412,10 @@ mod tests {
         }
         // Every mutating verb is forwarded to the daemon instead.
         for forwarded in ["SpecsSave", "SpecsReset", "ForgetHost", "InvalidateHost"] {
-            assert!(source.contains(forwarded), "missing forward for {forwarded}");
+            assert!(
+                source.contains(forwarded),
+                "missing forward for {forwarded}"
+            );
         }
     }
 

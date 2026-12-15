@@ -3,7 +3,10 @@ pub mod agent;
 #[cfg(feature = "desktop")]
 pub mod auth_session;
 pub mod bridge;
-#[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    feature = "desktop",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
 pub mod cef_engine;
 pub mod certificate_overrides;
 #[cfg(feature = "desktop")]
@@ -20,11 +23,11 @@ pub mod gestures;
 pub mod guest;
 pub mod hard_reload;
 pub mod library;
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+pub mod linux;
 pub mod load_error;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub mod macos_dialogs;
-#[cfg(all(feature = "desktop", target_os = "linux"))]
-pub mod linux;
 pub mod manager;
 pub mod media;
 pub mod model;
@@ -39,8 +42,8 @@ mod remote_service_tests;
 #[cfg(feature = "desktop")]
 pub mod screenshot;
 pub mod security;
-pub mod site_permissions;
 pub mod sign_in_handoff;
+pub mod site_permissions;
 pub mod snapshot_source;
 #[cfg(test)]
 mod snapshot_source_tests;
@@ -55,15 +58,14 @@ pub mod vault;
 #[cfg(feature = "desktop")]
 pub mod webview_download;
 
-pub use cookies::{cookie_from_imported, parse_cookie_file, ImportedCookie};
 pub use bridge::{TrustedAction, TrustedBridgeKind};
+pub use cookies::{cookie_from_imported, parse_cookie_file, ImportedCookie};
 pub use download::download_url_to_path;
 pub use find::{browser_find_script, parse_browser_find_callback, BROWSER_CLEAR_FIND_SCRIPT};
 pub use guest::{
     browser_guest_bridge_script, parse_browser_guest_action, BrowserGuestAction,
-    BROWSER_DOWNLOAD_REQUESTED_EVENT, BROWSER_ELEMENT_PICKED_EVENT,
-    BROWSER_LINK_CLICKED_EVENT, BROWSER_OPEN_REQUESTED_EVENT,
-    BROWSER_SHORTCUT_REQUESTED_EVENT,
+    BROWSER_DOWNLOAD_REQUESTED_EVENT, BROWSER_ELEMENT_PICKED_EVENT, BROWSER_LINK_CLICKED_EVENT,
+    BROWSER_OPEN_REQUESTED_EVENT, BROWSER_SHORTCUT_REQUESTED_EVENT,
 };
 pub use manager::BrowserManager;
 #[cfg(feature = "desktop")]

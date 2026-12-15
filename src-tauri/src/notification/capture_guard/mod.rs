@@ -88,7 +88,8 @@ impl CaptureGuard {
     /// The guard for a device's report: a capture counts only when the client reports it.
     pub fn from_report(screen_captured: Option<bool>, privacy_silence: Option<bool>) -> Self {
         Self {
-            screen_captured: CaptureState::from_client_report(screen_captured) == CaptureState::Active,
+            screen_captured: CaptureState::from_client_report(screen_captured)
+                == CaptureState::Active,
             privacy_silence: privacy_silence.unwrap_or(false),
         }
     }
@@ -124,9 +125,18 @@ mod tests {
 
     #[test]
     fn only_a_positive_client_report_counts_as_capture() {
-        assert_eq!(CaptureState::from_client_report(Some(true)), CaptureState::Active);
-        assert_eq!(CaptureState::from_client_report(Some(false)), CaptureState::Unknown);
-        assert_eq!(CaptureState::from_client_report(None), CaptureState::Unknown);
+        assert_eq!(
+            CaptureState::from_client_report(Some(true)),
+            CaptureState::Active
+        );
+        assert_eq!(
+            CaptureState::from_client_report(Some(false)),
+            CaptureState::Unknown
+        );
+        assert_eq!(
+            CaptureState::from_client_report(None),
+            CaptureState::Unknown
+        );
     }
 
     #[test]
@@ -140,6 +150,12 @@ mod tests {
         assert!(silenced.suppresses_alerts());
         assert!(silenced.presence_flags().privacy_silence);
         let parsed: CaptureGuard = serde_json::from_str(r#"{"screenCaptured":true}"#).unwrap();
-        assert_eq!(parsed, CaptureGuard { screen_captured: true, privacy_silence: false });
+        assert_eq!(
+            parsed,
+            CaptureGuard {
+                screen_captured: true,
+                privacy_silence: false
+            }
+        );
     }
 }

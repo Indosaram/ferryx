@@ -217,19 +217,34 @@ impl ActionLoop {
             release_at.as_deref(),
         )
         .await?;
-        let identity = items.iter().map(|item| item.item_key.as_str()).collect::<Vec<_>>().join(",");
-        let wake_policy = if items.iter().any(|item| item.kind == "inbox_owner" || item.kind == "inbox_urgent") {
+        let identity = items
+            .iter()
+            .map(|item| item.item_key.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let wake_policy = if items
+            .iter()
+            .any(|item| item.kind == "inbox_owner" || item.kind == "inbox_urgent")
+        {
             "wake"
         } else {
             "quiet"
         };
-        sqlx::query("UPDATE lane_events SET subject_id = ?, state_id = ?, wake_policy = ? WHERE id = ?")
-            .bind(format!("action_loop:{identity}"))
-            .bind(items.iter().map(|item| item.attempts.to_string()).collect::<Vec<_>>().join(","))
-            .bind(wake_policy)
-            .bind(event_id)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE lane_events SET subject_id = ?, state_id = ?, wake_policy = ? WHERE id = ?",
+        )
+        .bind(format!("action_loop:{identity}"))
+        .bind(
+            items
+                .iter()
+                .map(|item| item.attempts.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+        )
+        .bind(wake_policy)
+        .bind(event_id)
+        .execute(&self.pool)
+        .await?;
         let stamp = now.to_rfc3339();
         for item in &items {
             sqlx::query(
@@ -1023,7 +1038,8 @@ mod tests {
         } else {
             ("", "#!/bin/sh\nprintf '%s\\n' \"$3\"\n")
         };
-        let script = std::env::temp_dir().join(format!("ferryx-cal-{}{suffix}", std::process::id()));
+        let script =
+            std::env::temp_dir().join(format!("ferryx-cal-{}{suffix}", std::process::id()));
         std::fs::write(&script, body).unwrap();
         #[cfg(unix)]
         {
@@ -1319,7 +1335,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn action_loop_sets_quiet_wake_policy_for_bot_handled_items_while_owner_urgent_stays_wake() {
+    async fn action_loop_sets_quiet_wake_policy_for_bot_handled_items_while_owner_urgent_stays_wake(
+    ) {
         // Given: a bot-handled inbox item and an owner-urgent item due within 24h.
         let pool = crate::storage::memory().await.unwrap();
         let now = DateTime::parse_from_rfc3339("2026-11-27T00:00:00Z")
@@ -1353,14 +1370,16 @@ mod tests {
         assert!(bot_event_id.is_some());
 
         // Then: action_loop sets wake_policy = 'quiet'.
-        let bot_policy: String = sqlx::query_scalar(
-            "SELECT wake_policy FROM lane_events WHERE id = ?",
-        )
-        .bind(bot_event_id.unwrap())
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(bot_policy, "quiet", "bot-handled items must have quiet wake policy");
+        let bot_policy: String =
+            sqlx::query_scalar("SELECT wake_policy FROM lane_events WHERE id = ?")
+                .bind(bot_event_id.unwrap())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            bot_policy, "quiet",
+            "bot-handled items must have quiet wake policy"
+        );
 
         // When: an owner-urgent item arrives due within 24h.
         let soon = (now + chrono::Duration::hours(2)).to_rfc3339();
@@ -1376,21 +1395,24 @@ mod tests {
         .unwrap();
 
         let judge = crate::judge::Judge::forced("owner_must_act");
-        let _ = crate::inbox::classify_pending(&pool, &judge, now, "lead", |_id, class| async move {
-            assert_eq!(class, crate::inbox::Class::Owner);
-            Ok(None)
-        })
-        .await
-        .unwrap();
+        let _ =
+            crate::inbox::classify_pending(&pool, &judge, now, "lead", |_id, class| async move {
+                assert_eq!(class, crate::inbox::Class::Owner);
+                Ok(None)
+            })
+            .await
+            .unwrap();
 
         // Then: owner-urgent lane event keeps wake policy.
-        let urgent_policy: String = sqlx::query_scalar(
-            "SELECT wake_policy FROM lane_events WHERE kind = 'inbox_urgent'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(urgent_policy, "wake", "owner-urgent items must keep wake policy");
+        let urgent_policy: String =
+            sqlx::query_scalar("SELECT wake_policy FROM lane_events WHERE kind = 'inbox_urgent'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            urgent_policy, "wake",
+            "owner-urgent items must keep wake policy"
+        );
 
         // When: action_loop flushes an enqueued item that is owner-urgent.
         let older = (now - chrono::Duration::minutes(35)).to_rfc3339();
@@ -1406,13 +1428,15 @@ mod tests {
         let loop2 = ActionLoop::new(pool.clone(), "lead-urgent").with_cap(24);
         let urgent_event_id = loop2.flush(now).await.unwrap();
         assert!(urgent_event_id.is_some());
-        let action_urgent_policy: String = sqlx::query_scalar(
-            "SELECT wake_policy FROM lane_events WHERE id = ?",
-        )
-        .bind(urgent_event_id.unwrap())
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(action_urgent_policy, "wake", "action_loop with owner-urgent items must set wake policy");
+        let action_urgent_policy: String =
+            sqlx::query_scalar("SELECT wake_policy FROM lane_events WHERE id = ?")
+                .bind(urgent_event_id.unwrap())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            action_urgent_policy, "wake",
+            "action_loop with owner-urgent items must set wake policy"
+        );
     }
 }

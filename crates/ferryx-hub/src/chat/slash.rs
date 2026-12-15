@@ -3,8 +3,8 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 
 use super::commands::{
-    help_text, parse_command, session_key, HuddleAction, ListAction, SessionsCommand,
-    SlackCommand, SlashInvocation,
+    help_text, parse_command, session_key, HuddleAction, ListAction, SessionsCommand, SlackCommand,
+    SlashInvocation,
 };
 use super::session::SessionKey;
 use crate::agent_control::{AgentControl, AgentOp};
@@ -293,12 +293,19 @@ async fn steer(
     if let Some(config) = super::slack_turn::installed() {
         // The owner's turns are the supervisor's: his guidance never steers or starts an omo turn.
         if super::slack_turn::is_owner(config, env.pool, &invocation.user_id).await {
-            return Ok(SlashReply::private(super::slack_supervisor::OWNER_SLASH_NOTICE));
+            return Ok(SlashReply::private(
+                super::slack_supervisor::OWNER_SLASH_NOTICE,
+            ));
         }
         let target = match live_turn_target(invocation, key) {
             Ok(Some(target)) => target,
             Ok(None) if invocation.is_dm() || invocation.thread_ts.is_some() => key.storage_key(),
-            _ => return Ok(SlashReply::private(crate::locale::text(THREAD_ONLY.0, THREAD_ONLY.1))),
+            _ => {
+                return Ok(SlashReply::private(crate::locale::text(
+                    THREAD_ONLY.0,
+                    THREAD_ONLY.1,
+                )))
+            }
         };
         if let Some((thread_id, turn_id)) = super::turns::ids(&target) {
             let omo = config.omo.clone();
@@ -605,33 +612,46 @@ async fn rules(env: &SlashEnv<'_>, action: ListAction) -> Result<SlashReply> {
                 })
                 .collect();
             let (count, lines) = (active.len(), lines.join("\n"));
-            Ok(SlashReply::private(if crate::locale::current().is_korean() {
-                format!("*보고 규칙* ({count}개)\n{lines}\n규칙을 끄려면 `/omo-rules close <번호>`")
-            } else {
-                format!("*Report rules* ({count})\n{lines}\nTo turn one off: `/omo-rules close <number>`")
-            }))
+            Ok(SlashReply::private(
+                if crate::locale::current().is_korean() {
+                    format!(
+                        "*보고 규칙* ({count}개)\n{lines}\n규칙을 끄려면 `/omo-rules close <번호>`"
+                    )
+                } else {
+                    format!("*Report rules* ({count})\n{lines}\nTo turn one off: `/omo-rules close <number>`")
+                },
+            ))
         }
         ListAction::Close(number) => {
             let Some(rule) = active.get(number - 1) else {
-                return Ok(SlashReply::private(if crate::locale::current().is_korean() {
-                    format!("{number}번 규칙이 없습니다. `/omo-rules`로 목록을 확인해 주세요.")
-                } else {
-                    format!("There is no rule {number}. See the list with `/omo-rules`.")
-                }));
+                return Ok(SlashReply::private(
+                    if crate::locale::current().is_korean() {
+                        format!("{number}번 규칙이 없습니다. `/omo-rules`로 목록을 확인해 주세요.")
+                    } else {
+                        format!("There is no rule {number}. See the list with `/omo-rules`.")
+                    },
+                ));
             };
             if !crate::report_rules::close(env.pool, &rule.id).await? {
-                return Ok(SlashReply::private(crate::locale::text("이미 닫힌 규칙입니다.", "That rule is already closed.")));
+                return Ok(SlashReply::private(crate::locale::text(
+                    "이미 닫힌 규칙입니다.",
+                    "That rule is already closed.",
+                )));
             }
             let rule = crate::report_rules::describe_ko(rule);
-            Ok(SlashReply::private(if crate::locale::current().is_korean() {
-                format!("규칙을 껐습니다: {rule}. 이 종류의 알림은 다시 기본값대로 보냅니다.")
-            } else {
-                format!("Rule turned off: {rule}. Alerts of this kind are sent by default again.")
-            }))
+            Ok(SlashReply::private(
+                if crate::locale::current().is_korean() {
+                    format!("규칙을 껐습니다: {rule}. 이 종류의 알림은 다시 기본값대로 보냅니다.")
+                } else {
+                    format!(
+                        "Rule turned off: {rule}. Alerts of this kind are sent by default again."
+                    )
+                },
+            ))
         }
-        ListAction::Retire(_) | ListAction::Pin(_) => {
-            Ok(SlashReply::private("Usage: `/omo-rules [list | close <number>]`"))
-        }
+        ListAction::Retire(_) | ListAction::Pin(_) => Ok(SlashReply::private(
+            "Usage: `/omo-rules [list | close <number>]`",
+        )),
     }
 }
 
@@ -1466,9 +1486,17 @@ mod tests {
         let rule = crate::report_rules::record(&pool, &scope, Effect::Mute, "이거 그만 보내", None)
             .await
             .unwrap();
-        let listed = execute(&env, &invocation("/omo-rules", "list")).await.unwrap();
+        let listed = execute(&env, &invocation("/omo-rules", "list"))
+            .await
+            .unwrap();
         assert!(listed.ephemeral);
-        assert!(listed.text.contains("1. gitlab.com의 메일 알림 → 보내지 않음"), "{}", listed.text);
+        assert!(
+            listed
+                .text
+                .contains("1. gitlab.com의 메일 알림 → 보내지 않음"),
+            "{}",
+            listed.text
+        );
 
         let stranger = SlashInvocation {
             user_id: "USOMEONE".into(),
@@ -1476,13 +1504,26 @@ mod tests {
         };
         let refused = execute(&env, &stranger).await.unwrap();
         assert_ne!(refused.text, "");
-        assert_eq!(crate::report_rules::active_rules(&pool).await.unwrap().len(), 1);
+        assert_eq!(
+            crate::report_rules::active_rules(&pool)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
 
-        let missing = execute(&env, &invocation("/omo-rules", "close 2")).await.unwrap();
+        let missing = execute(&env, &invocation("/omo-rules", "close 2"))
+            .await
+            .unwrap();
         assert!(missing.text.contains("2번 규칙이 없습니다"));
-        let closed = execute(&env, &invocation("/omo-rules", "close 1")).await.unwrap();
+        let closed = execute(&env, &invocation("/omo-rules", "close 1"))
+            .await
+            .unwrap();
         assert!(closed.text.contains("규칙을 껐습니다"), "{}", closed.text);
-        assert!(crate::report_rules::active_rules(&pool).await.unwrap().is_empty());
+        assert!(crate::report_rules::active_rules(&pool)
+            .await
+            .unwrap()
+            .is_empty());
         let closed_row: Option<String> =
             sqlx::query_scalar("SELECT closed_at FROM owner_report_rules WHERE id = ?")
                 .bind(&rule.id)
@@ -1506,14 +1547,32 @@ mod tests {
         .await
         .unwrap()
         .expect("lesson stored");
-        let listed = execute(&env, &invocation("/omo-lessons", "")).await.unwrap();
-        assert!(listed.text.contains("1. GitHub CI 실패 메일"), "{}", listed.text);
-        let pinned = execute(&env, &invocation("/omo-lessons", "pin 1")).await.unwrap();
+        let listed = execute(&env, &invocation("/omo-lessons", ""))
+            .await
+            .unwrap();
+        assert!(
+            listed.text.contains("1. GitHub CI 실패 메일"),
+            "{}",
+            listed.text
+        );
+        let pinned = execute(&env, &invocation("/omo-lessons", "pin 1"))
+            .await
+            .unwrap();
         assert!(pinned.text.contains("고정했습니다"));
-        assert!(lessons::get(&pool, &lesson.id).await.unwrap().unwrap().pinned);
-        let retired = execute(&env, &invocation("/omo-lessons", "retire 1")).await.unwrap();
+        assert!(
+            lessons::get(&pool, &lesson.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .pinned
+        );
+        let retired = execute(&env, &invocation("/omo-lessons", "retire 1"))
+            .await
+            .unwrap();
         assert!(retired.text.contains("내렸습니다"));
-        let after = execute(&env, &invocation("/omo-lessons", "list")).await.unwrap();
+        let after = execute(&env, &invocation("/omo-lessons", "list"))
+            .await
+            .unwrap();
         assert!(after.text.contains("아직 없습니다"), "{}", after.text);
     }
 }

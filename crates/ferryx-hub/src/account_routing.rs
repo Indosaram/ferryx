@@ -43,16 +43,22 @@ fn to_db(value: u64) -> i64 {
 
 /// The provider's round-robin cursor; 0 before its first automatic selection.
 pub async fn read_cursor(pool: &SqlitePool, provider: &str) -> Result<u64> {
-    let cursor: Option<i64> = sqlx::query_scalar("SELECT round_robin_cursor FROM account_routing_state WHERE provider = ?1")
-        .bind(provider)
-        .fetch_optional(pool)
-        .await?;
+    let cursor: Option<i64> = sqlx::query_scalar(
+        "SELECT round_robin_cursor FROM account_routing_state WHERE provider = ?1",
+    )
+    .bind(provider)
+    .fetch_optional(pool)
+    .await?;
     Ok(cursor.map_or(0, |cursor| u64::try_from(cursor).unwrap_or(0)))
 }
 
 /// Stores the next cursor and the audit row of one automatic selection in one transaction, so
 /// the cursor never advances without its audit row (or the other way round).
-pub async fn record_selection(pool: &SqlitePool, selection: AccountSelection<'_>, now_ms: i64) -> Result<i64> {
+pub async fn record_selection(
+    pool: &SqlitePool,
+    selection: AccountSelection<'_>,
+    now_ms: i64,
+) -> Result<i64> {
     let mut tx = pool.begin_write().await?;
     sqlx::query(
         "INSERT INTO account_routing_state (provider, round_robin_cursor, updated_at_ms) VALUES (?1, ?2, ?3)
@@ -81,7 +87,11 @@ pub async fn record_selection(pool: &SqlitePool, selection: AccountSelection<'_>
 }
 
 /// The provider's most recent automatic selections, newest first.
-pub async fn recent_events(pool: &SqlitePool, provider: &str, limit: u32) -> Result<Vec<AccountRoutingEvent>> {
+pub async fn recent_events(
+    pool: &SqlitePool,
+    provider: &str,
+    limit: u32,
+) -> Result<Vec<AccountRoutingEvent>> {
     let rows = sqlx::query(
         "SELECT id, provider, lane_id, from_account_id, to_account_id, reason, created_at_ms
          FROM account_routing_events WHERE provider = ?1 ORDER BY id DESC LIMIT ?2",
@@ -125,31 +135,47 @@ mod tests {
     async fn the_cursor_starts_at_zero_and_advances_per_provider() {
         let pool = crate::storage::memory().await.unwrap();
         assert_eq!(read_cursor(&pool, "codex").await.unwrap(), 0);
-        record_selection(&pool, selection("codex", "x1", 1), 10).await.unwrap();
-        record_selection(&pool, selection("codex", "x2", 2), 20).await.unwrap();
-        record_selection(&pool, selection("claude", "c1", 7), 30).await.unwrap();
-        assert_eq!(read_cursor(&pool, "codex").await.unwrap(), 2);
-        assert_eq!(read_cursor(&pool, "claude").await.unwrap(), 7);
-        let updated: i64 = sqlx::query_scalar("SELECT updated_at_ms FROM account_routing_state WHERE provider = 'codex'")
-            .fetch_one(&pool)
+        record_selection(&pool, selection("codex", "x1", 1), 10)
             .await
             .unwrap();
+        record_selection(&pool, selection("codex", "x2", 2), 20)
+            .await
+            .unwrap();
+        record_selection(&pool, selection("claude", "c1", 7), 30)
+            .await
+            .unwrap();
+        assert_eq!(read_cursor(&pool, "codex").await.unwrap(), 2);
+        assert_eq!(read_cursor(&pool, "claude").await.unwrap(), 7);
+        let updated: i64 = sqlx::query_scalar(
+            "SELECT updated_at_ms FROM account_routing_state WHERE provider = 'codex'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(updated, 20);
     }
 
     #[tokio::test]
     async fn every_selection_leaves_one_audit_row() {
         let pool = crate::storage::memory().await.unwrap();
-        let first = record_selection(&pool, selection("codex", "x1", 1), 10).await.unwrap();
+        let first = record_selection(&pool, selection("codex", "x1", 1), 10)
+            .await
+            .unwrap();
         let second = record_selection(
             &pool,
-            AccountSelection { lane_id: None, from_account_id: Some("x1"), ..selection("codex", "x2", 2) },
+            AccountSelection {
+                lane_id: None,
+                from_account_id: Some("x1"),
+                ..selection("codex", "x2", 2)
+            },
             20,
         )
         .await
         .unwrap();
         assert!(second > first);
-        record_selection(&pool, selection("claude", "c1", 1), 30).await.unwrap();
+        record_selection(&pool, selection("claude", "c1", 1), 30)
+            .await
+            .unwrap();
 
         let events = recent_events(&pool, "codex", 10).await.unwrap();
         assert_eq!(events.len(), 2);
@@ -166,7 +192,9 @@ mod tests {
     #[tokio::test]
     async fn a_cursor_beyond_sqlite_range_is_clamped() {
         let pool = crate::storage::memory().await.unwrap();
-        record_selection(&pool, selection("codex", "x1", u64::MAX), 10).await.unwrap();
+        record_selection(&pool, selection("codex", "x1", u64::MAX), 10)
+            .await
+            .unwrap();
         assert_eq!(read_cursor(&pool, "codex").await.unwrap(), i64::MAX as u64);
     }
 }

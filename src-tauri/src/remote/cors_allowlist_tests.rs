@@ -34,13 +34,18 @@ async fn cors_rejects_an_unlisted_origin_and_allows_the_relay_origin() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        axum::serve(listener, create_remote_router(state)).await.unwrap();
+        axum::serve(listener, create_remote_router(state))
+            .await
+            .unwrap();
     });
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let api = "/api/v1/capabilities";
 
     // An unlisted origin gets no allow-origin header, so the browser blocks the read.
-    assert_eq!(preflight(&http, addr, api, "https://evil.example").await, None);
+    assert_eq!(
+        preflight(&http, addr, api, "https://evil.example").await,
+        None
+    );
 
     // The default relay, the configured relay override, a saved host and the gateway's own
     // origin are echoed back exactly (never `*`).
@@ -60,12 +65,20 @@ async fn cors_rejects_an_unlisted_origin_and_allows_the_relay_origin() {
     // The phone's "Send test" is an authenticated /api/v1 call like the rest, so the relay origin
     // may preflight it; only registration below stays same-origin.
     assert_eq!(
-        preflight(&http, addr, "/api/v1/push/test", crate::remote::state::DEFAULT_RELAY_URL)
-            .await
-            .as_deref(),
+        preflight(
+            &http,
+            addr,
+            "/api/v1/push/test",
+            crate::remote::state::DEFAULT_RELAY_URL
+        )
+        .await
+        .as_deref(),
         Some(crate::remote::state::DEFAULT_RELAY_URL)
     );
-    assert_eq!(preflight(&http, addr, "/api/v1/push/test", "https://evil.example").await, None);
+    assert_eq!(
+        preflight(&http, addr, "/api/v1/push/test", "https://evil.example").await,
+        None
+    );
 
     // Health, push registration and anything outside /api/v1 stay same-origin, even for the relay.
     for same_origin_only in [
@@ -80,8 +93,13 @@ async fn cors_rejects_an_unlisted_origin_and_allows_the_relay_origin() {
         "/api/v1/push/panel-presence",
     ] {
         assert_eq!(
-            preflight(&http, addr, same_origin_only, crate::remote::state::DEFAULT_RELAY_URL)
-                .await,
+            preflight(
+                &http,
+                addr,
+                same_origin_only,
+                crate::remote::state::DEFAULT_RELAY_URL
+            )
+            .await,
             None,
             "{same_origin_only} must not answer cross-origin"
         );
@@ -94,8 +112,14 @@ async fn cors_rejects_an_unlisted_origin_and_allows_the_relay_origin() {
         .send()
         .await
         .unwrap();
-    assert!(response.headers().get("access-control-allow-origin").is_none());
-    assert!(response.headers().get("access-control-allow-credentials").is_none());
+    assert!(response
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
+    assert!(response
+        .headers()
+        .get("access-control-allow-credentials")
+        .is_none());
 
     server.abort();
 }

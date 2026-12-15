@@ -286,8 +286,14 @@ mod tests {
 
     #[test]
     fn executable_quoting_matches_both_platforms() {
-        assert_eq!(quote_executable_for(r"C:\Program Files\Ferryx\ferryx.exe", true), r#""C:\Program Files\Ferryx\ferryx.exe""#);
-        assert_eq!(quote_executable_for("/opt/fer'ryx/ferryx", false), r"'/opt/fer'\''ryx/ferryx'");
+        assert_eq!(
+            quote_executable_for(r"C:\Program Files\Ferryx\ferryx.exe", true),
+            r#""C:\Program Files\Ferryx\ferryx.exe""#
+        );
+        assert_eq!(
+            quote_executable_for("/opt/fer'ryx/ferryx", false),
+            r"'/opt/fer'\''ryx/ferryx'"
+        );
     }
 
     #[test]
@@ -297,12 +303,23 @@ mod tests {
             assert!(script.starts_with("#!/bin/sh\n"), "{hook}");
             assert!(is_ferryx_hook(&script), "{hook}");
             assert!(script.contains("if [ \"${FERRYX_GIT_HOOK_ACTIVE:-0}\" = \"1\" ]; then exit 0; fi\nexport FERRYX_GIT_HOOK_ACTIVE=1\n"), "{hook}");
-            assert!(script.contains(&format!("ferryx_orig=\"$ferryx_orig_dir/{hook}\"")), "{hook}");
+            assert!(
+                script.contains(&format!("ferryx_orig=\"$ferryx_orig_dir/{hook}\"")),
+                "{hook}"
+            );
             assert!(script.contains("ferryx_bin='/bin/ferryx'"), "{hook}");
             let attributes = matches!(hook, "prepare-commit-msg" | "post-commit");
             assert_eq!(script.contains("_commit-owner"), attributes, "{hook}");
-            assert_eq!(script.contains("interpret-trailers --in-place"), hook == "prepare-commit-msg", "{hook}");
-            assert_eq!(script.contains("notes --ref=ferryx add"), hook == "post-commit", "{hook}");
+            assert_eq!(
+                script.contains("interpret-trailers --in-place"),
+                hook == "prepare-commit-msg",
+                "{hook}"
+            );
+            assert_eq!(
+                script.contains("notes --ref=ferryx add"),
+                hook == "post-commit",
+                "{hook}"
+            );
             // POSIX sh only: no bash arrays, `[[`, or `local`.
             for bashism in ["[[", "declare ", "local ", "=("] {
                 assert!(!script.contains(bashism), "{hook} uses {bashism}");

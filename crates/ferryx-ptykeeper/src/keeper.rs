@@ -256,16 +256,20 @@ impl OutputWaker {
             if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            if let Err(error) = unsafe {
-                set_nonblock_cloexec(fds[0]).and_then(|()| set_nonblock_cloexec(fds[1]))
-            } {
+            if let Err(error) =
+                unsafe { set_nonblock_cloexec(fds[0]).and_then(|()| set_nonblock_cloexec(fds[1])) }
+            {
                 unsafe {
                     let _ = libc::close(fds[0]);
                     let _ = libc::close(fds[1]);
                 }
                 return Err(error);
             }
-            Ok(Self { read_fd: fds[0], write_fd: fds[1], pending: AtomicBool::new(false) })
+            Ok(Self {
+                read_fd: fds[0],
+                write_fd: fds[1],
+                pending: AtomicBool::new(false),
+            })
         }
         #[cfg(not(unix))]
         {
@@ -501,7 +505,10 @@ impl Session {
     }
 
     pub fn size(&self) -> (u16, u16) {
-        (self.cols.load(Ordering::Relaxed), self.rows.load(Ordering::Relaxed))
+        (
+            self.cols.load(Ordering::Relaxed),
+            self.rows.load(Ordering::Relaxed),
+        )
     }
 
     pub fn sequence_offset(&self) -> u64 {
@@ -516,16 +523,27 @@ impl Session {
         let (cols, rows) = self.size();
         let (head, retained, resets) = {
             let replay = lock(&self.replay);
-            (replay.head(), replay.retained_bytes() as u64, replay.reset_count())
+            (
+                replay.head(),
+                replay.retained_bytes() as u64,
+                replay.reset_count(),
+            )
         };
-        SessionState::new(self.session_id.clone(), self.generation.clone(), self.pid, cols, rows)
-            .with_epoch(epoch)
-            .with_replay(head, retained, resets)
-            .with_activity(self.last_activity_millis(), false)
+        SessionState::new(
+            self.session_id.clone(),
+            self.generation.clone(),
+            self.pid,
+            cols,
+            rows,
+        )
+        .with_epoch(epoch)
+        .with_replay(head, retained, resets)
+        .with_activity(self.last_activity_millis(), false)
     }
 
     fn touch(&self) {
-        self.last_activity_millis.store(self.clock.millis(), Ordering::Relaxed);
+        self.last_activity_millis
+            .store(self.clock.millis(), Ordering::Relaxed);
     }
 
     fn last_activity_millis(&self) -> u64 {
@@ -553,8 +571,18 @@ impl Session {
     fn replay_page(&self, after: u64, limit: usize) -> ReplayPage {
         let replay = lock(&self.replay);
         match replay.read(after, limit) {
-            Ok(page) => ReplayPage { head: page.head, data: page.data, more: page.more, gap: None },
-            Err(gap) => ReplayPage { head: replay.head(), data: Vec::new(), more: false, gap: Some(gap) },
+            Ok(page) => ReplayPage {
+                head: page.head,
+                data: page.data,
+                more: page.more,
+                gap: None,
+            },
+            Err(gap) => ReplayPage {
+                head: replay.head(),
+                data: Vec::new(),
+                more: false,
+                gap: Some(gap),
+            },
         }
     }
 
@@ -567,11 +595,7 @@ impl Session {
     /// reports `running: true` until it is closed by hand. The bytes still buffered are drained
     /// first - a reader at or below the head gets them - and only a reader that has caught up with
     /// an exited session is retired.
-    fn replay_page_checked(
-        &self,
-        after: u64,
-        limit: usize,
-    ) -> KeeperResult<ReplayPage> {
+    fn replay_page_checked(&self, after: u64, limit: usize) -> KeeperResult<ReplayPage> {
         let page = self.replay_page(after, limit);
         if self.has_exited() && after >= page.head && page.data.is_empty() {
             return Err(KeeperError::unknown_session(&self.session_id));
@@ -631,7 +655,12 @@ impl Session {
 
     fn resize(&self, cols: u16, rows: u16) -> KeeperResult<()> {
         lock(&self.master)
-            .resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
             .map_err(|error| {
                 KeeperError::new(
                     KeeperErrorCode::InvalidSpawn,
@@ -679,7 +708,11 @@ impl Session {
             }
             return Err(KeeperError::new(
                 KeeperErrorCode::InvalidSpawn,
-                format!("cannot send {} to session {}: {error}", signal.as_str(), self.session_id),
+                format!(
+                    "cannot send {} to session {}: {error}",
+                    signal.as_str(),
+                    self.session_id
+                ),
             ));
         }
         Ok(())
@@ -837,7 +870,9 @@ impl ChildReaper {
     fn signal_group_escalating(&self) {
         let pid = {
             let slot = lock(&self.child);
-            slot.as_ref().and_then(|child| child.process_id()).map(|pid| pid as i32)
+            slot.as_ref()
+                .and_then(|child| child.process_id())
+                .map(|pid| pid as i32)
         };
         let Some(pid) = pid else {
             return;
@@ -1026,14 +1061,22 @@ impl RequestTombstones {
 
     /// The same table with an explicit bound. Only a test has a reason to ask for a small one.
     fn with_capacity(capacity: usize) -> Self {
-        Self { order: VecDeque::new(), sessions: HashMap::new(), capacity }
+        Self {
+            order: VecDeque::new(),
+            sessions: HashMap::new(),
+            capacity,
+        }
     }
 
     /// Records that `request_id` forked `session_id`, evicting the oldest remembered id once the
     /// bound is reached. That eviction is exactly why [`Self::forked_session`]'s `None` carries no
     /// meaning.
     fn remember(&mut self, request_id: &str, session_id: &str) {
-        if self.sessions.insert(request_id.to_owned(), session_id.to_owned()).is_none() {
+        if self
+            .sessions
+            .insert(request_id.to_owned(), session_id.to_owned())
+            .is_none()
+        {
             self.order.push_back(request_id.to_owned());
         }
         while self.order.len() > self.capacity {
@@ -1084,7 +1127,9 @@ impl Keeper {
     pub fn with_default_budget(generation: impl Into<String>) -> Self {
         Self::new(
             generation,
-            Arc::new(Mutex::new(MemoryBudget::new(crate::budget::BUDGET_AGGREGATE_BYTES as u64))),
+            Arc::new(Mutex::new(MemoryBudget::new(
+                crate::budget::BUDGET_AGGREGATE_BYTES as u64,
+            ))),
         )
     }
 
@@ -1147,7 +1192,10 @@ impl Keeper {
     /// session it installed rather than opening a PTY of its own.
     pub fn spawn(&self, request: SpawnRequest) -> KeeperResult<SpawnInfo> {
         if self.is_shutting_down() {
-            return Err(KeeperError::new(KeeperErrorCode::ShuttingDown, "keeper is shutting down"));
+            return Err(KeeperError::new(
+                KeeperErrorCode::ShuttingDown,
+                "keeper is shutting down",
+            ));
         }
         request.validate()?;
 
@@ -1193,7 +1241,10 @@ impl Keeper {
             }
         }
 
-        let _admission = SpawnAdmission { keeper: self, keys: AdmissionKeys::for_request(&request) };
+        let _admission = SpawnAdmission {
+            keeper: self,
+            keys: AdmissionKeys::for_request(&request),
+        };
         self.create_session(&request)
     }
 
@@ -1246,11 +1297,15 @@ impl Keeper {
         // under would leave that id outside the tombstone: once the session is killed and its
         // tombstone entry is all that is left, a duplicate of it forks again.
         if !request.request_id.is_empty() {
-            lock(&self.retired_requests)
-                .remember(&request.request_id, &request.session_id);
+            lock(&self.retired_requests).remember(&request.request_id, &request.session_id);
         }
-        let epoch = lock(&self.epochs).newest(&request.session_id).unwrap_or(request.epoch);
-        Ok(self.session(&request.session_id).ok().map(|session| session.info(epoch)))
+        let epoch = lock(&self.epochs)
+            .newest(&request.session_id)
+            .unwrap_or(request.epoch);
+        Ok(self
+            .session(&request.session_id)
+            .ok()
+            .map(|session| session.info(epoch)))
     }
 
     /// Reserves the budget, opens the child, fences the epoch and commits the session. Every failure
@@ -1372,8 +1427,7 @@ impl Keeper {
     ) -> KeeperResult<SpawnInfo> {
         let info = session.info(epoch);
         if !request.request_id.is_empty() {
-            lock(&self.retired_requests)
-                .remember(&request.request_id, &request.session_id);
+            lock(&self.retired_requests).remember(&request.request_id, &request.session_id);
         }
         // `shutdown` sets its flag and then snapshots the registry. A spawn already past its first
         // check would insert after that snapshot and survive the shutdown, so the commit re-checks
@@ -1383,7 +1437,10 @@ impl Keeper {
                 self.forget_epoch(&request.session_id);
                 self.abandon_spawn(session);
             }
-            return Err(KeeperError::new(KeeperErrorCode::ShuttingDown, "keeper is shutting down"));
+            return Err(KeeperError::new(
+                KeeperErrorCode::ShuttingDown,
+                "keeper is shutting down",
+            ));
         }
         Ok(info)
     }
@@ -1413,9 +1470,8 @@ impl Keeper {
                 )
             })?;
 
-        let mut command = CommandBuilder::from_argv(
-            request.argv.iter().map(std::ffi::OsString::from).collect(),
-        );
+        let mut command =
+            CommandBuilder::from_argv(request.argv.iter().map(std::ffi::OsString::from).collect());
         for (key, value) in &request.env {
             command.env(key, value);
         }
@@ -1442,7 +1498,10 @@ impl Keeper {
                 let _ = child.wait();
                 return Err(KeeperError::new(
                     KeeperErrorCode::InvalidSpawn,
-                    format!("cannot clone the reader for {}: {error}", request.session_id),
+                    format!(
+                        "cannot clone the reader for {}: {error}",
+                        request.session_id
+                    ),
                 ));
             }
         };
@@ -1475,7 +1534,10 @@ impl Keeper {
                 let _ = child.wait();
                 return Err(KeeperError::new(
                     KeeperErrorCode::InvalidSpawn,
-                    format!("cannot create the output log for {}: {error}", request.session_id),
+                    format!(
+                        "cannot create the output log for {}: {error}",
+                        request.session_id
+                    ),
                 ));
             }
         };
@@ -1491,7 +1553,10 @@ impl Keeper {
                 let _ = child.wait();
                 return Err(KeeperError::new(
                     KeeperErrorCode::InvalidSpawn,
-                    format!("cannot create the wake pipe for {}: {error}", request.session_id),
+                    format!(
+                        "cannot create the wake pipe for {}: {error}",
+                        request.session_id
+                    ),
                 ));
             }
         };
@@ -1565,7 +1630,10 @@ impl Keeper {
         if data.len() > MAX_WRITE_BYTES {
             return Err(KeeperError::new(
                 KeeperErrorCode::FrameTooLarge,
-                format!("write of {} bytes exceeds the {MAX_WRITE_BYTES} byte cap", data.len()),
+                format!(
+                    "write of {} bytes exceeds the {MAX_WRITE_BYTES} byte cap",
+                    data.len()
+                ),
             ));
         }
         let session = self.session(session_id)?;
@@ -1678,9 +1746,17 @@ impl Keeper {
     /// the pump must park (proving no keeper read is in flight) before the writer role of the output
     /// log is released for the daemon to claim. The descriptors are duplicated first, so a failure
     /// leaves the keeper reading exactly as before.
-    pub fn acquire_pty(&self, session_id: &str, epoch: u64, holder: u64) -> KeeperResult<AcquiredPty> {
+    pub fn acquire_pty(
+        &self,
+        session_id: &str,
+        epoch: u64,
+        holder: u64,
+    ) -> KeeperResult<AcquiredPty> {
         let refused = |why: String| {
-            KeeperError::new(KeeperErrorCode::PtyHandoffRefused, format!("session {session_id}: {why}"))
+            KeeperError::new(
+                KeeperErrorCode::PtyHandoffRefused,
+                format!("session {session_id}: {why}"),
+            )
         };
         let session = self.session(session_id)?;
         let _ownership = lock(&session.ownership);
@@ -1689,14 +1765,20 @@ impl Keeper {
         if let Some(current) = *pty_holder {
             return Err(refused(format!("the PTY is held by connection {current}")));
         }
-        let master_fd = session.master_fd.ok_or_else(|| refused("the master has no descriptor".into()))?;
+        let master_fd = session
+            .master_fd
+            .ok_or_else(|| refused("the master has no descriptor".into()))?;
         if session.has_exited() || session.pump_control.ended() {
             return Err(refused("the child has exited".into()));
         }
-        let master = dup_cloexec(master_fd).map_err(|error| refused(format!("dup master: {error}")))?;
+        let master =
+            dup_cloexec(master_fd).map_err(|error| refused(format!("dup master: {error}")))?;
         let log_fd = {
             let log = lock(&session.replay);
-            let shm = log.raw().shm_fd().ok_or_else(|| refused("the output log is not shared".into()))?;
+            let shm = log
+                .raw()
+                .shm_fd()
+                .ok_or_else(|| refused("the output log is not shared".into()))?;
             dup_cloexec(std::os::fd::AsRawFd::as_raw_fd(&shm))
                 .map_err(|error| refused(format!("dup output log: {error}")))?
         };
@@ -1805,7 +1887,12 @@ impl Keeper {
         Ok(self.session(session_id)?.sequence_offset())
     }
 
-    fn replay_page(&self, session_id: &str, from: u64, limit: usize) -> KeeperResult<ReplayOutcome> {
+    fn replay_page(
+        &self,
+        session_id: &str,
+        from: u64,
+        limit: usize,
+    ) -> KeeperResult<ReplayOutcome> {
         let session = self.session(session_id)?;
         // The checked copy, not the raw one: a legacy `REPLAY` from a peer that presents no epoch must
         // also learn that an exited session is over, or the daemon's output pump would poll a dead
@@ -1960,8 +2047,13 @@ impl Keeper {
         epoch: u64,
     ) -> KeeperResult<CheckpointInfo> {
         self.with_fenced_checkpoints(session_id, epoch, |checkpoints| {
-            let info =
-                checkpoints.install(session_id, checkpoint_id, sequence_offset, total_bytes, bytes)?;
+            let info = checkpoints.install(
+                session_id,
+                checkpoint_id,
+                sequence_offset,
+                total_bytes,
+                bytes,
+            )?;
             let covered = info.sequence_offset;
             Ok((info, Some(covered)))
         })
@@ -1979,7 +2071,13 @@ impl Keeper {
     ) -> KeeperResult<crate::checkpoint::CheckpointProgress> {
         self.with_fenced_checkpoints(session_id, epoch, |checkpoints| {
             Ok((
-                checkpoints.begin(session_id, checkpoint_id, sequence_offset, total_bytes, epoch)?,
+                checkpoints.begin(
+                    session_id,
+                    checkpoint_id,
+                    sequence_offset,
+                    total_bytes,
+                    epoch,
+                )?,
                 None,
             ))
         })
@@ -1994,7 +2092,10 @@ impl Keeper {
         epoch: u64,
     ) -> KeeperResult<crate::checkpoint::CheckpointProgress> {
         self.with_fenced_checkpoints(session_id, epoch, |checkpoints| {
-            Ok((checkpoints.push_chunk(session_id, checkpoint_id, chunk_index, data)?, None))
+            Ok((
+                checkpoints.push_chunk(session_id, checkpoint_id, chunk_index, data)?,
+                None,
+            ))
         })
     }
 
@@ -2172,8 +2273,7 @@ impl Keeper {
         // spawns are finite, because the flag now refuses every new one, so sweeping until the
         // registry is empty terminates and leaves nothing the shutdown never saw.
         loop {
-            let drained: Vec<(String, Arc<Session>)> =
-                lock(&self.sessions).drain().collect();
+            let drained: Vec<(String, Arc<Session>)> = lock(&self.sessions).drain().collect();
             if drained.is_empty() {
                 return;
             }
@@ -2255,7 +2355,6 @@ impl Keeper {
             Err(KeeperError::unknown_session(session_id))
         }
     }
-
 }
 
 /// Holds one spawn's admissions. Dropped on every path, including an unwind, so a panic inside a
@@ -2288,7 +2387,10 @@ impl AdmissionKeys {
 
     fn any_held(&self, admissions: &HashSet<String>) -> bool {
         admissions.contains(&self.session)
-            || self.request.as_ref().is_some_and(|key| admissions.contains(key))
+            || self
+                .request
+                .as_ref()
+                .is_some_and(|key| admissions.contains(key))
     }
 
     fn hold(&self, admissions: &mut HashSet<String>) {
@@ -2316,10 +2418,16 @@ impl Drop for SpawnAdmission<'_> {
 impl SpawnRequest {
     fn validate(&self) -> KeeperResult<()> {
         if self.session_id.trim().is_empty() {
-            return Err(KeeperError::new(KeeperErrorCode::InvalidSpawn, "spawn without a session id"));
+            return Err(KeeperError::new(
+                KeeperErrorCode::InvalidSpawn,
+                "spawn without a session id",
+            ));
         }
         if self.argv.is_empty() || self.argv[0].trim().is_empty() {
-            return Err(KeeperError::new(KeeperErrorCode::InvalidSpawn, "spawn without an argv"));
+            return Err(KeeperError::new(
+                KeeperErrorCode::InvalidSpawn,
+                "spawn without an argv",
+            ));
         }
         if self.cols == 0 || self.rows == 0 {
             return Err(KeeperError::new(
@@ -2354,7 +2462,10 @@ impl PumpWake {
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let wake = Self { read: fds[0], write: fds[1] };
+        let wake = Self {
+            read: fds[0],
+            write: fds[1],
+        };
         for fd in [wake.read, wake.write] {
             set_nonblocking(fd)?;
             set_cloexec_fd(fd)?;
@@ -2375,7 +2486,11 @@ impl PumpWake {
         let mut buffer = [0u8; 64];
         loop {
             let n = unsafe {
-                libc::read(self.read, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len())
+                libc::read(
+                    self.read,
+                    buffer.as_mut_ptr() as *mut libc::c_void,
+                    buffer.len(),
+                )
             };
             if n <= 0 {
                 return;
@@ -2461,7 +2576,11 @@ impl Drop for PumpEnded {
 
 /// Blocks on the wake pipe alone (a parked pump), then drains it.
 fn wait_for_wake(wake: &PumpWake) {
-    let mut poll_fd = libc::pollfd { fd: wake.read, events: libc::POLLIN, revents: 0 };
+    let mut poll_fd = libc::pollfd {
+        fd: wake.read,
+        events: libc::POLLIN,
+        revents: 0,
+    };
     while unsafe { libc::poll(&mut poll_fd, 1, -1) } < 0
         && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
     {}
@@ -2488,7 +2607,10 @@ pub struct AcquiredPty {
 /// The caller holds `session.pty_holder` and clears it.
 fn reclaim_pty(session_id: &str, session: &Session) -> KeeperResult<bool> {
     let gap = lock(&session.replay)
-        .take_over(crate::rawlog::WriterRole::Daemon, crate::rawlog::WriterRole::Keeper)
+        .take_over(
+            crate::rawlog::WriterRole::Daemon,
+            crate::rawlog::WriterRole::Keeper,
+        )
         .map_err(|error| {
             KeeperError::new(
                 KeeperErrorCode::PtyHandoffRefused,
@@ -2658,7 +2780,11 @@ fn wait_for_pump(
     fallback_millis: i32,
 ) -> std::io::Result<bool> {
     let Some(master_fd) = master_fd else {
-        let mut poll_fd = libc::pollfd { fd: wake.read, events: libc::POLLIN, revents: 0 };
+        let mut poll_fd = libc::pollfd {
+            fd: wake.read,
+            events: libc::POLLIN,
+            revents: 0,
+        };
         loop {
             let ready = unsafe { libc::poll(&mut poll_fd, 1, fallback_millis) };
             if ready < 0 {
@@ -2678,8 +2804,16 @@ fn wait_for_pump(
         }
     };
     let mut fds = [
-        libc::pollfd { fd: master_fd, events: libc::POLLIN, revents: 0 },
-        libc::pollfd { fd: wake.read, events: libc::POLLIN, revents: 0 },
+        libc::pollfd {
+            fd: master_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake.read,
+            events: libc::POLLIN,
+            revents: 0,
+        },
     ];
     loop {
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
@@ -2787,7 +2921,11 @@ fn write_bounded(
 /// Waits up to `millis` for `fd` to accept a write. `false` means the wait expired.
 #[cfg(unix)]
 fn wait_writable_fd(fd: std::os::fd::RawFd, millis: i32) -> std::io::Result<bool> {
-    let mut poll_fd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+    let mut poll_fd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
     loop {
         let ready = unsafe { libc::poll(&mut poll_fd, 1, millis) };
         if ready < 0 {
@@ -2887,7 +3025,9 @@ fn still_owns_process(pid: u32, recorded_start_time: Option<u64>) -> bool {
 /// Locks a mutex, recovering from a poisoned guard: the keeper's state is plain data and one
 /// panicking connection thread must not take the sessions down with it.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Wall-clock milliseconds for session activity. Monotonicity is not needed: the field is compared
@@ -2926,7 +3066,11 @@ impl Clock {
         let next = Arc::new(AtomicU64::new(0));
         Self(Arc::new(move || {
             let index = next.fetch_add(1, Ordering::SeqCst) as usize;
-            stamps.get(index).copied().or_else(|| stamps.last().copied()).unwrap_or(0)
+            stamps
+                .get(index)
+                .copied()
+                .or_else(|| stamps.last().copied())
+                .unwrap_or(0)
         }))
     }
 
@@ -2952,7 +3096,10 @@ mod tests {
     fn keeper_with(total_bytes: usize, replay_bytes: usize) -> Keeper {
         Keeper::new(
             "test-generation",
-            Arc::new(Mutex::new(MemoryBudget::with_limits(total_bytes, replay_bytes))),
+            Arc::new(Mutex::new(MemoryBudget::with_limits(
+                total_bytes,
+                replay_bytes,
+            ))),
         )
     }
 
@@ -2994,17 +3141,29 @@ mod tests {
     fn the_default_budget_admits_more_than_96_sessions_charged_at_their_mapped_log() {
         // Each session holds a PTY master, its log's shm descriptor and a wake pipe; a 1024-descriptor
         // soft limit shared with the tests running beside this one is too tight for 100 of them.
-        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
         limit.rlim_cur = limit.rlim_max.min(8192).max(limit.rlim_cur);
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
 
         const SESSIONS: u64 = 100;
         let keeper = Keeper::with_default_budget("test-generation");
-        let ids: Vec<String> = (0..SESSIONS).map(|index| format!("budget-{index}")).collect();
+        let ids: Vec<String> = (0..SESSIONS)
+            .map(|index| format!("budget-{index}"))
+            .collect();
         for id in &ids {
             if let Err(error) = keeper.spawn(request(id)) {
-                panic!("{id} was refused: {} {}", error.code.as_str(), error.message);
+                panic!(
+                    "{id} was refused: {} {}",
+                    error.code.as_str(),
+                    error.message
+                );
             }
         }
         let mapped = {
@@ -3012,8 +3171,14 @@ mod tests {
             let log = lock(&session.replay);
             (crate::rawlog::HEADER_LEN + log.raw().capacity()) as u64
         };
-        assert_eq!(mapped, SESSION_RESERVATION_BYTES, "the charge is the log's mapping");
-        assert_eq!(keeper.budget().replay_bytes(), SESSIONS * SESSION_RESERVATION_BYTES);
+        assert_eq!(
+            mapped, SESSION_RESERVATION_BYTES,
+            "the charge is the log's mapping"
+        );
+        assert_eq!(
+            keeper.budget().replay_bytes(),
+            SESSIONS * SESSION_RESERVATION_BYTES
+        );
         assert!(
             keeper.budget().replay_available() >= SESSION_RESERVATION_BYTES,
             "room is left past {SESSIONS} sessions"
@@ -3035,15 +3200,23 @@ mod tests {
         // The message still names the replay cap, but nothing may dispatch on that: the code is the
         // distinction, and the two-cap test below proves the aggregate cap keeps its own code.
         let keeper = keeper_with(SESSION_RESERVATION_BYTES as usize - 1, 1024);
-        let error = keeper.spawn(request("s1")).expect_err("one byte short must refuse");
+        let error = keeper
+            .spawn(request("s1"))
+            .expect_err("one byte short must refuse");
         assert_eq!(error.code, KeeperErrorCode::ReplayBudgetExhausted);
-        assert!(error.message.contains(&SESSION_RESERVATION_BYTES.to_string()));
+        assert!(error
+            .message
+            .contains(&SESSION_RESERVATION_BYTES.to_string()));
         assert!(error.message.contains("of"));
         assert_eq!(keeper.session_count(), 0);
         let budget = keeper.budget();
         assert_eq!(budget.used(), 0, "a refused spawn charges nothing");
         assert_eq!(budget.reserved_bytes(), 0);
-        assert_eq!(budget.replay_bytes(), 0, "a refused spawn charges no replay");
+        assert_eq!(
+            budget.replay_bytes(),
+            0,
+            "a refused spawn charges no replay"
+        );
     }
 
     #[test]
@@ -3059,7 +3232,9 @@ mod tests {
                     let mut request = request("s1");
                     request.request_id = format!("request-{index}");
                     barrier.wait();
-                    keeper.spawn(request).expect("every racer answers with the one session")
+                    keeper
+                        .spawn(request)
+                        .expect("every racer answers with the one session")
                 })
             })
             .collect();
@@ -3068,7 +3243,11 @@ mod tests {
             .map(|worker| worker.join().expect("spawn thread"))
             .collect();
 
-        assert_eq!(keeper.session_count(), 1, "racing spawns must not create two sessions");
+        assert_eq!(
+            keeper.session_count(),
+            1,
+            "racing spawns must not create two sessions"
+        );
         let pid = infos[0].pid;
         for info in &infos {
             assert_eq!(info.pid, pid, "every racer must answer for the same child");
@@ -3135,8 +3314,16 @@ mod tests {
             .iter()
             .filter_map(|result| result.as_ref().err().cloned())
             .collect();
-        assert_eq!(admitted.len(), 2, "the ceiling admits exactly two admissions");
-        assert_eq!(refusals.len(), 1, "the third admission is refused, never over-granted");
+        assert_eq!(
+            admitted.len(),
+            2,
+            "the ceiling admits exactly two admissions"
+        );
+        assert_eq!(
+            refusals.len(),
+            1,
+            "the third admission is refused, never over-granted"
+        );
         assert_eq!(
             refusals[0].code,
             KeeperErrorCode::ReplayBudgetExhausted,
@@ -3147,7 +3334,11 @@ mod tests {
             SESSION_RESERVATION_BYTES * 2,
             "charges equal the admitted sessions, not the attempted ones"
         );
-        assert_eq!(keeper.session_count(), 2, "a refused spawn installs no session");
+        assert_eq!(
+            keeper.session_count(),
+            2,
+            "a refused spawn installs no session"
+        );
         for id in admitted {
             keeper.kill(&id).expect("kill");
         }
@@ -3186,7 +3377,11 @@ mod tests {
         keeper.spawn(request("s1")).expect("spawn");
         keeper.attach("s1", 5, 0).expect("attach at 5");
         keeper.kill("s1").expect("kill");
-        assert_eq!(keeper.newest_epoch("s1"), None, "the fence forgot the retired id");
+        assert_eq!(
+            keeper.newest_epoch("s1"),
+            None,
+            "the fence forgot the retired id"
+        );
 
         let mut reuse = request("s1");
         reuse.request_id = "request-second".to_owned();
@@ -3198,10 +3393,15 @@ mod tests {
             respawned.epoch
         );
         assert_eq!(
-            keeper.write("s1", 1, b"x").expect_err("epoch 1 belongs to the retired incarnation").code,
+            keeper
+                .write("s1", 1, b"x")
+                .expect_err("epoch 1 belongs to the retired incarnation")
+                .code,
             KeeperErrorCode::EpochMismatch
         );
-        keeper.write("s1", respawned.epoch, b"x").expect("the new epoch writes");
+        keeper
+            .write("s1", respawned.epoch, b"x")
+            .expect("the new epoch writes");
         keeper.kill("s1").expect("kill");
     }
 
@@ -3246,7 +3446,11 @@ mod tests {
         );
         drop(budget);
         keeper.kill("s1").expect("kill");
-        assert_eq!(keeper.budget().used(), 0, "kill returns every charge it held");
+        assert_eq!(
+            keeper.budget().used(),
+            0,
+            "kill returns every charge it held"
+        );
     }
 
     #[test]
@@ -3263,7 +3467,9 @@ mod tests {
 
         // A successor attaches: the predecessor's upload can never commit, so it is retired and its
         // charge returned there and then rather than held until the session dies.
-        keeper.attach("s1", 2, 0).expect("a successor takes the session");
+        keeper
+            .attach("s1", 2, 0)
+            .expect("a successor takes the session");
         assert_eq!(
             keeper.budget().checkpoint_pending_bytes(),
             0,
@@ -3276,7 +3482,10 @@ mod tests {
             .expect("the successor opens its own upload");
         let charged = keeper.budget().checkpoint_pending_bytes();
         assert!(charged > 0);
-        assert_ne!(first.upload_token, second.upload_token, "a token names one attempt");
+        assert_ne!(
+            first.upload_token, second.upload_token,
+            "a token names one attempt"
+        );
 
         assert!(
             !keeper.abort_checkpoint("s1", "shared", 2, first.upload_token),
@@ -3305,7 +3514,9 @@ mod tests {
         keeper
             .install_checkpoint("s1", "mine", 4, 4, b"abcd".to_vec(), 1)
             .expect("the owning epoch installs");
-        keeper.attach("s1", 2, 0).expect("a successor takes the session");
+        keeper
+            .attach("s1", 2, 0)
+            .expect("a successor takes the session");
 
         let refusal = keeper
             .install_checkpoint("s1", "theirs", 9, 4, b"wxyz".to_vec(), 1)
@@ -3327,10 +3538,15 @@ mod tests {
             let session = keeper.session("s1").expect("session");
             lock(&session.replay).push(b"hello").expect("push");
         }
-        keeper.attach("s1", 2, 0).expect("a successor takes the session");
+        keeper
+            .attach("s1", 2, 0)
+            .expect("a successor takes the session");
 
         assert_eq!(
-            keeper.replay_fenced("s1", 0, 1).expect_err("stale replay").code,
+            keeper
+                .replay_fenced("s1", 0, 1)
+                .expect_err("stale replay")
+                .code,
             KeeperErrorCode::EpochMismatch
         );
         assert_eq!(
@@ -3339,7 +3555,13 @@ mod tests {
         );
 
         assert_eq!(keeper.head_fenced("s1", 2).expect("the owner reads"), 5);
-        assert_eq!(keeper.replay_fenced("s1", 0, 2).expect("the owner replays").data, b"hello");
+        assert_eq!(
+            keeper
+                .replay_fenced("s1", 0, 2)
+                .expect("the owner replays")
+                .data,
+            b"hello"
+        );
         keeper.kill("s1").expect("kill");
     }
 
@@ -3347,13 +3569,21 @@ mod tests {
     fn a_stale_kill_does_not_retire_the_session_its_successor_owns() {
         let keeper = keeper();
         keeper.spawn(request("s1")).expect("spawn");
-        keeper.attach("s1", 2, 0).expect("a successor takes the session");
+        keeper
+            .attach("s1", 2, 0)
+            .expect("a successor takes the session");
 
         assert_eq!(
-            keeper.kill_fenced("s1", 1).expect_err("a superseded epoch must not kill").code,
+            keeper
+                .kill_fenced("s1", 1)
+                .expect_err("a superseded epoch must not kill")
+                .code,
             KeeperErrorCode::EpochMismatch
         );
-        assert!(keeper.contains("s1"), "the session its successor owns is untouched");
+        assert!(
+            keeper.contains("s1"),
+            "the session its successor owns is untouched"
+        );
         assert_eq!(keeper.newest_epoch("s1"), Some(2), "the fence is unchanged");
         keeper.kill("s1").expect("kill");
     }
@@ -3375,12 +3605,18 @@ mod tests {
             duplicate.message
         );
         assert_eq!(keeper.session_count(), 0, "no child was created");
-        assert_eq!(keeper.budget().used(), 0, "a refused duplicate charges nothing");
+        assert_eq!(
+            keeper.budget().used(),
+            0,
+            "a refused duplicate charges nothing"
+        );
         assert!(first.pid.is_some());
 
         let mut fresh = request("s1");
         fresh.request_id = "request-second".to_owned();
-        keeper.spawn(fresh).expect("a new request id may spawn the reused session id");
+        keeper
+            .spawn(fresh)
+            .expect("a new request id may spawn the reused session id");
         keeper.kill("s1").expect("kill");
     }
 
@@ -3389,11 +3625,17 @@ mod tests {
         let keeper = keeper();
         let mut empty = request("s1");
         empty.argv.clear();
-        assert_eq!(empty.validate().unwrap_err().code, KeeperErrorCode::InvalidSpawn);
+        assert_eq!(
+            empty.validate().unwrap_err().code,
+            KeeperErrorCode::InvalidSpawn
+        );
 
         let mut narrow = request("s2");
         narrow.cols = 0;
-        assert_eq!(narrow.validate().unwrap_err().code, KeeperErrorCode::InvalidSpawn);
+        assert_eq!(
+            narrow.validate().unwrap_err().code,
+            KeeperErrorCode::InvalidSpawn
+        );
         assert_eq!(keeper.session_count(), 0);
     }
 
@@ -3429,7 +3671,10 @@ mod tests {
             error.message
         );
         assert_eq!(keeper.session_count(), 1, "no second child was created");
-        assert!(!keeper.contains("s2"), "the other session id was not published");
+        assert!(
+            !keeper.contains("s2"),
+            "the other session id was not published"
+        );
         assert!(first.pid.is_some());
         keeper.kill("s1").expect("kill");
     }
@@ -3441,7 +3686,9 @@ mod tests {
         keeper.attach("s1", 2, 0).expect("attach at epoch 2");
         let error = keeper.write("s1", 1, b"x").expect_err("epoch 1 is fenced");
         assert_eq!(error.code, KeeperErrorCode::EpochMismatch);
-        keeper.write("s1", 2, b"x").expect("the newest epoch writes");
+        keeper
+            .write("s1", 2, b"x")
+            .expect("the newest epoch writes");
         keeper.kill("s1").expect("kill");
     }
 
@@ -3497,13 +3744,19 @@ mod tests {
         keeper
             .install_checkpoint("s1", "c1", 1, 4, vec![7; 4], 1)
             .expect("install");
-        keeper.begin_checkpoint("s1", "c2", 9, 1024, 1).expect("begin");
+        keeper
+            .begin_checkpoint("s1", "c2", 9, 1024, 1)
+            .expect("begin");
         assert!(keeper.budget().checkpoint_pending_bytes() > 0);
         assert!(keeper.budget().checkpoint_committed_bytes() > 0);
 
         keeper.kill("s1").expect("kill");
         let budget = keeper.budget();
-        assert_eq!(budget.checkpoint_pending_bytes(), 0, "a pending upload cannot outlive its session");
+        assert_eq!(
+            budget.checkpoint_pending_bytes(),
+            0,
+            "a pending upload cannot outlive its session"
+        );
         assert_eq!(
             budget.checkpoint_committed_bytes(),
             0,
@@ -3526,7 +3779,11 @@ mod tests {
             .begin_checkpoint("s1", "c2", 1, 1024, 1)
             .expect_err("a retired session cannot open an upload");
         assert_eq!(begun.code, KeeperErrorCode::UnknownSession);
-        assert_eq!(keeper.budget().used(), 0, "a refused checkpoint charges nothing");
+        assert_eq!(
+            keeper.budget().used(),
+            0,
+            "a refused checkpoint charges nothing"
+        );
     }
 
     #[test]
@@ -3546,13 +3803,21 @@ mod tests {
         let from_zero = keeper.attach("s1", 2, 0).expect("attach from 0");
         assert_eq!(from_zero.checkpoint.sequence_offset, 4);
         assert_eq!(from_zero.sequence_offset, 10);
-        assert!(from_zero.data.is_empty(), "the covered bytes are not resent");
-        let gap = from_zero.replay_gap.expect("a reader behind the checkpoint is told so");
+        assert!(
+            from_zero.data.is_empty(),
+            "the covered bytes are not resent"
+        );
+        let gap = from_zero
+            .replay_gap
+            .expect("a reader behind the checkpoint is told so");
         assert_eq!(gap.retained_from_offset, 4);
 
         let from_checkpoint = keeper.attach("s1", 3, 4).expect("attach from 4");
         assert_eq!(from_checkpoint.data, b"456789");
-        assert!(from_checkpoint.replay_gap.is_none(), "a covered request is not a gap");
+        assert!(
+            from_checkpoint.replay_gap.is_none(),
+            "a covered request is not a gap"
+        );
         keeper.kill("s1").expect("kill");
     }
 
@@ -3571,7 +3836,11 @@ mod tests {
         let owned = keeper.ownership();
         assert_eq!(owned.len(), 1);
         let state = &owned[0];
-        assert_eq!(state.epoch(), 3, "a reattaching daemon learns the epoch it must use");
+        assert_eq!(
+            state.epoch(),
+            3,
+            "a reattaching daemon learns the epoch it must use"
+        );
         assert_eq!(state.sequence_offset(), 5);
         assert_eq!(state.replay_retained_bytes, 5);
         assert_eq!(state.replay_resets, 0);
@@ -3662,7 +3931,9 @@ mod tests {
         keeper
             .install_checkpoint("s1", "c1", 4, 4, exact(b"abcd"), 1)
             .expect("committed checkpoint");
-        keeper.begin_checkpoint("s1", "c2", 9, 1024, 1).expect("open upload");
+        keeper
+            .begin_checkpoint("s1", "c2", 9, 1024, 1)
+            .expect("open upload");
         assert!(keeper.budget().checkpoint_committed_bytes() > 0);
         assert!(keeper.budget().checkpoint_pending_bytes() > 0);
 
@@ -3670,17 +3941,31 @@ mod tests {
 
         {
             let budget = keeper.budget();
-            assert_eq!(budget.replay_bytes(), 0, "the session reservation is returned");
+            assert_eq!(
+                budget.replay_bytes(),
+                0,
+                "the session reservation is returned"
+            );
             assert_eq!(
                 budget.checkpoint_committed_bytes(),
                 0,
                 "the committed checkpoint is returned"
             );
-            assert_eq!(budget.checkpoint_pending_bytes(), 0, "the open upload is returned");
+            assert_eq!(
+                budget.checkpoint_pending_bytes(),
+                0,
+                "the open upload is returned"
+            );
             assert_eq!(budget.used(), 0, "shutdown leaves no charge behind");
         }
-        assert!(keeper.checkpoint_bytes("s1").is_none(), "no checkpoint outlives its session");
-        assert!(keeper.newest_epoch("s1").is_none(), "no fence outlives its session");
+        assert!(
+            keeper.checkpoint_bytes("s1").is_none(),
+            "no checkpoint outlives its session"
+        );
+        assert!(
+            keeper.newest_epoch("s1").is_none(),
+            "no fence outlives its session"
+        );
         assert_eq!(keeper.session_count(), 0);
     }
 
@@ -3710,8 +3995,13 @@ mod tests {
         let first = keeper.spawn(request("s1")).expect("spawn");
         let mut retry = request("s1");
         retry.request_id = "request-retry".to_owned();
-        let retried = keeper.spawn(retry).expect("a retry answers with the same session");
-        assert_eq!(retried.pid, first.pid, "the retry did not open a second PTY");
+        let retried = keeper
+            .spawn(retry)
+            .expect("a retry answers with the same session");
+        assert_eq!(
+            retried.pid, first.pid,
+            "the retry did not open a second PTY"
+        );
         assert_eq!(keeper.session_count(), 1);
 
         keeper.kill("s1").expect("kill");
@@ -3741,7 +4031,11 @@ mod tests {
         let mut tombstones = RequestTombstones::with_capacity(2);
         tombstones.remember("r1", "s1");
         tombstones.remember("r2", "s2");
-        assert_eq!(tombstones.forked_session("r1"), Some("s1"), "a hit is proof");
+        assert_eq!(
+            tombstones.forked_session("r1"),
+            Some("s1"),
+            "a hit is proof"
+        );
         assert_eq!(tombstones.forked_session("r2"), Some("s2"));
 
         tombstones.remember("r3", "s3");
@@ -3750,13 +4044,21 @@ mod tests {
             None,
             "the oldest id is evicted, so its absence cannot be read as 'never forked'"
         );
-        assert_eq!(tombstones.forked_session("r2"), Some("s2"), "the bound evicts only the oldest");
+        assert_eq!(
+            tombstones.forked_session("r2"),
+            Some("s2"),
+            "the bound evicts only the oldest"
+        );
         assert_eq!(tombstones.forked_session("r3"), Some("s3"));
 
         // Re-remembering a live id must not grow the order queue and evict a second, unrelated id.
         tombstones.remember("r3", "s3");
         assert_eq!(tombstones.forked_session("r2"), Some("s2"));
-        assert_eq!(tombstones.order.len(), 2, "a repeated id is not queued twice");
+        assert_eq!(
+            tombstones.order.len(),
+            2,
+            "a repeated id is not queued twice"
+        );
 
         let production = RequestTombstones::new();
         assert_eq!(
@@ -3772,7 +4074,9 @@ mod tests {
         // writing into a session it lost.
         let keeper = keeper();
         keeper.spawn(request("s1")).expect("spawn");
-        keeper.attach("s1", 2, 0).expect("a successor takes the session");
+        keeper
+            .attach("s1", 2, 0)
+            .expect("a successor takes the session");
 
         assert_eq!(
             keeper.detach("s1", 1).expect_err("epoch 1 is fenced").code,
@@ -3796,7 +4100,10 @@ mod tests {
             "the session charges the keeper's ledger"
         );
         assert!(
-            Arc::ptr_eq(&keeper.budget_handle(), &lock(&keeper.checkpoints).budget_handle()),
+            Arc::ptr_eq(
+                &keeper.budget_handle(),
+                &lock(&keeper.checkpoints).budget_handle()
+            ),
             "the checkpoint store charges the keeper's ledger"
         );
         // The session handle is an `Arc<Session>` clone, and its reservation is released by
@@ -3838,29 +4145,48 @@ mod tests {
         let base = keeper.budget().used();
 
         // Open, then abort.
-        let opened = keeper.begin_checkpoint("s1", "a", 1, 1024, 1).expect("begin");
+        let opened = keeper
+            .begin_checkpoint("s1", "a", 1, 1024, 1)
+            .expect("begin");
         let pending = keeper.budget().checkpoint_pending_bytes();
         assert!(pending > 0);
         assert!(
             keeper.abort_checkpoint("s1", "a", 1, opened.upload_token),
             "the attempt that owns the token aborts"
         );
-        assert_eq!(keeper.budget().checkpoint_pending_bytes(), 0, "abort returns the charge");
-        assert_eq!(keeper.budget().used(), base, "abort returns the charge and nothing else");
+        assert_eq!(
+            keeper.budget().checkpoint_pending_bytes(),
+            0,
+            "abort returns the charge"
+        );
+        assert_eq!(
+            keeper.budget().used(),
+            base,
+            "abort returns the charge and nothing else"
+        );
 
         // Open, fill, commit. The charge is measured rather than assumed: the store bills the
         // allocation it keeps, which is the declared size rounded by the allocator.
         keeper.begin_checkpoint("s1", "b", 5, 4, 1).expect("begin");
         let staged = keeper.budget().checkpoint_pending_bytes();
-        assert!(staged >= 4, "the whole declared size is charged before a byte arrives");
-        keeper.checkpoint_chunk("s1", "b", 0, b"abcd", 1).expect("chunk");
+        assert!(
+            staged >= 4,
+            "the whole declared size is charged before a byte arrives"
+        );
+        keeper
+            .checkpoint_chunk("s1", "b", 0, b"abcd", 1)
+            .expect("chunk");
         assert_eq!(
             keeper.budget().checkpoint_pending_bytes(),
             staged,
             "a chunk fills the buffer that was already charged instead of growing it"
         );
         keeper.commit_checkpoint("s1", "b", 5, 1).expect("commit");
-        assert_eq!(keeper.budget().checkpoint_pending_bytes(), 0, "commit empties the pending bucket");
+        assert_eq!(
+            keeper.budget().checkpoint_pending_bytes(),
+            0,
+            "commit empties the pending bucket"
+        );
         // `used()` is `u64`; `checkpoint_pending_bytes()` is `usize`, so the staged charge is cast
         // rather than silently widening the comparison on one side only.
         assert_eq!(
@@ -3870,10 +4196,16 @@ mod tests {
         );
 
         // Then the session dies with both buckets populated.
-        keeper.begin_checkpoint("s1", "c", 9, 1024, 1).expect("begin");
+        keeper
+            .begin_checkpoint("s1", "c", 9, 1024, 1)
+            .expect("begin");
         assert!(keeper.budget().checkpoint_pending_bytes() > 0);
         keeper.kill("s1").expect("kill");
-        assert_eq!(keeper.budget().used(), 0, "kill returns every charge the session held");
+        assert_eq!(
+            keeper.budget().used(),
+            0,
+            "kill returns every charge the session held"
+        );
     }
 
     #[test]
@@ -3885,29 +4217,56 @@ mod tests {
         keeper.spawn(request("s1")).expect("spawn");
         let session = keeper.session("s1").expect("session");
         let capacity = lock(&session.replay).capacity();
-        assert_eq!(capacity, crate::rawlog::SHM_CAPACITY, "the production ring is the shared-memory size");
+        assert_eq!(
+            capacity,
+            crate::rawlog::SHM_CAPACITY,
+            "the production ring is the shared-memory size"
+        );
 
         let chunk = vec![b'a'; 64 * 1024];
         for _ in 0..(2 * capacity / chunk.len()) {
-            lock(&session.replay).push(&chunk).expect("the keeper writes its own log");
+            lock(&session.replay)
+                .push(&chunk)
+                .expect("the keeper writes its own log");
         }
         let head = keeper.head("s1").expect("head");
         let start = lock(&session.replay).start();
         assert!(start > 0, "the ring overwrote its oldest output");
 
-        let overflowed = keeper.replay("s1", 0).expect("a gap is an answer, not an error");
-        let gap = overflowed.replay_gap.expect("the reader is told the history is gone");
+        let overflowed = keeper
+            .replay("s1", 0)
+            .expect("a gap is an answer, not an error");
+        let gap = overflowed
+            .replay_gap
+            .expect("the reader is told the history is gone");
         assert_eq!(gap.requested_after_offset, 0);
-        assert_eq!(gap.resumed_at_offset, start, "the reader resumes at the oldest retained byte");
-        assert!(overflowed.data.is_empty(), "a gap carries no bytes to mistake for history");
+        assert_eq!(
+            gap.resumed_at_offset, start,
+            "the reader resumes at the oldest retained byte"
+        );
+        assert!(
+            overflowed.data.is_empty(),
+            "a gap carries no bytes to mistake for history"
+        );
 
-        let resumed = keeper.replay("s1", start).expect("the retained suffix replays");
+        let resumed = keeper
+            .replay("s1", start)
+            .expect("the retained suffix replays");
         assert!(resumed.replay_gap.is_none());
-        assert_eq!(resumed.data.len(), REPLY_PAGE_BYTES, "one page, and the rest is `more`");
+        assert_eq!(
+            resumed.data.len(),
+            REPLY_PAGE_BYTES,
+            "one page, and the rest is `more`"
+        );
         assert!(resumed.more);
 
-        let from_head = keeper.replay("s1", head).expect("a read at the head is fine");
-        assert!(from_head.replay_gap.is_none(), "reading at the head is not a gap");
+        let from_head = keeper
+            .replay("s1", head)
+            .expect("a read at the head is fine");
+        assert!(
+            from_head.replay_gap.is_none(),
+            "reading at the head is not a gap"
+        );
         assert!(from_head.data.is_empty());
         keeper.kill("s1").expect("kill");
     }
@@ -3919,31 +4278,65 @@ mod tests {
         keeper.spawn(request("s1")).expect("spawn");
         keeper.attach("s1", 2, 0).expect("attach");
         assert_eq!(
-            keeper.acquire_pty("s1", 1, 7).expect_err("a stale epoch cannot take the PTY").code,
+            keeper
+                .acquire_pty("s1", 1, 7)
+                .expect_err("a stale epoch cannot take the PTY")
+                .code,
             KeeperErrorCode::EpochMismatch
         );
         let acquired = keeper.acquire_pty("s1", 2, 7).expect("acquire");
         assert_eq!(
-            keeper.acquire_pty("s1", 2, 8).expect_err("one holder at a time").code,
+            keeper
+                .acquire_pty("s1", 2, 8)
+                .expect_err("one holder at a time")
+                .code,
             KeeperErrorCode::PtyHandoffRefused
         );
         let mut daemon = ByteLog::open(acquired.log).expect("map the shared log");
-        daemon.raw_mut().claim_writer(WriterRole::Daemon).expect("the role was left free for the daemon");
+        daemon
+            .raw_mut()
+            .claim_writer(WriterRole::Daemon)
+            .expect("the role was left free for the daemon");
         daemon.push(b"daemon").expect("publish");
-        assert_eq!(keeper.head("s1").expect("head"), 6, "keeper verbs serve what the daemon published");
-        daemon.raw_mut().set_read_in_progress(true).expect("a read begins");
         assert_eq!(
-            keeper.release_pty("s1", 8).expect_err("only the holder releases").code,
+            keeper.head("s1").expect("head"),
+            6,
+            "keeper verbs serve what the daemon published"
+        );
+        daemon
+            .raw_mut()
+            .set_read_in_progress(true)
+            .expect("a read begins");
+        assert_eq!(
+            keeper
+                .release_pty("s1", 8)
+                .expect_err("only the holder releases")
+                .code,
             KeeperErrorCode::PtyHandoffRefused
         );
-        assert!(keeper.release_pty("s1", 7).expect("take back"), "the in-flight read becomes a gap");
-        assert!(matches!(daemon.push(b"late"), Err(RawLogError::Fenced { .. })), "the old writer is fenced");
+        assert!(
+            keeper.release_pty("s1", 7).expect("take back"),
+            "the in-flight read becomes a gap"
+        );
+        assert!(
+            matches!(daemon.push(b"late"), Err(RawLogError::Fenced { .. })),
+            "the old writer is fenced"
+        );
 
         let before = keeper.replay("s1", 0).expect("replay");
-        assert_eq!(before.data, b"daemon", "the bytes before the gap come first");
-        let gap = keeper.replay("s1", 6).expect("replay").replay_gap.expect("then the gap");
+        assert_eq!(
+            before.data, b"daemon",
+            "the bytes before the gap come first"
+        );
+        let gap = keeper
+            .replay("s1", 6)
+            .expect("replay")
+            .replay_gap
+            .expect("then the gap");
         assert_eq!((gap.requested_after_offset, gap.resumed_at_offset), (6, 7));
-        keeper.acquire_pty("s1", 2, 9).expect("the PTY can be acquired again");
+        keeper
+            .acquire_pty("s1", 2, 9)
+            .expect("the PTY can be acquired again");
         keeper.kill("s1").expect("kill");
     }
 
@@ -4013,7 +4406,10 @@ mod tests {
         let committed = exact(b"abcd");
         let capacity = committed.capacity() as u64;
         let declared = committed.len() as u64;
-        assert_eq!(capacity, declared, "the helper must hand over a slack-free buffer");
+        assert_eq!(
+            capacity, declared,
+            "the helper must hand over a slack-free buffer"
+        );
         let keeper = keeper_with(
             (SESSION_RESERVATION_BYTES + capacity) as usize,
             SESSION_RESERVATION_BYTES as usize,
@@ -4027,7 +4423,10 @@ mod tests {
             .install_checkpoint("s1", "cp-2", 9, declared, exact(b"wxyz"), 1)
             .expect_err("the peak does not fit");
         assert_eq!(refusal.code, KeeperErrorCode::CheckpointBudgetExhausted);
-        assert!(refusal.message.contains("cp-2"), "the refusal names what was refused");
+        assert!(
+            refusal.message.contains("cp-2"),
+            "the refusal names what was refused"
+        );
         assert_eq!(
             refusal.offset,
             Some(4),
@@ -4078,7 +4477,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("the wall clock is after the epoch")
             .as_micros() as u64;
-        assert!(start <= now, "the reported start {start}us is later than now {now}us");
+        assert!(
+            start <= now,
+            "the reported start {start}us is later than now {now}us"
+        );
         assert!(
             now - start < 3_600 * 1_000_000,
             "the reported start is {}s in the past, so it is not epoch microseconds",
@@ -4091,7 +4493,10 @@ mod tests {
     fn a_recycled_pid_is_not_mistaken_for_this_session_s_child() {
         let own = std::process::id();
         let real = process_start_time(own).expect("own start time");
-        assert!(still_owns_process(own, Some(real)), "the recorded identity matches itself");
+        assert!(
+            still_owns_process(own, Some(real)),
+            "the recorded identity matches itself"
+        );
         assert!(
             !still_owns_process(own, Some(real.saturating_add(1))),
             "a different start time is a different process, so a stale session must not signal it"
@@ -4110,7 +4515,11 @@ mod tests {
         // discarded the only reap-capable handle at spawn. `echo` exits on its own here.
         let keeper = keeper();
         let mut request = request("s1");
-        request.argv = vec!["/bin/sh".to_owned(), "-c".to_owned(), "echo done".to_owned()];
+        request.argv = vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "echo done".to_owned(),
+        ];
         keeper.spawn(request).expect("spawn");
         let session = keeper.session("s1").expect("session");
         let pid = session.pid().expect("pid");
@@ -4119,7 +4528,10 @@ mod tests {
         // before it returns, so waiting on it is waiting on the exact event under test.
         let deadline = Instant::now() + Duration::from_secs(10);
         while !session.has_exited() {
-            assert!(Instant::now() < deadline, "the pump never observed the child's exit");
+            assert!(
+                Instant::now() < deadline,
+                "the pump never observed the child's exit"
+            );
             std::thread::sleep(Duration::from_millis(REAP_STEP_MILLIS));
         }
         // And the child is gone, not a zombie: `kill(pid, 0)` succeeds for a zombie, so the proof is
@@ -4139,12 +4551,19 @@ mod tests {
         // Buffered bytes are still delivered; only a reader that has caught up is retired.
         let keeper = keeper();
         let mut request = request("s1");
-        request.argv = vec!["/bin/sh".to_owned(), "-c".to_owned(), "printf hello".to_owned()];
+        request.argv = vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "printf hello".to_owned(),
+        ];
         keeper.spawn(request).expect("spawn");
         let session = keeper.session("s1").expect("session");
         let deadline = Instant::now() + Duration::from_secs(10);
         while !session.has_exited() {
-            assert!(Instant::now() < deadline, "the pump never observed the child's exit");
+            assert!(
+                Instant::now() < deadline,
+                "the pump never observed the child's exit"
+            );
             std::thread::sleep(Duration::from_millis(REAP_STEP_MILLIS));
         }
 
@@ -4165,7 +4584,10 @@ mod tests {
                 }
             }
         }
-        assert!(collected.windows(5).any(|window| window == b"hello"), "the output was delivered");
+        assert!(
+            collected.windows(5).any(|window| window == b"hello"),
+            "the output was delivered"
+        );
 
         let error = keeper
             .replay("s1", collected.len() as u64)
@@ -4188,10 +4610,25 @@ mod tests {
         // would park for ever while holding the `ownership` gate that `signal continue` needs. The
         // write must answer, and answer with a timeout.
         let mut writer = StalledWriter;
-        let reaper = ChildReaper::new(Box::new(std::process::Command::new("/bin/sh").arg("-c").arg("sleep 30").spawn().expect("spawn a live child")), None);
+        let reaper = ChildReaper::new(
+            Box::new(
+                std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg("sleep 30")
+                    .spawn()
+                    .expect("spawn a live child"),
+            ),
+            None,
+        );
         let started = Instant::now();
-        let error = write_bounded(&mut writer, b"typed input", &reaper, None, Duration::from_millis(60))
-            .expect_err("a queue that never drains must time out");
+        let error = write_bounded(
+            &mut writer,
+            b"typed input",
+            &reaper,
+            None,
+            Duration::from_millis(60),
+        )
+        .expect_err("a queue that never drains must time out");
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         assert!(
             started.elapsed() < Duration::from_secs(5),
@@ -4205,19 +4642,34 @@ mod tests {
     fn a_write_in_flight_is_ended_by_a_teardown_rather_than_waiting_out_its_deadline() {
         let mut writer = StalledWriter;
         let reaper = ChildReaper::new(
-            Box::new(std::process::Command::new("/bin/sh").arg("-c").arg("sleep 30").spawn().expect("spawn a live child")),
+            Box::new(
+                std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg("sleep 30")
+                    .spawn()
+                    .expect("spawn a live child"),
+            ),
             None,
         );
         let reaper = Arc::new(reaper);
         let stopper = Arc::clone(&reaper);
         let started = Instant::now();
         let handle = std::thread::spawn(move || {
-            write_bounded(&mut writer, b"typed input", &stopper, None, Duration::from_secs(30))
+            write_bounded(
+                &mut writer,
+                b"typed input",
+                &stopper,
+                None,
+                Duration::from_secs(30),
+            )
         });
         // A teardown, not a sleep: the flag is what the loop checks between attempts.
         std::thread::sleep(Duration::from_millis(50));
         reaper.terminate_and_reap();
-        let error = handle.join().expect("write thread").expect_err("a teardown ends the write");
+        let error = handle
+            .join()
+            .expect("write thread")
+            .expect_err("a teardown ends the write");
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
         assert!(
             started.elapsed() < Duration::from_secs(20),
@@ -4233,7 +4685,10 @@ mod tests {
     #[cfg(unix)]
     impl Write for StalledWriter {
         fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "queue full"))
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "queue full",
+            ))
         }
 
         fn flush(&mut self) -> std::io::Result<()> {

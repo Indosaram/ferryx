@@ -61,7 +61,10 @@ mod tests {
             .collect();
         // The pinned engine (mhc v2026.12.10.4) registers the secretary tools.
         assert_eq!(section(&pinned), INSTRUCTIONS);
-        let older: Vec<String> = pinned.into_iter().filter(|name| name != CAPABILITY).collect();
+        let older: Vec<String> = pinned
+            .into_iter()
+            .filter(|name| name != CAPABILITY)
+            .collect();
         assert_eq!(section(&older), "");
         // Every action the section names is one the hub parses.
         for tool in [

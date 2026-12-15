@@ -74,12 +74,18 @@ fn assert_private_command(command: &Command, root: &Path) {
 fn a17_pre_v3_backup_is_required_and_never_replaced() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("session.json");
-    let legacy = PersistedWorkspaceSession { version: 2, ..Default::default() };
+    let legacy = PersistedWorkspaceSession {
+        version: 2,
+        ..Default::default()
+    };
     save_session_to_path(&path, &legacy).unwrap();
     let original = std::fs::read(&path).unwrap();
     let backup = path.with_extension("json.pre-v3");
     std::fs::create_dir(&backup).unwrap();
-    let v3 = PersistedWorkspaceSession { version: 3, ..legacy };
+    let v3 = PersistedWorkspaceSession {
+        version: 3,
+        ..legacy
+    };
     assert!(save_session_to_path(&path, &v3).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), original);
     std::fs::remove_dir(&backup).unwrap();
@@ -585,10 +591,16 @@ async fn test_daemon_cli_owned_child_cancellation() {
         .await
         .expect("start isolated headless daemon");
     let root = daemon.private_dir.path().to_owned();
-    let mut client = daemon.connect_client().await.expect("owned daemon handshake");
+    let mut client = daemon
+        .connect_client()
+        .await
+        .expect("owned daemon handshake");
     assert!(daemon.daemon_pid > 0);
     assert!(matches!(
-        client.send_request(&DaemonRequest::Ping).await.expect("ping"),
+        client
+            .send_request(&DaemonRequest::Ping)
+            .await
+            .expect("ping"),
         DaemonResponse::Pong
     ));
     daemon.child.kill().expect("cancel owned daemon");
@@ -1234,7 +1246,10 @@ fn test_launchd_plist_generation_and_identity_contract() {
         "Must contain executable path"
     );
     assert!(
-        plist.contains(&format!("<string>{}</string>", ferryx_lib::daemon::crash_supervisor::SUPERVISOR_ARG)),
+        plist.contains(&format!(
+            "<string>{}</string>",
+            ferryx_lib::daemon::crash_supervisor::SUPERVISOR_ARG
+        )),
         "ProgramArguments must launch the crash supervisor, which owns the daemon's restarts"
     );
     assert!(

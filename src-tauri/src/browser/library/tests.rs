@@ -16,8 +16,12 @@ fn bookmarks_add_move_delete_survive_reopen() {
     let (mut store, outcome) = store_in(&dir);
     assert_eq!(outcome, LoadOutcome::Fresh);
     let folder = store.create_folder("Work", BAR_ROOT).unwrap();
-    let a = store.add_bookmark("A", "https://a.example/", BAR_ROOT).unwrap();
-    let b = store.add_bookmark("", "https://b.example/", BAR_ROOT).unwrap();
+    let a = store
+        .add_bookmark("A", "https://a.example/", BAR_ROOT)
+        .unwrap();
+    let b = store
+        .add_bookmark("", "https://b.example/", BAR_ROOT)
+        .unwrap();
     assert_eq!(b.title, "https://b.example/");
     store.move_item(&b.id, &folder.id, None).unwrap();
     store.move_item(&a.id, BAR_ROOT, Some(0)).unwrap();
@@ -26,7 +30,10 @@ fn bookmarks_add_move_delete_survive_reopen() {
 
     let (mut reopened, outcome) = store_in(&dir);
     assert_eq!(outcome, LoadOutcome::Loaded);
-    assert_eq!(reopened.children(BAR_ROOT), vec![(a.id.clone(), false), (folder.id.clone(), true)]);
+    assert_eq!(
+        reopened.children(BAR_ROOT),
+        vec![(a.id.clone(), false), (folder.id.clone(), true)]
+    );
     assert_eq!(reopened.children(&folder.id), vec![(b.id.clone(), false)]);
     assert_eq!(reopened.search("a2", 10).len(), 1);
 
@@ -41,8 +48,12 @@ fn bookmarks_add_move_delete_survive_reopen() {
 fn bookmarks_reject_bad_urls_and_folder_cycles() {
     let dir = tempfile::tempdir().unwrap();
     let (mut store, _) = store_in(&dir);
-    assert!(store.add_bookmark("x", "javascript:alert(1)", BAR_ROOT).is_err());
-    assert!(store.add_bookmark("x", "https://x.example/", "missing").is_err());
+    assert!(store
+        .add_bookmark("x", "javascript:alert(1)", BAR_ROOT)
+        .is_err());
+    assert!(store
+        .add_bookmark("x", "https://x.example/", "missing")
+        .is_err());
     let outer = store.create_folder("Outer", OTHER_ROOT).unwrap();
     let inner = store.create_folder("Inner", &outer.id).unwrap();
     assert!(store.move_item(&outer.id, &inner.id, None).is_err());
@@ -53,10 +64,14 @@ fn corrupted_bookmark_file_recovers_from_backup() {
     let dir = tempfile::tempdir().unwrap();
     let path = BookmarkStore::default_path(dir.path());
     let (mut store, _) = store_in(&dir);
-    store.add_bookmark("Kept", "https://kept.example/", BAR_ROOT).unwrap();
+    store
+        .add_bookmark("Kept", "https://kept.example/", BAR_ROOT)
+        .unwrap();
     store.save().unwrap();
     // A second save rotates the first good copy into the backup.
-    store.add_bookmark("Second", "https://second.example/", BAR_ROOT).unwrap();
+    store
+        .add_bookmark("Second", "https://second.example/", BAR_ROOT)
+        .unwrap();
     store.save().unwrap();
     std::fs::write(&path, b"{ torn").unwrap();
 
@@ -79,7 +94,12 @@ fn unreadable_store_and_backup_are_moved_aside() {
     let kept = std::fs::read_dir(path.parent().unwrap())
         .unwrap()
         .filter_map(Result::ok)
-        .any(|entry| entry.file_name().to_string_lossy().starts_with("bookmarks.json.corrupt-"));
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("bookmarks.json.corrupt-")
+        });
     assert!(kept);
 }
 
@@ -88,10 +108,26 @@ fn bookmark_import_builds_folders_and_skips_duplicates() {
     let dir = tempfile::tempdir().unwrap();
     let (mut store, _) = store_in(&dir);
     let entries = vec![
-        ImportedBookmark { title: "Rust".into(), url: "https://rust-lang.org/".into(), folder_path: vec!["Dev".into(), "Lang".into()] },
-        ImportedBookmark { title: "Rust".into(), url: "https://rust-lang.org/".into(), folder_path: vec!["Dev".into(), "Lang".into()] },
-        ImportedBookmark { title: "Top".into(), url: "https://top.example/".into(), folder_path: vec![] },
-        ImportedBookmark { title: "Bad".into(), url: "chrome://settings".into(), folder_path: vec![] },
+        ImportedBookmark {
+            title: "Rust".into(),
+            url: "https://rust-lang.org/".into(),
+            folder_path: vec!["Dev".into(), "Lang".into()],
+        },
+        ImportedBookmark {
+            title: "Rust".into(),
+            url: "https://rust-lang.org/".into(),
+            folder_path: vec!["Dev".into(), "Lang".into()],
+        },
+        ImportedBookmark {
+            title: "Top".into(),
+            url: "https://top.example/".into(),
+            folder_path: vec![],
+        },
+        ImportedBookmark {
+            title: "Bad".into(),
+            url: "chrome://settings".into(),
+            folder_path: vec![],
+        },
     ];
     assert_eq!(store.import(OTHER_ROOT, &entries).unwrap(), 2);
     assert_eq!(store.tree().folders.len(), 2);
@@ -101,10 +137,18 @@ fn bookmark_import_builds_folders_and_skips_duplicates() {
 #[test]
 fn history_records_counts_and_never_records_private_tabs() {
     let mut history = HistoryStore::open_in_memory().unwrap();
-    assert!(history.record_visit("https://a.example/", Some("A"), 1_000, false).unwrap());
-    assert!(history.record_visit("https://a.example/", None, 2_000, false).unwrap());
-    assert!(!history.record_visit("https://secret.example/", Some("S"), 3_000, true).unwrap());
-    assert!(!history.record_visit("about:blank", None, 3_000, false).unwrap());
+    assert!(history
+        .record_visit("https://a.example/", Some("A"), 1_000, false)
+        .unwrap());
+    assert!(history
+        .record_visit("https://a.example/", None, 2_000, false)
+        .unwrap());
+    assert!(!history
+        .record_visit("https://secret.example/", Some("S"), 3_000, true)
+        .unwrap());
+    assert!(!history
+        .record_visit("about:blank", None, 3_000, false)
+        .unwrap());
     let all = history.list("", None, 100).unwrap();
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].visit_count, 2);
@@ -115,10 +159,18 @@ fn history_records_counts_and_never_records_private_tabs() {
 #[test]
 fn history_search_delete_and_clear_range() {
     let mut history = HistoryStore::open_in_memory().unwrap();
-    history.record_visit("https://docs.example/rust", Some("Rust docs"), 1_000, false).unwrap();
-    history.record_visit("https://news.example/", Some("News"), 5_000, false).unwrap();
-    history.record_visit("https://news.example/", Some("News"), 9_000, false).unwrap();
-    history.record_visit("https://100%.example/", None, 6_000, false).unwrap();
+    history
+        .record_visit("https://docs.example/rust", Some("Rust docs"), 1_000, false)
+        .unwrap();
+    history
+        .record_visit("https://news.example/", Some("News"), 5_000, false)
+        .unwrap();
+    history
+        .record_visit("https://news.example/", Some("News"), 9_000, false)
+        .unwrap();
+    history
+        .record_visit("https://100%.example/", None, 6_000, false)
+        .unwrap();
     assert_eq!(history.list("rust docs", None, 10).unwrap().len(), 1);
     assert_eq!(history.list("100%", None, 10).unwrap().len(), 1);
     assert_eq!(history.list("", Some(6_000), 10).unwrap().len(), 1);
@@ -126,7 +178,10 @@ fn history_search_delete_and_clear_range() {
     // Clearing [4000, 7000) removes the 100% page and one news visit; news keeps its later visit.
     assert_eq!(history.clear_range(4_000, 7_000).unwrap(), 1);
     let left = history.list("", None, 10).unwrap();
-    assert_eq!(left.iter().map(|e| e.url.as_str()).collect::<Vec<_>>(), vec!["https://news.example/", "https://docs.example/rust"]);
+    assert_eq!(
+        left.iter().map(|e| e.url.as_str()).collect::<Vec<_>>(),
+        vec!["https://news.example/", "https://docs.example/rust"]
+    );
     // Clearing the window holding news' last visit recomputes it from the remaining visits.
     history.clear_range(8_000, 10_000).unwrap();
     assert_eq!(history.list("news", None, 10).unwrap().len(), 0);
@@ -144,8 +199,18 @@ fn history_suggest_ranks_by_frecency() {
         .as_millis() as i64;
     history
         .import(&[
-            ImportedVisit { url: "https://old.example/".into(), title: None, visited_at: now - 200 * DAY, visit_count: 20 },
-            ImportedVisit { url: "https://fresh.example/".into(), title: None, visited_at: now - DAY, visit_count: 3 },
+            ImportedVisit {
+                url: "https://old.example/".into(),
+                title: None,
+                visited_at: now - 200 * DAY,
+                visit_count: 20,
+            },
+            ImportedVisit {
+                url: "https://fresh.example/".into(),
+                title: None,
+                visited_at: now - DAY,
+                visit_count: 3,
+            },
         ])
         .unwrap();
     let ranked = history.suggest("example", 5).unwrap();
@@ -173,7 +238,11 @@ fn history_import_once_is_all_or_nothing_and_runs_once() {
     let mut history = HistoryStore::open(&path).unwrap();
     let probe = rusqlite::Connection::open(&path).unwrap();
     let rows = |table: &str| -> i64 {
-        probe.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap()
+        probe
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
     };
     probe
         .execute_batch(
@@ -181,7 +250,12 @@ fn history_import_once_is_all_or_nothing_and_runs_once() {
              BEGIN SELECT RAISE(ABORT, 'boom'); END;",
         )
         .unwrap();
-    let visit = |url: &str, visited_at: i64| ImportedVisit { url: url.into(), title: None, visited_at, visit_count: 1 };
+    let visit = |url: &str, visited_at: i64| ImportedVisit {
+        url: url.into(),
+        title: None,
+        visited_at,
+        visit_count: 1,
+    };
     let visits = [
         visit("https://a.example/", 1_000),
         visit("https://b.example/", 2_000),
@@ -194,7 +268,10 @@ fn history_import_once_is_all_or_nothing_and_runs_once() {
     assert_eq!(history.meta("migrated").unwrap(), None);
 
     probe.execute_batch("DROP TRIGGER fail_bad_url;").unwrap();
-    assert_eq!(history.import_once("migrated", "1", &visits).unwrap(), Some(4));
+    assert_eq!(
+        history.import_once("migrated", "1", &visits).unwrap(),
+        Some(4)
+    );
     assert_eq!((rows("urls"), rows("visits")), (4, 4));
     assert_eq!(history.meta("migrated").unwrap().as_deref(), Some("1"));
     assert_eq!(history.import_once("migrated", "2", &visits).unwrap(), None);
@@ -223,20 +300,40 @@ fn recorder_records_one_visit_per_settled_url_then_titles() {
     let recorder = HistoryRecorder::default();
     let settle = |url: Option<&str>, title: Option<&str>, loading: bool| {
         manager
-            .update_navigation_state("b1", url.map(Into::into), title.map(Into::into), Some(loading), None, None, None)
+            .update_navigation_state(
+                "b1",
+                url.map(Into::into),
+                title.map(Into::into),
+                Some(loading),
+                None,
+                None,
+                None,
+            )
             .unwrap()
     };
     // Disabled until the UI reports the history setting.
-    assert_eq!(recorder.observe(&settle(Some("https://a.example/"), None, false)), None);
+    assert_eq!(
+        recorder.observe(&settle(Some("https://a.example/"), None, false)),
+        None
+    );
     recorder.set_enabled(true);
-    assert_eq!(recorder.observe(&settle(Some("https://b.example/"), None, true)), None);
+    assert_eq!(
+        recorder.observe(&settle(Some("https://b.example/"), None, true)),
+        None
+    );
     assert_eq!(
         recorder.observe(&settle(None, None, false)),
-        Some(RecordAction::Visit { url: "https://b.example/".into(), title: None })
+        Some(RecordAction::Visit {
+            url: "https://b.example/".into(),
+            title: None
+        })
     );
     assert_eq!(
         recorder.observe(&settle(None, Some("B"), false)),
-        Some(RecordAction::Title { url: "https://b.example/".into(), title: "B".into() })
+        Some(RecordAction::Title {
+            url: "https://b.example/".into(),
+            title: "B".into()
+        })
     );
     assert_eq!(recorder.observe(&settle(None, Some("B"), false)), None);
 }
@@ -248,7 +345,15 @@ fn recorder_ignores_private_profile() {
     let recorder = HistoryRecorder::default();
     recorder.set_enabled(true);
     let state = manager
-        .update_navigation_state("p1", Some("https://private.example/".into()), Some("P".into()), Some(false), None, None, None)
+        .update_navigation_state(
+            "p1",
+            Some("https://private.example/".into()),
+            Some("P".into()),
+            Some(false),
+            None,
+            None,
+            None,
+        )
         .unwrap();
     assert_eq!(recorder.observe(&state), None);
 }
@@ -280,9 +385,18 @@ fn a_version_1_bookmark_file_migrates_without_losing_anything() {
     let (mut store, outcome) = BookmarkStore::open(&path);
     assert_eq!(outcome, LoadOutcome::Loaded);
     let tree = store.tree().clone();
-    assert_eq!((tree.folders[0].id.as_str(), tree.folders[0].updated_at), ("f1", 100));
-    assert_eq!((tree.bookmarks[0].id.as_str(), tree.bookmarks[0].updated_at), ("b1", 200));
-    assert!(tree.bookmarks[0].device_id.is_empty(), "an old record belongs to this device");
+    assert_eq!(
+        (tree.folders[0].id.as_str(), tree.folders[0].updated_at),
+        ("f1", 100)
+    );
+    assert_eq!(
+        (tree.bookmarks[0].id.as_str(), tree.bookmarks[0].updated_at),
+        ("b1", 200)
+    );
+    assert!(
+        tree.bookmarks[0].device_id.is_empty(),
+        "an old record belongs to this device"
+    );
     assert!(tree.tombstones.is_empty());
     store.save().unwrap();
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -297,13 +411,23 @@ fn bookmark_edits_stamp_updated_at_and_deletes_leave_tombstones() {
     let dir = tempfile::tempdir().unwrap();
     let (mut store, _) = store_in(&dir);
     let folder = store.create_folder("Work", BAR_ROOT).unwrap();
-    let mark = store.add_bookmark("A", "https://a.example/", &folder.id).unwrap();
+    let mark = store
+        .add_bookmark("A", "https://a.example/", &folder.id)
+        .unwrap();
     assert_eq!(mark.updated_at, mark.created_at);
     store.update(&mark.id, Some("A"), None).unwrap();
     let unchanged = store.tree().bookmarks[0].updated_at;
-    assert_eq!(unchanged, mark.updated_at, "a no-op edit is not a change to sync");
+    assert_eq!(
+        unchanged, mark.updated_at,
+        "a no-op edit is not a change to sync"
+    );
     store.delete(&folder.id).unwrap();
-    let mut buried: Vec<&str> = store.tree().tombstones.iter().map(|t| t.id.as_str()).collect();
+    let mut buried: Vec<&str> = store
+        .tree()
+        .tombstones
+        .iter()
+        .map(|t| t.id.as_str())
+        .collect();
     buried.sort_unstable();
     let mut expected = vec![folder.id.as_str(), mark.id.as_str()];
     expected.sort_unstable();
@@ -333,7 +457,10 @@ fn a_version_0_history_database_migrates_in_place() {
     assert_eq!(exported.len(), 1);
     let url = &exported[0];
     assert_eq!(url.guid, history_guid("https://old.example/"));
-    assert_eq!((url.title.as_deref(), url.visit_count, url.updated_at), (Some("Old"), 2, 5000));
+    assert_eq!(
+        (url.title.as_deref(), url.visit_count, url.updated_at),
+        (Some("Old"), 2, 5000)
+    );
     assert_eq!(url.visits, vec![5000, 4000]);
     drop(store);
     // Opening again is a no-op: the version is recorded.
@@ -344,17 +471,30 @@ fn a_version_0_history_database_migrates_in_place() {
 #[test]
 fn history_deletes_and_clears_leave_sync_markers() {
     let mut store = HistoryStore::open_in_memory().unwrap();
-    store.record_visit("https://a.example/", None, 1_000, false).unwrap();
-    store.record_visit("https://b.example/", None, 2_000, false).unwrap();
+    store
+        .record_visit("https://a.example/", None, 1_000, false)
+        .unwrap();
+    store
+        .record_visit("https://b.example/", None, 2_000, false)
+        .unwrap();
     store.delete_url("https://a.example/").unwrap();
-    let tombstone = store.sync_get(&history_guid("https://a.example/")).unwrap().unwrap();
+    let tombstone = store
+        .sync_get(&history_guid("https://a.example/"))
+        .unwrap()
+        .unwrap();
     assert!(tombstone.deleted_at.is_some() && tombstone.visits.is_empty());
     store.clear_range(1_500, 2_500).unwrap();
     let ranges = store.cleared_ranges(0).unwrap();
     assert_eq!(ranges.len(), 1);
     assert_eq!((ranges[0].from, ranges[0].to), (1_500, 2_500));
-    assert!(store.sync_get(&history_guid("https://b.example/")).unwrap().is_none());
+    assert!(store
+        .sync_get(&history_guid("https://b.example/"))
+        .unwrap()
+        .is_none());
     store.prune_sync_markers(i64::MAX).unwrap();
     assert!(store.cleared_ranges(0).unwrap().is_empty());
-    assert!(store.sync_get(&history_guid("https://a.example/")).unwrap().is_none());
+    assert!(store
+        .sync_get(&history_guid("https://a.example/"))
+        .unwrap()
+        .is_none());
 }

@@ -85,7 +85,8 @@ impl Counters {
         let snapshots = self.snapshot_count.swap(0, Ordering::Relaxed);
         let bytes = self.snapshot_bytes.swap(0, Ordering::Relaxed);
         let streams = self.stream_count.swap(0, Ordering::Relaxed);
-        let events = COUNTER_ORDER.map(|counter| self.events[counter as usize].swap(0, Ordering::Relaxed));
+        let events =
+            COUNTER_ORDER.map(|counter| self.events[counter as usize].swap(0, Ordering::Relaxed));
         let mut sessions: Vec<_> = std::mem::take(&mut window.attaches).into_iter().collect();
         if snapshots == 0 && bytes == 0 && streams == 0 && events.iter().all(|value| *value == 0) {
             return None;
@@ -93,11 +94,14 @@ impl Counters {
         sessions.sort_unstable_by(|(left_id, left), (right_id, right)| {
             right.cmp(left).then_with(|| left_id.cmp(right_id))
         });
-        let top_sessions = sessions.into_iter().take(8)
+        let top_sessions = sessions
+            .into_iter()
+            .take(8)
             .map(|(id, count)| format!("{id}:{count}"))
-            .collect::<Vec<_>>().join(",");
-        let [forwarded, suppressed, remote_suppressed, unchanged, delta, whole, shortcut,
-            throttled, discontinuous, full] = events;
+            .collect::<Vec<_>>()
+            .join(",");
+        let [forwarded, suppressed, remote_suppressed, unchanged, delta, whole, shortcut, throttled, discontinuous, full] =
+            events;
         Some(format!(
             "daemon.perf window_ms={window_ms} legacy_attach_snapshot={snapshots}/{bytes} legacy_attach_stream={streams} legacy_status_forwarded={forwarded} legacy_status_suppressed={suppressed} remote_event_status_suppressed={remote_suppressed} screen_unchanged={unchanged} screen_delta={delta} screen_whole={whole} screen_whole_shortcut={shortcut} screen_legacy_throttled={throttled} screen_discontinuous={discontinuous} screen_full={full} top_sessions={top_sessions}\n"
         ))
@@ -125,7 +129,13 @@ pub(crate) fn take_summary_line() -> Option<String> {
 /// Attaches the current window counted for `session_id`, without resetting it.
 #[cfg(all(test, unix))]
 pub(crate) fn attaches_for_test(session_id: &str) -> u64 {
-    COUNTERS.window.lock().attaches.get(session_id).copied().unwrap_or(0)
+    COUNTERS
+        .window
+        .lock()
+        .attaches
+        .get(session_id)
+        .copied()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -146,14 +156,25 @@ mod tests {
         counters.snapshot("session-a", 17);
         counters.snapshot("session-a", 23);
         counters.stream("session-b");
-        for counter in [Counter::LegacyStatusForwarded, Counter::LegacyStatusSuppressed,
-            Counter::RemoteEventStatusSuppressed, Counter::ScreenUnchanged, Counter::ScreenDelta,
-            Counter::ScreenWhole, Counter::ScreenWholeShortcut, Counter::ScreenLegacyThrottled,
-            Counter::ScreenDiscontinuous, Counter::ScreenFull] {
+        for counter in [
+            Counter::LegacyStatusForwarded,
+            Counter::LegacyStatusSuppressed,
+            Counter::RemoteEventStatusSuppressed,
+            Counter::ScreenUnchanged,
+            Counter::ScreenDelta,
+            Counter::ScreenWhole,
+            Counter::ScreenWholeShortcut,
+            Counter::ScreenLegacyThrottled,
+            Counter::ScreenDiscontinuous,
+            Counter::ScreenFull,
+        ] {
             counters.increment(counter);
         }
         let line = counters.take_summary_line().expect("nonempty window");
-        let (_, fields) = line.trim_end().split_once(" legacy_attach_snapshot=").unwrap();
+        let (_, fields) = line
+            .trim_end()
+            .split_once(" legacy_attach_snapshot=")
+            .unwrap();
         assert!(line.starts_with("daemon.perf window_ms="));
         assert_eq!(fields, "2/40 legacy_attach_stream=1 legacy_status_forwarded=1 legacy_status_suppressed=1 remote_event_status_suppressed=1 screen_unchanged=1 screen_delta=1 screen_whole=1 screen_whole_shortcut=1 screen_legacy_throttled=1 screen_discontinuous=1 screen_full=1 top_sessions=session-a:2,session-b:1");
         assert_eq!(counters.take_summary_line(), None);
@@ -170,7 +191,10 @@ mod tests {
         let line = counters.take_summary_line().unwrap();
         assert!(line.ends_with("top_sessions=session-10:10,session-9:9,session-8:8,session-7:7,session-6:6,session-5:5,session-4:4,session-3:3\n"));
         counters.stream("fresh");
-        assert!(counters.take_summary_line().unwrap().ends_with("top_sessions=fresh:1\n"));
+        assert!(counters
+            .take_summary_line()
+            .unwrap()
+            .ends_with("top_sessions=fresh:1\n"));
     }
 
     #[test]

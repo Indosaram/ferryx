@@ -140,9 +140,27 @@ pub fn encode_terminal_passes_with_surface_options(
     vertex_buffers: &mut FrameVertexBuffers,
     options: TerminalPassOptions<'_>,
 ) {
-    let TerminalPassResources { device, queue, pipelines, uniform_buf, uniform_bg, atlas_bg } = resources;
-    let TerminalPassTarget { view, format, width: w, height: h } = target;
-    let TerminalPassOptions { clear_color, scissor, overlay, images, image_occluders } = options;
+    let TerminalPassResources {
+        device,
+        queue,
+        pipelines,
+        uniform_buf,
+        uniform_bg,
+        atlas_bg,
+    } = resources;
+    let TerminalPassTarget {
+        view,
+        format,
+        width: w,
+        height: h,
+    } = target;
+    let TerminalPassOptions {
+        clear_color,
+        scissor,
+        overlay,
+        images,
+        image_occluders,
+    } = options;
     queue.write_buffer(
         uniform_buf,
         0,
@@ -151,18 +169,14 @@ pub fn encode_terminal_passes_with_surface_options(
             _pad: [0.0, 0.0],
         }),
     );
-    let bg_bytes = vertex_buffers.bg.upload(
-        device,
-        queue,
-        "Background Buffer",
-        bytemuck::cast_slice(bg),
-    );
-    let glyph_bytes = vertex_buffers.glyph.upload(
-        device,
-        queue,
-        "Glyph Buffer",
-        bytemuck::cast_slice(glyph),
-    );
+    let bg_bytes =
+        vertex_buffers
+            .bg
+            .upload(device, queue, "Background Buffer", bytemuck::cast_slice(bg));
+    let glyph_bytes =
+        vertex_buffers
+            .glyph
+            .upload(device, queue, "Glyph Buffer", bytemuck::cast_slice(glyph));
     let overlay_bytes = vertex_buffers.overlay.upload(
         device,
         queue,

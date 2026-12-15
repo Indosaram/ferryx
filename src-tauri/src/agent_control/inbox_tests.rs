@@ -2,7 +2,10 @@ use super::inbox::*;
 use crate::remote::companion_state::{CompanionState, CompanionStateStore};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use sha2::{Digest, Sha256};
-use std::{sync::{Arc, Barrier}, time::Duration};
+use std::{
+    sync::{Arc, Barrier},
+    time::Duration,
+};
 
 fn fixture() -> (tempfile::TempDir, InboxStore) {
     let dir = tempfile::tempdir().unwrap();
@@ -11,24 +14,49 @@ fn fixture() -> (tempfile::TempDir, InboxStore) {
 }
 
 fn ask(id: &str) -> OpenAskRequest {
-    OpenAskRequest { request_id: id.into(), session_id: "session".into(), kind: InboxKind::Question,
-        question: "Continue?".into(), options: vec!["Yes".into(), "No".into()],
-        blocking: true, replace_key: None }
+    OpenAskRequest {
+        request_id: id.into(),
+        session_id: "session".into(),
+        kind: InboxKind::Question,
+        question: "Continue?".into(),
+        options: vec!["Yes".into(), "No".into()],
+        blocking: true,
+        replace_key: None,
+    }
 }
 
-fn answer() -> AnswerPayload { AnswerPayload { answer: Some("Yes".into()), sealed_payload: None } }
+fn answer() -> AnswerPayload {
+    AnswerPayload {
+        answer: Some("Yes".into()),
+        sealed_payload: None,
+    }
+}
 
 fn secret(id: &str) -> OpenAskRequest {
-    OpenAskRequest { kind: InboxKind::SecretRequest { secret_name: "TOKEN".into(),
-        ephemeral_pubkey_b64: STANDARD.encode([7; 32]),
-        machine_attach_pubkey_b64: STANDARD.encode([9; 32]) }, ..ask(id) }
+    OpenAskRequest {
+        kind: InboxKind::SecretRequest {
+            secret_name: "TOKEN".into(),
+            ephemeral_pubkey_b64: STANDARD.encode([7; 32]),
+            machine_attach_pubkey_b64: STANDARD.encode([9; 32]),
+        },
+        ..ask(id)
+    }
 }
 
 fn sealed(id: &str) -> AnswerPayload {
-    AnswerPayload { answer: None, sealed_payload: Some(SealedSecretEnvelope { version: 1,
-        sender_ephemeral_pubkey_b64: STANDARD.encode([8; 32]), nonce_b64: STANDARD.encode([1; 24]),
-        ciphertext_b64: STANDARD.encode([2; 32]),
-        aad_sha256: format!("{:x}", Sha256::digest(canonical_secret_aad(&[9; 32], id, "TOKEN"))) }) }
+    AnswerPayload {
+        answer: None,
+        sealed_payload: Some(SealedSecretEnvelope {
+            version: 1,
+            sender_ephemeral_pubkey_b64: STANDARD.encode([8; 32]),
+            nonce_b64: STANDARD.encode([1; 24]),
+            ciphertext_b64: STANDARD.encode([2; 32]),
+            aad_sha256: format!(
+                "{:x}",
+                Sha256::digest(canonical_secret_aad(&[9; 32], id, "TOKEN"))
+            ),
+        }),
+    }
 }
 
 #[test]
@@ -40,9 +68,17 @@ fn blocking_and_idle_requests_preserve_delivery_mode() {
         req.replace_key = Some(req.request_id.clone());
         let item = inbox.open_ask(req, 10).unwrap();
         assert_eq!(item.blocking, blocking);
-        inbox.answer_ask(&item.item_id, "answer", answer(), 11).unwrap();
-        assert_eq!(inbox.get(&item.item_id).unwrap().delivery_channel,
-            if blocking { None } else { Some(DeliveryChannel::IdleMailbox) });
+        inbox
+            .answer_ask(&item.item_id, "answer", answer(), 11)
+            .unwrap();
+        assert_eq!(
+            inbox.get(&item.item_id).unwrap().delivery_channel,
+            if blocking {
+                None
+            } else {
+                Some(DeliveryChannel::IdleMailbox)
+            }
+        );
     }
 }
 
@@ -54,15 +90,25 @@ fn open_request_replay_and_repeat_collapse_survive_restart() {
     assert_eq!(first.item_id, repeated.item_id);
     assert_eq!(repeated.repeat_count, 2);
     assert_eq!(repeated.last_repeated_at_ms, Some(11));
-    let reopened = InboxStore::new(Arc::new(CompanionStateStore::open(dir.path().join("state.json")).unwrap()));
+    let reopened = InboxStore::new(Arc::new(
+        CompanionStateStore::open(dir.path().join("state.json")).unwrap(),
+    ));
     let replayed = reopened.open_ask(ask("repeat"), 12).unwrap();
     assert_eq!(replayed.repeat_count, 2);
     assert_eq!(replayed.item_id, first.item_id);
     let mut distinct = ask("distinct");
     distinct.options.push("Later".into());
-    assert_ne!(reopened.open_ask(distinct, 13).unwrap().item_id, first.item_id);
-    reopened.answer_ask(&first.item_id, "answer", answer(), 14).unwrap();
-    assert_ne!(reopened.open_ask(ask("after"), 15).unwrap().item_id, first.item_id);
+    assert_ne!(
+        reopened.open_ask(distinct, 13).unwrap().item_id,
+        first.item_id
+    );
+    reopened
+        .answer_ask(&first.item_id, "answer", answer(), 14)
+        .unwrap();
+    assert_ne!(
+        reopened.open_ask(ask("after"), 15).unwrap().item_id,
+        first.item_id
+    );
 }
 
 #[test]
@@ -74,8 +120,12 @@ fn replace_key_supersedes_only_open_item_in_session() {
     let mut wake = inbox.subscribe(&first.item_id);
     req.request_id = "second".into();
     let second = inbox.open_ask(req, 2).unwrap();
-    assert_eq!(inbox.get(&first.item_id).unwrap().status,
-        InboxStatus::Replaced { by_item_id: second.item_id });
+    assert_eq!(
+        inbox.get(&first.item_id).unwrap().status,
+        InboxStatus::Replaced {
+            by_item_id: second.item_id
+        }
+    );
     assert!(wake.has_changed().unwrap());
     wake.borrow_and_update();
 }
@@ -86,28 +136,68 @@ fn ten_concurrent_responders_have_exactly_one_winner() {
     let item = inbox.open_ask(ask("open"), 1).unwrap();
     let barrier = Arc::new(Barrier::new(10));
     let results = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..10).map(|i| {
-            let inbox = inbox.clone();
-            let barrier = barrier.clone();
-            let id = item.item_id.clone();
-            scope.spawn(move || { barrier.wait(); inbox.answer_ask(&id, &format!("r{i}"), answer(), 2).unwrap() })
-        }).collect();
-        workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+        let workers: Vec<_> = (0..10)
+            .map(|i| {
+                let inbox = inbox.clone();
+                let barrier = barrier.clone();
+                let id = item.item_id.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    inbox
+                        .answer_ask(&id, &format!("r{i}"), answer(), 2)
+                        .unwrap()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
     });
-    assert_eq!(results.iter().filter(|claim| matches!(claim, Claim::Won(_))).count(), 1);
-    assert_eq!(results.iter().filter(|claim| matches!(claim, Claim::AlreadyAnswered)).count(), 9);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|claim| matches!(claim, Claim::Won(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|claim| matches!(claim, Claim::AlreadyAnswered))
+            .count(),
+        9
+    );
 }
 
 #[test]
 fn answer_replay_requires_both_request_id_and_digest() {
     let (_dir, inbox) = fixture();
     let item = inbox.open_ask(ask("open"), 1).unwrap();
-    assert!(matches!(inbox.answer_ask(&item.item_id, "r1", answer(), 2).unwrap(), Claim::Won(_)));
-    assert!(matches!(inbox.answer_ask(&item.item_id, "r1", answer(), 3).unwrap(), Claim::Replayed(_)));
-    assert!(matches!(inbox.answer_ask(&item.item_id, "r2", answer(), 4).unwrap(), Claim::AlreadyAnswered));
-    let changed = AnswerPayload { answer: Some("No".into()), sealed_payload: None };
-    assert!(matches!(inbox.answer_ask(&item.item_id, "r1", changed, 5).unwrap(), Claim::AlreadyAnswered));
-    assert_eq!(inbox.get(&item.item_id).unwrap().mail_key, Some(format!("inbox-answer:{}", item.item_id)));
+    assert!(matches!(
+        inbox.answer_ask(&item.item_id, "r1", answer(), 2).unwrap(),
+        Claim::Won(_)
+    ));
+    assert!(matches!(
+        inbox.answer_ask(&item.item_id, "r1", answer(), 3).unwrap(),
+        Claim::Replayed(_)
+    ));
+    assert!(matches!(
+        inbox.answer_ask(&item.item_id, "r2", answer(), 4).unwrap(),
+        Claim::AlreadyAnswered
+    ));
+    let changed = AnswerPayload {
+        answer: Some("No".into()),
+        sealed_payload: None,
+    };
+    assert!(matches!(
+        inbox.answer_ask(&item.item_id, "r1", changed, 5).unwrap(),
+        Claim::AlreadyAnswered
+    ));
+    assert_eq!(
+        inbox.get(&item.item_id).unwrap().mail_key,
+        Some(format!("inbox-answer:{}", item.item_id))
+    );
 }
 
 #[test]
@@ -117,16 +207,34 @@ fn stdout_and_mailbox_race_cannot_claim_alternate_channels() {
     inbox.answer_ask(&item.item_id, "r", answer(), 2).unwrap();
     let barrier = Arc::new(Barrier::new(2));
     let results = std::thread::scope(|scope| {
-        let workers: Vec<_> = [DeliveryChannel::BlockingCliStdout, DeliveryChannel::IdleMailbox].into_iter().map(|channel| {
+        let workers: Vec<_> = [
+            DeliveryChannel::BlockingCliStdout,
+            DeliveryChannel::IdleMailbox,
+        ]
+        .into_iter()
+        .map(|channel| {
             let inbox = inbox.clone();
             let barrier = barrier.clone();
             let id = item.item_id.clone();
-            scope.spawn(move || { barrier.wait(); inbox.claim_delivery_channel(&id, channel) })
-        }).collect();
-        workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+            scope.spawn(move || {
+                barrier.wait();
+                inbox.claim_delivery_channel(&id, channel)
+            })
+        })
+        .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
     });
     assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-    assert_eq!(results.iter().filter(|result| matches!(result, Err(InboxError::DeliveryChannelClaimed))).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| matches!(result, Err(InboxError::DeliveryChannelClaimed)))
+            .count(),
+        1
+    );
     let selected = inbox.get(&item.item_id).unwrap().delivery_channel;
     inbox.mark_caller_detached(&item.item_id, 3).unwrap();
     assert_eq!(inbox.get(&item.item_id).unwrap().delivery_channel, selected);
@@ -138,22 +246,40 @@ fn detached_question_selects_mailbox_upon_answer() {
     let item = inbox.open_ask(ask("open"), 1).unwrap();
     inbox.mark_caller_detached(&item.item_id, 2).unwrap();
     inbox.answer_ask(&item.item_id, "r", answer(), 3).unwrap();
-    assert_eq!(inbox.get(&item.item_id).unwrap().delivery_channel, Some(DeliveryChannel::IdleMailbox));
-    assert!(matches!(inbox.claim_delivery_channel(&item.item_id, DeliveryChannel::BlockingCliStdout),
-        Err(InboxError::DeliveryChannelClaimed)));
+    assert_eq!(
+        inbox.get(&item.item_id).unwrap().delivery_channel,
+        Some(DeliveryChannel::IdleMailbox)
+    );
+    assert!(matches!(
+        inbox.claim_delivery_channel(&item.item_id, DeliveryChannel::BlockingCliStdout),
+        Err(InboxError::DeliveryChannelClaimed)
+    ));
 }
 
 #[test]
 fn secrets_refuse_plaintext_bad_aad_and_mailbox() {
     let (_dir, inbox) = fixture();
     let item = inbox.open_ask(secret("open"), 1).unwrap();
-    assert!(matches!(inbox.answer_ask(&item.item_id, "r", answer(), 2), Err(InboxError::InvalidRequest)));
-    assert!(matches!(inbox.answer_ask(&item.item_id, "r", sealed("another-item"), 2), Err(InboxError::AadMismatch)));
-    assert!(matches!(inbox.claim_delivery_channel(&item.item_id, DeliveryChannel::IdleMailbox),
-        Err(InboxError::SecretMailForbidden)));
-    inbox.answer_ask(&item.item_id, "r", sealed(&item.item_id), 3).unwrap();
+    assert!(matches!(
+        inbox.answer_ask(&item.item_id, "r", answer(), 2),
+        Err(InboxError::InvalidRequest)
+    ));
+    assert!(matches!(
+        inbox.answer_ask(&item.item_id, "r", sealed("another-item"), 2),
+        Err(InboxError::AadMismatch)
+    ));
+    assert!(matches!(
+        inbox.claim_delivery_channel(&item.item_id, DeliveryChannel::IdleMailbox),
+        Err(InboxError::SecretMailForbidden)
+    ));
+    inbox
+        .answer_ask(&item.item_id, "r", sealed(&item.item_id), 3)
+        .unwrap();
     let stored = inbox.get(&item.item_id).unwrap();
-    assert_eq!(stored.delivery_channel, Some(DeliveryChannel::SecretCliOnly));
+    assert_eq!(
+        stored.delivery_channel,
+        Some(DeliveryChannel::SecretCliOnly)
+    );
     assert!(stored.mail_key.is_none());
     assert!(stored.answer_record.unwrap().answer.is_none());
 }
@@ -163,8 +289,16 @@ fn secret_disconnect_expires_without_answer_or_mail() {
     let (_dir, inbox) = fixture();
     let item = inbox.open_ask(secret("open"), 1).unwrap();
     inbox.mark_caller_detached(&item.item_id, 2).unwrap();
-    assert_eq!(inbox.get(&item.item_id).unwrap().status, InboxStatus::ExpiredCallerGone);
-    assert!(matches!(inbox.answer_ask(&item.item_id, "r", sealed(&item.item_id), 3).unwrap(), Claim::AlreadyAnswered));
+    assert_eq!(
+        inbox.get(&item.item_id).unwrap().status,
+        InboxStatus::ExpiredCallerGone
+    );
+    assert!(matches!(
+        inbox
+            .answer_ask(&item.item_id, "r", sealed(&item.item_id), 3)
+            .unwrap(),
+        Claim::AlreadyAnswered
+    ));
     assert!(inbox.get(&item.item_id).unwrap().mail_key.is_none());
 }
 
@@ -180,11 +314,14 @@ fn canonical_aad_uses_byte_lengths_and_big_endian() {
 fn companion_serialization_preserves_schema_and_bytes_on_reopen() {
     let (dir, inbox) = fixture();
     let item = inbox.open_ask(secret("open"), 1).unwrap();
-    inbox.answer_ask(&item.item_id, "r", sealed(&item.item_id), 2).unwrap();
+    inbox
+        .answer_ask(&item.item_id, "r", sealed(&item.item_id), 2)
+        .unwrap();
     let path = dir.path().join("state.json");
     let bytes = std::fs::read(&path).unwrap();
     let state: CompanionState = serde_json::from_slice(&bytes).unwrap();
-    let restored: InboxItem = serde_json::from_str(state.inbox_items[&item.item_id].answer.as_ref().unwrap()).unwrap();
+    let restored: InboxItem =
+        serde_json::from_str(state.inbox_items[&item.item_id].answer.as_ref().unwrap()).unwrap();
     assert!(restored == inbox.get(&item.item_id).unwrap());
     CompanionStateStore::open(path.clone()).unwrap();
     assert_eq!(std::fs::read(path).unwrap(), bytes);
@@ -194,11 +331,28 @@ fn companion_serialization_preserves_schema_and_bytes_on_reopen() {
 #[test]
 fn request_limits_are_checked_before_persistence() {
     let (_dir, inbox) = fixture();
-    for req in [OpenAskRequest { question: "x".repeat(4001), ..ask("a") },
-        OpenAskRequest { session_id: String::new(), ..ask("b") },
-        OpenAskRequest { options: vec!["x".into(); 13], ..ask("c") },
-        OpenAskRequest { options: vec!["x".repeat(201)], ..ask("d") }] {
-        assert!(matches!(inbox.open_ask(req, 1), Err(InboxError::InvalidRequest)));
+    for req in [
+        OpenAskRequest {
+            question: "x".repeat(4001),
+            ..ask("a")
+        },
+        OpenAskRequest {
+            session_id: String::new(),
+            ..ask("b")
+        },
+        OpenAskRequest {
+            options: vec!["x".into(); 13],
+            ..ask("c")
+        },
+        OpenAskRequest {
+            options: vec!["x".repeat(201)],
+            ..ask("d")
+        },
+    ] {
+        assert!(matches!(
+            inbox.open_ask(req, 1),
+            Err(InboxError::InvalidRequest)
+        ));
     }
 }
 
@@ -206,22 +360,32 @@ fn request_limits_are_checked_before_persistence() {
 fn question_refuses_sealed_payload_and_answered_cancel() {
     let (_dir, inbox) = fixture();
     let item = inbox.open_ask(ask("open"), 1).unwrap();
-    assert!(matches!(inbox.answer_ask(&item.item_id, "r", sealed(&item.item_id), 2), Err(InboxError::InvalidRequest)));
+    assert!(matches!(
+        inbox.answer_ask(&item.item_id, "r", sealed(&item.item_id), 2),
+        Err(InboxError::InvalidRequest)
+    ));
     inbox.answer_ask(&item.item_id, "r", answer(), 2).unwrap();
-    assert!(matches!(inbox.cancel_ask(&item.item_id, "cancel", 3), Err(InboxError::AlreadyAnswered)));
+    assert!(matches!(
+        inbox.cancel_ask(&item.item_id, "cancel", 3),
+        Err(InboxError::AlreadyAnswered)
+    ));
 }
 
 #[tokio::test]
 async fn await_answer_observes_answer_racing_initial_snapshot() {
     let (_dir, inbox) = tokio::task::spawn_blocking(fixture).await.unwrap();
     let writer = inbox.clone();
-    let item = tokio::task::spawn_blocking(move || writer.open_ask(ask("open"), 1).unwrap()).await.unwrap();
+    let item = tokio::task::spawn_blocking(move || writer.open_ask(ask("open"), 1).unwrap())
+        .await
+        .unwrap();
     let (_cancel, rx) = tokio::sync::oneshot::channel();
     let writer = inbox.clone();
     let id = item.item_id.clone();
     let wait = inbox.await_answer(&item.item_id, rx, Duration::from_secs(5));
     let publish = async move {
-        tokio::task::spawn_blocking(move || writer.answer_ask(&id, "r", answer(), 2).unwrap()).await.unwrap()
+        tokio::task::spawn_blocking(move || writer.answer_ask(&id, "r", answer(), 2).unwrap())
+            .await
+            .unwrap()
     };
     let (result, claim) = tokio::join!(wait, publish);
     assert_eq!(result.unwrap().answer, Some("Yes".into()));
@@ -236,9 +400,16 @@ async fn await_answer_returns_typed_cancel() {
         let item = writer.open_ask(ask("open"), 1).unwrap();
         writer.cancel_ask(&item.item_id, "cancel", 2).unwrap();
         item
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let (_cancel, rx) = tokio::sync::oneshot::channel();
-    assert!(matches!(inbox.await_answer(&item.item_id, rx, Duration::from_secs(5)).await, Err(InboxError::Cancelled)));
+    assert!(matches!(
+        inbox
+            .await_answer(&item.item_id, rx, Duration::from_secs(5))
+            .await,
+        Err(InboxError::Cancelled)
+    ));
 }
 
 #[tokio::test]
@@ -251,20 +422,31 @@ async fn await_answer_returns_typed_replacement() {
         let first = writer.open_ask(req.clone(), 1).unwrap();
         req.request_id = "second".into();
         (first, writer.open_ask(req, 2).unwrap())
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let (_cancel, rx) = tokio::sync::oneshot::channel();
-    assert!(matches!(inbox.await_answer(&first.item_id, rx, Duration::from_secs(5)).await,
-        Err(InboxError::Replaced { by_item_id }) if by_item_id == second.item_id));
+    assert!(
+        matches!(inbox.await_answer(&first.item_id, rx, Duration::from_secs(5)).await,
+        Err(InboxError::Replaced { by_item_id }) if by_item_id == second.item_id)
+    );
 }
 
 #[tokio::test]
 async fn await_answer_receives_external_cancellation() {
     let (_dir, inbox) = tokio::task::spawn_blocking(fixture).await.unwrap();
     let writer = inbox.clone();
-    let item = tokio::task::spawn_blocking(move || writer.open_ask(ask("open"), 1).unwrap()).await.unwrap();
+    let item = tokio::task::spawn_blocking(move || writer.open_ask(ask("open"), 1).unwrap())
+        .await
+        .unwrap();
     let (cancel, rx) = tokio::sync::oneshot::channel();
     cancel.send(()).unwrap();
-    assert!(matches!(inbox.await_answer(&item.item_id, rx, Duration::from_secs(5)).await, Err(InboxError::Cancelled)));
+    assert!(matches!(
+        inbox
+            .await_answer(&item.item_id, rx, Duration::from_secs(5))
+            .await,
+        Err(InboxError::Cancelled)
+    ));
 }
 
 #[test]
@@ -274,7 +456,10 @@ fn notification_between_subscription_and_snapshot_is_not_lost() {
     let changes = inbox.subscribe(&item.item_id);
     inbox.answer_ask(&item.item_id, "r", answer(), 2).unwrap();
     assert!(changes.has_changed().unwrap());
-    assert_eq!(inbox.get(&item.item_id).unwrap().status, InboxStatus::Answered);
+    assert_eq!(
+        inbox.get(&item.item_id).unwrap().status,
+        InboxStatus::Answered
+    );
 }
 
 #[test]
@@ -287,16 +472,27 @@ fn stdout_wake_racing_detach_never_switches_channel() {
         let worker = inbox.clone();
         let gate = barrier.clone();
         let id = item.item_id.clone();
-        let stdout = scope.spawn(move || { gate.wait(); worker.claim_delivery_channel(&id, DeliveryChannel::BlockingCliStdout) });
+        let stdout = scope.spawn(move || {
+            gate.wait();
+            worker.claim_delivery_channel(&id, DeliveryChannel::BlockingCliStdout)
+        });
         let worker = inbox.clone();
         let id = item.item_id.clone();
-        let detach = scope.spawn(move || { barrier.wait(); worker.mark_caller_detached(&id, 3).unwrap(); });
+        let detach = scope.spawn(move || {
+            barrier.wait();
+            worker.mark_caller_detached(&id, 3).unwrap();
+        });
         let claimed = stdout.join().unwrap();
         detach.join().unwrap();
         let stored = inbox.get(&item.item_id).unwrap();
-        assert_eq!(stored.delivery_channel, Some(if claimed.is_ok() {
-            DeliveryChannel::BlockingCliStdout
-        } else { DeliveryChannel::IdleMailbox }));
+        assert_eq!(
+            stored.delivery_channel,
+            Some(if claimed.is_ok() {
+                DeliveryChannel::BlockingCliStdout
+            } else {
+                DeliveryChannel::IdleMailbox
+            })
+        );
     });
 }
 
@@ -304,10 +500,21 @@ fn stdout_wake_racing_detach_never_switches_channel() {
 fn collapse_never_crosses_sessions_or_distinct_questions() {
     let (_dir, inbox) = fixture();
     let first = inbox.open_ask(ask("first"), 1).unwrap();
-    for req in [OpenAskRequest { session_id: "other".into(), ..ask("other-session") },
-        OpenAskRequest { question: "Stop?".into(), ..ask("other-question") }] {
+    for req in [
+        OpenAskRequest {
+            session_id: "other".into(),
+            ..ask("other-session")
+        },
+        OpenAskRequest {
+            question: "Stop?".into(),
+            ..ask("other-question")
+        },
+    ] {
         assert_ne!(inbox.open_ask(req, 2).unwrap().item_id, first.item_id);
     }
-    let padded = OpenAskRequest { options: vec![" Yes ".into(), "No".into()], ..ask("padded") };
+    let padded = OpenAskRequest {
+        options: vec![" Yes ".into(), "No".into()],
+        ..ask("padded")
+    };
     assert_eq!(inbox.open_ask(padded, 3).unwrap().item_id, first.item_id);
 }

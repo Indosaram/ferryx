@@ -1433,8 +1433,14 @@ async fn checkout_is_coming_soon_by_default() {
 
     {
         let data = server.stub.data.lock();
-        assert!(data.checkouts.is_empty(), "no Lemon Squeezy checkout may be created");
-        assert!(data.subscription_gets.is_empty(), "no Lemon Squeezy read may happen");
+        assert!(
+            data.checkouts.is_empty(),
+            "no Lemon Squeezy checkout may be created"
+        );
+        assert!(
+            data.subscription_gets.is_empty(),
+            "no Lemon Squeezy read may happen"
+        );
         assert!(
             data.item_patch_attempts.is_empty(),
             "no Lemon Squeezy quantity change may be attempted"
@@ -2401,7 +2407,10 @@ async fn login_flow_session_serves_billing_entitlement() {
     assert_eq!(entitlement_response.status().as_u16(), 200);
     let entitlement = response_json(entitlement_response).await;
     assert_eq!(entitlement["plan"], "free");
-    assert_eq!(entitlement["machineLimit"].as_u64(), Some(u64::from(FREE_HOSTS)));
+    assert_eq!(
+        entitlement["machineLimit"].as_u64(),
+        Some(u64::from(FREE_HOSTS))
+    );
     assert_eq!(entitlement["machinesUsed"].as_u64(), Some(0));
     assert_eq!(entitlement["status"], "ok");
     assert!(entitlement["orgId"].is_null());
@@ -2746,7 +2755,10 @@ async fn duplicate_invoice_webhook_during_provider_outage_returns_duplicate_with
     assert_eq!(payload["status"], "applied");
 
     let initial_gets = server.stub.data.lock().subscription_gets.len();
-    assert_eq!(initial_gets, 1, "first invoice delivery fetched subscription details");
+    assert_eq!(
+        initial_gets, 1,
+        "first invoice delivery fetched subscription details"
+    );
 
     // Simulate provider outage on GET endpoint
     server.stub.data.lock().fail_get = true;
@@ -2872,9 +2884,7 @@ async fn duplicate_invite_token_rejected_after_member_removal() {
     assert!(!store
         .org_members
         .contains_key(&member_key(&fixture.org_id, &fixture.member_user_id)));
-    assert!(!store
-        .org_invites
-        .contains_key(&token_hash(&leftover_token)));
+    assert!(!store.org_invites.contains_key(&token_hash(&leftover_token)));
 }
 
 #[tokio::test]
@@ -2904,7 +2914,12 @@ async fn org_accept_preserves_existing_owner_or_admin_role_and_recomputes_grace(
         );
         // Seed 29 machines for owner u1, and 2 machines for admin u4 (total = 31 > 30 limit)
         for i in 0..29 {
-            seed_machine(store, "u1", &format!("m-owner-{i}"), &format!("key-owner-{i}"));
+            seed_machine(
+                store,
+                "u1",
+                &format!("m-owner-{i}"),
+                &format!("key-owner-{i}"),
+            );
         }
         seed_machine(store, "u4", "m-admin-0", "key-admin-0");
         seed_machine(store, "u4", "m-admin-1", "key-admin-1");
@@ -2949,9 +2964,9 @@ async fn org_accept_preserves_existing_owner_or_admin_role_and_recomputes_grace(
         .billing_states
         .get(&format!("org:{}", fixture.org_id))
         .expect("org pool billing state must be persisted during accept");
-    let grace_started = billing_state
-        .grace_started_at
-        .expect("grace_started_at must be populated when pool machinesUsed (31) exceeds limit (30)");
+    let grace_started = billing_state.grace_started_at.expect(
+        "grace_started_at must be populated when pool machinesUsed (31) exceeds limit (30)",
+    );
     assert!(
         grace_started >= before_request && grace_started <= after_response,
         "grace_started_at must fall inclusively between request start and response end: {before_request} <= {grace_started} <= {after_response}"
@@ -3014,10 +3029,9 @@ async fn concurrent_valid_webhooks_serialize_as_applied_and_duplicate() {
             .expect("webhook send 2")
     });
 
-    let (r1, r2) = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        async { tokio::try_join!(t1, t2) },
-    )
+    let (r1, r2) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::try_join!(t1, t2)
+    })
     .await
     .expect("timed out waiting for concurrent webhooks")
     .expect("both tasks join");
@@ -3027,7 +3041,10 @@ async fn concurrent_valid_webhooks_serialize_as_applied_and_duplicate() {
     let p1 = response_json(r1).await;
     let p2 = response_json(r2).await;
 
-    let statuses = vec![p1["status"].as_str().unwrap(), p2["status"].as_str().unwrap()];
+    let statuses = vec![
+        p1["status"].as_str().unwrap(),
+        p2["status"].as_str().unwrap(),
+    ];
     assert!(
         statuses.contains(&"applied") && statuses.contains(&"duplicate"),
         "concurrent valid webhook deliveries must result in exactly one applied and one duplicate: {:?}",
@@ -3074,23 +3091,26 @@ async fn team_member_entitlement_redacts_customer_portal_manage_url() {
                 ends_at: Some(now + 86400 * 30),
                 ls_customer_id: Some("cust-1".to_string()),
                 ls_updated_at: 10,
-                manage_url: Some("https://billing.provider.test/portal/secret-bearer-url".to_string()),
+                manage_url: Some(
+                    "https://billing.provider.test/portal/secret-bearer-url".to_string(),
+                ),
             },
         );
     });
 
     // Owner sees manageUrl
-    let (owner_status, owner_ent) = get_entitlement(&server, &client, Some(&fixture.owner_token)).await;
+    let (owner_status, owner_ent) =
+        get_entitlement(&server, &client, Some(&fixture.owner_token)).await;
     assert_eq!(owner_status, 200);
     assert_eq!(owner_ent["role"], ROLE_OWNER);
     assert_eq!(
-        owner_ent["manageUrl"],
-        "https://billing.provider.test/portal/secret-bearer-url",
+        owner_ent["manageUrl"], "https://billing.provider.test/portal/secret-bearer-url",
         "owner must see the customer portal manageUrl"
     );
 
     // Plain team member must have manageUrl redacted
-    let (member_status, member_ent) = get_entitlement(&server, &client, Some(&fixture.member_token)).await;
+    let (member_status, member_ent) =
+        get_entitlement(&server, &client, Some(&fixture.member_token)).await;
     assert_eq!(member_status, 200);
     assert_eq!(member_ent["role"], ROLE_MEMBER);
     assert_eq!(member_ent["orgId"], fixture.org_id.as_str());
@@ -3149,7 +3169,13 @@ async fn debug_clock_advance_still_valid_real_ts_returns_payment_required_stoppe
         ts: stale_ts,
         sig: stale_signature,
     };
-    let stale_result = billing_lease_core(&server.state, &stale_request, real_now, advanced_billing_now).await;
+    let stale_result = billing_lease_core(
+        &server.state,
+        &stale_request,
+        real_now,
+        advanced_billing_now,
+    )
+    .await;
     let stale_err = stale_result.expect_err("stale ts must be rejected");
     assert_eq!(stale_err.status, axum::http::StatusCode::FORBIDDEN);
     assert_eq!(stale_err.code, "MACHINE_SIGNATURE_STALE");

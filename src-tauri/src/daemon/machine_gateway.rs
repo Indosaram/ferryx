@@ -1,11 +1,11 @@
 //! One authenticated daemon connection carries the original owner's HTTP gateway.
+use axum::response::IntoResponse;
 use std::{
     io,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
-use axum::response::IntoResponse;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 #[cfg(test)]
 #[path = "machine_gateway_tests.rs"]
@@ -106,7 +106,8 @@ where
                 let _guard = match admit() {
                     Ok(guard) => guard,
                     Err(error) => {
-                        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, error).into_response();
+                        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, error)
+                            .into_response();
                     }
                 };
                 next.run(request).await
@@ -143,13 +144,16 @@ where
             write_deadline: None,
         }),
     };
-    let router = guard_each_request(crate::remote::server::create_remote_router(state), move || {
-        sessions
-            .as_ref()
-            .map(|sessions| sessions.retain_machine_request())
-            .transpose()
-            .map(Option::flatten)
-    });
+    let router = guard_each_request(
+        crate::remote::server::create_remote_router(state),
+        move || {
+            sessions
+                .as_ref()
+                .map(|sessions| sessions.retain_machine_request())
+                .transpose()
+                .map(Option::flatten)
+        },
+    );
     if let Err(error) = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             drop(receiver.wait_for(|closed| *closed).await);

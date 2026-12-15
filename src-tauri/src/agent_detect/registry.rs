@@ -436,7 +436,9 @@ pub const AGENTS: &[AgentSpec] = &[
 ];
 
 pub fn by_id(id: &str) -> Option<&'static AgentSpec> {
-    AGENTS.iter().find(|spec| spec.id.eq_ignore_ascii_case(id.trim()))
+    AGENTS
+        .iter()
+        .find(|spec| spec.id.eq_ignore_ascii_case(id.trim()))
 }
 
 /// The spec an agent id, alias or command name resolves to.
@@ -506,9 +508,10 @@ pub fn resume_plan(id: &str) -> Option<(&'static str, &'static [&'static str])> 
 
 /// Whether a session carrying this launcher may belong to the agent, and the binary it names.
 pub fn launch_binary(id: &str, launcher: &str) -> Option<&'static str> {
-    by_id(id)?.launch_variants.iter().find_map(|(wire, binary)| {
-        wire.eq_ignore_ascii_case(launcher).then_some(*binary)
-    })
+    by_id(id)?
+        .launch_variants
+        .iter()
+        .find_map(|(wire, binary)| wire.eq_ignore_ascii_case(launcher).then_some(*binary))
 }
 
 /// Every agent id in the table, for callers that need the list itself.
@@ -526,9 +529,12 @@ mod tests {
         assert_eq!(maho.resume_program, "mhc");
         assert_eq!(maho.command_names, ["mhc"]);
         assert_eq!(maho.store_markers, ["/.maho/agent/sessions/"]);
-        assert!(!maho.store_markers.iter().any(|marker| marker.contains("/.omo")));
-        assert_eq!(maho.launch_variants, [("mhc", "mhc")]);        // The split is the point: the mhc binary is maho's, and omo only keeps the launcher so a
-        // session recorded before the split still resumes.
+        assert!(!maho
+            .store_markers
+            .iter()
+            .any(|marker| marker.contains("/.omo")));
+        assert_eq!(maho.launch_variants, [("mhc", "mhc")]); // The split is the point: the mhc binary is maho's, and omo only keeps the launcher so a
+                                                            // session recorded before the split still resumes.
         assert!(resolve("mhc").is_some_and(|spec| spec.id == "maho"));
     }
 
@@ -546,8 +552,16 @@ mod tests {
         );
         // Ownership does not move: the alias roots stay out of every agent's own markers.
         for spec in AGENTS {
-            let owns_omo = spec.store_markers.iter().any(|marker| marker.contains("/.omo"));
-            assert_eq!(owns_omo, spec.id == "omo", "{}: omo's store has one owner", spec.id);
+            let owns_omo = spec
+                .store_markers
+                .iter()
+                .any(|marker| marker.contains("/.omo"));
+            assert_eq!(
+                owns_omo,
+                spec.id == "omo",
+                "{}: omo's store has one owner",
+                spec.id
+            );
         }
         // Every other agent reads exactly the roots it owns, aliases empty.
         for spec in AGENTS {

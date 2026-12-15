@@ -96,23 +96,41 @@ async fn setup_reuses_an_existing_identity_and_never_adds_a_second_owner() {
         .unwrap();
     assert_eq!(identity, existing, "the installation's identity is reused");
 
-    let stranger = provision_owner(&pool, "someone-else", "theirs", "github.com/x/y", HOST, "/y/.git")
-        .await
-        .unwrap_err();
+    let stranger = provision_owner(
+        &pool,
+        "someone-else",
+        "theirs",
+        "github.com/x/y",
+        HOST,
+        "/y/.git",
+    )
+    .await
+    .unwrap_err();
     assert_eq!(stranger.code(), SETUP_CONFLICT, "{stranger}");
     assert_eq!(rows(&pool).await, [1, 1, 1]);
     assert!(identity_of(&pool, "someone-else").await.unwrap().is_none());
     // A second project for the same owner is fine: one identity, several projects.
-    provision_owner(&pool, OWNER, "second", "github.com/example/second", HOST, "/second/.git")
-        .await
-        .unwrap();
+    provision_owner(
+        &pool,
+        OWNER,
+        "second",
+        "github.com/example/second",
+        HOST,
+        "/second/.git",
+    )
+    .await
+    .unwrap();
     assert_eq!(rows(&pool).await, [1, 2, 2]);
 }
 
 #[tokio::test]
 async fn setup_validates_its_arguments() {
     let pool = crate::storage::memory().await.unwrap();
-    for (owner, host, dir) in [(" qa-owner", HOST, DIR), (OWNER, "", DIR), (OWNER, HOST, "")] {
+    for (owner, host, dir) in [
+        (" qa-owner", HOST, DIR),
+        (OWNER, "", DIR),
+        (OWNER, HOST, ""),
+    ] {
         let refused = provision_owner(&pool, owner, "qa-supervisor", REPO, host, dir)
             .await
             .unwrap_err();
@@ -126,7 +144,9 @@ async fn setup_validates_its_arguments() {
 async fn file_pool() -> (SqlitePool, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("ferryx-hub-setup-{}", uuid::Uuid::new_v4()));
     tokio::fs::create_dir_all(&dir).await.unwrap();
-    let pool = crate::storage::connect(&dir.join("hub.sqlite")).await.unwrap();
+    let pool = crate::storage::connect(&dir.join("hub.sqlite"))
+        .await
+        .unwrap();
     (pool, dir)
 }
 
@@ -140,7 +160,17 @@ async fn concurrent_setups_keep_one_owner_and_one_mapping() {
         }),
         tokio::spawn({
             let pool = pool.clone();
-            async move { provision_owner(&pool, "someone-else", "theirs", "github.com/x/y", HOST, "/y/.git").await }
+            async move {
+                provision_owner(
+                    &pool,
+                    "someone-else",
+                    "theirs",
+                    "github.com/x/y",
+                    HOST,
+                    "/y/.git",
+                )
+                .await
+            }
         }),
     );
     let (mine, theirs) = (mine.unwrap(), theirs.unwrap());
@@ -186,7 +216,13 @@ async fn an_identity_alone_is_provisioned_once_and_never_for_a_second_owner() {
     assert_eq!(provision_identity(&pool, OWNER).await.unwrap(), identity);
     let stranger = provision_identity(&pool, "someone-else").await.unwrap_err();
     assert_eq!(stranger.code(), SETUP_CONFLICT, "{stranger}");
-    assert_eq!(provision_identity(&pool, " padded").await.unwrap_err().code(), "INVALID_REQUEST");
+    assert_eq!(
+        provision_identity(&pool, " padded")
+            .await
+            .unwrap_err()
+            .code(),
+        "INVALID_REQUEST"
+    );
     // A later full setup reuses it.
     let (again, _, _) = provision_owner(&pool, OWNER, "qa-supervisor", REPO, HOST, DIR)
         .await
@@ -198,13 +234,28 @@ async fn an_identity_alone_is_provisioned_once_and_never_for_a_second_owner() {
 #[test]
 fn the_default_owner_is_the_slack_owner_else_the_local_account() {
     use crate::supervisor::setup::default_owner_principal;
-    assert_eq!(default_owner_principal(Some("T1"), Some("U1"), "indo"), "slack:T1:U1");
-    assert_eq!(default_owner_principal(Some("T1"), None, "indo"), "local:indo");
-    assert_eq!(default_owner_principal(Some(" "), Some("U1"), "indo"), "local:indo");
-    assert_eq!(default_owner_principal(None, None, " in\tdo\n"), "local:indo");
+    assert_eq!(
+        default_owner_principal(Some("T1"), Some("U1"), "indo"),
+        "slack:T1:U1"
+    );
+    assert_eq!(
+        default_owner_principal(Some("T1"), None, "indo"),
+        "local:indo"
+    );
+    assert_eq!(
+        default_owner_principal(Some(" "), Some("U1"), "indo"),
+        "local:indo"
+    );
+    assert_eq!(
+        default_owner_principal(None, None, " in\tdo\n"),
+        "local:indo"
+    );
     assert_eq!(default_owner_principal(None, None, ""), "local:owner");
     let long = "a".repeat(400);
-    assert_eq!(default_owner_principal(None, None, &long).chars().count(), 256);
+    assert_eq!(
+        default_owner_principal(None, None, &long).chars().count(),
+        256
+    );
 }
 
 mod status {
@@ -225,7 +276,10 @@ mod status {
             .await
             .unwrap();
         }
-        assert_eq!(known_slack_team(&pool).await.unwrap().as_deref(), Some("T1"));
+        assert_eq!(
+            known_slack_team(&pool).await.unwrap().as_deref(),
+            Some("T1")
+        );
         sqlx::query(
             "INSERT INTO sessions (session_key, platform, guild_id, channel_id, user_id)
              VALUES ('s3', 'slack', 'T2', 'C2', 'U1')",
@@ -260,7 +314,11 @@ mod status {
     }
 
     fn ready() -> EngineView {
-        EngineView { enabled: true, installed: true, health: Some(health(HealthState::Ready, None)) }
+        EngineView {
+            enabled: true,
+            installed: true,
+            health: Some(health(HealthState::Ready, None)),
+        }
     }
 
     async fn next(pool: &SqlitePool, engine: EngineView) -> NextAction {
@@ -274,16 +332,33 @@ mod status {
         assert_eq!(read, ready());
         // A reader that cannot finish counts as off; no engine is installed in tests.
         let failed = EngineView::read_with(|| panic!("the hub env file read failed")).await;
-        assert_eq!(failed, EngineView { enabled: false, installed: false, health: None });
+        assert_eq!(
+            failed,
+            EngineView {
+                enabled: false,
+                installed: false,
+                health: None
+            }
+        );
     }
 
     #[tokio::test]
     async fn the_engine_steps_come_first_and_name_the_fault() {
         let pool = crate::storage::memory().await.unwrap();
-        assert_eq!(next(&pool, EngineView::default()).await, NextAction::EnableEngine);
-        let restart = setup_status(&pool, EngineView { enabled: true, installed: false, health: None })
-            .await
-            .unwrap();
+        assert_eq!(
+            next(&pool, EngineView::default()).await,
+            NextAction::EnableEngine
+        );
+        let restart = setup_status(
+            &pool,
+            EngineView {
+                enabled: true,
+                installed: false,
+                health: None,
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(restart.next_action, NextAction::RestartRequired);
         assert!(restart.restart_required);
         assert_eq!(restart.engine_state, "absent");
@@ -298,12 +373,21 @@ mod status {
             (asleep.engine_state.as_str(), asleep.next_action),
             ("sleeping", NextAction::WaitEngine)
         );
-        assert!(asleep.engine_fault.is_none(), "a hub-chosen sleep is not a fault");
+        assert!(
+            asleep.engine_fault.is_none(),
+            "a hub-chosen sleep is not a fault"
+        );
         assert!(asleep.supervisor_healthy);
         let mut never_started = ready();
-        never_started.health = Some(SupervisorHealth { generation: 0, ..health(HealthState::Stopped, None) });
+        never_started.health = Some(SupervisorHealth {
+            generation: 0,
+            ..health(HealthState::Stopped, None)
+        });
         let starting = setup_status(&pool, never_started).await.unwrap();
-        assert_eq!((starting.engine_state.as_str(), starting.next_action), ("starting", NextAction::WaitEngine));
+        assert_eq!(
+            (starting.engine_state.as_str(), starting.next_action),
+            ("starting", NextAction::WaitEngine)
+        );
 
         let mut short = ready();
         short.health = Some(health(HealthState::Ready, Some("memory_forget")));
@@ -325,19 +409,33 @@ mod status {
     #[tokio::test]
     async fn an_upgrade_walks_owner_projects_memory_and_adoption_in_order() {
         let pool = crate::storage::memory().await.unwrap();
-        crate::lanes::state::insert_lane(&pool, "nightly", "Nightly", "lead", "/repo", "file marker")
+        crate::lanes::state::insert_lane(
+            &pool,
+            "nightly",
+            "Nightly",
+            "lead",
+            "/repo",
+            "file marker",
+        )
+        .await
+        .unwrap();
+        crate::supervisor::cutover::note_import(&pool)
             .await
             .unwrap();
-        crate::supervisor::cutover::note_import(&pool).await.unwrap();
         assert_eq!(next(&pool, ready()).await, NextAction::CreateOwner);
         provision_identity(&pool, OWNER).await.unwrap();
         assert_eq!(next(&pool, ready()).await, NextAction::MapProjects);
-        provision_owner(&pool, OWNER, "qa-supervisor", REPO, HOST, DIR).await.unwrap();
+        provision_owner(&pool, OWNER, "qa-supervisor", REPO, HOST, DIR)
+            .await
+            .unwrap();
         // No cutover step: the legacy intake is gone, and the startup conversion records it. Until
         // it is recorded the status says the conversion is still running.
         let converting = setup_status(&pool, ready()).await.unwrap();
         assert_eq!(
-            (converting.intake.legacy.as_str(), converting.intake.origin.as_str()),
+            (
+                converting.intake.legacy.as_str(),
+                converting.intake.origin.as_str()
+            ),
             ("converting", "upgrade")
         );
         crate::supervisor::cutover::convert_at_startup(&pool, std::time::Duration::from_secs(10))
@@ -347,10 +445,18 @@ mod status {
         assert_eq!(converted.next_action, NextAction::Adopt);
         assert_eq!(converted.projects, 1);
         assert_eq!(
-            (converted.intake.unified_open, converted.intake.legacy.as_str(), converted.intake.origin.as_str()),
+            (
+                converted.intake.unified_open,
+                converted.intake.legacy.as_str(),
+                converted.intake.origin.as_str()
+            ),
             (true, "stopped", "cutover")
         );
-        assert!(converted.intake.legacy_history && converted.auto_cutover && !converted.memory_import.enabled);
+        assert!(
+            converted.intake.legacy_history
+                && converted.auto_cutover
+                && !converted.memory_import.enabled
+        );
 
         set_setup_flags(&pool, Some(true)).await.unwrap();
         let import = setup_status(&pool, ready()).await.unwrap();
@@ -358,15 +464,22 @@ mod status {
         assert!(import.memory_import.enabled);
         assert_eq!(import.adoptable, 1);
         assert_eq!(
-            crate::supervisor::setup::adoptable_lane_keys(&pool).await.unwrap(),
+            crate::supervisor::setup::adoptable_lane_keys(&pool)
+                .await
+                .unwrap(),
             vec!["nightly".to_owned()]
         );
 
         set_setup_flags(&pool, Some(false)).await.unwrap();
         assert_eq!(next(&pool, ready()).await, NextAction::Adopt);
-        crate::lanes::state::transition(&pool, "nightly", crate::lanes::state::LaneStatus::Failed, Some("given up"))
-            .await
-            .unwrap();
+        crate::lanes::state::transition(
+            &pool,
+            "nightly",
+            crate::lanes::state::LaneStatus::Failed,
+            Some("given up"),
+        )
+        .await
+        .unwrap();
         let done = setup_status(&pool, ready()).await.unwrap();
         assert_eq!((done.adoptable, done.next_action), (0, NextAction::None));
     }
@@ -375,10 +488,16 @@ mod status {
     #[tokio::test]
     async fn a_fresh_hub_reads_the_unified_intake_open_and_never_asks_for_a_cutover() {
         let pool = crate::storage::memory().await.unwrap();
-        provision_owner(&pool, OWNER, "qa-supervisor", REPO, HOST, DIR).await.unwrap();
+        provision_owner(&pool, OWNER, "qa-supervisor", REPO, HOST, DIR)
+            .await
+            .unwrap();
         let fresh = setup_status(&pool, ready()).await.unwrap();
         assert_eq!(
-            (fresh.intake.unified_open, fresh.intake.legacy.as_str(), fresh.intake.origin.as_str()),
+            (
+                fresh.intake.unified_open,
+                fresh.intake.legacy.as_str(),
+                fresh.intake.origin.as_str()
+            ),
             (true, "idle", "fresh")
         );
         assert!(!fresh.intake.legacy_history && fresh.auto_cutover);
@@ -388,15 +507,33 @@ mod status {
     #[tokio::test]
     async fn the_status_wire_shape_is_camel_case_with_snake_case_actions() {
         let pool = crate::storage::memory().await.unwrap();
-        let value = serde_json::to_value(setup_status(&pool, EngineView::default()).await.unwrap()).unwrap();
-        let mut keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
+        let value = serde_json::to_value(setup_status(&pool, EngineView::default()).await.unwrap())
+            .unwrap();
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         keys.sort_unstable();
         assert_eq!(
             keys,
             [
-                "adoptable", "autoCutover", "engineEnabled", "engineFault", "engineInstalled",
-                "engineState", "intake", "memoryImport", "mhcInstall", "missingCapabilities", "nextAction",
-                "owner", "projects", "restartRequired", "supervisorHealthy",
+                "adoptable",
+                "autoCutover",
+                "engineEnabled",
+                "engineFault",
+                "engineInstalled",
+                "engineState",
+                "intake",
+                "memoryImport",
+                "mhcInstall",
+                "missingCapabilities",
+                "nextAction",
+                "owner",
+                "projects",
+                "restartRequired",
+                "supervisorHealthy",
             ]
         );
         assert!(value["mhcInstall"].is_null());
@@ -404,25 +541,47 @@ mod status {
         assert_eq!(value["engineState"], "absent");
         assert!(value["owner"].is_null() && value["engineFault"].is_null());
         assert_eq!(value["supervisorHealthy"], true);
-        assert_eq!(value["intake"], serde_json::json!({"unifiedOpen": true, "legacy": "idle", "origin": "fresh", "legacyHistory": false}));
+        assert_eq!(
+            value["intake"],
+            serde_json::json!({"unifiedOpen": true, "legacy": "idle", "origin": "fresh", "legacyHistory": false})
+        );
         let mut memory = value["memoryImport"].clone();
-        let daily = memory.as_object_mut().unwrap().remove("dailyTokens").unwrap();
-        assert_eq!(memory, serde_json::json!({"enabled": false, "sessions": 0, "turns": 0, "lastAt": null, "lastPass": null}));
-        let mut daily_keys: Vec<&str> = daily.as_object().unwrap().keys().map(String::as_str).collect();
+        let daily = memory
+            .as_object_mut()
+            .unwrap()
+            .remove("dailyTokens")
+            .unwrap();
+        assert_eq!(
+            memory,
+            serde_json::json!({"enabled": false, "sessions": 0, "turns": 0, "lastAt": null, "lastPass": null})
+        );
+        let mut daily_keys: Vec<&str> = daily
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         daily_keys.sort_unstable();
-        assert_eq!(daily_keys, ["cap", "day", "inputTokens", "reached", "unknownCalls"]);
+        assert_eq!(
+            daily_keys,
+            ["cap", "day", "inputTokens", "reached", "unknownCalls"]
+        );
     }
 
     #[tokio::test]
     async fn a_failed_runtime_install_is_the_engine_fault_until_one_succeeds() {
         let pool = crate::storage::memory().await.unwrap();
-        crate::supervisor::setup::record_mhc_install(&pool, Some("bad signature")).await.unwrap();
+        crate::supervisor::setup::record_mhc_install(&pool, Some("bad signature"))
+            .await
+            .unwrap();
         let status = setup_status(&pool, EngineView::default()).await.unwrap();
         let fault = status.mhc_install.clone().expect("install fault");
         assert_eq!(fault.code, crate::supervisor::setup::MHC_INSTALL_FAILED);
         assert!(fault.message.contains("bad signature"), "{}", fault.message);
         assert_eq!(status.engine_fault, Some(fault));
-        crate::supervisor::setup::record_mhc_install(&pool, None).await.unwrap();
+        crate::supervisor::setup::record_mhc_install(&pool, None)
+            .await
+            .unwrap();
         let status = setup_status(&pool, EngineView::default()).await.unwrap();
         assert_eq!((status.mhc_install, status.engine_fault), (None, None));
     }
@@ -445,7 +604,10 @@ mod status {
     async fn a_ready_engine_that_keeps_failing_its_calls_is_degraded() {
         let pool = crate::storage::memory().await.unwrap();
         let before = setup_status(&pool, ready()).await.unwrap();
-        assert_eq!((before.engine_state.as_str(), before.supervisor_healthy), ("ready", true));
+        assert_eq!(
+            (before.engine_state.as_str(), before.supervisor_healthy),
+            ("ready", true)
+        );
         assert!(before.engine_fault.is_none());
 
         // Two of five failing is not more than half: the engine stays healthy.
@@ -453,12 +615,18 @@ mod status {
             record_call(&pool, outcome, 1).await;
         }
         let half = setup_status(&pool, ready()).await.unwrap();
-        assert_eq!((half.engine_state.as_str(), half.supervisor_healthy), ("ready", true));
+        assert_eq!(
+            (half.engine_state.as_str(), half.supervisor_healthy),
+            ("ready", true)
+        );
 
         // Exactly half failing is still not more than half.
         record_call(&pool, "MHC_PROVIDER", 0).await;
         let half = setup_status(&pool, ready()).await.unwrap();
-        assert_eq!((half.engine_state.as_str(), half.supervisor_healthy), ("ready", true));
+        assert_eq!(
+            (half.engine_state.as_str(), half.supervisor_healthy),
+            ("ready", true)
+        );
 
         // Past half, the newest calls make the engine degraded with the dominant code, and the
         // setup order it had is untouched.
@@ -468,7 +636,11 @@ mod status {
         assert!(!degraded.supervisor_healthy);
         let fault = degraded.engine_fault.unwrap();
         assert_eq!(fault.code, "MHC_PROVIDER");
-        assert!(fault.message.contains("4 of the last 7"), "{}", fault.message);
+        assert!(
+            fault.message.contains("4 of the last 7"),
+            "{}",
+            fault.message
+        );
         assert!(fault.message.contains("MHC_PROVIDER"), "{}", fault.message);
         assert_eq!(degraded.next_action, before.next_action);
 
@@ -477,7 +649,13 @@ mod status {
             record_call(&pool, "ok", 0).await;
         }
         let recovered = setup_status(&pool, ready()).await.unwrap();
-        assert_eq!((recovered.engine_state.as_str(), recovered.supervisor_healthy), ("ready", true));
+        assert_eq!(
+            (
+                recovered.engine_state.as_str(),
+                recovered.supervisor_healthy
+            ),
+            ("ready", true)
+        );
         assert!(recovered.engine_fault.is_none());
     }
 
@@ -500,18 +678,33 @@ mod status {
             record_call(&pool, "ok", 1).await;
         }
         let windowed = setup_status(&pool, ready()).await.unwrap();
-        assert_eq!((windowed.engine_state.as_str(), windowed.supervisor_healthy), ("ready", true));
+        assert_eq!(
+            (windowed.engine_state.as_str(), windowed.supervisor_healthy),
+            ("ready", true)
+        );
         assert!(windowed.engine_fault.is_none());
     }
 
     #[tokio::test]
     async fn cancelled_turns_are_not_engine_failures_but_three_exits_are() {
         let pool = crate::storage::memory().await.unwrap();
-        for outcome in ["ok", "ok", "MHC_CANCELLED", "MHC_CANCELLED", "MHC_CANCELLED"] {
+        for outcome in [
+            "ok",
+            "ok",
+            "MHC_CANCELLED",
+            "MHC_CANCELLED",
+            "MHC_CANCELLED",
+        ] {
             record_call(&pool, outcome, 1).await;
         }
         let cancelled = setup_status(&pool, ready()).await.unwrap();
-        assert_eq!((cancelled.engine_state.as_str(), cancelled.supervisor_healthy), ("ready", true));
+        assert_eq!(
+            (
+                cancelled.engine_state.as_str(),
+                cancelled.supervisor_healthy
+            ),
+            ("ready", true)
+        );
 
         for _ in 0..3 {
             record_call(&pool, "MHC_ENGINE_EXITED", 0).await;
@@ -563,7 +756,14 @@ mod status {
             operations: OperationClass::BASELINE.to_vec(),
             turn_limit: None,
         };
-        let SubmitOutcome::Admitted(work) = submit_work(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, &work).await.unwrap() else {
+        let SubmitOutcome::Admitted(work) = submit_work(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor,
+            &work,
+        )
+        .await
+        .unwrap() else {
             panic!("expected an admitted goal");
         };
         let goal_id = work.receipt.goal_id;
@@ -572,39 +772,75 @@ mod status {
     }
 
     async fn set_goal(pool: &SqlitePool, goal_id: &str, state: &str, detail: &str) {
-        sqlx::query("UPDATE supervisor_goals SET run_state = ?, state_detail = ? WHERE goal_id = ?")
-            .bind(state)
-            .bind(detail)
-            .bind(goal_id)
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE supervisor_goals SET run_state = ?, state_detail = ? WHERE goal_id = ?",
+        )
+        .bind(state)
+        .bind(detail)
+        .bind(goal_id)
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
     async fn a_goal_that_cannot_launch_makes_the_supervisor_unhealthy_until_it_runs() {
         let pool = crate::storage::memory().await.unwrap();
-        provision_owner(&pool, OWNER, "qa-supervisor", REPO, HOST, DIR).await.unwrap();
+        provision_owner(&pool, OWNER, "qa-supervisor", REPO, HOST, DIR)
+            .await
+            .unwrap();
         // A goal whose verifier failed is degraded work, not a supervisor that cannot launch.
-        goal_in(&pool, "m-verify", "degraded", "VERIFIER_FAILED: verify.sh exited 1").await;
+        goal_in(
+            &pool,
+            "m-verify",
+            "degraded",
+            "VERIFIER_FAILED: verify.sh exited 1",
+        )
+        .await;
         let verifier = setup_status(&pool, ready()).await.unwrap();
         assert!(verifier.supervisor_healthy);
         assert!(verifier.engine_fault.is_none());
 
-        let detail = "LAUNCH_FAILED: FERRYX_HUB_WORKSPACE is required before the hub can launch a pane";
+        let detail =
+            "LAUNCH_FAILED: FERRYX_HUB_WORKSPACE is required before the hub can launch a pane";
         let launch = goal_in(&pool, "m-launch", "degraded", detail).await;
         let failed = setup_status(&pool, ready()).await.unwrap();
         assert!(!failed.supervisor_healthy);
-        assert_eq!(failed.engine_state, "ready", "the engine itself is not degraded");
+        assert_eq!(
+            failed.engine_state, "ready",
+            "the engine itself is not degraded"
+        );
         let fault = failed.engine_fault.unwrap();
         assert_eq!(fault.code, "GOAL_LAUNCH_FAILED");
-        assert_eq!(fault.message, format!("1 goal(s) failed to launch: {detail}"));
+        assert_eq!(
+            fault.message,
+            format!("1 goal(s) failed to launch: {detail}")
+        );
 
         // The config-classified prefix counts the same way; an owner hold with it does not.
-        let config = goal_in(&pool, "m-config", "degraded", "LAUNCH_FAILED_CONFIG: no workspace").await;
-        let both = crate::supervisor::setup::goal_launch_fault(&pool).await.unwrap().unwrap();
-        assert!(both.message.starts_with("2 goal(s) failed to launch: "), "{}", both.message);
-        set_goal(&pool, &config, "awaiting_owner", "LAUNCH_FAILED_CONFIG: no workspace").await;
+        let config = goal_in(
+            &pool,
+            "m-config",
+            "degraded",
+            "LAUNCH_FAILED_CONFIG: no workspace",
+        )
+        .await;
+        let both = crate::supervisor::setup::goal_launch_fault(&pool)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            both.message.starts_with("2 goal(s) failed to launch: "),
+            "{}",
+            both.message
+        );
+        set_goal(
+            &pool,
+            &config,
+            "awaiting_owner",
+            "LAUNCH_FAILED_CONFIG: no workspace",
+        )
+        .await;
 
         // The launch-failed goal running again (a retry launched it) is healthy.
         set_goal(&pool, &launch, "running", detail).await;

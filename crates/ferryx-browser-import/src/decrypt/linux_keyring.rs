@@ -38,17 +38,21 @@ pub fn keyring_names(browser_name: &str) -> (&'static str, &'static str) {
 
 /// The fixed `v10` key of Linux Chromium.
 pub fn fixed_key() -> ChromiumKey {
-    use crate::decrypt::chromium_keychain::{derive_aes_key_with_iterations, PBKDF2_ITERATIONS_LINUX};
+    use crate::decrypt::chromium_keychain::{
+        derive_aes_key_with_iterations, PBKDF2_ITERATIONS_LINUX,
+    };
     derive_aes_key_with_iterations(b"peanuts", PBKDF2_ITERATIONS_LINUX)
 }
 
 /// Reads the browser's keyring secret (blocking D-Bus / a `kwallet-query` subprocess).
 #[cfg(target_os = "linux")]
 pub fn fetch_linux_keys(browser_name: &str) -> LinuxChromiumKeys {
-    use crate::decrypt::chromium_keychain::{derive_aes_key_with_iterations, PBKDF2_ITERATIONS_LINUX};
+    use crate::decrypt::chromium_keychain::{
+        derive_aes_key_with_iterations, PBKDF2_ITERATIONS_LINUX,
+    };
     let (service_name, account_name) = keyring_names(browser_name);
-    let secret = secret_service_secret(service_name)
-        .or_else(|| kwallet_secret(service_name, account_name));
+    let secret =
+        secret_service_secret(service_name).or_else(|| kwallet_secret(service_name, account_name));
     LinuxChromiumKeys {
         keyring: secret.map(|s| derive_aes_key_with_iterations(&s, PBKDF2_ITERATIONS_LINUX)),
         fixed: fixed_key(),
@@ -63,12 +67,19 @@ fn secret_service_secret(service_name: &str) -> Option<zeroize::Zeroizing<Vec<u8
     // The items borrow `ss`, so they live in this inner block and only the owned secret leaves.
     let found = {
         let items = ss
-            .search_items(std::collections::HashMap::from([("application", service_name)]))
+            .search_items(std::collections::HashMap::from([(
+                "application",
+                service_name,
+            )]))
             .ok()?;
-        items.unlocked.into_iter().chain(items.locked).find_map(|item| {
-            let _ = item.unlock();
-            item.get_secret().ok().filter(|secret| !secret.is_empty())
-        })
+        items
+            .unlocked
+            .into_iter()
+            .chain(items.locked)
+            .find_map(|item| {
+                let _ = item.unlock();
+                item.get_secret().ok().filter(|secret| !secret.is_empty())
+            })
     };
     found.map(zeroize::Zeroizing::new)
 }
@@ -96,14 +107,19 @@ mod tests {
         // python3 -c "import hashlib; print(hashlib.pbkdf2_hmac('sha1', b'peanuts', b'saltysalt', 1, 16).hex())"
         assert_eq!(
             fixed_key().as_bytes(),
-            &[0xfd, 0x62, 0x1f, 0xe5, 0xa2, 0xb4, 0x02, 0x53, 0x9d, 0xfa, 0x14, 0x7c, 0xa9, 0x27, 0x27, 0x78]
+            &[
+                0xfd, 0x62, 0x1f, 0xe5, 0xa2, 0xb4, 0x02, 0x53, 0x9d, 0xfa, 0x14, 0x7c, 0xa9, 0x27,
+                0x27, 0x78
+            ]
         );
     }
 
     #[test]
     fn keyring_key_is_tried_before_the_fixed_key() {
         let keys = LinuxChromiumKeys {
-            keyring: Some(crate::decrypt::chromium_keychain::tests_support::make_key([1; 16])),
+            keyring: Some(crate::decrypt::chromium_keychain::tests_support::make_key(
+                [1; 16],
+            )),
             fixed: fixed_key(),
         };
         let order: Vec<u8> = keys.iter().map(|k| k.as_bytes()[0]).collect();

@@ -61,14 +61,29 @@ impl CaldavCalendar {
         let password = self
             .secrets
             .load(&secret_account(&self.connection_id))?
-            .ok_or_else(|| CalendarError::NotConnected(format!("{} has no stored password", self.connection_id)))?;
+            .ok_or_else(|| {
+                CalendarError::NotConnected(format!(
+                    "{} has no stored password",
+                    self.connection_id
+                ))
+            })?;
         let mut raw = format!("{}:", self.username).into_bytes();
         raw.extend_from_slice(&password);
-        Ok(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(raw)))
+        Ok(format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(raw)
+        ))
     }
 
-    async fn send(&self, method: &str, url: &str, depth: Option<&str>, body: Option<(&str, Vec<u8>)>) -> Result<HttpResponse> {
-        let mut request = HttpRequest::new(method, url).header("Authorization", self.authorization()?);
+    async fn send(
+        &self,
+        method: &str,
+        url: &str,
+        depth: Option<&str>,
+        body: Option<(&str, Vec<u8>)>,
+    ) -> Result<HttpResponse> {
+        let mut request =
+            HttpRequest::new(method, url).header("Authorization", self.authorization()?);
         if let Some(depth) = depth {
             request = request.header("Depth", depth);
         }
@@ -87,7 +102,12 @@ impl CaldavCalendar {
 
     async fn propfind(&self, url: &str, depth: &str, body: &str) -> Result<xml::Node> {
         let response = self
-            .send("PROPFIND", url, Some(depth), Some(("application/xml; charset=utf-8", body.as_bytes().to_vec())))
+            .send(
+                "PROPFIND",
+                url,
+                Some(depth),
+                Some(("application/xml; charset=utf-8", body.as_bytes().to_vec())),
+            )
             .await?;
         xml::parse(&response.text())
     }
@@ -108,7 +128,9 @@ impl CaldavCalendar {
         let principal = principal
             .find("current-user-principal")
             .and_then(|node| node.text_of("href"))
-            .ok_or_else(|| CalendarError::Parse("the server named no current-user-principal".into()))?;
+            .ok_or_else(|| {
+                CalendarError::Parse("the server named no current-user-principal".into())
+            })?;
         let principal = self.join(&self.base, &principal)?;
         let home = self.propfind(&principal, "0", HOME_BODY).await?;
         let home = home
@@ -132,7 +154,9 @@ impl CaldavCalendar {
                 let comps = set.all("comp");
                 comps.is_empty()
                     || comps.iter().any(|comp| {
-                        comp.name_attr.as_deref().is_some_and(|name| name.eq_ignore_ascii_case("VEVENT"))
+                        comp.name_attr
+                            .as_deref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("VEVENT"))
                     })
             });
             if is_calendar && holds_events {
@@ -180,19 +204,33 @@ impl CalendarProvider for CaldavCalendar {
         let mut out = Vec::new();
         for collection in self.collections().await? {
             let response = self
-                .send("REPORT", &collection, Some("1"), Some(("application/xml; charset=utf-8", body.clone().into_bytes())))
+                .send(
+                    "REPORT",
+                    &collection,
+                    Some("1"),
+                    Some(("application/xml; charset=utf-8", body.clone().into_bytes())),
+                )
                 .await?;
             let tree = xml::parse(&response.text())?;
             for item in tree.all("response") {
-                let (Some(href), Some(data)) = (item.text_of("href"), item.text_of("calendar-data")) else {
+                let (Some(href), Some(data)) =
+                    (item.text_of("href"), item.text_of("calendar-data"))
+                else {
                     continue;
                 };
                 let href = self.join(&collection, &href)?;
-                for mut event in parse_events(&data, window, ProviderKind::Caldav, &self.connection_id, &collection)? {
+                for mut event in parse_events(
+                    &data,
+                    window,
+                    ProviderKind::Caldav,
+                    &self.connection_id,
+                    &collection,
+                )? {
                     event.event_id = match event
                         .event_id
                         .rsplit_once('@')
-                        .filter(|(_, at)| chrono::DateTime::parse_from_rfc3339(at).is_ok()) {
+                        .filter(|(_, at)| chrono::DateTime::parse_from_rfc3339(at).is_ok())
+                    {
                         Some((_, at)) => format!("{href}#{at}"),
                         None => href.clone(),
                     };
@@ -213,10 +251,16 @@ impl CalendarProvider for CaldavCalendar {
                 .await?
                 .into_iter()
                 .next()
-                .ok_or_else(|| CalendarError::NotConnected("the CalDAV account has no calendar".into()))?,
+                .ok_or_else(|| {
+                    CalendarError::NotConnected("the CalDAV account has no calendar".into())
+                })?,
         };
         let uid = format!("ferryx-{}{}", random_hex(), random_hex());
-        let base = if collection.ends_with('/') { collection.clone() } else { format!("{collection}/") };
+        let base = if collection.ends_with('/') {
+            collection.clone()
+        } else {
+            format!("{collection}/")
+        };
         let href = self.join(&base, &format!("{uid}.ics"))?;
         let request = HttpRequest::new("PUT", &href)
             .header("Authorization", self.authorization()?)
@@ -248,9 +292,20 @@ impl CalendarProvider for CaldavCalendar {
             .filter(|name| !name.is_empty())
             .unwrap_or("ferryx-event")
             .to_owned();
-        self.send("PUT", href, None, Some(("text/calendar; charset=utf-8", render_event(&uid, draft).into_bytes())))
-            .await?;
-        let calendar_id = href.rsplit_once('/').map(|(dir, _)| format!("{dir}/")).unwrap_or_default();
+        self.send(
+            "PUT",
+            href,
+            None,
+            Some((
+                "text/calendar; charset=utf-8",
+                render_event(&uid, draft).into_bytes(),
+            )),
+        )
+        .await?;
+        let calendar_id = href
+            .rsplit_once('/')
+            .map(|(dir, _)| format!("{dir}/"))
+            .unwrap_or_default();
         Ok(CalendarEvent {
             provider: ProviderKind::Caldav,
             connection_id: self.connection_id.clone(),
@@ -282,7 +337,9 @@ mod tests {
 
     fn secrets() -> Arc<dyn SecretStore> {
         let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
-        secrets.store(&secret_account("caldav-1"), b"app-specific-pw").unwrap();
+        secrets
+            .store(&secret_account("caldav-1"), b"app-specific-pw")
+            .unwrap();
         secrets
     }
 
@@ -295,9 +352,24 @@ mod tests {
 
     fn discovering() -> FixtureHttp {
         FixtureHttp::new()
-            .once("PROPFIND", BASE, 207, include_str!("../../tests/fixtures/caldav_principal.xml"))
-            .once("PROPFIND", "https://caldav.example.com/123/principal/", 207, include_str!("../../tests/fixtures/caldav_home.xml"))
-            .once("PROPFIND", "https://caldav.example.com/123/calendars/", 207, include_str!("../../tests/fixtures/caldav_calendars.xml"))
+            .once(
+                "PROPFIND",
+                BASE,
+                207,
+                include_str!("../../tests/fixtures/caldav_principal.xml"),
+            )
+            .once(
+                "PROPFIND",
+                "https://caldav.example.com/123/principal/",
+                207,
+                include_str!("../../tests/fixtures/caldav_home.xml"),
+            )
+            .once(
+                "PROPFIND",
+                "https://caldav.example.com/123/calendars/",
+                207,
+                include_str!("../../tests/fixtures/caldav_calendars.xml"),
+            )
     }
 
     #[tokio::test]
@@ -308,9 +380,19 @@ mod tests {
             207,
             include_str!("../../tests/fixtures/caldav_report.xml"),
         ));
-        let caldav = CaldavCalendar::new("caldav-1", BASE, "owner@icloud.com", Vec::new(), secrets(), http.clone());
+        let caldav = CaldavCalendar::new(
+            "caldav-1",
+            BASE,
+            "owner@icloud.com",
+            Vec::new(),
+            secrets(),
+            http.clone(),
+        );
         let events = caldav.list_events(&window()).await.unwrap();
-        let summary: Vec<String> = events.iter().map(|e| format!("{} {}", e.title, e.event_id)).collect();
+        let summary: Vec<String> = events
+            .iter()
+            .map(|e| format!("{} {}", e.title, e.event_id))
+            .collect();
         assert_eq!(
             summary,
             vec![
@@ -326,14 +408,26 @@ mod tests {
         let report = &requests[3];
         assert_eq!(report.header_value("Depth"), Some("1"));
         assert!(report.body_text().contains(r#"start="20261207T000000Z""#));
-        let expected = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("owner@icloud.com:app-specific-pw"));
-        assert_eq!(report.header_value("Authorization"), Some(expected.as_str()));
+        let expected = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("owner@icloud.com:app-specific-pw")
+        );
+        assert_eq!(
+            report.header_value("Authorization"),
+            Some(expected.as_str())
+        );
     }
 
     #[tokio::test]
     async fn creates_with_a_put_that_never_overwrites() {
-        let http = Arc::new(FixtureHttp::new().on("PUT", "https://caldav.example.com/123/calendars/work/", 201, ""));
-        let caldav = CaldavCalendar::new("caldav-1", BASE, "u", Vec::new(), secrets(), http.clone());
+        let http = Arc::new(FixtureHttp::new().on(
+            "PUT",
+            "https://caldav.example.com/123/calendars/work/",
+            201,
+            "",
+        ));
+        let caldav =
+            CaldavCalendar::new("caldav-1", BASE, "u", Vec::new(), secrets(), http.clone());
         let draft = EventDraft {
             calendar_id: Some("https://caldav.example.com/123/calendars/work/".into()),
             title: "Dinner".into(),
@@ -356,12 +450,27 @@ mod tests {
     async fn a_refused_sign_in_and_an_occurrence_delete_are_errors() {
         let http = Arc::new(FixtureHttp::new().on("PROPFIND", BASE, 401, ""));
         let caldav = CaldavCalendar::new("caldav-1", BASE, "u", Vec::new(), secrets(), http);
-        assert!(matches!(caldav.list_events(&window()).await, Err(CalendarError::Auth(_))));
         assert!(matches!(
-            caldav.delete_event("https://caldav.example.com/a.ics#2026-12-08T22:00:00+00:00").await,
+            caldav.list_events(&window()).await,
+            Err(CalendarError::Auth(_))
+        ));
+        assert!(matches!(
+            caldav
+                .delete_event("https://caldav.example.com/a.ics#2026-12-08T22:00:00+00:00")
+                .await,
             Err(CalendarError::Invalid(_))
         ));
-        let missing = CaldavCalendar::new("caldav-2", BASE, "u", Vec::new(), secrets(), Arc::new(FixtureHttp::new()));
-        assert!(matches!(missing.list_events(&window()).await, Err(CalendarError::NotConnected(_))));
+        let missing = CaldavCalendar::new(
+            "caldav-2",
+            BASE,
+            "u",
+            Vec::new(),
+            secrets(),
+            Arc::new(FixtureHttp::new()),
+        );
+        assert!(matches!(
+            missing.list_events(&window()).await,
+            Err(CalendarError::NotConnected(_))
+        ));
     }
 }

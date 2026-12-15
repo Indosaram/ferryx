@@ -27,14 +27,20 @@ fn status_from(response: DaemonResponse) -> Result<AgentIntegrationStatus, IpcEr
     match response {
         DaemonResponse::AgentIntegrationOk { enabled } => Ok(AgentIntegrationStatus { enabled }),
         DaemonResponse::Error { code: None, .. } => Err(daemon_upgrade_required()),
-        DaemonResponse::Error { message, code: Some(code), details } => {
+        DaemonResponse::Error {
+            message,
+            code: Some(code),
+            details,
+        } => {
             let error = IpcError::new(IpcErrorCode::from_code_str(&code), message);
             Err(match details {
                 Some(details) => error.with_details(details),
                 None => error,
             })
         }
-        _ => Err(IpcError::internal("Unexpected daemon agent integration response")),
+        _ => Err(IpcError::internal(
+            "Unexpected daemon agent integration response",
+        )),
     }
 }
 
@@ -57,13 +63,16 @@ pub async fn cmd_agent_integration_set(
     daemon_client: tauri::State<'_, Arc<DaemonClient>>,
     enabled: bool,
 ) -> Result<AgentIntegrationStatus, IpcError> {
-    request(&daemon_client, DaemonRequest::SetAgentIntegration { enabled }).await
+    request(
+        &daemon_client,
+        DaemonRequest::SetAgentIntegration { enabled },
+    )
+    .await
 }
 
 #[tauri::command]
 pub async fn cmd_agent_integration_remove_local() -> Result<RemovalReport, IpcError> {
-    super::run_blocking(|| Ok(crate::daemon::agent_extension::remove_agent_state_extension()))
-        .await
+    super::run_blocking(|| Ok(crate::daemon::agent_extension::remove_agent_state_extension())).await
 }
 
 /// Whether the OS service manager owns the daemon's lifetime on this target.

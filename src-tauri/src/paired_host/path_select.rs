@@ -71,7 +71,11 @@ pub struct CandidatePath {
 }
 
 impl CandidatePath {
-    pub fn new(path: AttachPath, base_origin: impl Into<String>, auth_token: Option<String>) -> Self {
+    pub fn new(
+        path: AttachPath,
+        base_origin: impl Into<String>,
+        auth_token: Option<String>,
+    ) -> Self {
         Self {
             path,
             base_origin: base_origin.into(),
@@ -233,7 +237,12 @@ pub fn direct_candidate(
     expected_machine_id: Option<String>,
 ) -> Option<CandidatePath> {
     routes.origin_for(host_id).map(|origin| {
-        CandidatePath::with_expected_machine_id(AttachPath::Direct, origin, auth_token, expected_machine_id)
+        CandidatePath::with_expected_machine_id(
+            AttachPath::Direct,
+            origin,
+            auth_token,
+            expected_machine_id,
+        )
     })
 }
 
@@ -272,7 +281,12 @@ pub fn candidates_for_published(
                 PublishedOriginKind::Direct => AttachPath::Direct,
                 PublishedOriginKind::SshForward => AttachPath::SshForward,
             };
-            Some(CandidatePath::with_expected_machine_id(path, origin, None, expected()))
+            Some(CandidatePath::with_expected_machine_id(
+                path,
+                origin,
+                None,
+                expected(),
+            ))
         })
         .collect();
     candidates.push(CandidatePath::with_expected_machine_id(
@@ -333,7 +347,11 @@ pub fn resolve_attach_base_origin(
         .iter()
         .filter(matches_this_machine)
         .find(|c| c.path == AttachPath::Relay)
-        .or_else(|| candidates.iter().find(|candidate| matches_this_machine(candidate)))
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|candidate| matches_this_machine(candidate))
+        })
         .map(|c| c.base_origin.as_str())
         .unwrap_or(fallback_relay_origin)
         .to_string()
@@ -351,23 +369,29 @@ mod tests {
             None,
             Some("machine-a".into()),
         );
-        assert!(super::super::attach::candidate_names_expected_machine_for_test(
-            &candidate,
-            "machine-a"
-        ));
-        assert!(!super::super::attach::candidate_names_expected_machine_for_test(
-            &candidate,
-            "machine-b"
-        ));
+        assert!(
+            super::super::attach::candidate_names_expected_machine_for_test(
+                &candidate,
+                "machine-a"
+            )
+        );
+        assert!(
+            !super::super::attach::candidate_names_expected_machine_for_test(
+                &candidate,
+                "machine-b"
+            )
+        );
     }
 
     #[test]
     fn a_candidate_without_an_identity_claim_is_still_eligible() {
         let candidate = CandidatePath::new(AttachPath::Relay, "https://relay.test", None);
-        assert!(super::super::attach::candidate_names_expected_machine_for_test(
-            &candidate,
-            "any-machine"
-        ));
+        assert!(
+            super::super::attach::candidate_names_expected_machine_for_test(
+                &candidate,
+                "any-machine"
+            )
+        );
     }
 
     #[test]
@@ -387,7 +411,11 @@ mod tests {
             },
         ];
         let candidates = candidates_for_published(&origins, "https://relay.test", "machine-a");
-        assert_eq!(candidates.len(), 2, "blank origins must not become candidates");
+        assert_eq!(
+            candidates.len(),
+            2,
+            "blank origins must not become candidates"
+        );
         assert_eq!(candidates[0].path, AttachPath::Lan);
         assert_eq!(candidates[0].base_origin, "http://192.168.1.9:43821");
         assert_eq!(candidates[1].path, AttachPath::Relay);
@@ -451,7 +479,10 @@ mod tests {
             PathOutcome::reachable(AttachPath::Relay, same_rtt),
             PathOutcome::reachable(AttachPath::SshForward, same_rtt),
         ];
-        assert_eq!(select_path(&outcomes_ssh_relay), Some(AttachPath::SshForward));
+        assert_eq!(
+            select_path(&outcomes_ssh_relay),
+            Some(AttachPath::SshForward)
+        );
     }
 
     #[test]
@@ -462,9 +493,7 @@ mod tests {
         ];
         assert_eq!(select_path(&outcomes), Some(AttachPath::Relay));
 
-        let health_only_outcomes = [
-            PathOutcome::unreachable(AttachPath::Lan),
-        ];
+        let health_only_outcomes = [PathOutcome::unreachable(AttachPath::Lan)];
         assert_eq!(
             select_path(&health_only_outcomes),
             None,
@@ -495,56 +524,67 @@ mod tests {
     fn direct_and_relay() -> Vec<CandidatePath> {
         vec![
             CandidatePath::new(AttachPath::Direct, "http://127.0.0.1:1", Some("t".into())),
-            CandidatePath::new(AttachPath::Relay, "https://relay.example.com", Some("t".into())),
+            CandidatePath::new(
+                AttachPath::Relay,
+                "https://relay.example.com",
+                Some("t".into()),
+            ),
         ]
     }
 
     #[tokio::test]
     async fn direct_failure_selects_relay() {
-        let winner = select_and_reuse_channel(&direct_and_relay(), PATH_PROBE_DEADLINE, |c| async move {
-            match c.path {
-                AttachPath::Relay => Ok((c.path, Duration::from_millis(40))),
-                _ => Err(()),
-            }
-        })
-        .await
-        .expect("relay remains available");
+        let winner =
+            select_and_reuse_channel(&direct_and_relay(), PATH_PROBE_DEADLINE, |c| async move {
+                match c.path {
+                    AttachPath::Relay => Ok((c.path, Duration::from_millis(40))),
+                    _ => Err(()),
+                }
+            })
+            .await
+            .expect("relay remains available");
         assert_eq!(winner.path, AttachPath::Relay);
     }
 
     #[tokio::test]
     async fn a_direct_attempt_that_never_answers_cannot_block_relay() {
-        let winner = select_and_reuse_channel(&direct_and_relay(), PATH_PROBE_DEADLINE, |c| async move {
-            match c.path {
-                AttachPath::Relay => Ok((c.path, Duration::from_millis(40))),
-                _ => std::future::pending().await,
-            }
-        })
-        .await
-        .expect("relay wins while direct hangs");
+        let winner =
+            select_and_reuse_channel(&direct_and_relay(), PATH_PROBE_DEADLINE, |c| async move {
+                match c.path {
+                    AttachPath::Relay => Ok((c.path, Duration::from_millis(40))),
+                    _ => std::future::pending().await,
+                }
+            })
+            .await
+            .expect("relay wins while direct hangs");
         assert_eq!(winner.path, AttachPath::Relay);
 
         let only_direct = vec![direct_and_relay().remove(0)];
-        let none = select_and_reuse_channel(&only_direct, Duration::from_millis(20), |_| async move {
-            std::future::pending::<Result<(AttachPath, Duration), ()>>().await
-        })
-        .await;
-        assert!(none.is_none(), "a hung direct path is bounded by the probe deadline");
+        let none =
+            select_and_reuse_channel(&only_direct, Duration::from_millis(20), |_| async move {
+                std::future::pending::<Result<(AttachPath, Duration), ()>>().await
+            })
+            .await;
+        assert!(
+            none.is_none(),
+            "a hung direct path is bounded by the probe deadline"
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn reachable_direct_is_preferred_over_a_slower_relay() {
         // Paused clock: each connect completes exactly at its simulated latency.
-        let winner = select_and_reuse_channel(&direct_and_relay(), PATH_PROBE_DEADLINE, |c| async move {
-            let latency = match c.path {
-                AttachPath::Direct => Duration::from_millis(5),
-                _ => Duration::from_millis(40),
-            };
-            tokio::time::sleep(latency).await;
-            Ok((c.path, latency))
-        })
-        .await
-        .expect("direct wins");
+        let winner =
+            select_and_reuse_channel(&direct_and_relay(), PATH_PROBE_DEADLINE, |c| async move {
+                let latency = match c.path {
+                    AttachPath::Direct => Duration::from_millis(5),
+                    _ => Duration::from_millis(40),
+                };
+                tokio::time::sleep(latency).await;
+                Ok((c.path, latency))
+            })
+            .await
+            .expect("direct wins");
         assert_eq!(winner.path, AttachPath::Direct);
     }
 
@@ -553,8 +593,15 @@ mod tests {
         use super::super::direct_route::{DirectGuard, DirectRoutes};
         let routes = DirectRoutes::new();
         assert_eq!(direct_candidate(&routes, "h", None, None), None);
-        let epoch = routes.begin_attempt("h", std::time::Instant::now()).unwrap();
-        routes.publish("h", epoch, "http://127.0.0.1:7".into(), DirectGuard::default());
+        let epoch = routes
+            .begin_attempt("h", std::time::Instant::now())
+            .unwrap();
+        routes.publish(
+            "h",
+            epoch,
+            "http://127.0.0.1:7".into(),
+            DirectGuard::default(),
+        );
         let candidate = direct_candidate(&routes, "h", None, Some("m".into())).unwrap();
         assert_eq!(candidate.path, AttachPath::Direct);
         assert_eq!(candidate.base_origin, "http://127.0.0.1:7");
@@ -657,7 +704,9 @@ mod tests {
         let eligible = super::super::attach::eligible_candidates(&candidates, "this-machine");
 
         assert_eq!(eligible.len(), 2, "the foreign-machine route is dropped");
-        assert!(eligible.iter().all(|c| c.expected_machine_id.as_deref() != Some("other-machine")));
+        assert!(eligible
+            .iter()
+            .all(|c| c.expected_machine_id.as_deref() != Some("other-machine")));
         assert!(eligible.iter().any(|c| c.path == AttachPath::Relay));
         assert!(
             eligible.iter().any(|c| c.path == AttachPath::Lan),
@@ -676,8 +725,12 @@ mod tests {
             Some("this-machine".into()),
         )];
 
-        let origin =
-            super::resolve_attach_base_origin(&session, &candidates, "this-machine", "https://fallback");
+        let origin = super::resolve_attach_base_origin(
+            &session,
+            &candidates,
+            "this-machine",
+            "https://fallback",
+        );
 
         assert_eq!(
             origin, "https://relay.this-machine.example",
@@ -697,7 +750,12 @@ mod tests {
         )];
 
         assert_eq!(
-            super::resolve_attach_base_origin(&session, &candidates, "this-machine", "https://fallback"),
+            super::resolve_attach_base_origin(
+                &session,
+                &candidates,
+                "this-machine",
+                "https://fallback"
+            ),
             "https://relay.this-machine.example",
             "a pin that still matches this machine's route is kept"
         );
@@ -711,8 +769,16 @@ mod tests {
         release_attach_origin(session_id);
 
         let candidates = vec![
-            CandidatePath::new(AttachPath::Direct, "http://127.0.0.1:43821", Some("token".into())),
-            CandidatePath::new(AttachPath::Relay, "https://relay.example.com", Some("token".into())),
+            CandidatePath::new(
+                AttachPath::Direct,
+                "http://127.0.0.1:43821",
+                Some("token".into()),
+            ),
+            CandidatePath::new(
+                AttachPath::Relay,
+                "https://relay.example.com",
+                Some("token".into()),
+            ),
         ];
 
         let origin = resolve_attach_base_origin(
@@ -742,17 +808,14 @@ mod tests {
             CandidatePath::new(AttachPath::SshForward, ssh_origin, Some("token".into())),
         ];
 
-        let winner = select_and_reuse_channel(
-            &candidates,
-            Duration::from_secs(3),
-            |c| async move {
+        let winner =
+            select_and_reuse_channel(&candidates, Duration::from_secs(3), |c| async move {
                 let delay = if c.path == AttachPath::Relay { 10 } else { 50 };
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 Ok((c.base_origin.clone(), Duration::from_millis(delay)))
-            },
-        )
-        .await
-        .expect("relay should win");
+            })
+            .await
+            .expect("relay should win");
         assert_eq!(winner.path, AttachPath::Relay);
         confirm_attach_origin(session_id, &winner.base_origin);
 
@@ -763,17 +826,18 @@ mod tests {
         );
 
         release_attach_origin(session_id);
-        let new_winner = select_and_reuse_channel(
-            &candidates,
-            Duration::from_secs(3),
-            |c| async move {
-                let delay = if c.path == AttachPath::SshForward { 10 } else { 50 };
+        let new_winner =
+            select_and_reuse_channel(&candidates, Duration::from_secs(3), |c| async move {
+                let delay = if c.path == AttachPath::SshForward {
+                    10
+                } else {
+                    50
+                };
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 Ok((c.base_origin.clone(), Duration::from_millis(delay)))
-            },
-        )
-        .await
-        .expect("ssh should win");
+            })
+            .await
+            .expect("ssh should win");
         assert_eq!(new_winner.path, AttachPath::SshForward);
         confirm_attach_origin(session_id, &new_winner.base_origin);
         assert_eq!(
@@ -831,36 +895,55 @@ mod tests {
         }
 
         let candidates = vec![
-            CandidatePath::new(AttachPath::Relay, "https://relay.example.com", Some("token".into())),
-            CandidatePath::new(AttachPath::SshForward, "http://127.0.0.1:43821", Some("token".into())),
-            CandidatePath::new(AttachPath::Lan, "http://192.168.1.50:43821", Some("token".into())),
+            CandidatePath::new(
+                AttachPath::Relay,
+                "https://relay.example.com",
+                Some("token".into()),
+            ),
+            CandidatePath::new(
+                AttachPath::SshForward,
+                "http://127.0.0.1:43821",
+                Some("token".into()),
+            ),
+            CandidatePath::new(
+                AttachPath::Lan,
+                "http://192.168.1.50:43821",
+                Some("token".into()),
+            ),
         ];
 
         let r_closed = Arc::clone(&relay_closed);
         let s_closed = Arc::clone(&ssh_closed);
         let l_closed = Arc::clone(&lan_closed);
 
-        let selected = select_and_reuse_channel(
-            &candidates,
-            Duration::from_secs(3),
-            move |candidate| {
+        let selected =
+            select_and_reuse_channel(&candidates, Duration::from_secs(3), move |candidate| {
                 let r_c = Arc::clone(&r_closed);
                 let s_c = Arc::clone(&s_closed);
                 let l_c = Arc::clone(&l_closed);
                 async move {
                     match candidate.path {
                         AttachPath::Relay => {
-                            let ch = TrackedChannel { name: "relay", closed: r_c };
+                            let ch = TrackedChannel {
+                                name: "relay",
+                                closed: r_c,
+                            };
                             tokio::time::sleep(Duration::from_millis(40)).await;
                             Ok((ch, Duration::from_millis(40)))
                         }
                         AttachPath::SshForward => {
-                            let ch = TrackedChannel { name: "ssh", closed: s_c };
+                            let ch = TrackedChannel {
+                                name: "ssh",
+                                closed: s_c,
+                            };
                             tokio::time::sleep(Duration::from_millis(10)).await;
                             Ok((ch, Duration::from_millis(10)))
                         }
                         AttachPath::Lan => {
-                            let ch = TrackedChannel { name: "lan", closed: l_c };
+                            let ch = TrackedChannel {
+                                name: "lan",
+                                closed: l_c,
+                            };
                             tokio::time::sleep(Duration::from_secs(4)).await;
                             Ok((ch, Duration::from_secs(4)))
                         }
@@ -870,22 +953,38 @@ mod tests {
                         }
                     }
                 }
-            },
-        ).await;
+            })
+            .await;
 
         assert!(selected.is_some(), "Winning channel must be selected");
         let winner = selected.unwrap();
-        assert_eq!(winner.path, AttachPath::SshForward, "Fastest path (SSH 10ms) must win");
+        assert_eq!(
+            winner.path,
+            AttachPath::SshForward,
+            "Fastest path (SSH 10ms) must win"
+        );
         assert_eq!(winner.channel.name, "ssh", "Winning channel must be reused");
-        assert!(!ssh_closed.load(std::sync::atomic::Ordering::SeqCst), "Winning channel must NOT be closed while in use");
+        assert!(
+            !ssh_closed.load(std::sync::atomic::Ordering::SeqCst),
+            "Winning channel must NOT be closed while in use"
+        );
 
         tokio::time::sleep(Duration::from_millis(15)).await;
 
-        assert!(relay_closed.load(std::sync::atomic::Ordering::SeqCst), "Losing relay task must be cancelled/closed");
-        assert!(lan_closed.load(std::sync::atomic::Ordering::SeqCst), "Losing LAN task must be cancelled/closed");
+        assert!(
+            relay_closed.load(std::sync::atomic::Ordering::SeqCst),
+            "Losing relay task must be cancelled/closed"
+        );
+        assert!(
+            lan_closed.load(std::sync::atomic::Ordering::SeqCst),
+            "Losing LAN task must be cancelled/closed"
+        );
 
         drop(winner);
-        assert!(ssh_closed.load(std::sync::atomic::Ordering::SeqCst), "Winning channel closes on drop");
+        assert!(
+            ssh_closed.load(std::sync::atomic::Ordering::SeqCst),
+            "Winning channel closes on drop"
+        );
     }
 
     /// A withdrawn or stale origin must never be dialled: the host stopped refreshing it, so
@@ -912,7 +1011,11 @@ mod tests {
             },
         ];
         let candidates = candidates_for_published(&origins, "https://relay.test", "machine-a");
-        assert_eq!(candidates.len(), 2, "only the fresh origin and the relay may survive");
+        assert_eq!(
+            candidates.len(),
+            2,
+            "only the fresh origin and the relay may survive"
+        );
         assert_eq!(candidates[0].path, AttachPath::Tailscale);
         assert_eq!(candidates[1].path, AttachPath::Relay);
     }

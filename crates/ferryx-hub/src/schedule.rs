@@ -80,10 +80,12 @@ pub fn failure_backoff_ceiling(
     now: DateTime<Utc>,
     timezone: Option<&str>,
 ) -> Duration {
-    let interval = next_run_tz(expression, now, timezone).ok().and_then(|first| {
-        let second = next_run_tz(expression, first, timezone).ok()?;
-        (second - first).to_std().ok()
-    });
+    let interval = next_run_tz(expression, now, timezone)
+        .ok()
+        .and_then(|first| {
+            let second = next_run_tz(expression, first, timezone).ok()?;
+            (second - first).to_std().ok()
+        });
     interval.map_or(FAILURE_BACKOFF_CEILING, |interval| {
         interval.max(FAILURE_BACKOFF_CEILING)
     })
@@ -656,9 +658,9 @@ pub const UNCERTAIN_MARKERS: [&str; 2] = ["PUBLISH_UNCERTAIN", "FERRYX_CRON_UNCE
 /// outcome is unknown. Such a job is paused at once and never rerun automatically.
 pub fn uncertain_publish(job_id: &str, payload: &Value, error: Option<&str>, output: &str) -> bool {
     publishing(job_id, payload)
-        && UNCERTAIN_MARKERS
-            .iter()
-            .any(|marker| error.is_some_and(|error| error.contains(marker)) || output.contains(marker))
+        && UNCERTAIN_MARKERS.iter().any(|marker| {
+            error.is_some_and(|error| error.contains(marker)) || output.contains(marker)
+        })
 }
 
 /// The normalized signature of a failed run, equal for the same failure whatever its
@@ -705,9 +707,9 @@ async fn breaker_tripped(pool: &SqlitePool, job_id: &str, signature: &str) -> Re
     .fetch_all(pool)
     .await?;
     Ok(runs.len() == CRON_BREAKER_THRESHOLD as usize
-        && runs
-            .iter()
-            .all(|(status, error)| status == "failed" && failure_signature(error.as_deref()) == signature))
+        && runs.iter().all(|(status, error)| {
+            status == "failed" && failure_signature(error.as_deref()) == signature
+        }))
 }
 
 /// The hub route that re-enables a paused job (`dashboard_api::resume_cron_job`). A paused job
@@ -823,13 +825,17 @@ async fn notify_pause(
 
 /// Drops the pause fields of `job_id` and settles what the pause opened (its incident and
 /// owner item). `reenable` also schedules a job the pause left disabled.
-async fn clear_pause(pool: &SqlitePool, job_id: &str, reenable: bool, now: DateTime<Utc>) -> Result<()> {
-    let row: Option<(String, String, i64)> = sqlx::query_as(
-        "SELECT expression, payload_json, enabled FROM scheduled_jobs WHERE id = ?",
-    )
-    .bind(job_id)
-    .fetch_optional(pool)
-    .await?;
+async fn clear_pause(
+    pool: &SqlitePool,
+    job_id: &str,
+    reenable: bool,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let row: Option<(String, String, i64)> =
+        sqlx::query_as("SELECT expression, payload_json, enabled FROM scheduled_jobs WHERE id = ?")
+            .bind(job_id)
+            .fetch_optional(pool)
+            .await?;
     let Some((expression, payload_json, enabled)) = row else {
         return Ok(());
     };
@@ -1254,8 +1260,11 @@ pub async fn run_native_job(
     .await?;
     let model = cron_model();
     let skills = skills_root_from_env();
-    let outcome = crate::cron_exec::with_run(&run_id,
-        crate::cron_exec::run_payload(pool, job_id, &payload, &model, skills.as_deref())).await;
+    let outcome = crate::cron_exec::with_run(
+        &run_id,
+        crate::cron_exec::run_payload(pool, job_id, &payload, &model, skills.as_deref()),
+    )
+    .await;
     if let Ok(executed) = &outcome {
         if let Some(hash) = &executed.monitor_hash {
             let _ = crate::cron_exec::commit_monitor(pool, job_id, hash).await;
@@ -1621,11 +1630,12 @@ async fn settle_abandoned_runs(pool: &SqlitePool, run_ids: &[String]) -> Result<
     let mut tx = pool.begin_write().await?;
     let now = Utc::now();
     for run_id in run_ids {
-        let row: Option<(String, Option<i64>)> =
-            sqlx::query_as("SELECT job_id, owner_pid FROM cron_runs WHERE id = ? AND status = 'running'")
-                .bind(run_id)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let row: Option<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT job_id, owner_pid FROM cron_runs WHERE id = ? AND status = 'running'",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await?;
         let Some((job_id, owner_pid)) = row else {
             continue;
         };
@@ -1718,8 +1728,9 @@ fn parse_instant(text: &str) -> Option<DateTime<Utc>> {
 }
 
 fn warn_unparseable_next_run_at_once(job_id: &str, next_run_at: &str) {
-    static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, String)>>> =
-        std::sync::OnceLock::new();
+    static WARNED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    > = std::sync::OnceLock::new();
     let set = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
     if let Ok(mut guard) = set.lock() {
         if guard.len() >= 1024 {
@@ -1780,14 +1791,8 @@ where
     let mut recovered = 0;
     let mut tx = pool.begin_write().await?;
     for (run_id, job_id, _, lease_until) in stale {
-        if fail_run_and_reschedule(
-            &mut tx,
-            &run_id,
-            &job_id,
-            Some(lease_until.as_str()),
-            now,
-        )
-        .await?
+        if fail_run_and_reschedule(&mut tx, &run_id, &job_id, Some(lease_until.as_str()), now)
+            .await?
         {
             recovered += 1;
             tracing::warn!(%job_id, %run_id, "cron run lease expired; marked failed and rescheduled");
@@ -2198,9 +2203,15 @@ pub async fn finish_run(
             obj.remove("retry_at");
             obj.remove(PAUSE_PENDING_AT_KEY);
             obj.remove(PAUSE_PENDING_SIGNATURE_KEY);
-            obj.insert(PAUSED_REASON_KEY.to_owned(), Value::String(reason.to_owned()));
+            obj.insert(
+                PAUSED_REASON_KEY.to_owned(),
+                Value::String(reason.to_owned()),
+            );
             obj.insert(PAUSED_AT_KEY.to_owned(), Value::String(paused_at.clone()));
-            obj.insert(PAUSED_SIGNATURE_KEY.to_owned(), Value::String(signature.clone()));
+            obj.insert(
+                PAUSED_SIGNATURE_KEY.to_owned(),
+                Value::String(signature.clone()),
+            );
         }
         tracing::warn!(%job_id, %reason, %signature, "cron circuit breaker paused the job");
     }
@@ -2544,8 +2555,11 @@ async fn run_claimed(
             continue;
         };
         let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
-        let executed = crate::cron_exec::with_run(&run_id,
-            crate::cron_exec::run_payload(pool, &job_id, &payload, model, skills_root)).await;
+        let executed = crate::cron_exec::with_run(
+            &run_id,
+            crate::cron_exec::run_payload(pool, &job_id, &payload, model, skills_root),
+        )
+        .await;
         let (ok, output, error, deliver, monitor_hash) = match executed {
             Ok(executed) => (
                 true,
@@ -2666,7 +2680,8 @@ pub(crate) async fn note_run_health(
             .await?
             .is_some()
         {
-            let recovered = crate::locale::text("다시 정상적으로 실행됐습니다.", "runs normally again.");
+            let recovered =
+                crate::locale::text("다시 정상적으로 실행됐습니다.", "runs normally again.");
             announce_cron_failure(pool, job_id, &recovered, false).await;
         }
         return resolve_after_success(pool, job_id, &now_rfc3339(), Some(run_id)).await;
@@ -2888,11 +2903,16 @@ async fn announce_cron_failure(
         "owner",
     );
     let report = crate::report_gate::Report::new(
-        uuid::Uuid::new_v4().to_string(), "cron", crate::outages::alert_topic(job_id),
+        uuid::Uuid::new_v4().to_string(),
+        "cron",
+        crate::outages::alert_topic(job_id),
         crate::report_gate::Salience::Action,
         text,
-    ).with_state(&problem_signature("notice", notice));
-    if let Err(error) = crate::owner_alert::notify_report(pool, &session.storage_key(), &report).await {
+    )
+    .with_state(&problem_signature("notice", notice));
+    if let Err(error) =
+        crate::owner_alert::notify_report(pool, &session.storage_key(), &report).await
+    {
         tracing::warn!(%error, %job_id, "cron failure was logged but not posted");
     }
 }
@@ -2984,14 +3004,17 @@ async fn enqueue_problem(
 ) -> Result<()> {
     let lead = crate::lanes::lead::default_lead_or("meta");
     let body = serde_json::json!({"problem_id": id, "job_id": job_id, "kind": kind, "run_id": run_id, "detail": detail}).to_string();
-    let event_id = crate::lanes::dispatch::enqueue(pool, job_id, &lead, "cron_problem", &body).await?;
+    let event_id =
+        crate::lanes::dispatch::enqueue(pool, job_id, &lead, "cron_problem", &body).await?;
     let cause = crate::schedule::problem_signature(kind, detail);
-    sqlx::query("UPDATE lane_events SET subject_id = ?, state_id = ?, wake_policy = 'wake' WHERE id = ?")
-        .bind(format!("cron_problem:{job_id}:{cause}"))
-        .bind(id.to_string())
-        .bind(event_id)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE lane_events SET subject_id = ?, state_id = ?, wake_policy = 'wake' WHERE id = ?",
+    )
+    .bind(format!("cron_problem:{job_id}:{cause}"))
+    .bind(id.to_string())
+    .bind(event_id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -3063,10 +3086,15 @@ pub fn cron_report(job_id: &str, payload: &Value, text: &str) -> crate::report_g
         Some("fyi") => Salience::Fyi,
         _ => Salience::Action,
     };
-    let empty_benchmark = text.contains("채택 0") && text.contains("보류 0")
-        && text.contains("새 PR 없음");
-    let mut report = Report::new(uuid::Uuid::new_v4().to_string(), "cron",
-        format!("cron:{job_id}"), salience, if empty_benchmark { "" } else { text });
+    let empty_benchmark =
+        text.contains("채택 0") && text.contains("보류 0") && text.contains("새 PR 없음");
+    let mut report = Report::new(
+        uuid::Uuid::new_v4().to_string(),
+        "cron",
+        format!("cron:{job_id}"),
+        salience,
+        if empty_benchmark { "" } else { text },
+    );
     if let Some(state) = payload.get("report_state").and_then(Value::as_str) {
         report = report.with_state(state);
     }
@@ -3100,35 +3128,57 @@ async fn deliver_run_output(
     let mut delivered = Vec::new();
     for target in &targets {
         let mut report = report.clone();
-        report.topic_key = format!("{}:{}:{}:{}", report.topic_key, target.platform,
-            target.chat_id, target.thread_id.as_deref().unwrap_or(""));
+        report.topic_key = format!(
+            "{}:{}:{}:{}",
+            report.topic_key,
+            target.platform,
+            target.chat_id,
+            target.thread_id.as_deref().unwrap_or("")
+        );
         if target.platform == "slack" {
-            let session = crate::chat::session::SessionKey::new("slack", None::<String>,
-                &target.chat_id, target.thread_id.clone(), "cron");
+            let session = crate::chat::session::SessionKey::new(
+                "slack",
+                None::<String>,
+                &target.chat_id,
+                target.thread_id.clone(),
+                "cron",
+            );
             match crate::report_gate::queue(pool, &session.storage_key(), &report, false).await {
                 Ok((_, Some(id))) => {
-                    match crate::chat::reply::deliver_stored_posted(pool, id, &session.storage_key(), &report.body).await {
+                    match crate::chat::reply::deliver_stored_posted(
+                        pool,
+                        id,
+                        &session.storage_key(),
+                        &report.body,
+                    )
+                    .await
+                    {
                         Ok(Some(posted)) => {
                             delivered.push(target);
-                            if let Err(error) = crate::report_feedback::posted_from_outbox(pool, id, &posted).await {
+                            if let Err(error) =
+                                crate::report_feedback::posted_from_outbox(pool, id, &posted).await
+                            {
                                 errors.push(error.to_string());
                             }
                         }
-                        Ok(None) => errors.push("Slack delivery has no receipt yet; queued for retry".into()),
+                        Ok(None) => errors
+                            .push("Slack delivery has no receipt yet; queued for retry".into()),
                         Err(error) => errors.push(error.to_string()),
                     }
                 }
-                Ok((_, None)) => {},
+                Ok((_, None)) => {}
                 Err(error) => errors.push(error.to_string()),
             }
         } else {
             match crate::report_gate::submit(pool, &report).await {
                 Ok(crate::report_gate::Decision::Sent) => {
                     let (error, sent) = post_targets(std::slice::from_ref(target), text).await;
-                    if let Some(error) = error { errors.push(error); }
+                    if let Some(error) = error {
+                        errors.push(error);
+                    }
                     delivered.extend(sent);
                 }
-                Ok(_) => {},
+                Ok(_) => {}
                 Err(error) => errors.push(error.to_string()),
             }
         }
@@ -3373,7 +3423,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn process_alive_reports_an_exited_windows_process_gone() {
-        let mut child = std::process::Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit"])
+            .spawn()
+            .unwrap();
         let pid = child.id();
         child.wait().unwrap();
         assert!(!process_alive(pid));
@@ -3384,15 +3437,28 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let payload = serde_json::json!({"deliver":"slack:D1", "report_salience":"fyi"});
         let body = "새 게시글을 발행했습니다.";
-        assert!(deliver_run_output(&pool, "publish", &payload, body).await.is_none());
+        assert!(deliver_run_output(&pool, "publish", &payload, body)
+            .await
+            .is_none());
         let pending: String = sqlx::query_scalar("SELECT body FROM report_digest_pending")
-            .fetch_one(&pool).await.unwrap();
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(pending, body);
         let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
-            .fetch_one(&pool).await.unwrap();
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(queued, 0);
-        let report = cron_report("benchmark", &payload, "판정 4건: 채택 0 · 보류 0 · 제외 4 새 PR 없음");
-        assert_eq!(crate::report_gate::decide(&report, None, None, false), crate::report_gate::Decision::Empty);
+        let report = cron_report(
+            "benchmark",
+            &payload,
+            "판정 4건: 채택 0 · 보류 0 · 제외 4 새 PR 없음",
+        );
+        assert_eq!(
+            crate::report_gate::decide(&report, None, None, false),
+            crate::report_gate::Decision::Empty
+        );
     }
 
     #[test]
@@ -3862,7 +3928,9 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let refused = run_native_job(&pool, "job-1", false, false, STARTED_BY_RUN_NOW).await.unwrap();
+        let refused = run_native_job(&pool, "job-1", false, false, STARTED_BY_RUN_NOW)
+            .await
+            .unwrap();
         assert_eq!(refused.status, "failed");
         assert_eq!(
             refused.error.as_deref(),
@@ -3874,7 +3942,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(runs, 0);
-        let forced = run_native_job(&pool, "job-1", false, true, STARTED_BY_RUN_NOW).await.unwrap();
+        let forced = run_native_job(&pool, "job-1", false, true, STARTED_BY_RUN_NOW)
+            .await
+            .unwrap();
         assert_eq!(forced.status, "succeeded");
         assert_eq!(forced.output.as_deref(), Some("hi"));
     }
@@ -3887,21 +3957,26 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fx-run-now-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let database = dir.join("hub.sqlite");
-        assert!(run_now_in_process(&database, "nightly", "verifier:g1").await.is_err());
+        assert!(run_now_in_process(&database, "nightly", "verifier:g1")
+            .await
+            .is_err());
         let pool = crate::storage::connect(&database).await.unwrap();
         sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled) VALUES('nightly','every 1h','{\"command\":\"echo ok\"}',1)")
             .execute(&pool)
             .await
             .unwrap();
         pool.close().await;
-        let receipt = run_now_in_process(&database, "nightly", "verifier:g1").await.unwrap();
-        assert!(!receipt.run_id.is_empty(), "{receipt:?}");
-        let pool = crate::storage::connect(&database).await.unwrap();
-        let by: Option<String> = sqlx::query_scalar("SELECT started_by FROM cron_runs WHERE id = ?")
-            .bind(&receipt.run_id)
-            .fetch_one(&pool)
+        let receipt = run_now_in_process(&database, "nightly", "verifier:g1")
             .await
             .unwrap();
+        assert!(!receipt.run_id.is_empty(), "{receipt:?}");
+        let pool = crate::storage::connect(&database).await.unwrap();
+        let by: Option<String> =
+            sqlx::query_scalar("SELECT started_by FROM cron_runs WHERE id = ?")
+                .bind(&receipt.run_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         pool.close().await;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(by.as_deref(), Some("verifier:g1"));
@@ -3924,22 +3999,27 @@ mod tests {
             let pool = pool.clone();
             let run = run["run_id"].as_str().unwrap().to_owned();
             async move {
-                sqlx::query_scalar::<_, Option<String>>("SELECT started_by FROM cron_runs WHERE id = ?")
-                    .bind(run)
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap()
+                sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT started_by FROM cron_runs WHERE id = ?",
+                )
+                .bind(run)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
             }
         };
         assert_eq!(by(&receipt).await.as_deref(), Some("verifier:g1"));
         assert_eq!(by(&plain).await.as_deref(), Some(STARTED_BY_RUN_NOW));
-        let claimed = claim_due(&pool, Utc::now(), std::process::id()).await.unwrap();
-        assert_eq!(claimed.len(), 1);
-        let scheduled: Option<String> = sqlx::query_scalar("SELECT started_by FROM cron_runs WHERE id = ?")
-            .bind(&claimed[0].run_id)
-            .fetch_one(&pool)
+        let claimed = claim_due(&pool, Utc::now(), std::process::id())
             .await
             .unwrap();
+        assert_eq!(claimed.len(), 1);
+        let scheduled: Option<String> =
+            sqlx::query_scalar("SELECT started_by FROM cron_runs WHERE id = ?")
+                .bind(&claimed[0].run_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(scheduled.as_deref(), Some(STARTED_BY_SCHEDULED));
         assert!(parse_native_request(r#"{"id":"job-1","startedBy":""}"#).is_err());
         assert!(parse_native_request(r#"{"id":"job-1","startedBy":7}"#).is_err());
@@ -3961,7 +4041,9 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let receipt = run_native_job(&pool, "job-1", false, false, STARTED_BY_RUN_NOW).await.unwrap();
+        let receipt = run_native_job(&pool, "job-1", false, false, STARTED_BY_RUN_NOW)
+            .await
+            .unwrap();
         assert_eq!(receipt.status, "succeeded");
         assert_eq!(receipt.output.as_deref(), Some("확인해주세요"));
         assert_eq!(
@@ -4052,18 +4134,20 @@ mod tests {
             .await
             .unwrap();
         }
-        let logged: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM hub_log WHERE message LIKE '[크론 broken]%'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let logged: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM hub_log WHERE message LIKE '[크론 broken]%'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(logged, 1);
         let message: String = sqlx::query_scalar("SELECT message FROM hub_log")
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert!(message.starts_with("[크론 broken] 실행이 실패했습니다. 오류: disk full"), "{message}");
+        assert!(
+            message.starts_with("[크론 broken] 실행이 실패했습니다. 오류: disk full"),
+            "{message}"
+        );
         let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
             .fetch_one(&pool)
             .await
@@ -4080,12 +4164,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let logged: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM hub_log WHERE message LIKE '[크론 broken]%'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let logged: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM hub_log WHERE message LIKE '[크론 broken]%'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(logged, 1, "a duplicate problem is not announced again");
         sqlx::query("INSERT INTO hub_meta(key, value) VALUES('slack_home_channel', 'CHOME')")
             .execute(&pool)
@@ -4174,7 +4257,10 @@ mod tests {
         println!("hub_log after the 10-minute sweep: {lines:?}");
         for line in &lines {
             for word in ["GitHub", "paused", "gone"] {
-                assert!(!line.contains(word), "only enabled cron jobs are swept: {lines:?}");
+                assert!(
+                    !line.contains(word),
+                    "only enabled cron jobs are swept: {lines:?}"
+                );
             }
         }
         const UNREPORTED: &str = "SELECT subject FROM outages WHERE reported_at IS NULL ORDER BY 1";
@@ -4235,20 +4321,36 @@ mod tests {
             .unwrap();
         fail("run-2").await;
         fail("run-3").await;
-        assert_eq!(posted(pool.clone()).await.len(), 1, "{:?}", posted(pool.clone()).await);
+        assert_eq!(
+            posted(pool.clone()).await.len(),
+            1,
+            "{:?}",
+            posted(pool.clone()).await
+        );
         let succeed = |run: &'static str| {
             let pool = pool.clone();
             async move {
-                note_run_health(&pool, "collect", run, "succeeded", "ok", None, &serde_json::json!({}))
-                    .await
-                    .unwrap();
+                note_run_health(
+                    &pool,
+                    "collect",
+                    run,
+                    "succeeded",
+                    "ok",
+                    None,
+                    &serde_json::json!({}),
+                )
+                .await
+                .unwrap();
             }
         };
         succeed("run-4").await;
         succeed("run-5").await;
         let texts = posted(pool.clone()).await;
         assert_eq!(texts.len(), 2, "{texts:?}");
-        assert!(texts[1].contains("다시 정상적으로 실행됐습니다"), "{texts:?}");
+        assert!(
+            texts[1].contains("다시 정상적으로 실행됐습니다"),
+            "{texts:?}"
+        );
         // The flap window has passed since the recovery was reported.
         sqlx::query(
             "UPDATE outages SET reported_at = '2000-01-01T00:00:00Z' WHERE subject = 'collect'",
@@ -4258,7 +4360,11 @@ mod tests {
         .unwrap();
         fail("run-6").await;
         fail("run-7").await;
-        assert_eq!(posted(pool.clone()).await.len(), 3, "a recovered job that fails again is new");
+        assert_eq!(
+            posted(pool.clone()).await.len(),
+            3,
+            "a recovered job that fails again is new"
+        );
     }
 
     fn at(text: &str) -> DateTime<Utc> {
@@ -4386,15 +4492,20 @@ mod tests {
         });
         // Armed by the turn itself: the batch is mid-run, not merely spawned.
         entered.acquire().await.unwrap().forget();
-        let run_id: String = sqlx::query_scalar("SELECT id FROM cron_runs WHERE status = 'running'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let run_id: String =
+            sqlx::query_scalar("SELECT id FROM cron_runs WHERE status = 'running'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(in_flight(&run_id), "a live batch must hold its runs");
         // The abort paths (handover retire, setup restart, panic) drop the batch future.
         driving.abort();
         let _ = driving.await;
-        assert_eq!(settle_spawned().await, 1, "the drop settles the batch itself");
+        assert_eq!(
+            settle_spawned().await,
+            1,
+            "the drop settles the batch itself"
+        );
         assert!(!in_flight(&run_id));
         let (status, _, error) = run_row(&pool, &run_id).await;
         assert_eq!(status, "failed");
@@ -4447,11 +4558,9 @@ mod tests {
         assert_eq!(recover_stale_runs(&pool, now, |_| true).await.unwrap(), 0);
         assert_eq!(run_row(&pool, "driving").await.0, "running");
         // The batch finishes normally: `finish_run` settles the row and clears the claim.
-        assert!(
-            finish_run(&pool, "busy", "driving", true, None, "ok", None)
-                .await
-                .unwrap()
-        );
+        assert!(finish_run(&pool, "busy", "driving", true, None, "ok", None)
+            .await
+            .unwrap());
         assert!(!in_flight("driving"));
         drop(guard);
         assert_eq!(
@@ -4480,7 +4589,11 @@ mod tests {
             let _guard = InFlight::new(pool.clone(), &["interrupted".to_owned()]);
             assert!(in_flight("interrupted"));
         }
-        assert_eq!(settle_spawned().await, 1, "the drop settles the batch itself");
+        assert_eq!(
+            settle_spawned().await,
+            1,
+            "the drop settles the batch itself"
+        );
         let (status, finished, error) = run_row(&pool, "interrupted").await;
         assert_eq!(status, "failed");
         assert!(
@@ -4747,16 +4860,24 @@ mod tests {
                 .execute(&pool)
                 .await
                 .unwrap();
-            escalate_incident(&pool, job, "failed", &fault.message(), Utc::now()).await.unwrap();
+            escalate_incident(&pool, job, "failed", &fault.message(), Utc::now())
+                .await
+                .unwrap();
         }
         let items = owner_items(&pool).await;
         assert_eq!(items.len(), 1, "{items:?}");
-        assert_eq!(items[0].0, crate::cron_remediate::environment_item_id(&fault));
+        assert_eq!(
+            items[0].0,
+            crate::cron_remediate::environment_item_id(&fault)
+        );
         let title: String = sqlx::query_scalar("SELECT title FROM inbox_items")
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert!(title.contains("크론 2개가 실행되지 못했습니다: alerts, collect"), "{title}");
+        assert!(
+            title.contains("크론 2개가 실행되지 못했습니다: alerts, collect"),
+            "{title}"
+        );
         assert!(!title.contains("확인 필요 - failed"), "{title}");
         close_cron_owner_items(&pool, "alerts").await.unwrap();
         assert_eq!(owner_items(&pool).await[0].1, "open");
@@ -4892,7 +5013,9 @@ mod tests {
             ]
         );
         // A run-now through the cron socket is a later run of the same job.
-        let receipt = run_native_job(&pool, "job", false, false, STARTED_BY_RUN_NOW).await.unwrap();
+        let receipt = run_native_job(&pool, "job", false, false, STARTED_BY_RUN_NOW)
+            .await
+            .unwrap();
         assert_eq!(receipt.status, "succeeded");
         assert_eq!(
             incident_states(&pool).await,
@@ -5249,14 +5372,18 @@ mod tests {
     async fn fail_run(pool: &SqlitePool, job: &str, run: &str, error: &str) {
         insert_running(pool, run, job, 1, Utc::now() + LEASE).await;
         let payload: Value = serde_json::from_str(
-            &sqlx::query_scalar::<_, String>("SELECT payload_json FROM scheduled_jobs WHERE id = ?")
-                .bind(job)
-                .fetch_one(pool)
-                .await
-                .unwrap(),
+            &sqlx::query_scalar::<_, String>(
+                "SELECT payload_json FROM scheduled_jobs WHERE id = ?",
+            )
+            .bind(job)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
         )
         .unwrap();
-        assert!(finish_run(pool, job, run, false, Some(error), "", None).await.unwrap());
+        assert!(finish_run(pool, job, run, false, Some(error), "", None)
+            .await
+            .unwrap());
         note_run_health(pool, job, run, "failed", "", Some(error), &payload)
             .await
             .unwrap();
@@ -5264,11 +5391,13 @@ mod tests {
 
     async fn job_payload_of(pool: &SqlitePool, job: &str) -> Value {
         serde_json::from_str(
-            &sqlx::query_scalar::<_, String>("SELECT payload_json FROM scheduled_jobs WHERE id = ?")
-                .bind(job)
-                .fetch_one(pool)
-                .await
-                .unwrap(),
+            &sqlx::query_scalar::<_, String>(
+                "SELECT payload_json FROM scheduled_jobs WHERE id = ?",
+            )
+            .bind(job)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
         )
         .unwrap()
     }
@@ -5391,7 +5520,13 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        fail_run(&pool, "pub", "run-1", "item 3: PUBLISH_UNCERTAIN (timeout after 30s)").await;
+        fail_run(
+            &pool,
+            "pub",
+            "run-1",
+            "item 3: PUBLISH_UNCERTAIN (timeout after 30s)",
+        )
+        .await;
         assert_eq!(job_row(&pool, "pub").await, (0, None));
         let payload = job_payload_of(&pool, "pub").await;
         assert_eq!(payload[PAUSED_REASON_KEY], PAUSE_UNCERTAIN_PUBLISH);
@@ -5403,20 +5538,35 @@ mod tests {
             alerts[0].snippet.contains(&cron_resume_route("pub")),
             "{alerts:?}"
         );
-        let problems: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cron_problems WHERE job_id = 'pub'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let problems: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM cron_problems WHERE job_id = 'pub'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         let events: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE kind = 'cron_problem'")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!((problems, events), (0, 0), "an uncertain publish opens no remediation");
+        assert_eq!(
+            (problems, events),
+            (0, 0),
+            "an uncertain publish opens no remediation"
+        );
         // The generic marker pauses a publishing job too; a job without an external effect
         // that prints it is an ordinary failure.
-        assert!(uncertain_publish("x", &serde_json::json!({"external_effect": true}), None, "FERRYX_CRON_UNCERTAIN"));
-        assert!(!uncertain_publish("x", &serde_json::json!({}), Some("PUBLISH_UNCERTAIN"), ""));
+        assert!(uncertain_publish(
+            "x",
+            &serde_json::json!({"external_effect": true}),
+            None,
+            "FERRYX_CRON_UNCERTAIN"
+        ));
+        assert!(!uncertain_publish(
+            "x",
+            &serde_json::json!({}),
+            Some("PUBLISH_UNCERTAIN"),
+            ""
+        ));
     }
 
     #[tokio::test]
@@ -5429,7 +5579,9 @@ mod tests {
         assert_eq!(job_row(&pool, "job").await.0, 0);
         insert_running(&pool, "ok", "job", 1, Utc::now() + LEASE).await;
         let payload = job_payload_of(&pool, "job").await;
-        assert!(finish_run(&pool, "job", "ok", true, None, "done", None).await.unwrap());
+        assert!(finish_run(&pool, "job", "ok", true, None, "done", None)
+            .await
+            .unwrap());
         note_run_health(&pool, "job", "ok", "succeeded", "done", None, &payload)
             .await
             .unwrap();

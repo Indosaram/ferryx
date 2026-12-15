@@ -129,7 +129,10 @@ pub fn mail_cursor(cursor: Option<&str>) -> MailCursor {
         return MailCursor::Start;
     };
     if let Some(seq) = cursor.strip_prefix(SEQ_PREFIX) {
-        return seq.parse::<i64>().map(MailCursor::Seq).unwrap_or(MailCursor::Start);
+        return seq
+            .parse::<i64>()
+            .map(MailCursor::Seq)
+            .unwrap_or(MailCursor::Start);
     }
     match cursor_instant(Some(cursor)) {
         Some(at) => MailCursor::LegacyDate(at.min(Utc::now())),
@@ -192,7 +195,10 @@ pub fn cursor_instant(cursor: Option<&str>) -> Option<DateTime<Utc>> {
     if let Ok(at) = DateTime::parse_from_rfc3339(cursor) {
         return Some(at.with_timezone(&Utc));
     }
-    cursor.parse::<i64>().ok().and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+    cursor
+        .parse::<i64>()
+        .ok()
+        .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
 }
 
 #[cfg(test)]
@@ -208,7 +214,9 @@ mod tests {
             sender: "Sender <s@example.com>".into(),
             subject: "Subject".into(),
             snippet: "body".into(),
-            received_at: DateTime::parse_from_rfc3339(at).unwrap().with_timezone(&Utc),
+            received_at: DateTime::parse_from_rfc3339(at)
+                .unwrap()
+                .with_timezone(&Utc),
             category: category.map(str::to_owned),
             seq: email_id.trim_start_matches('e').parse().unwrap_or(0),
         }
@@ -217,7 +225,10 @@ mod tests {
     #[test]
     fn items_carry_the_account_in_their_ref_and_advance_the_cursor() {
         let (items, cursor) = items_from(
-            &[message("e1", "2026-12-01T10:00:00Z", None), message("e2", "2026-12-01T11:00:00Z", Some("promotion"))],
+            &[
+                message("e1", "2026-12-01T10:00:00Z", None),
+                message("e2", "2026-12-01T11:00:00Z", Some("promotion")),
+            ],
             Some("2026-11-30T00:00:00Z"),
         );
         assert_eq!(items[0].source_ref, "acc:e1");
@@ -232,12 +243,25 @@ mod tests {
         // e7 is future-dated and e9 is a late arrival dated before it: neither freezes nor
         // hides anything, and a later tie at the same second is not lost.
         let (items, cursor) = items_from(
-            &[message("e7", "2099-01-01T00:00:00Z", None), message("e9", "2026-01-01T00:00:00Z", None)],
+            &[
+                message("e7", "2099-01-01T00:00:00Z", None),
+                message("e9", "2026-01-01T00:00:00Z", None),
+            ],
             Some("seq:5"),
         );
         assert_eq!(cursor, "seq:9");
-        assert!(items[0].received_at <= Utc::now(), "a future date is clamped");
-        assert_eq!(items_from(&[message("e3", "2026-01-01T00:00:00Z", None)], Some("seq:9")).1, "seq:9");
+        assert!(
+            items[0].received_at <= Utc::now(),
+            "a future date is clamped"
+        );
+        assert_eq!(
+            items_from(
+                &[message("e3", "2026-01-01T00:00:00Z", None)],
+                Some("seq:9")
+            )
+            .1,
+            "seq:9"
+        );
     }
 
     #[test]
@@ -248,7 +272,11 @@ mod tests {
         assert_eq!(mail_cursor(Some("seq:x")), MailCursor::Start);
         assert_eq!(
             mail_cursor(Some("2026-12-01T11:00:00Z")),
-            MailCursor::LegacyDate(DateTime::parse_from_rfc3339("2026-12-01T11:00:00Z").unwrap().with_timezone(&Utc))
+            MailCursor::LegacyDate(
+                DateTime::parse_from_rfc3339("2026-12-01T11:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc)
+            )
         );
         // A legacy cursor frozen in the future (a future-dated message) is pulled back to now.
         match mail_cursor(Some("2999-01-01T00:00:00Z")) {
@@ -259,7 +287,10 @@ mod tests {
 
     #[test]
     fn an_empty_batch_keeps_the_cursor() {
-        assert_eq!(items_from(&[], Some("2026-11-30T00:00:00Z")).1, "2026-11-30T00:00:00Z");
+        assert_eq!(
+            items_from(&[], Some("2026-11-30T00:00:00Z")).1,
+            "2026-11-30T00:00:00Z"
+        );
         assert_eq!(items_from(&[], Some("seq:4")).1, "seq:4");
         assert_eq!(items_from(&[], None).1, "");
     }
@@ -453,7 +484,10 @@ mod tests {
         };
         let told = |status| record(status, "surfaced to owner", true);
         assert!(told("executed").await.is_err(), "no alert at all");
-        assert!(told("failed").await.is_err(), "the claim is checked whatever the status");
+        assert!(
+            told("failed").await.is_err(),
+            "the claim is checked whatever the status"
+        );
         set_state("suppressed").await;
         assert!(told("executed").await.is_err(), "the gate held it back");
         set_state("pending").await;
@@ -475,8 +509,16 @@ mod tests {
 
     #[test]
     fn a_zele_cursor_reads_as_unix_seconds() {
-        assert_eq!(cursor_instant(Some("1764583200")).unwrap().to_rfc3339(), "2025-12-01T10:00:00+00:00");
-        assert_eq!(cursor_instant(Some("2026-12-01T11:00:00+00:00")).unwrap().to_rfc3339(), "2026-12-01T11:00:00+00:00");
+        assert_eq!(
+            cursor_instant(Some("1764583200")).unwrap().to_rfc3339(),
+            "2025-12-01T10:00:00+00:00"
+        );
+        assert_eq!(
+            cursor_instant(Some("2026-12-01T11:00:00+00:00"))
+                .unwrap()
+                .to_rfc3339(),
+            "2026-12-01T11:00:00+00:00"
+        );
         assert!(cursor_instant(None).is_none());
     }
 }

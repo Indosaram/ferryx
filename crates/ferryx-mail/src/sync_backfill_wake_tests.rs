@@ -12,7 +12,9 @@ mod tls;
 
 struct RegisteredBackfill;
 impl Drop for RegisteredBackfill {
-    fn drop(&mut self) { crate::state::registry().stop_account("acc1"); }
+    fn drop(&mut self) {
+        crate::state::registry().stop_account("acc1");
+    }
 }
 
 #[tokio::test]
@@ -44,22 +46,36 @@ async fn wake_after_sync(fail_commit: bool, replace: bool) {
         conn.execute_batch("CREATE TRIGGER reject_sync BEFORE INSERT ON emails BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
     }
     let auth = crate::account::resolve_account_auth(&conn, &ctx.credential_key, "acc1").unwrap();
-    let target = sync_targets(&conn, "acc1").unwrap().into_iter().find(|folder| folder.id == "fold1").unwrap();
+    let target = sync_targets(&conn, "acc1")
+        .unwrap()
+        .into_iter()
+        .find(|folder| folder.id == "fold1")
+        .unwrap();
     drop(conn);
     let old = Arc::new(tokio::sync::Notify::new());
     let replacement = Arc::new(tokio::sync::Notify::new());
-    crate::state::registry().insert_backfill("acc1".into(), WorkerHandle {
-        stop: Arc::new(AtomicBool::new(false)), tasks: vec![], wake: Some(Arc::clone(&old)),
-    });
+    crate::state::registry().insert_backfill(
+        "acc1".into(),
+        WorkerHandle {
+            stop: Arc::new(AtomicBool::new(false)),
+            tasks: vec![],
+            wake: Some(Arc::clone(&old)),
+        },
+    );
     let replacement_in_fetch = Arc::clone(&replacement);
     let mut replaced = false;
     let mut mailbox = tls::Mailbox::seeded(11);
     let peer = tls::Peer::new(move |tag, command| {
         if replace && !replaced && command.starts_with("UID FETCH ") {
             replaced = true;
-            crate::state::registry().insert_backfill("acc1".into(), WorkerHandle {
-                stop: Arc::new(AtomicBool::new(false)), tasks: vec![], wake: Some(Arc::clone(&replacement_in_fetch)),
-            });
+            crate::state::registry().insert_backfill(
+                "acc1".into(),
+                WorkerHandle {
+                    stop: Arc::new(AtomicBool::new(false)),
+                    tasks: vec![],
+                    wake: Some(Arc::clone(&replacement_in_fetch)),
+                },
+            );
         }
         mailbox.reply(tag, command)
     });
@@ -69,19 +85,31 @@ async fn wake_after_sync(fail_commit: bool, replace: bool) {
         let client = peer.connect();
         assert!(peer_tx.send(peer).is_ok());
         Ok(client)
-    }).await;
-    let peer = tokio::time::timeout(tls::DEADLINE, peer_rx).await.unwrap().unwrap();
+    })
+    .await;
+    let peer = tokio::time::timeout(tls::DEADLINE, peer_rx)
+        .await
+        .unwrap()
+        .unwrap();
     let commands = peer.finish();
-    assert!(commands.iter().any(|command| command.starts_with("UID FETCH ")));
+    assert!(commands
+        .iter()
+        .any(|command| command.starts_with("UID FETCH ")));
     assert_eq!(result.is_err(), fail_commit);
     if !fail_commit && !replace {
-        tokio::time::timeout(Duration::from_secs(1), old.notified()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), old.notified())
+            .await
+            .unwrap();
     } else {
         let notify = if replace { replacement } else { old };
         let mut future = Box::pin(notify.notified());
         std::future::poll_fn(|cx| {
-            assert!(future.as_mut().poll(cx).is_pending(), "invalid commit woke a worker");
+            assert!(
+                future.as_mut().poll(cx).is_pending(),
+                "invalid commit woke a worker"
+            );
             Poll::Ready(())
-        }).await;
+        })
+        .await;
     }
 }

@@ -56,7 +56,9 @@ pub enum TurnDiffAvailability {
 
 impl TurnDiffAvailability {
     pub fn no_boundary_signal() -> Self {
-        Self::Unavailable { reason: NO_TURN_BOUNDARY_SIGNAL.into() }
+        Self::Unavailable {
+            reason: NO_TURN_BOUNDARY_SIGNAL.into(),
+        }
     }
 
     /// `Available` only when at least one turn was captured.
@@ -84,7 +86,10 @@ pub struct TurnDiffSourceDto {
 
 impl TurnDiffSourceDto {
     pub fn new(label: impl Into<String>, availability: TurnDiffAvailability) -> Self {
-        Self { label: label.into(), availability }
+        Self {
+            label: label.into(),
+            availability,
+        }
     }
 }
 
@@ -127,7 +132,10 @@ pub fn global_turn_snapshot_recorder() -> &'static TurnSnapshotRecorder {
 
 impl TurnSnapshotRecorder {
     pub fn with_clock(clock: Clock) -> Self {
-        Self { sessions: parking_lot::Mutex::new(HashMap::new()), clock }
+        Self {
+            sessions: parking_lot::Mutex::new(HashMap::new()),
+            clock,
+        }
     }
 
     /// Captures the worktree at a turn edge. `Start` opens a turn with its `before` tree (a turn
@@ -173,7 +181,9 @@ impl TurnSnapshotRecorder {
                 }
             }
         }
-        Ok(TurnDiffAvailability::from_turns(session.turns.iter().cloned().collect()))
+        Ok(TurnDiffAvailability::from_turns(
+            session.turns.iter().cloned().collect(),
+        ))
     }
 
     /// The session's turns, or `Unavailable` when it never reported a turn edge.
@@ -226,7 +236,10 @@ mod tests {
     async fn a_pty_turn_records_its_before_and_after_trees_without_touching_the_index() {
         let dir = repo();
         let recorder = ticking_recorder();
-        let started = recorder.on_turn_boundary("pty-1", dir.path(), TurnBoundaryKind::Start).await.unwrap();
+        let started = recorder
+            .on_turn_boundary("pty-1", dir.path(), TurnBoundaryKind::Start)
+            .await
+            .unwrap();
         let open = turns(started);
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].turn_id, "pty-turn-1");
@@ -234,13 +247,24 @@ mod tests {
 
         std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
         std::fs::write(dir.path().join("new.txt"), "new\n").unwrap();
-        let ended = turns(recorder.on_turn_boundary("pty-1", dir.path(), TurnBoundaryKind::End).await.unwrap());
+        let ended = turns(
+            recorder
+                .on_turn_boundary("pty-1", dir.path(), TurnBoundaryKind::End)
+                .await
+                .unwrap(),
+        );
         let turn = &ended[0];
-        let after = turn.after_tree_oid.clone().expect("the end edge records the after tree");
+        let after = turn
+            .after_tree_oid
+            .clone()
+            .expect("the end edge records the after tree");
         assert_ne!(turn.before_tree_oid, after);
         assert_eq!(turn.captured_at_ms, 2);
         // The snapshot went through a temporary index: nothing is staged in the real one.
-        assert_eq!(run_git(dir.path(), &["diff", "--cached", "--name-only"]).unwrap(), "");
+        assert_eq!(
+            run_git(dir.path(), &["diff", "--cached", "--name-only"]).unwrap(),
+            ""
+        );
 
         // The recorded trees feed the Tree diff scope directly.
         let patch = crate::worktree::changes::git_diff(
@@ -252,8 +276,14 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(patch.contains("+two") && patch.contains("+++ b/new.txt"), "{patch}");
-        assert_eq!(recorder.availability("pty-1"), TurnDiffAvailability::Available { turns: ended });
+        assert!(
+            patch.contains("+two") && patch.contains("+++ b/new.txt"),
+            "{patch}"
+        );
+        assert_eq!(
+            recorder.availability("pty-1"),
+            TurnDiffAvailability::Available { turns: ended }
+        );
     }
 
     #[tokio::test]
@@ -262,18 +292,33 @@ mod tests {
         let recorder = ticking_recorder();
         for round in 0..(TURN_RING_CAP + 2) {
             std::fs::write(dir.path().join("a.txt"), format!("round {round}\n")).unwrap();
-            recorder.on_turn_boundary("pty-ring", dir.path(), TurnBoundaryKind::Start).await.unwrap();
-            recorder.on_turn_boundary("pty-ring", dir.path(), TurnBoundaryKind::End).await.unwrap();
+            recorder
+                .on_turn_boundary("pty-ring", dir.path(), TurnBoundaryKind::Start)
+                .await
+                .unwrap();
+            recorder
+                .on_turn_boundary("pty-ring", dir.path(), TurnBoundaryKind::End)
+                .await
+                .unwrap();
         }
         let kept = turns(recorder.availability("pty-ring"));
         assert_eq!(kept.len(), TURN_RING_CAP);
         assert_eq!(kept[0].turn_id, "pty-turn-3");
-        assert_eq!(kept.last().unwrap().turn_id, format!("pty-turn-{}", TURN_RING_CAP + 2));
+        assert_eq!(
+            kept.last().unwrap().turn_id,
+            format!("pty-turn-{}", TURN_RING_CAP + 2)
+        );
         assert!(kept.iter().all(|turn| turn.after_tree_oid.is_some()));
         // Other sessions are unaffected, and a forgotten session has no turns.
-        assert_eq!(recorder.availability("pty-other"), TurnDiffAvailability::no_boundary_signal());
+        assert_eq!(
+            recorder.availability("pty-other"),
+            TurnDiffAvailability::no_boundary_signal()
+        );
         recorder.forget("pty-ring");
-        assert_eq!(recorder.availability("pty-ring"), TurnDiffAvailability::no_boundary_signal());
+        assert_eq!(
+            recorder.availability("pty-ring"),
+            TurnDiffAvailability::no_boundary_signal()
+        );
     }
 
     #[tokio::test]
@@ -290,14 +335,20 @@ mod tests {
         // A checkout that is not a git worktree cannot be snapshotted.
         let plain = tempfile::TempDir::new().unwrap();
         if !revert_files::supports_revert(plain.path()) {
-            let edge = recorder.on_turn_boundary("pty-plain", plain.path(), TurnBoundaryKind::Start).await.unwrap();
+            let edge = recorder
+                .on_turn_boundary("pty-plain", plain.path(), TurnBoundaryKind::Start)
+                .await
+                .unwrap();
             assert_eq!(edge, unavailable);
             assert_eq!(recorder.availability("pty-plain"), unavailable);
         }
 
         // An end edge with no start records nothing.
         let dir = repo();
-        let edge = recorder.on_turn_boundary("pty-late", dir.path(), TurnBoundaryKind::End).await.unwrap();
+        let edge = recorder
+            .on_turn_boundary("pty-late", dir.path(), TurnBoundaryKind::End)
+            .await
+            .unwrap();
         assert_eq!(edge, unavailable);
         assert_eq!(recorder.availability("pty-late"), unavailable);
     }
@@ -337,7 +388,10 @@ mod tests {
                 }
             })
         );
-        let unavailable = TurnDiffSourceDto::new(TERMINAL_TURN_SOURCE_LABEL, TurnDiffAvailability::no_boundary_signal());
+        let unavailable = TurnDiffSourceDto::new(
+            TERMINAL_TURN_SOURCE_LABEL,
+            TurnDiffAvailability::no_boundary_signal(),
+        );
         assert_eq!(
             serde_json::to_value(&unavailable).unwrap(),
             serde_json::json!({

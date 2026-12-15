@@ -11,7 +11,10 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2DownloadOperation, ICoreWebView2_4, COREWEBVIEW2_DOWNLOAD_STATE,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
 };
-use webview2_com::{take_pwstr, BytesReceivedChangedEventHandler, DownloadStartingEventHandler, StateChangedEventHandler};
+use webview2_com::{
+    take_pwstr, BytesReceivedChangedEventHandler, DownloadStartingEventHandler,
+    StateChangedEventHandler,
+};
 use windows::core::{Interface, BOOL, PWSTR};
 
 thread_local! {
@@ -29,7 +32,9 @@ impl<R: Runtime> Control<R> {
     fn post(&self, action: fn(&str, &ICoreWebView2DownloadOperation)) {
         let id = self.id.clone();
         let posted = self.app.run_on_main_thread(move || {
-            if let Some(operation) = OPERATIONS.with_borrow(|operations| operations.get(&id).cloned()) {
+            if let Some(operation) =
+                OPERATIONS.with_borrow(|operations| operations.get(&id).cloned())
+            {
                 action(&id, &operation);
             }
         });
@@ -78,7 +83,11 @@ fn resumable_stop(operation: &ICoreWebView2DownloadOperation) -> bool {
     let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
     let mut can_resume = BOOL::default();
     // SAFETY: a live download operation and valid out pointers, on the UI thread.
-    let read = unsafe { operation.State(&mut state).and_then(|()| operation.CanResume(&mut can_resume)) };
+    let read = unsafe {
+        operation
+            .State(&mut state)
+            .and_then(|()| operation.CanResume(&mut can_resume))
+    };
     read.is_ok() && state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED && can_resume.as_bool()
 }
 
@@ -92,7 +101,10 @@ pub fn forget(id: &str) {
     OPERATIONS.with_borrow_mut(|operations| operations.remove(id));
 }
 
-fn report_progress(id: &str, operation: &ICoreWebView2DownloadOperation) -> windows::core::Result<()> {
+fn report_progress(
+    id: &str,
+    operation: &ICoreWebView2DownloadOperation,
+) -> windows::core::Result<()> {
     let (mut received, mut total) = (0i64, 0i64);
     // SAFETY: a live download operation and valid out pointers, on the UI thread.
     unsafe {
@@ -118,22 +130,33 @@ fn report_state(id: &str, operation: &ICoreWebView2DownloadOperation) -> windows
 
 /// Takes over a download wry just let start. Runs after wry's own `DownloadStarting` handler,
 /// so the download handler has registered the record by now.
-fn adopt<R: Runtime>(app: &AppHandle<R>, operation: ICoreWebView2DownloadOperation) -> windows::core::Result<()> {
+fn adopt<R: Runtime>(
+    app: &AppHandle<R>,
+    operation: ICoreWebView2DownloadOperation,
+) -> windows::core::Result<()> {
     let url = {
         let mut uri = PWSTR::null();
         // SAFETY: a live download operation and a valid out pointer, on the UI thread.
         unsafe { operation.Uri(&mut uri)? };
         take_pwstr(uri)
     };
-    let control = |id: &str| -> Arc<dyn DownloadControl> { Arc::new(Control { id: id.to_string(), app: app.clone() }) };
-    let Some(id) = super::attach(&url, true, control) else { return Ok(()) };
+    let control = |id: &str| -> Arc<dyn DownloadControl> {
+        Arc::new(Control {
+            id: id.to_string(),
+            app: app.clone(),
+        })
+    };
+    let Some(id) = super::attach(&url, true, control) else {
+        return Ok(());
+    };
     OPERATIONS.with_borrow_mut(|operations| operations.insert(id.clone(), operation.clone()));
 
     let progress_id = id.clone();
-    let progress = BytesReceivedChangedEventHandler::create(Box::new(move |operation, _| match operation {
-        Some(operation) => report_progress(&progress_id, &operation),
-        None => Ok(()),
-    }));
+    let progress =
+        BytesReceivedChangedEventHandler::create(Box::new(move |operation, _| match operation {
+            Some(operation) => report_progress(&progress_id, &operation),
+            None => Ok(()),
+        }));
     let state = StateChangedEventHandler::create(Box::new(move |operation, _| match operation {
         Some(operation) => report_state(&id, &operation),
         None => Ok(()),

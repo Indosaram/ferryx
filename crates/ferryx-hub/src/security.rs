@@ -786,7 +786,13 @@ mod tests {
         );
         // Screen text alone is not a prompt: held whatever it says.
         assert_eq!(
-            auto_answer_decided(&question, &prompt("Use tabs?", None), None, &answer, OBSERVE),
+            auto_answer_decided(
+                &question,
+                &prompt("Use tabs?", None),
+                None,
+                &answer,
+                OBSERVE
+            ),
             AutoDecision::Hold
         );
     }
@@ -857,7 +863,13 @@ mod tests {
             ..approval(Some("cargo test"))
         };
         assert_eq!(
-            auto_answer_decided(&reading("provider", None, true), &permission, None, &answer, TYPED),
+            auto_answer_decided(
+                &reading("provider", None, true),
+                &permission,
+                None,
+                &answer,
+                TYPED
+            ),
             AutoDecision::Answer { text: "Yes".into() }
         );
         // No command: nothing says what is approved.

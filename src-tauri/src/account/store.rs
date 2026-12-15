@@ -458,27 +458,34 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp");
         let mut store = AccountStore::default();
         let token = random_token();
-        store
-            .login_codes
-            .insert(token_hash(&token), LoginCodeRecord {
+        store.login_codes.insert(
+            token_hash(&token),
+            LoginCodeRecord {
                 email: "a@b.co".into(),
                 expires_at: now_secs() + 600,
                 consumed_at: None,
                 login_handle_hash: None,
-            });
+            },
+        );
         store.save(dir.path()).expect("save");
         let raw = std::fs::read_to_string(store_path(dir.path())).unwrap_or_default();
-        assert!(!raw.contains(&token), "raw login token must not be persisted");
+        assert!(
+            !raw.contains(&token),
+            "raw login token must not be persisted"
+        );
         let loaded = AccountStore::load(dir.path()).expect("load");
         assert_eq!(loaded.login_codes.len(), 1);
 
         store.login_codes.clear();
-        store.login_codes.insert(token_hash("expired"), LoginCodeRecord {
-            email: "a@b.co".into(),
-            expires_at: now_secs() - 1,
-            consumed_at: None,
-            login_handle_hash: None,
-        });
+        store.login_codes.insert(
+            token_hash("expired"),
+            LoginCodeRecord {
+                email: "a@b.co".into(),
+                expires_at: now_secs() - 1,
+                consumed_at: None,
+                login_handle_hash: None,
+            },
+        );
         store.sessions.insert(
             "session-hash".into(),
             SessionRecord {
@@ -497,7 +504,10 @@ mod tests {
         );
         store.purge_expired(now_secs());
         assert!(store.sessions.is_empty(), "expired sessions are dropped");
-        assert!(store.enrollment_codes.is_empty(), "expired enrollment codes are dropped");
+        assert!(
+            store.enrollment_codes.is_empty(),
+            "expired enrollment codes are dropped"
+        );
         assert_eq!(
             store.login_codes.len(),
             1,
@@ -569,8 +579,14 @@ mod tests {
         std::fs::write(&json_file, bad_bytes).expect("write corrupt json");
 
         let err = AccountStore::load(dir.path()).expect_err("must fail on corrupt json");
-        assert!(err.contains("STORE_CORRUPT"), "error should be STORE_CORRUPT: {err}");
-        assert!(json_file.exists(), "corrupt json file must be preserved untouched");
+        assert!(
+            err.contains("STORE_CORRUPT"),
+            "error should be STORE_CORRUPT: {err}"
+        );
+        assert!(
+            json_file.exists(),
+            "corrupt json file must be preserved untouched"
+        );
     }
 
     #[test]
@@ -646,7 +662,10 @@ mod tests {
             1,
             "serialized mutations must update the existing row instead of duplicating it"
         );
-        let user = final_store.users.get("counter_user").expect("counter_user exists");
+        let user = final_store
+            .users
+            .get("counter_user")
+            .expect("counter_user exists");
         assert_eq!(user.email, "counter@example.com");
         assert_eq!(
             user.created_at, 200,
@@ -682,7 +701,9 @@ mod tests {
             role: "owner".into(),
             joined_at: 1002,
         };
-        store.org_members.insert("org_1:u_billing".into(), member.clone());
+        store
+            .org_members
+            .insert("org_1:u_billing".into(), member.clone());
 
         let invite = OrgInviteRecord {
             token_hash: "invite_hash_1".into(),
@@ -690,7 +711,9 @@ mod tests {
             email: "invited@example.com".into(),
             expires_at: now_secs() + 3600,
         };
-        store.org_invites.insert(invite.token_hash.clone(), invite.clone());
+        store
+            .org_invites
+            .insert(invite.token_hash.clone(), invite.clone());
 
         let sub = SubscriptionRecord {
             subscription_id: "sub_1".into(),
@@ -706,7 +729,9 @@ mod tests {
             ls_updated_at: 1003,
             manage_url: Some("https://billing.example.com/manage".into()),
         };
-        store.subscriptions.insert(sub.subscription_id.clone(), sub.clone());
+        store
+            .subscriptions
+            .insert(sub.subscription_id.clone(), sub.clone());
 
         let bstate = BillingStateRecord {
             owner_key: "org:org_1".into(),
@@ -714,7 +739,9 @@ mod tests {
             stopped_at: None,
             last_notice: Some("grace_started".into()),
         };
-        store.billing_states.insert(bstate.owner_key.clone(), bstate.clone());
+        store
+            .billing_states
+            .insert(bstate.owner_key.clone(), bstate.clone());
 
         let pevent = PaymentEventRecord {
             event_key: "pevent_hash_123".into(),
@@ -723,7 +750,9 @@ mod tests {
             applied_at: Some(1006),
             outcome: "applied".into(),
         };
-        store.payment_events.insert(pevent.event_key.clone(), pevent.clone());
+        store
+            .payment_events
+            .insert(pevent.event_key.clone(), pevent.clone());
 
         store.save(dir.path()).expect("save sqlite");
 
@@ -789,7 +818,9 @@ mod tests {
         let path2 = dir.path().to_path_buf();
 
         let handle1 = std::thread::spawn(move || {
-            first_ready_tx.send(()).expect("first importer announces readiness");
+            first_ready_tx
+                .send(())
+                .expect("first importer announces readiness");
             second_go_rx
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .expect("first importer must be released within 10 s");
@@ -799,7 +830,9 @@ mod tests {
             first_ready_rx
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .expect("second importer must see the first importer's readiness within 10 s");
-            second_go_tx.send(()).expect("second importer releases the first");
+            second_go_tx
+                .send(())
+                .expect("second importer releases the first");
             AccountStore::load(&path2)
         });
 
@@ -808,10 +841,19 @@ mod tests {
 
         assert_eq!(res1.users.len(), 1);
         assert_eq!(res2.users.len(), 1);
-        assert_eq!(res1.users.get("u_concurrent_import").unwrap().email, "concurrent@example.com");
-        assert_eq!(res2.users.get("u_concurrent_import").unwrap().email, "concurrent@example.com");
+        assert_eq!(
+            res1.users.get("u_concurrent_import").unwrap().email,
+            "concurrent@example.com"
+        );
+        assert_eq!(
+            res2.users.get("u_concurrent_import").unwrap().email,
+            "concurrent@example.com"
+        );
 
-        assert!(!json_file.exists(), "the legacy json file must be consumed by the import");
+        assert!(
+            !json_file.exists(),
+            "the legacy json file must be consumed by the import"
+        );
 
         let mut migrated: Vec<String> = Vec::new();
         for entry in std::fs::read_dir(dir.path()).expect("read dir") {
@@ -929,7 +971,9 @@ mod tests {
             }
         }
 
-        release_tx.send(()).expect("release the production transaction");
+        release_tx
+            .send(())
+            .expect("release the production transaction");
         holder.join().expect("holder thread joins");
 
         // The other half of the guarantee: the same contender connection must now acquire
@@ -981,7 +1025,9 @@ mod tests {
                         created_at: 1,
                     },
                 );
-                holding_tx.send(()).expect("signal that the write is in progress");
+                holding_tx
+                    .send(())
+                    .expect("signal that the write is in progress");
                 std::thread::sleep(
                     store_sqlite::schema::BUSY_TIMEOUT + std::time::Duration::from_millis(500),
                 );
@@ -1003,7 +1049,10 @@ mod tests {
             );
             Ok(())
         });
-        holder.join().expect("holder thread joins").expect("holder commits");
+        holder
+            .join()
+            .expect("holder thread joins")
+            .expect("holder commits");
         waiter.expect("a same-process writer must wait for the holder, not fail as locked");
 
         let loaded = AccountStore::load(&path).expect("load");
@@ -1022,7 +1071,9 @@ mod tests {
             email: "old@example.com".into(),
             created_at: 1000,
         };
-        legacy_store.users.insert(old_user.user_id.clone(), old_user);
+        legacy_store
+            .users
+            .insert(old_user.user_id.clone(), old_user);
         let serialized = serde_json::to_vec_pretty(&legacy_store).expect("json");
         std::fs::write(&json_file, &serialized).expect("write json");
 
@@ -1045,12 +1096,22 @@ mod tests {
         std::fs::write(&json_file, serialized).expect("simulate unrenamed legacy file or restore");
 
         let resumed_load = AccountStore::load(dir.path()).expect("resumed load must not overwrite");
-        assert_eq!(resumed_load.users.len(), 2, "newer user in sqlite must not be wiped by unrenamed legacy file");
+        assert_eq!(
+            resumed_load.users.len(),
+            2,
+            "newer user in sqlite must not be wiped by unrenamed legacy file"
+        );
         assert!(resumed_load.users.contains_key("u_legacy"));
         assert!(resumed_load.users.contains_key("u_newer"));
-        assert_eq!(resumed_load.users.get("u_newer").unwrap().email, "newer@example.com");
+        assert_eq!(
+            resumed_load.users.get("u_newer").unwrap().email,
+            "newer@example.com"
+        );
 
-        assert!(!json_file.exists(), "stray json file should be cleaned up / renamed");
+        assert!(
+            !json_file.exists(),
+            "stray json file should be cleaned up / renamed"
+        );
     }
 
     #[test]
@@ -1077,15 +1138,24 @@ mod tests {
             email: "stray@example.com".into(),
             created_at: 10,
         };
-        legacy_store.users.insert(old_user.user_id.clone(), old_user);
+        legacy_store
+            .users
+            .insert(old_user.user_id.clone(), old_user);
         let serialized = serde_json::to_vec_pretty(&legacy_store).expect("json");
         std::fs::write(&json_file, serialized).expect("drop stray legacy file next to active db");
 
         let loaded = AccountStore::load(dir.path()).expect("load should protect active db");
-        assert_eq!(loaded.users.len(), 1, "active DB must never be overwritten by stray json");
+        assert_eq!(
+            loaded.users.len(),
+            1,
+            "active DB must never be overwritten by stray json"
+        );
         assert!(loaded.users.contains_key("fresh_db_user"));
         assert!(!loaded.users.contains_key("stray_legacy_user"));
-        assert!(!json_file.exists(), "stray json file should be renamed away");
+        assert!(
+            !json_file.exists(),
+            "stray json file should be renamed away"
+        );
     }
 
     #[test]

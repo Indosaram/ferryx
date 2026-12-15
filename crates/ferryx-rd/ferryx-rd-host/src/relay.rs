@@ -1,10 +1,10 @@
 use std::{collections::HashMap, net::SocketAddr, time::Duration};
 
-use futures_util::{SinkExt, StreamExt};
 use ferryx_rd_proto::{
     decode_relay_frame, encode_relay_frame, relay_host_id_ok, relay_token, RelayControl,
     RELAY_CHANNEL_TCP, RELAY_CHANNEL_UDP,
 };
+use futures_util::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
@@ -397,8 +397,8 @@ mod tests {
     async fn host_relay_writes_tcp_and_udp_payloads_to_local_sockets() {
         use std::net::SocketAddr;
 
-        use futures_util::{SinkExt, StreamExt};
         use ferryx_rd_proto::{relay_token, RelayControl, RELAY_CHANNEL_TCP, RELAY_CHANNEL_UDP};
+        use futures_util::{SinkExt, StreamExt};
         use tokio::io::AsyncReadExt;
         use tokio::net::{TcpListener, UdpSocket};
         use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};

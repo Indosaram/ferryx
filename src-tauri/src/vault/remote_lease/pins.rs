@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
+use hmac::{Hmac, Mac};
 use keyferryx_core::lease::{hash_executable, is_interpreter, ArgSlot};
 use keyferryx_core::presence::Presence;
-use hmac::{Hmac, Mac};
 use rand::RngCore;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -124,10 +124,12 @@ fn file_pin_mac_key(home: &Path, create: bool) -> Result<Option<Vec<u8>>, Remote
     let _ = std::fs::remove_file(&staged);
     match published {
         Ok(()) => Ok(Some(key.to_vec())),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => match std::fs::read(&path) {
-            Ok(winner) if winner.len() == 32 => Ok(Some(winner)),
-            _ => Err(RemoteLeaseError::BrokerUnavailable),
-        },
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            match std::fs::read(&path) {
+                Ok(winner) if winner.len() == 32 => Ok(Some(winner)),
+                _ => Err(RemoteLeaseError::BrokerUnavailable),
+            }
+        }
         Err(_) => Err(RemoteLeaseError::BrokerUnavailable),
     }
 }
@@ -235,13 +237,22 @@ impl RemoteExecPin {
                 RemoteLeaseError::InvalidRequest(format!("pinned item {item} is not a UUID"))
             })?;
         }
-        if self.machine.as_deref().is_some_and(|machine| machine.trim().is_empty()) {
+        if self
+            .machine
+            .as_deref()
+            .is_some_and(|machine| machine.trim().is_empty())
+        {
             return Err(RemoteLeaseError::InvalidRequest(
                 "pinned machine must be absent or non-empty".to_owned(),
             ));
         }
         for param in &self.params {
-            if param.name.is_empty() || !param.name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            if param.name.is_empty()
+                || !param
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
                 return Err(RemoteLeaseError::InvalidRequest(
                     "pinned param name must be an identifier".to_owned(),
                 ));
@@ -254,7 +265,9 @@ impl RemoteExecPin {
             })?;
         }
         for element in &self.argv {
-            if element.starts_with('{') && element.ends_with('}') && self.param_for_slot(element).is_none()
+            if element.starts_with('{')
+                && element.ends_with('}')
+                && self.param_for_slot(element).is_none()
             {
                 return Err(RemoteLeaseError::InvalidRequest(format!(
                     "argv slot {element} names no declared param"
@@ -358,7 +371,9 @@ impl RemoteExecPinStore {
         }
         let key = match &self.key {
             Some(key) => key.clone(),
-            None => existing_pin_file_key(&self.home)?.ok_or(RemoteLeaseError::BrokerUnavailable)?,
+            None => {
+                existing_pin_file_key(&self.home)?.ok_or(RemoteLeaseError::BrokerUnavailable)?
+            }
         };
         load_pins(&self.home, &key)
     }
@@ -389,19 +404,19 @@ impl RemoteExecPinStore {
         self.write_locked(&key, &pins)
     }
 
-    pub fn remove(
-        &self,
-        presence: &dyn Presence,
-        name: &str,
-    ) -> Result<bool, RemoteLeaseError> {
+    pub fn remove(&self, presence: &dyn Presence, name: &str) -> Result<bool, RemoteLeaseError> {
         let key = self.key()?;
-        let exists = load_pins(&self.home, &key)?.iter().any(|pin| pin.name == name);
+        let exists = load_pins(&self.home, &key)?
+            .iter()
+            .any(|pin| pin.name == name);
         confirm_pin_presence(
             presence,
             &format!("Stop allowing remote leases to run the pinned program {name}?"),
         )?;
         if !exists {
-            return Err(RemoteLeaseError::InvalidRequest(format!("no remote exec pin named {name}")));
+            return Err(RemoteLeaseError::InvalidRequest(format!(
+                "no remote exec pin named {name}"
+            )));
         }
         let _lock = self.lock()?;
         let mut pins = load_pins(&self.home, &key)?;
@@ -438,8 +453,8 @@ impl RemoteExecPinStore {
             pin: pins.to_vec(),
             mac: Some(pin_mac(key, pins)?),
         };
-        let text = toml::to_string_pretty(&document)
-            .map_err(|_| RemoteLeaseError::BrokerUnavailable)?;
+        let text =
+            toml::to_string_pretty(&document).map_err(|_| RemoteLeaseError::BrokerUnavailable)?;
         let path = self.home.join(REMOTE_EXEC_PINS_FILE);
         let staged = self.home.join(format!(
             ".{REMOTE_EXEC_PINS_FILE}.{}.tmp",
@@ -474,10 +489,7 @@ impl Drop for PinsLock {
     }
 }
 
-fn confirm_pin_presence(
-    presence: &dyn Presence,
-    reason: &str,
-) -> Result<(), RemoteLeaseError> {
+fn confirm_pin_presence(presence: &dyn Presence, reason: &str) -> Result<(), RemoteLeaseError> {
     presence
         .confirm(reason, PIN_PRESENCE_TIMEOUT)
         .map(|_| ())
@@ -591,7 +603,8 @@ pub fn resolve_pin<'a>(
 }
 
 pub fn verify_pinned_bytes(pin: &RemoteExecPin) -> Result<(), RemoteLeaseError> {
-    let actual = hash_executable(&pin.program_path).map_err(|_| RemoteLeaseError::ProgramChanged)?;
+    let actual =
+        hash_executable(&pin.program_path).map_err(|_| RemoteLeaseError::ProgramChanged)?;
     let expected = pin.digest()?;
     if actual != expected {
         return Err(RemoteLeaseError::ProgramChanged);

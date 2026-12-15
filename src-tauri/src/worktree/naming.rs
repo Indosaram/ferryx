@@ -27,15 +27,23 @@ pub fn format_lock_reason(session_id: &str) -> String {
 }
 
 pub fn parse_lock_holder(reason: &str) -> Option<&str> {
-    reason.strip_prefix(WORKTREE_LOCK_REASON_PREFIX).filter(|id| !id.is_empty())
+    reason
+        .strip_prefix(WORKTREE_LOCK_REASON_PREFIX)
+        .filter(|id| !id.is_empty())
 }
 
 pub fn archive_dir_for(managed_root: &Path, ws_id: &str, slug: &str, ts_ms: u64) -> PathBuf {
-    managed_root.join(WORKTREE_ARCHIVE_DIR).join(ws_id).join(format!("{slug}-{ts_ms}"))
+    managed_root
+        .join(WORKTREE_ARCHIVE_DIR)
+        .join(ws_id)
+        .join(format!("{slug}-{ts_ms}"))
 }
 
 pub fn trash_dir_for(managed_root: &Path, ws_id: &str, slug: &str, ts_ms: u64) -> PathBuf {
-    managed_root.join(WORKTREE_TRASH_DIR).join(ws_id).join(format!("{slug}-{ts_ms}"))
+    managed_root
+        .join(WORKTREE_TRASH_DIR)
+        .join(ws_id)
+        .join(format!("{slug}-{ts_ms}"))
 }
 /// Directories older builds created managed worktrees in. Recognized, never created anew.
 pub const LEGACY_WORKTREE_DIRS: [&str; 1] = [".orca-worktrees"];
@@ -550,10 +558,8 @@ mod tests {
     impl SettingsDir {
         fn new() -> Self {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "ferryx-naming-test-{}-{seq}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("ferryx-naming-test-{}-{seq}", std::process::id()));
             std::fs::create_dir(&path).unwrap();
             Self(path)
         }
@@ -612,7 +618,10 @@ mod tests {
                 .unwrap()
                 .set_times(std::fs::FileTimes::new().set_modified(modified))
                 .unwrap();
-            assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), modified);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().modified().unwrap(),
+                modified
+            );
             let expected: Vec<String> = prefix.into_iter().map(str::to_string).collect();
             assert_eq!(configured_prefixes(Some(&path)), expected);
         }
@@ -644,7 +653,10 @@ mod tests {
             Some("bun install")
         );
         write_repo_settings(&path, &repo, Some("team"), Some("make setup")).unwrap();
-        assert_eq!(configured_prefix(Some(&path), &repo).as_deref(), Some("team"));
+        assert_eq!(
+            configured_prefix(Some(&path), &repo).as_deref(),
+            Some("team")
+        );
         // Clearing the prefix keeps the command; clearing both drops the repository entry.
         write_configured_prefix(&path, &repo, None).unwrap();
         assert_eq!(configured_prefix(Some(&path), &repo), None);
@@ -659,7 +671,11 @@ mod tests {
 
     #[test]
     fn setup_command_validation_refuses_multi_line_and_oversized_commands() {
-        for ok in ["bun install", "  make  ", "echo ferryx-setup-ok > .setup-ran"] {
+        for ok in [
+            "bun install",
+            "  make  ",
+            "echo ferryx-setup-ok > .setup-ran",
+        ] {
             assert!(validate_setup_command(ok).is_ok(), "{ok}");
         }
         let oversized = "x".repeat(1025);
@@ -679,7 +695,10 @@ mod tests {
         )
         .unwrap();
         let repo = Path::new("/srv/repo");
-        assert_eq!(configured_prefix(Some(&path), repo).as_deref(), Some("team"));
+        assert_eq!(
+            configured_prefix(Some(&path), repo).as_deref(),
+            Some("team")
+        );
         assert_eq!(configured_setup_command(Some(&path), repo), None);
         // A stored command that no longer validates reads as unset.
         std::fs::write(

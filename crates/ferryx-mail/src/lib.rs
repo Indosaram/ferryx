@@ -29,8 +29,7 @@ pub(crate) mod test_support {
 
     pub(crate) fn pool_with_seeded_data() -> ferryx_mail_core::db::SqlitePool {
         let path = db_path();
-        let pool = ferryx_mail_core::db::init_database_pool(&path)
-            .expect("test database pool");
+        let pool = ferryx_mail_core::db::init_database_pool(&path).expect("test database pool");
         {
             let conn = pool.get().expect("test connection");
             seed_test_data(&conn);

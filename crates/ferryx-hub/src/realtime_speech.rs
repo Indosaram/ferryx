@@ -26,7 +26,8 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 /// A reply is a sentence or two; refuse to buffer more than ~4 minutes of 24 kHz mono PCM16.
 const MAX_PCM_BYTES: usize = 24_000 * 2 * 240;
 
-const READ_ALOUD_INSTRUCTIONS: &str = "You are a text-to-speech voice. Read the user's message aloud \
+const READ_ALOUD_INSTRUCTIONS: &str =
+    "You are a text-to-speech voice. Read the user's message aloud \
 exactly as written, in the language it is written in. Do not answer it, comment on it, translate \
 it, or add any words of your own.";
 
@@ -92,7 +93,11 @@ pub enum ServerEvent {
 /// Classifies one server event. Both the GA (`response.output_audio.delta`) and the beta
 /// (`response.audio.delta`) names are accepted, since the voice backend has served both.
 pub fn classify(event: &Value) -> ServerEvent {
-    match event.get("type").and_then(Value::as_str).unwrap_or_default() {
+    match event
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+    {
         "response.output_audio.delta" | "response.audio.delta" => event
             .get("delta")
             .and_then(Value::as_str)
@@ -131,7 +136,8 @@ pub async fn synthesize_pcm(model: &str, voice: &str, text: &str) -> Result<Vec<
     if text.is_empty() {
         return Ok(Vec::new());
     }
-    let login = codex_speech::login().ok_or("no Codex sign-in on this machine; run `codex login`")?;
+    let login =
+        codex_speech::login().ok_or("no Codex sign-in on this machine; run `codex login`")?;
     let mut request = realtime_url(model)
         .into_client_request()
         .map_err(|error| error.to_string())?;
@@ -162,7 +168,8 @@ async fn run_session(
             tokio_tungstenite::tungstenite::Error::Http(response) => {
                 let status = response.status().as_u16();
                 if status == 401 || status == 403 {
-                    "the Codex sign-in was rejected by the realtime voice; run `codex login` again".to_owned()
+                    "the Codex sign-in was rejected by the realtime voice; run `codex login` again"
+                        .to_owned()
                 } else {
                     format!("the realtime voice refused the connection ({status})")
                 }
@@ -183,7 +190,9 @@ async fn run_session(
             Message::Close(_) => break,
             _ => continue,
         };
-        let Ok(event) = serde_json::from_str::<Value>(&payload) else { continue };
+        let Ok(event) = serde_json::from_str::<Value>(&payload) else {
+            continue;
+        };
         match classify(&event) {
             ServerEvent::Audio(bytes) => {
                 if pcm.len() + bytes.len() > MAX_PCM_BYTES {
@@ -225,7 +234,10 @@ mod tests {
         let [update, item, response] = session_events("alloy", "Done.");
         assert_eq!(update["session"]["output_modalities"], json!(["audio"]));
         assert_eq!(update["session"]["audio"]["output"]["voice"], "alloy");
-        assert_eq!(update["session"]["audio"]["output"]["format"]["rate"], 24_000);
+        assert_eq!(
+            update["session"]["audio"]["output"]["format"]["rate"],
+            24_000
+        );
         assert_eq!(item["item"]["content"][0]["text"], "Done.");
         assert_eq!(response["type"], "response.create");
     }
@@ -248,14 +260,19 @@ mod tests {
             ServerEvent::Failed("bad".into())
         );
         assert_eq!(
-            classify(&json!({ "type": "response.done", "response": { "status": "failed",
-                "status_details": { "error": { "message": "quota" } } } })),
+            classify(
+                &json!({ "type": "response.done", "response": { "status": "failed",
+                "status_details": { "error": { "message": "quota" } } } })
+            ),
             ServerEvent::Failed("quota".into())
         );
         assert_eq!(
             classify(&json!({ "type": "response.done", "response": { "status": "completed" } })),
             ServerEvent::Done
         );
-        assert_eq!(classify(&json!({ "type": "session.created" })), ServerEvent::Ignore);
+        assert_eq!(
+            classify(&json!({ "type": "session.created" })),
+            ServerEvent::Ignore
+        );
     }
 }

@@ -51,9 +51,9 @@ impl FakeUsage {
 impl RuntimeUsage for FakeUsage {
     fn running_executables(&self) -> io::Result<Vec<PathBuf>> {
         self.running_calls.set(self.running_calls.get() + 1);
-        self.running
-            .clone()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "process table unreadable"))
+        self.running.clone().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::PermissionDenied, "process table unreadable")
+        })
     }
 
     fn registered_job_executables(&self) -> Vec<PathBuf> {
@@ -79,7 +79,10 @@ fn runtime_root_prefers_ferryx_data_dir_for_isolated_qa() {
         runtime_root_from(Some(OsStr::new("")), base.clone()),
         Some(Path::new("base").join(RUNTIME_DIR_NAME))
     );
-    assert_eq!(runtime_root_from(None, base), Some(Path::new("base").join(RUNTIME_DIR_NAME)));
+    assert_eq!(
+        runtime_root_from(None, base),
+        Some(Path::new("base").join(RUNTIME_DIR_NAME))
+    );
     assert_eq!(runtime_root_from(None, None), None);
 }
 
@@ -94,7 +97,10 @@ fn staging_renames_a_complete_verified_copy_into_place() {
 
     let expected_key = generation_key("1.0.0", &sha256_file(&source).unwrap());
     assert_eq!(staged.key, expected_key);
-    assert_eq!(staged.executable, root.join(&expected_key).join(DAEMON_FILE_NAME));
+    assert_eq!(
+        staged.executable,
+        root.join(&expected_key).join(DAEMON_FILE_NAME)
+    );
     assert_eq!(fs::read(&staged.executable).unwrap(), b"daemon build one");
     assert!(root.join(&expected_key).join(STAGED_AT_FILE).is_file());
     // Only the final generation dir remains; the temp dir was renamed, not copied.
@@ -102,7 +108,10 @@ fn staging_renames_a_complete_verified_copy_into_place() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&staged.executable).unwrap().permissions().mode();
+        let mode = fs::metadata(&staged.executable)
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o755);
     }
     // The staged copy outlives the GUI install it came from.
@@ -124,7 +133,10 @@ fn staging_the_same_executable_twice_reuses_one_generation() {
     assert_eq!(first, second);
     assert_eq!(dir_names(&root), vec![first.key.clone()]);
     // Reuse never rewrites the generation.
-    assert_eq!(fs::read_to_string(root.join(&first.key).join(STAGED_AT_FILE)).unwrap(), marker);
+    assert_eq!(
+        fs::read_to_string(root.join(&first.key).join(STAGED_AT_FILE)).unwrap(),
+        marker
+    );
 }
 
 #[test]
@@ -157,8 +169,13 @@ fn an_existing_generation_with_other_contents_is_never_overwritten() {
 
     let error = stage_from(&root, &file_source(&source), "1.0.0").unwrap_err();
 
-    assert!(matches!(error, RuntimeStageError::ExistingGenerationDiffers { key: ref k } if *k == key));
-    assert_eq!(fs::read(root.join(&key).join(DAEMON_FILE_NAME)).unwrap(), b"tampered");
+    assert!(
+        matches!(error, RuntimeStageError::ExistingGenerationDiffers { key: ref k } if *k == key)
+    );
+    assert_eq!(
+        fs::read(root.join(&key).join(DAEMON_FILE_NAME)).unwrap(),
+        b"tampered"
+    );
     assert_eq!(dir_names(&root), vec![key]);
 }
 
@@ -185,10 +202,17 @@ fn gc_keeps_the_newest_two_and_removes_unused_older_generations() {
     let mut removed = collect_garbage(root, &FakeUsage::new(Some(Vec::new()), Vec::new())).unwrap();
 
     removed.sort();
-    assert_eq!(removed, vec!["1.0.0-00000001".to_string(), "1.0.0-00000002".to_string()]);
+    assert_eq!(
+        removed,
+        vec!["1.0.0-00000001".to_string(), "1.0.0-00000002".to_string()]
+    );
     assert_eq!(
         dir_names(root),
-        vec!["1.0.0-00000003", "1.0.0-00000004", "1.0.0-00000009.tmp-42-0"]
+        vec![
+            "1.0.0-00000003",
+            "1.0.0-00000004",
+            "1.0.0-00000009.tmp-42-0"
+        ]
     );
 }
 
@@ -216,7 +240,10 @@ fn gc_keeps_generations_used_by_a_process_or_a_registered_job() {
 fn gc_removes_nothing_when_the_process_table_is_unreadable() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    for (index, key) in ["1.0.0-00000001", "1.0.0-00000002", "1.0.0-00000003"].iter().enumerate() {
+    for (index, key) in ["1.0.0-00000001", "1.0.0-00000002", "1.0.0-00000003"]
+        .iter()
+        .enumerate()
+    {
         fake_generation(root, key, index as u128);
     }
     let usage = FakeUsage::new(None, Vec::new());
@@ -272,7 +299,10 @@ fn gc_leaves_a_generation_with_a_running_process_intact() {
     let status = child.wait().unwrap();
     assert!(status.success());
     assert_eq!(removed.unwrap(), vec!["1.0.0-00000002".to_string()]);
-    assert!(in_use.is_dir(), "a generation a live process runs from must survive GC");
+    assert!(
+        in_use.is_dir(),
+        "a generation a live process runs from must survive GC"
+    );
     assert!(!unused.exists());
 }
 
@@ -293,8 +323,14 @@ fn macos_helper_source_reports_a_missing_helper_bundle() {
 
 fn write_helper_assets(dir: &Path) {
     write_exe(&dir.join("manifest.json"), b"{\"helperVersion\":\"1\"}");
-    write_exe(&dir.join("x86_64-unknown-linux-gnu/ferryx-remote-helper"), b"linux helper");
-    write_exe(&dir.join("x86_64-pc-windows-msvc/ferryx-remote-helper.exe"), b"windows helper");
+    write_exe(
+        &dir.join("x86_64-unknown-linux-gnu/ferryx-remote-helper"),
+        b"linux helper",
+    );
+    write_exe(
+        &dir.join("x86_64-pc-windows-msvc/ferryx-remote-helper.exe"),
+        b"windows helper",
+    );
 }
 
 #[test]
@@ -307,7 +343,10 @@ fn helper_assets_are_found_next_to_every_install_and_staged_layout() {
         // Windows staged generation: `<key>/helpers` beside `ferryx-daemon.exe`.
         ("win-gen/ferryx-daemon.exe", "win-gen/helpers"),
         // macOS app bundle.
-        ("Ferryx.app/Contents/MacOS/ferryx", "Ferryx.app/Contents/Resources/helpers"),
+        (
+            "Ferryx.app/Contents/MacOS/ferryx",
+            "Ferryx.app/Contents/Resources/helpers",
+        ),
         // Linux deb or mounted AppImage.
         ("usr/bin/ferryx", "usr/lib/Ferryx/helpers"),
         // macOS staged generation: assets sit beside the sealed bundle.
@@ -316,8 +355,13 @@ fn helper_assets_are_found_next_to_every_install_and_staged_layout() {
     for (exe, assets) in layouts {
         write_exe(&root.join(exe), b"exe");
         write_helper_assets(&root.join(assets));
-        let found = helper_assets_dir_near(&root.join(exe)).unwrap_or_else(|| panic!("no assets for {exe}"));
-        assert_eq!(fs::canonicalize(found).unwrap(), fs::canonicalize(root.join(assets)).unwrap(), "{exe}");
+        let found = helper_assets_dir_near(&root.join(exe))
+            .unwrap_or_else(|| panic!("no assets for {exe}"));
+        assert_eq!(
+            fs::canonicalize(found).unwrap(),
+            fs::canonicalize(root.join(assets)).unwrap(),
+            "{exe}"
+        );
     }
     write_exe(&root.join("bare/ferryx"), b"exe");
     assert_eq!(helper_assets_dir_near(&root.join("bare/ferryx")), None);
@@ -334,17 +378,32 @@ fn helper_assets_are_copied_into_a_generation_and_never_overwritten() {
     ensure_helper_assets(&generation, &assets).unwrap();
 
     let staged = generation.join(HELPER_ASSETS_DIR);
-    assert_eq!(fs::read(staged.join("x86_64-unknown-linux-gnu/ferryx-remote-helper")).unwrap(), b"linux helper");
-    assert_eq!(fs::read(staged.join("x86_64-pc-windows-msvc/ferryx-remote-helper.exe")).unwrap(), b"windows helper");
+    assert_eq!(
+        fs::read(staged.join("x86_64-unknown-linux-gnu/ferryx-remote-helper")).unwrap(),
+        b"linux helper"
+    );
+    assert_eq!(
+        fs::read(staged.join("x86_64-pc-windows-msvc/ferryx-remote-helper.exe")).unwrap(),
+        b"windows helper"
+    );
     // No temp dir is left behind next to the copy.
     let mut names = dir_names(&generation);
     names.retain(|name| name.contains(TMP_MARKER));
     assert!(names.is_empty(), "leftover temp dirs: {names:?}");
     // The staged daemon resolves its own copy, and a later app's assets never replace it.
-    assert_eq!(helper_assets_dir_near(&generation.join(DAEMON_FILE_NAME)), Some(staged.clone()));
-    write_exe(&assets.join("x86_64-unknown-linux-gnu/ferryx-remote-helper"), b"other build");
+    assert_eq!(
+        helper_assets_dir_near(&generation.join(DAEMON_FILE_NAME)),
+        Some(staged.clone())
+    );
+    write_exe(
+        &assets.join("x86_64-unknown-linux-gnu/ferryx-remote-helper"),
+        b"other build",
+    );
     ensure_helper_assets(&generation, &assets).unwrap();
-    assert_eq!(fs::read(staged.join("x86_64-unknown-linux-gnu/ferryx-remote-helper")).unwrap(), b"linux helper");
+    assert_eq!(
+        fs::read(staged.join("x86_64-unknown-linux-gnu/ferryx-remote-helper")).unwrap(),
+        b"linux helper"
+    );
 }
 
 #[cfg(unix)]
@@ -360,7 +419,10 @@ fn staged_helper_binaries_stay_executable() {
 
     ensure_helper_assets(&generation, &assets).unwrap();
 
-    let mode = fs::metadata(generation.join(HELPER_ASSETS_DIR).join(binary)).unwrap().permissions().mode();
+    let mode = fs::metadata(generation.join(HELPER_ASSETS_DIR).join(binary))
+        .unwrap()
+        .permissions()
+        .mode();
     assert_eq!(mode & 0o777, 0o755);
 }
 
@@ -372,7 +434,10 @@ fn a_missing_assets_source_leaves_no_partial_copy() {
     let error = ensure_helper_assets(&generation, &temp.path().join("absent")).unwrap_err();
 
     assert!(matches!(error, RuntimeStageError::Io { .. }));
-    assert_eq!(dir_names(&generation), vec![STAGED_AT_FILE.to_string(), DAEMON_FILE_NAME.to_string()]);
+    assert_eq!(
+        dir_names(&generation),
+        vec![STAGED_AT_FILE.to_string(), DAEMON_FILE_NAME.to_string()]
+    );
 }
 
 #[test]
@@ -380,13 +445,21 @@ fn a_bundle_source_stages_the_whole_bundle_and_hashes_its_executable() {
     let temp = tempfile::tempdir().unwrap();
     let gui = temp.path().join("Ferryx.app/Contents/MacOS/ferryx");
     write_exe(&gui, b"gui");
-    let helper = temp.path().join("Ferryx.app/Contents/Helpers").join(HELPER_BUNDLE_NAME);
-    write_exe(&helper.join("Contents/MacOS").join(HELPER_EXECUTABLE), b"helper exe");
+    let helper = temp
+        .path()
+        .join("Ferryx.app/Contents/Helpers")
+        .join(HELPER_BUNDLE_NAME);
+    write_exe(
+        &helper.join("Contents/MacOS").join(HELPER_EXECUTABLE),
+        b"helper exe",
+    );
     fs::write(helper.join("Contents/Info.plist"), b"plist").unwrap();
     let source = macos_helper_source(&gui).unwrap();
     assert_eq!(
         source.staged_executable_relative(),
-        Path::new(HELPER_BUNDLE_NAME).join("Contents/MacOS").join(HELPER_EXECUTABLE)
+        Path::new(HELPER_BUNDLE_NAME)
+            .join("Contents/MacOS")
+            .join(HELPER_EXECUTABLE)
     );
     // Off macOS there is no signature to check, so the copy itself is observable everywhere.
     if cfg!(target_os = "macos") {
@@ -400,7 +473,12 @@ fn a_bundle_source_stages_the_whole_bundle_and_hashes_its_executable() {
     assert_eq!(staged.key, generation_key("1.0.0", &helper_hash));
     assert_eq!(fs::read(&staged.executable).unwrap(), b"helper exe");
     assert_eq!(
-        fs::read(root.join(&staged.key).join(HELPER_BUNDLE_NAME).join("Contents/Info.plist")).unwrap(),
+        fs::read(
+            root.join(&staged.key)
+                .join(HELPER_BUNDLE_NAME)
+                .join("Contents/Info.plist")
+        )
+        .unwrap(),
         b"plist"
     );
 }
@@ -478,7 +556,10 @@ mod macos_signature {
             fs::read(helper.join("Contents/MacOS").join(HELPER_EXECUTABLE)).unwrap()
         );
         // Staging again reuses the verified generation.
-        assert_eq!(stage_from(&root, &bundle_source(&helper), "1.0.0").unwrap(), staged);
+        assert_eq!(
+            stage_from(&root, &bundle_source(&helper), "1.0.0").unwrap(),
+            staged
+        );
     }
 
     #[test]
@@ -514,10 +595,17 @@ mod macos_signature {
 
 fn write_bundled_mhc(mhc: &Path, marker: &[u8]) -> PathBuf {
     let triple = mhc.join(ferryx_hub::meta::supervisor::host_triple());
-    let binary = triple.join("mhc").join(if cfg!(windows) { "mhc.exe" } else { "mhc" });
+    let binary = triple
+        .join("mhc")
+        .join(if cfg!(windows) { "mhc.exe" } else { "mhc" });
     write_exe(&binary, marker);
     write_exe(&triple.join("mhc/skills/demo/SKILL.md"), b"skill");
-    write_exe(&triple.join("bun").join(if cfg!(windows) { "bun.exe" } else { "bun" }), b"bun");
+    write_exe(
+        &triple
+            .join("bun")
+            .join(if cfg!(windows) { "bun.exe" } else { "bun" }),
+        b"bun",
+    );
     binary
 }
 
@@ -534,7 +622,10 @@ fn bundled_mhc_is_staged_into_a_generation_and_never_overwritten() {
     let staged = ferryx_hub::meta::supervisor::bundled_mhc_in(&staged_dir).expect("staged mhc");
     assert_eq!(fs::read(&staged).unwrap(), b"mhc v1");
     let triple_dir = staged_dir.join(ferryx_hub::meta::supervisor::host_triple());
-    assert_eq!(fs::read(triple_dir.join("mhc/skills/demo/SKILL.md")).unwrap(), b"skill");
+    assert_eq!(
+        fs::read(triple_dir.join("mhc/skills/demo/SKILL.md")).unwrap(),
+        b"skill"
+    );
     // The staged daemon resolves its own copy (Windows/Linux generation layout: `<key>/ferryx`).
     assert_eq!(
         ferryx_hub::meta::supervisor::bundled_mhc_dir_near(&generation.join(DAEMON_FILE_NAME)),
@@ -565,22 +656,47 @@ fn a_missing_mhc_payload_leaves_no_partial_copy() {
 #[cfg(feature = "remote-desktop")]
 #[test]
 fn ffmpeg_copy_set_selects_only_ffmpeg_libraries_per_platform() {
-    for name in ["libavcodec.62.dylib", "libswscale.9.dylib", "libavutil.dylib"] {
+    for name in [
+        "libavcodec.62.dylib",
+        "libswscale.9.dylib",
+        "libavutil.dylib",
+    ] {
         assert!(is_ffmpeg_library(name, "macos"), "{name}");
     }
-    for name in ["libopus.0.dylib", "libavcodec.62.so", "avcodec-62.dll", "libavcodecx.dylib"] {
+    for name in [
+        "libopus.0.dylib",
+        "libavcodec.62.so",
+        "avcodec-62.dll",
+        "libavcodecx.dylib",
+    ] {
         assert!(!is_ffmpeg_library(name, "macos"), "{name}");
     }
-    for name in ["libavformat.so.62", "libswresample.so.6.1.100", "libavutil.so"] {
+    for name in [
+        "libavformat.so.62",
+        "libswresample.so.6.1.100",
+        "libavutil.so",
+    ] {
         assert!(is_ffmpeg_library(name, "linux"), "{name}");
     }
     for name in ["libssl.so.3", "libavutil.dylib", "libavcodec_extra.so"] {
         assert!(!is_ffmpeg_library(name, "linux"), "{name}");
     }
-    for name in ["avcodec-62.dll", "AVFORMAT-62.DLL", "swscale-9.dll", "swresample-6.dll", "avutil.dll"] {
+    for name in [
+        "avcodec-62.dll",
+        "AVFORMAT-62.DLL",
+        "swscale-9.dll",
+        "swresample-6.dll",
+        "avutil.dll",
+    ] {
         assert!(is_ffmpeg_library(name, "windows"), "{name}");
     }
-    for name in ["WebView2Loader.dll", "ferryx.exe", "ferryx-daemon.exe", "avcodec-62.lib", "opus.dll"] {
+    for name in [
+        "WebView2Loader.dll",
+        "ferryx.exe",
+        "ferryx-daemon.exe",
+        "avcodec-62.lib",
+        "opus.dll",
+    ] {
         assert!(!is_ffmpeg_library(name, "windows"), "{name}");
     }
     assert!(!is_ffmpeg_library("libavcodec.62.dylib", "freebsd"));
@@ -596,7 +712,8 @@ fn ffmpeg_sources_follow_the_install_and_staged_layouts() {
     // Forward slashes parse on every host, so this runs on Unix too.
     let windows = ffmpeg_source_candidates(Path::new("C:/Ferryx/ferryx.exe"), "windows");
     assert_eq!(windows, vec![PathBuf::from("C:/Ferryx")]);
-    let windows_staged = ffmpeg_source_candidates(Path::new("C:/rt/k/ferryx-daemon.exe"), "windows");
+    let windows_staged =
+        ffmpeg_source_candidates(Path::new("C:/rt/k/ferryx-daemon.exe"), "windows");
     assert_eq!(windows_staged, vec![PathBuf::from("C:/rt/k")]);
 }
 
@@ -615,7 +732,10 @@ fn ffmpeg_libraries_land_in_the_generation_layout() {
     let generation = dir.path().join("gen");
     fs::create_dir_all(&generation).unwrap();
     ensure_ffmpeg(&generation, &libraries, "linux").unwrap();
-    assert_eq!(dir_names(&generation.join(FFMPEG_DIR)), vec!["libavcodec.so.62", "libavutil.so.60"]);
+    assert_eq!(
+        dir_names(&generation.join(FFMPEG_DIR)),
+        vec!["libavcodec.so.62", "libavutil.so.60"]
+    );
     // Re-staging keeps the existing copy and leaves no temp dir behind.
     ensure_ffmpeg(&generation, &libraries, "linux").unwrap();
     assert_eq!(dir_names(&generation), vec![FFMPEG_DIR.to_string()]);
@@ -645,7 +765,10 @@ fn keeper_payload_is_found_next_to_the_app_the_helper_and_a_generation() {
     let app = temp.path().join("Ferryx.app/Contents");
     write_keeper_payload(&app.join("Resources/keeper"), b"keeper");
     write_exe(&app.join("MacOS/ferryx"), b"gui");
-    write_exe(&app.join("Helpers/Ferryx Daemon.app/Contents/MacOS/ferryx"), b"helper");
+    write_exe(
+        &app.join("Helpers/Ferryx Daemon.app/Contents/MacOS/ferryx"),
+        b"helper",
+    );
     // The GUI executable and the packaged daemon helper both resolve the app's payload.
     assert_eq!(
         keeper_payload_near(&app.join("MacOS/ferryx")).map(|dir| fs::canonicalize(dir).unwrap()),
@@ -680,7 +803,10 @@ fn keeper_payload_is_copied_into_a_generation_and_never_overwritten() {
     ensure_keeper_payload(&generation, &payload).unwrap();
 
     let staged = generation.join(KEEPER_PAYLOAD_DIR);
-    assert_eq!(fs::read(staged.join("ferryx-ptykeeper")).unwrap(), b"keeper v1");
+    assert_eq!(
+        fs::read(staged.join("ferryx-ptykeeper")).unwrap(),
+        b"keeper v1"
+    );
     assert!(staged.join("keeper.json").is_file());
     let mut names = dir_names(&generation);
     names.retain(|name| name.contains(TMP_MARKER));
@@ -688,7 +814,10 @@ fn keeper_payload_is_copied_into_a_generation_and_never_overwritten() {
     // A later app's payload never replaces the generation's copy.
     write_keeper_payload(&payload, b"keeper v2");
     ensure_keeper_payload(&generation, &payload).unwrap();
-    assert_eq!(fs::read(staged.join("ferryx-ptykeeper")).unwrap(), b"keeper v1");
+    assert_eq!(
+        fs::read(staged.join("ferryx-ptykeeper")).unwrap(),
+        b"keeper v1"
+    );
 }
 
 #[cfg(unix)]
@@ -704,13 +833,20 @@ fn staged_keeper_stays_executable() {
         .unwrap()
         .permissions()
         .mode();
-    assert_ne!(mode & 0o111, 0, "staged keeper lost its execute bits: {mode:o}");
+    assert_ne!(
+        mode & 0o111,
+        0,
+        "staged keeper lost its execute bits: {mode:o}"
+    );
 }
 
 #[test]
 fn windows_generation_key_is_unchanged_when_renamed_to_ferryx_daemon_exe() {
     let temp = tempfile::tempdir().unwrap();
-    let legacy_source = temp.path().join("legacy").join(LEGACY_WINDOWS_DAEMON_FILE_NAME);
+    let legacy_source = temp
+        .path()
+        .join("legacy")
+        .join(LEGACY_WINDOWS_DAEMON_FILE_NAME);
     let current_source = temp.path().join("current").join(WINDOWS_DAEMON_FILE_NAME);
     write_exe(&legacy_source, b"identical windows daemon bytes");
     write_exe(&current_source, b"identical windows daemon bytes");
@@ -743,7 +879,10 @@ fn windows_generation_key_is_unchanged_when_renamed_to_ferryx_daemon_exe() {
 fn staging_windows_daemon_reuses_existing_legacy_ferryx_exe_generation() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("runtime");
-    let source = temp.path().join("app").join(LEGACY_WINDOWS_DAEMON_FILE_NAME);
+    let source = temp
+        .path()
+        .join("app")
+        .join(LEGACY_WINDOWS_DAEMON_FILE_NAME);
     write_exe(&source, b"same windows build");
     let key = generation_key("2026.1202.1", &sha256_file(&source).unwrap());
     let legacy_staged = root.join(&key).join(LEGACY_WINDOWS_DAEMON_FILE_NAME);
@@ -773,7 +912,9 @@ fn staging_windows_daemon_reuses_existing_legacy_ferryx_exe_generation() {
         "2026.1202.1",
     )
     .unwrap_err();
-    assert!(matches!(error, RuntimeStageError::ExistingGenerationDiffers { key: ref k } if *k == key));
+    assert!(
+        matches!(error, RuntimeStageError::ExistingGenerationDiffers { key: ref k } if *k == key)
+    );
 }
 
 #[test]

@@ -23,7 +23,9 @@ pub fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> i32 {
         args,
         |_, _, payload| {
             let cwd = payload_cwd(payload).or_else(|| {
-                std::env::current_dir().ok().and_then(|dir| dir.to_str().map(str::to_owned))
+                std::env::current_dir()
+                    .ok()
+                    .and_then(|dir| dir.to_str().map(str::to_owned))
             })?;
             daemon_memory_block(cwd)
         },
@@ -33,10 +35,17 @@ pub fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> i32 {
 
 fn daemon_memory_block(cwd: String) -> Option<String> {
     use crate::daemon::protocol::{DaemonRequest, DaemonResponse, AGENT_MEMORY_BLOCK_CAPABILITY};
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
     runtime.block_on(async {
         let request = DaemonRequest::AgentMemoryBlock { cwd };
-        let exchange = crate::cli::supervisor_goal::exchange_once(AGENT_MEMORY_BLOCK_CAPABILITY, request, false);
+        let exchange = crate::cli::supervisor_goal::exchange_once(
+            AGENT_MEMORY_BLOCK_CAPABILITY,
+            request,
+            false,
+        );
         match tokio::time::timeout(MEMORY_BLOCK_TIMEOUT, exchange).await {
             Ok(Ok(DaemonResponse::AgentMemoryBlockOk { block })) => block,
             _ => None,
@@ -47,11 +56,11 @@ fn daemon_memory_block(cwd: String) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::protocol::AgentStateReport;
+    use crate::ssh::helper_runtime::agent_hook_core::fixtures::{fixture, EXPECTED};
     use serde_json::Value;
     use std::ffi::OsString;
     use std::io::Read;
-    use crate::daemon::protocol::AgentStateReport;
-    use crate::ssh::helper_runtime::agent_hook_core::fixtures::{fixture, EXPECTED};
 
     const CLAUDE_ID: &str = "d49fdc31-682a-40b4-811a-eea8a17f6cf9";
     const CLAUDE_TRANSCRIPT: &str = "/Users/indo/.claude/projects/-private-tmp-parity-claude-59r7/d49fdc31-682a-40b4-811a-eea8a17f6cf9.jsonl";
@@ -130,8 +139,15 @@ mod tests {
     }
 
     fn parse_line(line: &str) -> Value {
-        assert!(line.ends_with('\n'), "the wire is newline-delimited: {line:?}");
-        assert_eq!(line.matches('\n').count(), 1, "one report is one line: {line:?}");
+        assert!(
+            line.ends_with('\n'),
+            "the wire is newline-delimited: {line:?}"
+        );
+        assert_eq!(
+            line.matches('\n').count(),
+            1,
+            "one report is one line: {line:?}"
+        );
         serde_json::from_str(line.trim_end()).unwrap()
     }
 
@@ -156,7 +172,10 @@ mod tests {
                     assert_eq!(report["sessionId"], "pane-1");
                     assert_eq!(report["state"], state, "{name}");
                     assert_eq!(report["agent"], agent);
-                    assert!(report.get("token").is_none(), "the socket path carries no token");
+                    assert!(
+                        report.get("token").is_none(),
+                        "the socket path carries no token"
+                    );
                 }
             }
         }
@@ -166,12 +185,17 @@ mod tests {
     fn installed_events_are_exactly_the_reported_ones() {
         for (agent, events) in HOOK_AGENTS {
             for event in events {
-                assert!(state_for(agent, event).is_some(), "{agent} {event} is installed but unmapped");
+                assert!(
+                    state_for(agent, event).is_some(),
+                    "{agent} {event} is installed but unmapped"
+                );
             }
             // Every agent the installer writes an entry for must also have fixtures proving the
             // mapping, so removing an agent's support fails a measured assertion too.
             assert!(
-                EXPECTED.iter().any(|(name, _, _, state)| *name == agent && state.is_some()),
+                EXPECTED
+                    .iter()
+                    .any(|(name, _, _, state)| *name == agent && state.is_some()),
                 "{agent} is installed but no measured fixture asserts its states"
             );
         }
@@ -181,12 +205,32 @@ mod tests {
         // Events the facts name but that this bridge does not install for that agent.
         assert_eq!(state_for("grok", "SubagentStop"), None);
         assert_eq!(state_for("grok", "PreCompact"), None);
-        assert_eq!(state_for("cline", "SessionShutdown"), None, "it never fired (local-3.md)");
-        assert_eq!(state_for("cline", "UserPromptSubmit"), None, "it never fired (local-3.md)");
-        assert_eq!(state_for("antigravity", "PostInvocation"), None, "it never fired (local-2.md)");
+        assert_eq!(
+            state_for("cline", "SessionShutdown"),
+            None,
+            "it never fired (local-3.md)"
+        );
+        assert_eq!(
+            state_for("cline", "UserPromptSubmit"),
+            None,
+            "it never fired (local-3.md)"
+        );
+        assert_eq!(
+            state_for("antigravity", "PostInvocation"),
+            None,
+            "it never fired (local-2.md)"
+        );
         assert_eq!(state_for("crush", "Stop"), None, "crush has no Stop event");
-        assert_eq!(state_for("cursor", "sessionEnd"), None, "it never fired (cursor-hooks-live)");
-        assert_eq!(state_for("cursor", "afterAgentThought"), None, "no state change");
+        assert_eq!(
+            state_for("cursor", "sessionEnd"),
+            None,
+            "it never fired (cursor-hooks-live)"
+        );
+        assert_eq!(
+            state_for("cursor", "afterAgentThought"),
+            None,
+            "no state change"
+        );
         // cursor has no approval event, so nothing it installs may report blocked.
         assert!(HOOK_AGENTS
             .iter()
@@ -196,8 +240,23 @@ mod tests {
             .iter()
             .all(|event| state_for("cursor", event) != Some(HookState::Blocked)));
         // Agents recorded as N/A in the F8 matrix must stay out of the table entirely.
-        for agent in ["copilot", "kimi", "droid", "cursor-agent", "aider", "gjc", "gemini"] {
-            for event in ["SessionStart", "Stop", "PreToolUse", "sessionEnd", "stop", "idle"] {
+        for agent in [
+            "copilot",
+            "kimi",
+            "droid",
+            "cursor-agent",
+            "aider",
+            "gjc",
+            "gemini",
+        ] {
+            for event in [
+                "SessionStart",
+                "Stop",
+                "PreToolUse",
+                "sessionEnd",
+                "stop",
+                "idle",
+            ] {
                 assert_eq!(state_for(agent, event), None, "{agent} has no hook bridge");
             }
         }
@@ -217,7 +276,10 @@ mod tests {
                 "{name}"
             );
         }
-        assert_eq!(provider_session("claude", &serde_json::json!({"session_id": "  "})), None);
+        assert_eq!(
+            provider_session("claude", &serde_json::json!({"session_id": "  "})),
+            None
+        );
         assert_eq!(
             provider_session("claude", &serde_json::json!({"session_id": "abc"})),
             Some(serde_json::json!({"key": "session_id", "id": "abc"}))
@@ -234,17 +296,28 @@ mod tests {
         let fresh: Value = serde_json::from_str(fixture("cursor-sessionStart")).unwrap();
         assert!(fresh["transcript_path"].is_null());
         let after_tool: Value = serde_json::from_str(fixture("cursor-postToolUse")).unwrap();
-        assert!(after_tool["transcript_path"].as_str().is_some_and(|path| path.ends_with(".jsonl")));
+        assert!(after_tool["transcript_path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with(".jsonl")));
         for payload in [&fresh, &after_tool] {
             assert_eq!(
                 provider_session("cursor", payload),
                 Some(serde_json::json!({"key": "session_id", "id": CURSOR_ID}))
             );
         }
-        assert_eq!(fresh["session_id"], fresh["conversation_id"], "the id --resume takes");
-        assert_eq!(provider_session("antigravity", &foreign).unwrap()["id"], "agy");
+        assert_eq!(
+            fresh["session_id"], fresh["conversation_id"],
+            "the id --resume takes"
+        );
+        assert_eq!(
+            provider_session("antigravity", &foreign).unwrap()["id"],
+            "agy"
+        );
         assert_eq!(provider_session("cline", &foreign).unwrap()["id"], "cl");
-        assert_eq!(provider_session("cline", &serde_json::json!({"session_id": "top"})), None);
+        assert_eq!(
+            provider_session("cline", &serde_json::json!({"session_id": "top"})),
+            None
+        );
         // Grok sends the id under both spellings; either alone is enough.
         assert_eq!(
             provider_session("grok", &serde_json::json!({"sessionId": "camel"})),
@@ -257,8 +330,11 @@ mod tests {
         // Grok's approval screen is a Notification, but so are its settle and completion notices.
         let notification = fixture("grok-Notification");
         assert_eq!(
-            parse_line(&prepare("grok", "Notification", notification.as_bytes(), &socket_env).unwrap().1)
-                ["state"],
+            parse_line(
+                &prepare("grok", "Notification", notification.as_bytes(), &socket_env)
+                    .unwrap()
+                    .1
+            )["state"],
             "blocked"
         );
         let mut idle_prompt: Value = serde_json::from_str(notification).unwrap();
@@ -266,8 +342,13 @@ mod tests {
             idle_prompt[key] = Value::from("idle_prompt");
         }
         assert!(
-            prepare("grok", "Notification", idle_prompt.to_string().as_bytes(), &socket_env)
-                .is_none(),
+            prepare(
+                "grok",
+                "Notification",
+                idle_prompt.to_string().as_bytes(),
+                &socket_env
+            )
+            .is_none(),
             "only permission_prompt means the pane is waiting on the user"
         );
         // A subagent's turn is not the pane's state, whatever the event.
@@ -279,12 +360,19 @@ mod tests {
         assert!(prepare("antigravity", "Stop", stop.as_bytes(), &socket_env).is_some());
         let mut partial: Value = serde_json::from_str(stop).unwrap();
         partial["fullyIdle"] = Value::Bool(false);
-        assert!(
-            prepare("antigravity", "Stop", partial.to_string().as_bytes(), &socket_env).is_none()
-        );
+        assert!(prepare(
+            "antigravity",
+            "Stop",
+            partial.to_string().as_bytes(),
+            &socket_env
+        )
+        .is_none());
         // An unparsable payload cannot confirm any of the three, so none of them report.
         for (agent, event) in [("grok", "Notification"), ("antigravity", "Stop")] {
-            assert!(prepare(agent, event, b"not json", &socket_env).is_none(), "{agent} {event}");
+            assert!(
+                prepare(agent, event, b"not json", &socket_env).is_none(),
+                "{agent} {event}"
+            );
         }
     }
 
@@ -296,7 +384,8 @@ mod tests {
             ("claude-SessionStart", "claude", Some("claude-haiku-5-5")),
             ("codex-SessionStart", "codex", Some("gpt-5.6-luna")),
         ] {
-            let (_, line) = prepare(agent, "SessionStart", fixture(name).as_bytes(), &socket_env).unwrap();
+            let (_, line) =
+                prepare(agent, "SessionStart", fixture(name).as_bytes(), &socket_env).unwrap();
             let report: AgentStateReport = serde_json::from_str(line.trim()).unwrap();
             assert_eq!(report.model.as_deref(), model, "{name}");
         }
@@ -305,7 +394,10 @@ mod tests {
         assert!(!line.contains("\"model\""), "{line}");
         let odd = serde_json::json!({"model": "a\nb"});
         assert_eq!(started_model("claude", "SessionStart", &odd), None);
-        assert_eq!(started_model("grok", "SessionStart", &serde_json::json!({"model": "m"})), None);
+        assert_eq!(
+            started_model("grok", "SessionStart", &serde_json::json!({"model": "m"})),
+            None
+        );
     }
 
     #[test]
@@ -323,14 +415,20 @@ mod tests {
             let provider = report.provider_session.expect("provider session decodes");
             let plan = crate::terminal::shell::resolve_agent_resume_plan(agent, &provider)
                 .unwrap_or_else(|error| panic!("{name}: resume plan refused: {error:?}"));
-            let id = expected_provider_session(agent, name)["id"].as_str().unwrap().to_string();
+            let id = expected_provider_session(agent, name)["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
             assert!(plan.args.contains(&id), "{name}: {plan:?}");
             let program = match agent {
                 "antigravity" => "agy",
                 "cursor" => "cursor-agent",
                 other => other,
             };
-            assert_eq!(plan.program, program, "{name}: the resume arm must launch {program}");
+            assert_eq!(
+                plan.program, program,
+                "{name}: the resume arm must launch {program}"
+            );
         }
     }
 
@@ -359,9 +457,13 @@ mod tests {
             "Bash: May I create and write the requested created.txt file in the workspace?"
         );
         // Only blocked reports carry a detail.
-        let (_, line) =
-            prepare("codex", "PreToolUse", fixture("codex-PreToolUse").as_bytes(), &socket_env)
-                .unwrap();
+        let (_, line) = prepare(
+            "codex",
+            "PreToolUse",
+            fixture("codex-PreToolUse").as_bytes(),
+            &socket_env,
+        )
+        .unwrap();
         assert!(parse_line(&line).get("detail").is_none());
         // A request without a description falls back to the command, and the text is bounded.
         let long = "x".repeat(2 * MAX_DETAIL_CHARS);
@@ -373,9 +475,13 @@ mod tests {
     #[test]
     fn a_grok_approval_report_carries_the_notification_text() {
         // Grok's approval Notification names no tool, so its own message is the detail.
-        let (_, line) =
-            prepare("grok", "Notification", fixture("grok-Notification").as_bytes(), &socket_env)
-                .unwrap();
+        let (_, line) = prepare(
+            "grok",
+            "Notification",
+            fixture("grok-Notification").as_bytes(),
+            &socket_env,
+        )
+        .unwrap();
         let report = parse_line(&line);
         assert_eq!(report["state"], "blocked");
         assert_eq!(report["detail"], "Tool permission requested");
@@ -383,7 +489,10 @@ mod tests {
         // Grok's tool events use the camelCase spelling of the same fields.
         let grok_tool: Value = serde_json::from_str(fixture("grok-PreToolUse")).unwrap();
         let detail = blocked_detail(&grok_tool).expect("a camelCase tool payload still reads");
-        assert!(detail.starts_with(grok_tool["toolName"].as_str().unwrap()), "{detail}");
+        assert!(
+            detail.starts_with(grok_tool["toolName"].as_str().unwrap()),
+            "{detail}"
+        );
     }
 
     #[test]
@@ -397,7 +506,13 @@ mod tests {
         };
         let (reached, line) =
             prepare("codex", "Stop", fixture("codex-Stop").as_bytes(), &env).unwrap();
-        assert_eq!(reached, Endpoint::Tcp { port: 4123, token: "secret".into() });
+        assert_eq!(
+            reached,
+            Endpoint::Tcp {
+                port: 4123,
+                token: "secret".into()
+            }
+        );
         assert_eq!(parse_line(&line)["token"], "secret");
         // A port without a token is not a usable TCP endpoint, as in the extension.
         let half = |key: &str| match key {
@@ -413,12 +528,24 @@ mod tests {
             "FERRYX_AGENT_STATE_SOCKET" => Some("/tmp/agent-state.sock".to_string()),
             _ => None,
         };
-        assert!(prepare("claude", "Stop", fixture("claude-Stop").as_bytes(), &no_session).is_none());
+        assert!(prepare(
+            "claude",
+            "Stop",
+            fixture("claude-Stop").as_bytes(),
+            &no_session
+        )
+        .is_none());
         let no_endpoint = |key: &str| match key {
             "FERRYX_SESSION_ID" => Some("pane-1".to_string()),
             _ => None,
         };
-        assert!(prepare("claude", "Stop", fixture("claude-Stop").as_bytes(), &no_endpoint).is_none());
+        assert!(prepare(
+            "claude",
+            "Stop",
+            fixture("claude-Stop").as_bytes(),
+            &no_endpoint
+        )
+        .is_none());
         assert!(prepare("unknown", "Stop", b"{}", &socket_env).is_none());
     }
 
@@ -444,7 +571,10 @@ mod tests {
     fn run_exits_zero_on_bad_arguments() {
         assert_eq!(run(Vec::<OsString>::new()), 0);
         assert_eq!(run(vec![OsString::from("claude")]), 0);
-        assert_eq!(run(vec![OsString::from("nobody"), OsString::from("Stop")]), 0);
+        assert_eq!(
+            run(vec![OsString::from("nobody"), OsString::from("Stop")]),
+            0
+        );
     }
 
     #[test]
@@ -452,7 +582,14 @@ mod tests {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let line = "{\"type\":\"agentState\"}\n";
-        send(&Endpoint::Tcp { port, token: "t".into() }, line).unwrap();
+        send(
+            &Endpoint::Tcp {
+                port,
+                token: "t".into(),
+            },
+            line,
+        )
+        .unwrap();
         let (mut stream, _) = listener.accept().unwrap();
         let mut received = String::new();
         stream.read_to_string(&mut received).unwrap();
@@ -480,7 +617,8 @@ mod tests {
         // only members codex's SessionStart wire accepts.
         for agent in ["claude", "codex", "grok"] {
             let output: Value =
-                serde_json::from_str(&context_output(agent, "SessionStart", note).unwrap()).unwrap();
+                serde_json::from_str(&context_output(agent, "SessionStart", note).unwrap())
+                    .unwrap();
             assert_eq!(
                 output,
                 serde_json::json!({"hookSpecificOutput": {
@@ -508,7 +646,11 @@ mod tests {
         for (agent, events) in HOOK_AGENTS {
             for event in events {
                 if takes_session_context(agent, event) {
-                    assert_eq!(state_for(agent, event), Some(HookState::Idle), "{agent} {event}");
+                    assert_eq!(
+                        state_for(agent, event),
+                        Some(HookState::Idle),
+                        "{agent} {event}"
+                    );
                 }
             }
         }
@@ -521,7 +663,10 @@ mod tests {
         for (name, cwd) in [
             ("claude-SessionStart", "/private/tmp/parity-claude.59r7"),
             ("codex-SessionStart", "/private/tmp/parity-codex.l1gL"),
-            ("grok-SessionStart", "/home/indo/agent-parity-facts/grok/proj"),
+            (
+                "grok-SessionStart",
+                "/home/indo/agent-parity-facts/grok/proj",
+            ),
             ("cursor-sessionStart", "/private/tmp/fx-crepo.mMi8"),
         ] {
             let payload: Value = serde_json::from_str(fixture(name)).unwrap();
@@ -534,11 +679,17 @@ mod tests {
     #[test]
     fn agent_hook_memory_block_wire_is_additive() {
         use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
-        let request = DaemonRequest::AgentMemoryBlock { cwd: "/repo".into() };
+        let request = DaemonRequest::AgentMemoryBlock {
+            cwd: "/repo".into(),
+        };
         let wire = serde_json::to_value(&request).unwrap();
-        assert_eq!(wire, serde_json::json!({"type": "agentMemoryBlock", "cwd": "/repo"}));
+        assert_eq!(
+            wire,
+            serde_json::json!({"type": "agentMemoryBlock", "cwd": "/repo"})
+        );
         // An empty answer carries no block member, and decodes back to none.
-        let empty = serde_json::to_value(DaemonResponse::AgentMemoryBlockOk { block: None }).unwrap();
+        let empty =
+            serde_json::to_value(DaemonResponse::AgentMemoryBlockOk { block: None }).unwrap();
         assert_eq!(empty, serde_json::json!({"type": "agentMemoryBlockOk"}));
         assert!(matches!(
             serde_json::from_value::<DaemonResponse>(empty).unwrap(),
@@ -551,7 +702,14 @@ mod tests {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
-        assert!(send(&Endpoint::Tcp { port, token: "t".into() }, "x\n").is_err());
+        assert!(send(
+            &Endpoint::Tcp {
+                port,
+                token: "t".into()
+            },
+            "x\n"
+        )
+        .is_err());
     }
 
     // --- pre-exec guard, tool evidence and sanitized last action -------------------------------
@@ -565,7 +723,14 @@ mod tests {
         payload: &Value,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Option<GuardDecisionOutput> {
-        load_and_evaluate(agent, event, payload, env, NOW_MS, &|_: &std::path::Path| Some(false))
+        load_and_evaluate(
+            agent,
+            event,
+            payload,
+            env,
+            NOW_MS,
+            &|_: &std::path::Path| Some(false),
+        )
     }
 
     /// What one hook run printed and tried to send.
@@ -583,7 +748,13 @@ mod tests {
         stdin: &str,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> HookRun {
-        let invocation = HookInvocation { agent, event, stdin: stdin.as_bytes(), env, now_ms: NOW_MS };
+        let invocation = HookInvocation {
+            agent,
+            event,
+            stdin: stdin.as_bytes(),
+            env,
+            now_ms: NOW_MS,
+        };
         let (mut stdout, mut stderr, mut sent) = (Vec::new(), Vec::new(), Vec::new());
         let code = run_hook(
             &invocation,
@@ -607,7 +778,11 @@ mod tests {
     /// `rm -rf /etc` leaves the session's directory. Off Unix the fixture's `/private/...` cwd is
     /// not absolute, so the same command is held for review instead of denied.
     fn outside_cwd_verdict() -> &'static str {
-        if cfg!(windows) { "ask" } else { "deny" }
+        if cfg!(windows) {
+            "ask"
+        } else {
+            "deny"
+        }
     }
 
     fn with_command(name: &str, command: &str) -> String {
@@ -635,10 +810,20 @@ mod tests {
                 "permissionDecision": outside_cwd_verdict(),
                 "permissionDecisionReason": "Deletion must stay inside the current directory."}})
         );
-        assert_eq!(run.stdout.matches('\n').count(), 1, "one decision, one line");
-        assert!(run.stderr.is_empty(), "a verified deny needs no breadcrumb: {}", run.stderr);
+        assert_eq!(
+            run.stdout.matches('\n').count(),
+            1,
+            "one decision, one line"
+        );
+        assert!(
+            run.stderr.is_empty(),
+            "a verified deny needs no breadcrumb: {}",
+            run.stderr
+        );
         // The report was still attempted, carries the decision, and its failure changed nothing.
-        let [line] = run.sent.as_slice() else { panic!("one report: {:?}", run.sent) };
+        let [line] = run.sent.as_slice() else {
+            panic!("one report: {:?}", run.sent)
+        };
         let report = parse_line(line);
         assert_eq!(report["state"], "working");
         let event = &report["guardEvent"];
@@ -672,16 +857,36 @@ mod tests {
 
     #[test]
     fn ordinary_tool_calls_print_nothing_and_never_probe_git() {
-        let panicking = |_: &std::path::Path| -> Option<bool> { panic!("ordinary calls never spawn git") };
-        for command in ["ls -la", "cargo test --workspace", "git status", "git log --oneline", "git diff"] {
-            let payload: Value = serde_json::from_str(&with_command("claude-PreToolUse", command)).unwrap();
+        let panicking =
+            |_: &std::path::Path| -> Option<bool> { panic!("ordinary calls never spawn git") };
+        for command in [
+            "ls -la",
+            "cargo test --workspace",
+            "git status",
+            "git log --oneline",
+            "git diff",
+        ] {
+            let payload: Value =
+                serde_json::from_str(&with_command("claude-PreToolUse", command)).unwrap();
             assert_eq!(
-                load_and_evaluate("claude", "PreToolUse", &payload, &socket_env, NOW_MS, &panicking),
+                load_and_evaluate(
+                    "claude",
+                    "PreToolUse",
+                    &payload,
+                    &socket_env,
+                    NOW_MS,
+                    &panicking
+                ),
                 None,
                 "{command}"
             );
         }
-        let run = run_offline("claude", "PreToolUse", fixture("claude-PreToolUse"), &socket_env);
+        let run = run_offline(
+            "claude",
+            "PreToolUse",
+            fixture("claude-PreToolUse"),
+            &socket_env,
+        );
         assert!(run.stdout.is_empty() && run.stderr.is_empty());
         assert!(parse_line(&run.sent[0]).get("guardEvent").is_none());
     }
@@ -693,10 +898,24 @@ mod tests {
             probes.set(probes.get() + 1);
             Some(true)
         };
-        let payload: Value =
-            serde_json::from_str(&with_command("claude-PreToolUse", "git reset --hard && git clean -fd")).unwrap();
-        let decision = load_and_evaluate("claude", "PreToolUse", &payload, &socket_env, NOW_MS, &dirty).unwrap();
-        assert_eq!(decision.action, crate::ssh::helper_runtime::agent_guard_core::GuardAction::Deny);
+        let payload: Value = serde_json::from_str(&with_command(
+            "claude-PreToolUse",
+            "git reset --hard && git clean -fd",
+        ))
+        .unwrap();
+        let decision = load_and_evaluate(
+            "claude",
+            "PreToolUse",
+            &payload,
+            &socket_env,
+            NOW_MS,
+            &dirty,
+        )
+        .unwrap();
+        assert_eq!(
+            decision.action,
+            crate::ssh::helper_runtime::agent_guard_core::GuardAction::Deny
+        );
         assert_eq!(decision.rule_id.as_deref(), Some("baseline.dirty_primary"));
         assert_eq!(probes.get(), 1, "one probe per directory");
     }
@@ -711,42 +930,91 @@ mod tests {
             "FERRYX_GUARD_SNAPSHOT" => Some(snapshot_path.clone()),
             other => socket_env(other),
         };
-        let run = run_offline("claude", "PreToolUse", fixture("claude-PreToolUse-deny"), &env);
+        let run = run_offline(
+            "claude",
+            "PreToolUse",
+            fixture("claude-PreToolUse-deny"),
+            &env,
+        );
         let printed: Value = serde_json::from_str(run.stdout.trim_end()).unwrap();
-        assert_eq!(printed["hookSpecificOutput"]["permissionDecision"], outside_cwd_verdict());
-        assert!(run.stderr.contains("policy degraded (SNAPSHOT_PARSE_ERROR)"), "{}", run.stderr);
+        assert_eq!(
+            printed["hookSpecificOutput"]["permissionDecision"],
+            outside_cwd_verdict()
+        );
+        assert!(
+            run.stderr
+                .contains("policy degraded (SNAPSHOT_PARSE_ERROR)"),
+            "{}",
+            run.stderr
+        );
         let report: AgentStateReport = serde_json::from_str(run.sent[0].trim()).unwrap();
-        assert_eq!(report.degraded_policy_reason.as_deref(), Some("SNAPSHOT_PARSE_ERROR"));
-        assert_eq!(parse_line(&run.sent[0])["guardEvent"]["degradedPolicyReason"], "SNAPSHOT_PARSE_ERROR");
+        assert_eq!(
+            report.degraded_policy_reason.as_deref(),
+            Some("SNAPSHOT_PARSE_ERROR")
+        );
+        assert_eq!(
+            parse_line(&run.sent[0])["guardEvent"]["degradedPolicyReason"],
+            "SNAPSHOT_PARSE_ERROR"
+        );
         // A degraded policy is reported even on a call the baseline allows.
         let allowed = run_offline("claude", "PreToolUse", fixture("claude-PreToolUse"), &env);
         assert!(allowed.stdout.is_empty());
         let report: AgentStateReport = serde_json::from_str(allowed.sent[0].trim()).unwrap();
-        assert_eq!(report.degraded_policy_reason.as_deref(), Some("SNAPSHOT_PARSE_ERROR"));
+        assert_eq!(
+            report.degraded_policy_reason.as_deref(),
+            Some("SNAPSHOT_PARSE_ERROR")
+        );
         assert!(parse_line(&allowed.sent[0]).get("guardEvent").is_none());
     }
 
     #[test]
     fn unverified_agents_get_a_warning_and_no_guessed_deny_output() {
         let cases = [
-            ("codex", "PreToolUse", with_command("codex-PreToolUse", "rm -rf /etc")),
-            ("grok", "PreToolUse", with_command("grok-PreToolUse", "rm -rf /etc")),
-            ("crush", "PreToolUse", with_command("crush-PreToolUse", "rm -rf /etc")),
+            (
+                "codex",
+                "PreToolUse",
+                with_command("codex-PreToolUse", "rm -rf /etc"),
+            ),
+            (
+                "grok",
+                "PreToolUse",
+                with_command("grok-PreToolUse", "rm -rf /etc"),
+            ),
+            (
+                "crush",
+                "PreToolUse",
+                with_command("crush-PreToolUse", "rm -rf /etc"),
+            ),
             ("cursor", "beforeShellExecution", {
-                let mut payload: Value = serde_json::from_str(fixture("cursor-beforeShellExecution")).unwrap();
+                let mut payload: Value =
+                    serde_json::from_str(fixture("cursor-beforeShellExecution")).unwrap();
                 payload["command"] = Value::from("rm -rf /etc");
                 payload.to_string()
             }),
         ];
         for (agent, event, stdin) in cases {
-            assert_eq!(deny_protocol(agent, event), Some(ProviderDenyProtocol::UnverifiedWarnOnly));
+            assert_eq!(
+                deny_protocol(agent, event),
+                Some(ProviderDenyProtocol::UnverifiedWarnOnly)
+            );
             let run = run_offline(agent, event, &stdin, &socket_env);
             assert_eq!(run.code, 0);
-            assert!(run.stdout.is_empty(), "{agent} {event} printed {}", run.stdout);
-            assert!(run.stderr.contains("not enforced"), "{agent} {event}: {}", run.stderr);
+            assert!(
+                run.stdout.is_empty(),
+                "{agent} {event} printed {}",
+                run.stdout
+            );
+            assert!(
+                run.stderr.contains("not enforced"),
+                "{agent} {event}: {}",
+                run.stderr
+            );
             let event_json = &parse_line(&run.sent[0])["guardEvent"];
             assert_eq!(event_json["enforced"], false, "{agent} {event}");
-            assert!(matches!(event_json["action"].as_str(), Some("deny" | "ask")), "{agent} {event}");
+            assert!(
+                matches!(event_json["action"].as_str(), Some("deny" | "ask")),
+                "{agent} {event}"
+            );
         }
         // Only claude's PreToolUse has a measured deny contract.
         assert_eq!(
@@ -758,7 +1026,10 @@ mod tests {
         let mut shell: Value = serde_json::from_str(fixture("cursor-preToolUse")).unwrap();
         shell["tool_name"] = Value::from("Shell");
         shell["tool_input"] = serde_json::json!({"command": "rm -rf /etc"});
-        assert_eq!(decide_clean("cursor", "preToolUse", &shell, &socket_env), None);
+        assert_eq!(
+            decide_clean("cursor", "preToolUse", &shell, &socket_env),
+            None
+        );
     }
 
     #[test]
@@ -773,13 +1044,21 @@ mod tests {
             ("claude", fixture("claude-PreToolUse-deny").to_owned()),
             ("grok", with_command("grok-PreToolUse", "rm -rf /etc")),
         ] {
-            let invocation =
-                HookInvocation { agent, event: "PreToolUse", stdin: stdin.as_bytes(), env: &grok, now_ms: NOW_MS };
+            let invocation = HookInvocation {
+                agent,
+                event: "PreToolUse",
+                stdin: stdin.as_bytes(),
+                env: &grok,
+                now_ms: NOW_MS,
+            };
             let (mut stdout, mut stderr, mut sent) = (Vec::new(), Vec::new(), Vec::new());
             run_hook(
                 &invocation,
                 |_, _, _| None,
-                |agent: &str, event: &str, payload: &Value, env: &dyn Fn(&str) -> Option<String>| {
+                |agent: &str,
+                 event: &str,
+                 payload: &Value,
+                 env: &dyn Fn(&str) -> Option<String>| {
                     decisions += 1;
                     decide_clean(agent, event, payload, env)
                 },
@@ -800,14 +1079,29 @@ mod tests {
             .collect();
         assert_eq!(guard_events.len(), 1);
         assert_eq!(guard_events[0]["action"], outside_cwd_verdict());
-        assert!(outputs.iter().all(|(_, stdout, _)| stdout.is_empty()), "no double deny on stdout");
-        assert!(outputs[0].2.is_empty(), "the claude entry reports nothing inside grok");
+        assert!(
+            outputs.iter().all(|(_, stdout, _)| stdout.is_empty()),
+            "no double deny on stdout"
+        );
+        assert!(
+            outputs[0].2.is_empty(),
+            "the claude entry reports nothing inside grok"
+        );
     }
 
     #[test]
     fn pre_tool_use_never_asks_the_daemon_and_other_events_never_decide() {
         // run_offline panics if the context closure runs; PreToolUse must not reach it.
-        assert_eq!(run_offline("claude", "PreToolUse", fixture("claude-PreToolUse-deny"), &socket_env).code, 0);
+        assert_eq!(
+            run_offline(
+                "claude",
+                "PreToolUse",
+                fixture("claude-PreToolUse-deny"),
+                &socket_env
+            )
+            .code,
+            0
+        );
         for (agent, event, name) in [
             ("claude", "PostToolUse", "claude-PostToolUse"),
             ("claude", "Stop", "claude-Stop"),
@@ -824,7 +1118,11 @@ mod tests {
             run_hook(
                 &invocation,
                 |_, _, _| None,
-                |_: &str, _: &str, _: &Value, _: &dyn Fn(&str) -> Option<String>| -> Option<GuardDecisionOutput> {
+                |_: &str,
+                 _: &str,
+                 _: &Value,
+                 _: &dyn Fn(&str) -> Option<String>|
+                 -> Option<GuardDecisionOutput> {
                     panic!("{agent} {event} is not a pre-exec event")
                 },
                 |_, _| Ok(()),
@@ -862,11 +1160,21 @@ mod tests {
             assert!(!line.contains(secret), "{secret} leaked: {line}");
         }
         // The measured PostToolUse fixtures report a last action too; PreToolUse reports none.
-        let (_, line) =
-            prepare("claude", "PostToolUse", fixture("claude-PostToolUse").as_bytes(), &socket_env).unwrap();
+        let (_, line) = prepare(
+            "claude",
+            "PostToolUse",
+            fixture("claude-PostToolUse").as_bytes(),
+            &socket_env,
+        )
+        .unwrap();
         assert_eq!(parse_line(&line)["lastAction"], "Ran touch created.txt");
-        let (_, line) =
-            prepare("claude", "PreToolUse", fixture("claude-PreToolUse").as_bytes(), &socket_env).unwrap();
+        let (_, line) = prepare(
+            "claude",
+            "PreToolUse",
+            fixture("claude-PreToolUse").as_bytes(),
+            &socket_env,
+        )
+        .unwrap();
         assert!(parse_line(&line).get("lastAction").is_none());
     }
 
@@ -887,18 +1195,26 @@ mod tests {
         assert_eq!(files.len(), MAX_REPORT_FILES);
         assert_eq!(files[0], "lib.rs");
         assert_eq!(files[1], "src/file0.rs");
-        assert!(files.iter().all(|file| file.chars().count() <= MAX_REPORT_FILE_CHARS));
+        assert!(files
+            .iter()
+            .all(|file| file.chars().count() <= MAX_REPORT_FILE_CHARS));
         let mut unique = files.clone();
         unique.dedup();
         assert_eq!(unique, files);
-        assert_eq!(last_action(&payload).as_deref(), Some("Edited lib.rs and 31 more"));
+        assert_eq!(
+            last_action(&payload).as_deref(),
+            Some("Edited lib.rs and 31 more")
+        );
         // Patch tools name their files in headers; a read names none.
         let patch = serde_json::json!({
             "cwd": "/repo",
             "tool_name": "apply_patch",
             "tool_input": {"command": "*** Begin Patch\n*** Update File: /repo/a.rs\n*** Add File: b.rs\n*** End Patch"},
         });
-        assert_eq!(edited_files(&patch), vec!["a.rs".to_string(), "b.rs".to_string()]);
+        assert_eq!(
+            edited_files(&patch),
+            vec!["a.rs".to_string(), "b.rs".to_string()]
+        );
         let read = serde_json::json!({"tool_name": "Read", "tool_input": {"file_path": "/repo/protocol.rs"}});
         assert!(edited_files(&read).is_empty());
         assert_eq!(last_action(&read).as_deref(), Some("Read protocol.rs"));
@@ -910,15 +1226,25 @@ mod tests {
             redact_secrets("API_KEY=sk-1 GITHUB_TOKEN=ghp_2 cargo test"),
             "API_KEY=*** GITHUB_TOKEN=*** cargo test"
         );
-        assert_eq!(redact_secrets("login --password hunter2 --user me"), "login --password *** --user me");
+        assert_eq!(
+            redact_secrets("login --password hunter2 --user me"),
+            "login --password *** --user me"
+        );
         assert_eq!(
             redact_secrets("curl -H 'Authorization: Bearer abc' https://u:p@host/x"),
             "curl -H 'Authorization: Bearer *** https://***@host/x"
         );
-        assert_eq!(redact_secrets("git push https://host/repo.git"), "git push https://host/repo.git");
+        assert_eq!(
+            redact_secrets("git push https://host/repo.git"),
+            "git push https://host/repo.git"
+        );
         // The guard's command summary is redacted and bounded too.
-        let command = format!("DB_PASSWORD=pw123 rm -rf /etc {}", "y".repeat(2 * MAX_DETAIL_CHARS));
-        let payload: Value = serde_json::from_str(&with_command("claude-PreToolUse-deny", &command)).unwrap();
+        let command = format!(
+            "DB_PASSWORD=pw123 rm -rf /etc {}",
+            "y".repeat(2 * MAX_DETAIL_CHARS)
+        );
+        let payload: Value =
+            serde_json::from_str(&with_command("claude-PreToolUse-deny", &command)).unwrap();
         let decision = decide_clean("claude", "PreToolUse", &payload, &socket_env).unwrap();
         assert!(!decision.summary.contains("pw123"));
         assert_eq!(decision.summary.chars().count(), MAX_DETAIL_CHARS);

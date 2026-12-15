@@ -202,7 +202,11 @@ impl VtUnitSplitter {
                 sequence = sequence.or(self.text_mark.map(|mark| mark.sequence));
             }
         }
-        Pending { bytes, sequence, parts }
+        Pending {
+            bytes,
+            sequence,
+            parts,
+        }
     }
 
     /// Length of [`Self::pending`]'s bytes without building them. The same sum, byte for byte,
@@ -410,7 +414,10 @@ impl VtUnitSplitter {
         if bytes.is_empty() {
             return;
         }
-        let role = self.discarded_role.take().unwrap_or_else(|| self.adjusted_role(&bytes, dropped));
+        let role = self
+            .discarded_role
+            .take()
+            .unwrap_or_else(|| self.adjusted_role(&bytes, dropped));
         match self.transmission {
             Transmission::Idle => match role {
                 Continuation::Opens => {
@@ -433,13 +440,15 @@ impl VtUnitSplitter {
             Transmission::Open => match role {
                 Continuation::Opens | Continuation::Continues => {
                     if let Some(mark) = mark {
-                        self.group_parts.push((self.group.len(), mark.order, mark.sequence));
+                        self.group_parts
+                            .push((self.group.len(), mark.order, mark.sequence));
                     }
                     self.extend_group(&bytes, dropped);
                 }
                 Continuation::Closes => {
                     if let Some(mark) = mark {
-                        self.group_parts.push((self.group.len(), mark.order, mark.sequence));
+                        self.group_parts
+                            .push((self.group.len(), mark.order, mark.sequence));
                     }
                     self.extend_group(&bytes, dropped);
                     self.close_group(out);
@@ -781,7 +790,10 @@ mod tests {
         harness.feed(b"\x1b_Gm=1;BB");
         let pending = harness.pending();
         assert_eq!(pending.sequence, Some(2));
-        assert_eq!(pending.bytes.windows(3).filter(|w| *w == b"\x1b_G").count(), 2);
+        assert_eq!(
+            pending.bytes.windows(3).filter(|w| *w == b"\x1b_G").count(),
+            2
+        );
     }
 
     #[test]
@@ -806,8 +818,14 @@ mod tests {
             .iter()
             .find(|unit| unit.kind == UnitKind::Image)
             .expect("image unit");
-        assert!(image.order < text[0].order, "stream order must be preserved");
-        assert_eq!(image.bytes.windows(3).filter(|w| *w == b"\x1b_G").count(), 2);
+        assert!(
+            image.order < text[0].order,
+            "stream order must be preserved"
+        );
+        assert_eq!(
+            image.bytes.windows(3).filter(|w| *w == b"\x1b_G").count(),
+            2
+        );
     }
 
     #[test]
@@ -824,7 +842,11 @@ mod tests {
         assert_eq!(harness.units[0].bytes, b"pre");
         assert_eq!(harness.units[1].kind, UnitKind::Image);
         assert_eq!(
-            harness.units[1].bytes.windows(3).filter(|w| *w == b"\x1b_G").count(),
+            harness.units[1]
+                .bytes
+                .windows(3)
+                .filter(|w| *w == b"\x1b_G")
+                .count(),
             3
         );
         assert_eq!(harness.units[2].bytes, b"post");
@@ -852,7 +874,10 @@ mod tests {
             .iter()
             .find(|unit| unit.kind == UnitKind::Image)
             .expect("image closed without m=0");
-        assert_eq!(image.bytes.windows(3).filter(|w| *w == b"\x1b_G").count(), 2);
+        assert_eq!(
+            image.bytes.windows(3).filter(|w| *w == b"\x1b_G").count(),
+            2
+        );
         assert!(harness.retained().ends_with(b"tail"));
     }
 
@@ -862,7 +887,11 @@ mod tests {
         harness.feed(b"\x1b]1337;MultipartFile=name=a\x1b\\\x1b]1337;FilePart=AAAA\x1b\\\x1b]1337;FileEnd\x1b\\x");
         assert_eq!(harness.units[0].kind, UnitKind::Image);
         assert_eq!(
-            harness.units[0].bytes.windows(5).filter(|w| *w == b"\x1b]133").count(),
+            harness.units[0]
+                .bytes
+                .windows(5)
+                .filter(|w| *w == b"\x1b]133")
+                .count(),
             3
         );
         assert_eq!(harness.units[1].bytes, b"x");
@@ -908,7 +937,10 @@ mod tests {
         harness.feed(&oversized);
         let pending = harness.pending();
         assert!(pending.bytes.ends_with(b"\x1b["));
-        assert!(!pending.parts.is_empty(), "pending.parts must not be empty for CsiDiscard with empty text");
+        assert!(
+            !pending.parts.is_empty(),
+            "pending.parts must not be empty for CsiDiscard with empty text"
+        );
         assert_eq!(pending.sequence, Some(1));
     }
 
@@ -943,19 +975,40 @@ mod tests {
         let mut harness = Harness::new(128);
         assert_eq!(harness.splitter.pending_len(), 0);
         harness.feed(b"partial text");
-        assert_eq!(harness.splitter.pending_len(), harness.pending().bytes.len());
+        assert_eq!(
+            harness.splitter.pending_len(),
+            harness.pending().bytes.len()
+        );
         harness.feed(b"\x1b_Ga=T,f=24,m=1;AAAA\x1b\\");
-        assert_eq!(harness.splitter.pending_len(), harness.pending().bytes.len());
+        assert_eq!(
+            harness.splitter.pending_len(),
+            harness.pending().bytes.len()
+        );
         harness.feed(b"\x1b_Gm=1;BBB");
-        assert_eq!(harness.splitter.pending_len(), harness.pending().bytes.len());
+        assert_eq!(
+            harness.splitter.pending_len(),
+            harness.pending().bytes.len()
+        );
         harness.feed(b"\x1b]1337;File=name=a:");
-        assert_eq!(harness.splitter.pending_len(), harness.pending().bytes.len());
+        assert_eq!(
+            harness.splitter.pending_len(),
+            harness.pending().bytes.len()
+        );
         harness.feed(&[b'Q'; 512]);
-        assert_eq!(harness.splitter.pending_len(), harness.pending().bytes.len());
+        assert_eq!(
+            harness.splitter.pending_len(),
+            harness.pending().bytes.len()
+        );
         harness.feed(b"\x1b");
-        assert_eq!(harness.splitter.pending_len(), harness.pending().bytes.len());
+        assert_eq!(
+            harness.splitter.pending_len(),
+            harness.pending().bytes.len()
+        );
         harness.feed(b"\\");
-        assert_eq!(harness.splitter.pending_len(), harness.pending().bytes.len());
+        assert_eq!(
+            harness.splitter.pending_len(),
+            harness.pending().bytes.len()
+        );
 
         let mut csi = Harness::new(64);
         let mut oversized = b"\x1b[".to_vec();

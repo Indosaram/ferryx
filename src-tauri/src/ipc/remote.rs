@@ -240,10 +240,9 @@ pub async fn cmd_remote_status(
     manager: State<'_, Arc<RemoteGatewayManager>>,
 ) -> Result<RemoteGatewayStatusResponse, IpcError> {
     let local_ip = get_local_ip();
-    let local_insecure = crate::ipc::run_blocking(|| {
-        Ok(crate::remote::security_settings::active_insecure_modes())
-    })
-    .await?;
+    let local_insecure =
+        crate::ipc::run_blocking(|| Ok(crate::remote::security_settings::active_insecure_modes()))
+            .await?;
     let machine_attach_pubkey = crate::ipc::run_blocking(|| {
         crate::remote::attach_identity::load_or_generate_canonical_attach_identity()
             .map(|identity| identity.public_key)
@@ -549,7 +548,9 @@ pub(crate) async fn set_device_permission(
 ) -> Result<DeviceInfo, IpcError> {
     match &manager.inner {
         RemoteGatewayManagerInner::Daemon(client) => {
-            client.remote_set_device_permission(&device_id, permission).await
+            client
+                .remote_set_device_permission(&device_id, permission)
+                .await
         }
         RemoteGatewayManagerInner::State { state, .. } => {
             let auth = Arc::clone(&state.auth_manager);
@@ -685,10 +686,7 @@ fn sanitize_published_provider_session(
     }
     let transcript_path = session.transcript_path.as_deref().and_then(|path| {
         let trimmed = path.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > 4096
-            || trimmed.chars().any(char::is_control)
-        {
+        if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
             return None;
         }
         let path = std::path::Path::new(trimmed);
@@ -809,7 +807,9 @@ pub async fn cmd_remote_set_window_focused(
     focused: bool,
 ) -> Result<(), IpcError> {
     match &manager.inner {
-        RemoteGatewayManagerInner::Daemon(client) => client.remote_set_window_focused(focused).await,
+        RemoteGatewayManagerInner::Daemon(client) => {
+            client.remote_set_window_focused(focused).await
+        }
         RemoteGatewayManagerInner::State { state, .. } => {
             state.set_desktop_window_focused(focused);
             Ok(())

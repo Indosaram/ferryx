@@ -56,8 +56,7 @@ pub(super) fn members(group: i32) -> io::Result<Vec<i32>> {
 /// down between the directory read and the `stat` read, as `ESRCH`. Failing the inventory on
 /// either would turn a normal exit into a failed Git command.
 fn process_vanished(error: &io::Error) -> bool {
-    matches!(error.kind(), io::ErrorKind::NotFound)
-        || error.raw_os_error() == Some(libc::ESRCH)
+    matches!(error.kind(), io::ErrorKind::NotFound) || error.raw_os_error() == Some(libc::ESRCH)
 }
 
 #[cfg(target_os = "linux")]
@@ -156,7 +155,11 @@ mod tests {
         assert!(process_vanished(&io::Error::from_raw_os_error(libc::ESRCH)));
         assert!(process_vanished(&io::Error::from(io::ErrorKind::NotFound)));
         // A real inventory failure must still reach the caller.
-        assert!(!process_vanished(&io::Error::from_raw_os_error(libc::EACCES)));
-        assert!(!process_vanished(&io::Error::from_raw_os_error(libc::EMFILE)));
+        assert!(!process_vanished(&io::Error::from_raw_os_error(
+            libc::EACCES
+        )));
+        assert!(!process_vanished(&io::Error::from_raw_os_error(
+            libc::EMFILE
+        )));
     }
 }

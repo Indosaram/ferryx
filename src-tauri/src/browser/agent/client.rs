@@ -67,9 +67,11 @@ pub fn load_auth(dir: &Path, explicit: Option<&str>) -> Result<Option<Controller
     let id = match explicit {
         Some(id) => id.trim().to_string(),
         None => match std::fs::read(dir.join("default.json")) {
-            Ok(bytes) => serde_json::from_slice::<DefaultSelection>(&bytes)
-                .map_err(|error| format!("unreadable controller selection: {error}"))?
-                .id,
+            Ok(bytes) => {
+                serde_json::from_slice::<DefaultSelection>(&bytes)
+                    .map_err(|error| format!("unreadable controller selection: {error}"))?
+                    .id
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.to_string()),
         },
@@ -79,16 +81,28 @@ pub fn load_auth(dir: &Path, explicit: Option<&str>) -> Result<Option<Controller
     }
     let bytes = std::fs::read(client_path(dir, &id))
         .map_err(|error| format!("controller {id} is not paired on this machine: {error}"))?;
-    let record: ClientRecord =
-        serde_json::from_slice(&bytes).map_err(|error| format!("unreadable controller {id}: {error}"))?;
-    Ok(Some(ControllerAuth { id: record.id, secret: record.secret }))
+    let record: ClientRecord = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("unreadable controller {id}: {error}"))?;
+    Ok(Some(ControllerAuth {
+        id: record.id,
+        secret: record.secret,
+    }))
 }
 
 /// Writes the credential of a controller the desktop app paired for an agent it spawned
 /// ("Attach agent to this tab"), so that agent's `--controller <uuid>` finds it. The default
 /// selection is left alone: the attached agent names its controller explicitly.
-pub fn store_attached_credential(dir: &Path, id: &str, label: &str, secret: &str) -> std::io::Result<()> {
-    let record = ClientRecord { id: id.to_string(), label: label.to_string(), secret: secret.to_string() };
+pub fn store_attached_credential(
+    dir: &Path,
+    id: &str,
+    label: &str,
+    secret: &str,
+) -> std::io::Result<()> {
+    let record = ClientRecord {
+        id: id.to_string(),
+        label: label.to_string(),
+        secret: secret.to_string(),
+    };
     let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
     write_private(&client_path(dir, id), &bytes)
 }
@@ -101,7 +115,9 @@ pub fn new_controller_secret() -> String {
 /// Picks the `--controller <uuid>` option out of browser arguments.
 pub fn take_controller_option(args: &mut Vec<String>) -> Result<Option<String>, String> {
     let Some(index) = args.iter().position(|arg| arg == "--controller") else {
-        return Ok(std::env::var("FERRYX_BROWSER_CONTROLLER").ok().filter(|value| !value.trim().is_empty()));
+        return Ok(std::env::var("FERRYX_BROWSER_CONTROLLER")
+            .ok()
+            .filter(|value| !value.trim().is_empty()));
     };
     let value = args
         .get(index + 1)
@@ -115,16 +131,25 @@ pub fn take_controller_option(args: &mut Vec<String>) -> Result<Option<String>, 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControllersCommand {
-    Pair { label: String },
+    Pair {
+        label: String,
+    },
     List,
-    Grant { origin: Option<String>, scopes: Vec<GrantScope>, tool: Option<String>, path: Option<String> },
+    Grant {
+        origin: Option<String>,
+        scopes: Vec<GrantScope>,
+        tool: Option<String>,
+        path: Option<String>,
+    },
     Revoke,
 }
 
 pub const CONTROLLERS_USAGE: &str = "expected `ferryx browser controllers <pair --name <label>|list|grant (--origin <url|*.domain|*> --scopes read,interact[,eval] | --tool <browser.tool> [--path <file>])|revoke> [--controller <uuid>]`";
 
 fn option(args: &[String], name: &str) -> Result<Option<String>, String> {
-    let Some(index) = args.iter().position(|arg| arg == name) else { return Ok(None) };
+    let Some(index) = args.iter().position(|arg| arg == name) else {
+        return Ok(None);
+    };
     args.get(index + 1)
         .filter(|value| !value.starts_with("--"))
         .cloned()
@@ -136,7 +161,8 @@ fn option(args: &[String], name: &str) -> Result<Option<String>, String> {
 pub fn parse_controllers(args: &[String]) -> Result<ControllersCommand, String> {
     match args.first().map(String::as_str) {
         Some("pair") => Ok(ControllersCommand::Pair {
-            label: option(args, "--name")?.ok_or_else(|| "missing required option --name".to_string())?,
+            label: option(args, "--name")?
+                .ok_or_else(|| "missing required option --name".to_string())?,
         }),
         Some("list") => Ok(ControllersCommand::List),
         Some("revoke") => Ok(ControllersCommand::Revoke),
@@ -148,8 +174,10 @@ pub fn parse_controllers(args: &[String]) -> Result<ControllersCommand, String> 
                 .map(|list| {
                     list.split(',')
                         .map(|scope| {
-                            serde_json::from_value::<GrantScope>(serde_json::Value::String(scope.trim().to_string()))
-                                .map_err(|_| format!("unknown scope `{scope}` (read, interact, eval)"))
+                            serde_json::from_value::<GrantScope>(serde_json::Value::String(
+                                scope.trim().to_string(),
+                            ))
+                            .map_err(|_| format!("unknown scope `{scope}` (read, interact, eval)"))
                         })
                         .collect::<Result<Vec<_>, _>>()
                 })
@@ -157,9 +185,19 @@ pub fn parse_controllers(args: &[String]) -> Result<ControllersCommand, String> 
                 .unwrap_or_default();
             match (&origin, &tool) {
                 (Some(_), None) if !scopes.is_empty() && path.is_none() => {
-                    Ok(ControllersCommand::Grant { origin, scopes, tool, path })
+                    Ok(ControllersCommand::Grant {
+                        origin,
+                        scopes,
+                        tool,
+                        path,
+                    })
                 }
-                (None, Some(_)) => Ok(ControllersCommand::Grant { origin, scopes, tool, path }),
+                (None, Some(_)) => Ok(ControllersCommand::Grant {
+                    origin,
+                    scopes,
+                    tool,
+                    path,
+                }),
                 _ => Err(CONTROLLERS_USAGE.into()),
             }
         }
@@ -195,16 +233,27 @@ where
     let dir = store_dir().ok_or_else(|| "cannot locate the Ferryx data directory".to_string())?;
     let auth = || -> Result<ControllerAuth, String> {
         load_auth(&dir, explicit)?.ok_or_else(|| {
-            format!("no paired browser controller: run `{}`", super::protocol::PAIRING_COMMAND)
+            format!(
+                "no paired browser controller: run `{}`",
+                super::protocol::PAIRING_COMMAND
+            )
         })
     };
     match command {
         ControllersCommand::Pair { label } => {
-            let record = ClientRecord { id: uuid::Uuid::new_v4().to_string(), label: label.clone(), secret: new_secret() };
+            let record = ClientRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                label: label.clone(),
+                secret: new_secret(),
+            };
             let path = client_path(&dir, &record.id);
             let bytes = serde_json::to_vec_pretty(&record).map_err(|error| error.to_string())?;
             write_private(&path, &bytes).map_err(|error| error.to_string())?;
-            let request = AgentRequest::Pair { id: record.id.clone(), label, secret: record.secret.clone() };
+            let request = AgentRequest::Pair {
+                id: record.id.clone(),
+                label,
+                secret: record.secret.clone(),
+            };
             let approval = match send(None, request).await? {
                 AgentResponse::Pending { approval_id } => approval_id,
                 other => {
@@ -213,12 +262,25 @@ where
                 }
             };
             eprintln!("waiting for approval in the Ferryx app (request {approval})");
-            match send(None, AgentRequest::Await { approval_id: approval }).await? {
+            match send(
+                None,
+                AgentRequest::Await {
+                    approval_id: approval,
+                },
+            )
+            .await?
+            {
                 AgentResponse::Resolved { resolution } if resolution.starts_with("approve") => {
-                    let selection = serde_json::to_vec(&DefaultSelection { id: record.id.clone() })
+                    let selection = serde_json::to_vec(&DefaultSelection {
+                        id: record.id.clone(),
+                    })
+                    .map_err(|error| error.to_string())?;
+                    write_private(&dir.join("default.json"), &selection)
                         .map_err(|error| error.to_string())?;
-                    write_private(&dir.join("default.json"), &selection).map_err(|error| error.to_string())?;
-                    Ok(serde_json::json!({ "type": "paired", "controllerId": record.id }).to_string())
+                    Ok(
+                        serde_json::json!({ "type": "paired", "controllerId": record.id })
+                            .to_string(),
+                    )
                 }
                 AgentResponse::Resolved { resolution } => {
                     let _ = std::fs::remove_file(&path);
@@ -230,22 +292,45 @@ where
                 }
             }
         }
-        ControllersCommand::Grant { origin, scopes, tool, path } => {
+        ControllersCommand::Grant {
+            origin,
+            scopes,
+            tool,
+            path,
+        } => {
             let auth = auth()?;
             // The app matches the path exactly against the file command's, which this CLI
             // anchors to its working directory, so a relative path is anchored the same way.
             let path = path.map(|path| {
-                std::path::absolute(&path).map_or(path, |absolute| absolute.to_string_lossy().into_owned())
+                std::path::absolute(&path)
+                    .map_or(path, |absolute| absolute.to_string_lossy().into_owned())
             });
-            let approval = match send(Some(auth.clone()), AgentRequest::Grant { origin, scopes, tool, path }).await? {
+            let approval = match send(
+                Some(auth.clone()),
+                AgentRequest::Grant {
+                    origin,
+                    scopes,
+                    tool,
+                    path,
+                },
+            )
+            .await?
+            {
                 AgentResponse::Pending { approval_id } => approval_id,
                 other => return Err(response_error(other)),
             };
             eprintln!("waiting for approval in the Ferryx app (request {approval})");
-            match send(Some(auth), AgentRequest::Await { approval_id: approval }).await? {
-                AgentResponse::Resolved { resolution } => {
-                    Ok(serde_json::json!({ "type": "grant", "resolution": resolution }).to_string())
-                }
+            match send(
+                Some(auth),
+                AgentRequest::Await {
+                    approval_id: approval,
+                },
+            )
+            .await?
+            {
+                AgentResponse::Resolved { resolution } => Ok(
+                    serde_json::json!({ "type": "grant", "resolution": resolution }).to_string(),
+                ),
                 other => Err(response_error(other)),
             }
         }
@@ -259,9 +344,9 @@ where
                 // The local record stays: later commands get BROWSER_CONTROLLER_REVOKED from the
                 // app instead of silently falling back to an unpaired request. Pairing again
                 // replaces the default selection.
-                AgentResponse::Revoked => {
-                    Ok(serde_json::json!({ "type": "revoked", "controllerId": auth.id }).to_string())
-                }
+                AgentResponse::Revoked => Ok(
+                    serde_json::json!({ "type": "revoked", "controllerId": auth.id }).to_string(),
+                ),
                 other => Err(response_error(other)),
             }
         }
@@ -280,10 +365,18 @@ mod tests {
     fn controllers_commands_parse() {
         assert_eq!(
             parse_controllers(&args(&["pair", "--name", "qa-a"])),
-            Ok(ControllersCommand::Pair { label: "qa-a".into() })
+            Ok(ControllersCommand::Pair {
+                label: "qa-a".into()
+            })
         );
         assert_eq!(
-            parse_controllers(&args(&["grant", "--origin", "http://127.0.0.1:18761", "--scopes", "read,interact"])),
+            parse_controllers(&args(&[
+                "grant",
+                "--origin",
+                "http://127.0.0.1:18761",
+                "--scopes",
+                "read,interact"
+            ])),
             Ok(ControllersCommand::Grant {
                 origin: Some("http://127.0.0.1:18761".into()),
                 scopes: vec![GrantScope::Read, GrantScope::Interact],
@@ -292,7 +385,13 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_controllers(&args(&["grant", "--tool", "browser.screenshot", "--path", "/tmp/a.png"])),
+            parse_controllers(&args(&[
+                "grant",
+                "--tool",
+                "browser.screenshot",
+                "--path",
+                "/tmp/a.png"
+            ])),
             Ok(ControllersCommand::Grant {
                 origin: None,
                 scopes: Vec::new(),
@@ -300,9 +399,18 @@ mod tests {
                 path: Some("/tmp/a.png".into()),
             })
         );
-        assert!(parse_controllers(&args(&["grant", "--tool", "browser.screenshot", "--path"])).is_err());
+        assert!(
+            parse_controllers(&args(&["grant", "--tool", "browser.screenshot", "--path"])).is_err()
+        );
         assert!(parse_controllers(&args(&["grant", "--origin", "http://a.test"])).is_err());
-        assert!(parse_controllers(&args(&["grant", "--origin", "http://a.test", "--scopes", "admin"])).is_err());
+        assert!(parse_controllers(&args(&[
+            "grant",
+            "--origin",
+            "http://a.test",
+            "--scopes",
+            "admin"
+        ]))
+        .is_err());
         assert!(parse_controllers(&args(&["pair"])).is_err());
         assert!(parse_controllers(&args(&["dance"])).is_err());
     }
@@ -321,19 +429,36 @@ mod tests {
         let dir = temp.path();
         assert!(load_auth(dir, None).unwrap().is_none());
         let id = uuid::Uuid::new_v4().to_string();
-        let record = ClientRecord { id: id.clone(), label: "qa".into(), secret: new_secret() };
-        write_private(&client_path(dir, &id), &serde_json::to_vec(&record).unwrap()).unwrap();
-        assert_eq!(load_auth(dir, Some(&id)).unwrap().unwrap().secret, record.secret);
+        let record = ClientRecord {
+            id: id.clone(),
+            label: "qa".into(),
+            secret: new_secret(),
+        };
+        write_private(
+            &client_path(dir, &id),
+            &serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_auth(dir, Some(&id)).unwrap().unwrap().secret,
+            record.secret
+        );
         assert!(load_auth(dir, None).unwrap().is_none());
-        write_private(&dir.join("default.json"), &serde_json::to_vec(&DefaultSelection { id: id.clone() }).unwrap())
-            .unwrap();
+        write_private(
+            &dir.join("default.json"),
+            &serde_json::to_vec(&DefaultSelection { id: id.clone() }).unwrap(),
+        )
+        .unwrap();
         assert_eq!(load_auth(dir, None).unwrap().unwrap().id, id);
         assert!(load_auth(dir, Some("not-a-uuid")).is_err());
         assert!(load_auth(dir, Some(&uuid::Uuid::new_v4().to_string())).is_err());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(client_path(dir, &id)).unwrap().permissions().mode();
+            let mode = std::fs::metadata(client_path(dir, &id))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
         assert_eq!(new_secret().len(), 64);
@@ -348,6 +473,9 @@ mod tests {
         let secret = new_controller_secret();
         store_attached_credential(dir, &id, "Claude Code", &secret).unwrap();
         assert_eq!(load_auth(dir, Some(&id)).unwrap().unwrap().secret, secret);
-        assert!(load_auth(dir, None).unwrap().is_none(), "no default selection is written");
+        assert!(
+            load_auth(dir, None).unwrap().is_none(),
+            "no default selection is written"
+        );
     }
 }

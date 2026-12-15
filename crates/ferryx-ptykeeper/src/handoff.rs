@@ -130,21 +130,31 @@ impl HandoffClient {
         )?;
         client.capabilities = ack.payload["capabilities"]
             .as_array()
-            .map(|values| values.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
             .unwrap_or_default();
         Ok(client)
     }
 
     /// Whether the keeper serves `ACQUIRE_PTY` (an older keeper is paged with `REPLAY` instead).
     pub fn supports_handoff(&self) -> bool {
-        self.capabilities.iter().any(|c| c == crate::CAPABILITY_FD_HANDOFF)
+        self.capabilities
+            .iter()
+            .any(|c| c == crate::CAPABILITY_FD_HANDOFF)
     }
 
     fn call(&mut self, kind: Kind, payload: Value) -> Result<Frame, HandoffError> {
         let request_id = uuid::Uuid::new_v4().to_string();
         let sequence = self.next_sequence;
         self.next_sequence = self.next_sequence.wrapping_add(1);
-        protocol::send_frame(self.stream.as_raw_fd(), &Frame::new(kind, request_id.clone(), sequence, payload))?;
+        protocol::send_frame(
+            self.stream.as_raw_fd(),
+            &Frame::new(kind, request_id.clone(), sequence, payload),
+        )?;
         loop {
             let reply = protocol::recv_frame(self.stream.as_raw_fd())?;
             // Keeper-originated frames carry no request id; none is expected here, but one must not
@@ -154,8 +164,14 @@ impl HandoffClient {
             }
             if reply.kind == Kind::Error {
                 return Err(HandoffError::Refused {
-                    code: reply.payload["code"].as_str().unwrap_or_default().to_owned(),
-                    message: reply.payload["message"].as_str().unwrap_or_default().to_owned(),
+                    code: reply.payload["code"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    message: reply.payload["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
                 });
             }
             if reply.request_id != request_id {
@@ -171,7 +187,10 @@ impl HandoffClient {
     /// Acquires the session's PTY under `epoch` (the newest one this daemon attached with) and claims
     /// the writer role of its output log.
     pub fn acquire(&mut self, session_id: &str, epoch: u64) -> Result<DirectPty, HandoffError> {
-        let mut ack = self.call(Kind::AcquirePty, json!({ "sessionId": session_id, "epoch": epoch }))?;
+        let mut ack = self.call(
+            Kind::AcquirePty,
+            json!({ "sessionId": session_id, "epoch": epoch }),
+        )?;
         if ack.kind != Kind::AcquirePtyAck || ack.fds.len() != 2 {
             return Err(HandoffError::Protocol(format!(
                 "ACQUIRE_PTY answered {:?} with {} descriptors",
@@ -262,13 +281,23 @@ impl DirectPty {
 
     /// Waits for output, for any of `stops` to become readable, or for `timeout` (`None`: no
     /// timeout, so an idle PTY costs no wakeup), then reads once, straight into the shared log.
-    pub fn read_once(&mut self, stops: &[RawFd], timeout: Option<Duration>) -> Result<DirectRead, RawLogError> {
+    pub fn read_once(
+        &mut self,
+        stops: &[RawFd],
+        timeout: Option<Duration>,
+    ) -> Result<DirectRead, RawLogError> {
         let mut fds: Vec<libc::pollfd> = std::iter::once(self.master.as_raw_fd())
             .chain(stops.iter().copied())
-            .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
+            .map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            })
             .collect();
         // Rounded up, so a deadline is never reported as reached a fraction of a millisecond early.
-        let millis = timeout.map_or(-1, |timeout| timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32);
+        let millis = timeout.map_or(-1, |timeout| {
+            timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+        });
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
         // A keeper that took the PTY back also reads it, so this reader may never see the master
         // readable again: the writer epoch, not a read, is what tells it that it was fenced. Checked
@@ -287,7 +316,10 @@ impl DirectPty {
         if let Err(error) = self.log.raw_mut().set_read_in_progress(true) {
             return fenced_or(error);
         }
-        let meta = RecordMeta { seq: Some(head), ..RecordMeta::default() };
+        let meta = RecordMeta {
+            seq: Some(head),
+            ..RecordMeta::default()
+        };
         let master = self.master.as_raw_fd();
         let outcome = match self.log.raw_mut().begin_record(&meta, DIRECT_READ_BYTES) {
             Err(error) => return fenced_or(error),
@@ -298,14 +330,19 @@ impl DirectPty {
                     let n = n as usize;
                     let bytes = payload[..n].to_vec();
                     match slot.commit_through(n, head + n as u64) {
-                        Ok(_) => DirectRead::Data { offset: head, bytes },
+                        Ok(_) => DirectRead::Data {
+                            offset: head,
+                            bytes,
+                        },
                         Err(error) => return fenced_or(error),
                     }
                 } else if n == 0 {
                     DirectRead::Eof
                 } else {
                     match std::io::Error::last_os_error().kind() {
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => DirectRead::Idle,
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => {
+                            DirectRead::Idle
+                        }
                         // EIO is how a PTY master reports that the slave side closed.
                         _ => DirectRead::Eof,
                     }
@@ -369,7 +406,8 @@ impl DirectInput {
         while written < data.len() {
             let rest = &data[written..];
             // SAFETY: `rest` is a valid readable slice and the descriptor is owned by `self`.
-            let n = unsafe { libc::write(self.master.as_raw_fd(), rest.as_ptr().cast(), rest.len()) };
+            let n =
+                unsafe { libc::write(self.master.as_raw_fd(), rest.as_ptr().cast(), rest.len()) };
             if n >= 0 {
                 written += n as usize;
                 continue;
@@ -382,10 +420,18 @@ impl DirectInput {
                     if left.is_zero() {
                         return Err(DirectInputError::Io(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
-                            format!("the pty did not accept {} of {} bytes within {budget:?}", rest.len(), data.len()),
+                            format!(
+                                "the pty did not accept {} of {} bytes within {budget:?}",
+                                rest.len(),
+                                data.len()
+                            ),
                         )));
                     }
-                    let mut fd = libc::pollfd { fd: self.master.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+                    let mut fd = libc::pollfd {
+                        fd: self.master.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
                     let millis = left.as_millis().min(i32::MAX as u128) as i32;
                     // SAFETY: one valid pollfd.
                     unsafe { libc::poll(&mut fd, 1, millis) };

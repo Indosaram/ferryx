@@ -3,7 +3,9 @@ use crate::{
     daemon::client::DaemonClient,
     paired_host::{
         inventory::{HostView, MigrationReceipt},
-        service::{InventoryChangeEvent, MigrationRequest, PairRequest, RedeemGrantRequest, Result},
+        service::{
+            InventoryChangeEvent, MigrationRequest, PairRequest, RedeemGrantRequest, Result,
+        },
     },
 };
 use std::sync::Arc;
@@ -47,18 +49,47 @@ pub async fn cmd_retry_paired_session<R: tauri::Runtime>(
 ) -> std::result::Result<PairedSessionRetryResult, crate::ipc::IpcError> {
     use crate::daemon::protocol::DaemonResponse;
 
-    let res = daemon.retry_paired_session(backend_session_id.clone(), daemon_epoch.clone(), incarnation.clone()).await?;
+    let res = daemon
+        .retry_paired_session(
+            backend_session_id.clone(),
+            daemon_epoch.clone(),
+            incarnation.clone(),
+        )
+        .await?;
     let retry_res = match res {
         DaemonResponse::RetryPairedSessionResult {
-            admitted, owner_unavailable, stale_tuple, blocked, affirmative_exit, blocked_code,
-        } => PairedSessionRetryResult { admitted, owner_unavailable, stale_tuple, blocked, affirmative_exit, blocked_code, actor_identity: None },
-        other => return Err(crate::ipc::IpcError::internal(format!("Unexpected daemon response: {other:?}"))),
+            admitted,
+            owner_unavailable,
+            stale_tuple,
+            blocked,
+            affirmative_exit,
+            blocked_code,
+        } => PairedSessionRetryResult {
+            admitted,
+            owner_unavailable,
+            stale_tuple,
+            blocked,
+            affirmative_exit,
+            blocked_code,
+            actor_identity: None,
+        },
+        other => {
+            return Err(crate::ipc::IpcError::internal(format!(
+                "Unexpected daemon response: {other:?}"
+            )))
+        }
     };
 
-    let actor_identity = match daemon.paired_recovery_outcome(backend_session_id.clone()).await {
-        Ok(DaemonResponse::PairedRecoveryOutcomeResult { outcome: Some(outcome) })
-            if outcome.backend_session_id == backend_session_id &&
-                outcome.daemon_epoch == daemon_epoch && outcome.incarnation == incarnation => {
+    let actor_identity = match daemon
+        .paired_recovery_outcome(backend_session_id.clone())
+        .await
+    {
+        Ok(DaemonResponse::PairedRecoveryOutcomeResult {
+            outcome: Some(outcome),
+        }) if outcome.backend_session_id == backend_session_id
+            && outcome.daemon_epoch == daemon_epoch
+            && outcome.incarnation == incarnation =>
+        {
             let actor = PairedSessionActorIdentity {
                 backend_session_id: outcome.backend_session_id.clone(),
                 daemon_epoch: outcome.daemon_epoch.clone(),
@@ -72,22 +103,27 @@ pub async fn cmd_retry_paired_session<R: tauri::Runtime>(
             if outcome.state == "proxy_attached" {
                 if let (Some(generation), Ok(Some(descriptor))) = (
                     outcome.generation,
-                    daemon.paired_terminal_descriptor(backend_session_id.clone()).await,
+                    daemon
+                        .paired_terminal_descriptor(backend_session_id.clone())
+                        .await,
                 ) {
-                    let _ = app.emit("terminal_remote_status", serde_json::json!({
-                        "sessionId": backend_session_id,
-                        "state": "connected",
-                        "generation": generation,
-                        "failure": null,
-                        "replayGap": null,
-                        "descriptor": {
-                            "backendSessionId": backend_session_id,
-                            "hostId": descriptor.host_id,
-                            "target": descriptor.target,
-                            "incarnation": outcome.incarnation,
-                            "daemonEpoch": outcome.daemon_epoch,
-                        },
-                    }));
+                    let _ = app.emit(
+                        "terminal_remote_status",
+                        serde_json::json!({
+                            "sessionId": backend_session_id,
+                            "state": "connected",
+                            "generation": generation,
+                            "failure": null,
+                            "replayGap": null,
+                            "descriptor": {
+                                "backendSessionId": backend_session_id,
+                                "hostId": descriptor.host_id,
+                                "target": descriptor.target,
+                                "incarnation": outcome.incarnation,
+                                "daemonEpoch": outcome.daemon_epoch,
+                            },
+                        }),
+                    );
                 }
             }
             Some(actor)
@@ -95,7 +131,10 @@ pub async fn cmd_retry_paired_session<R: tauri::Runtime>(
         _ => None,
     };
     if let Some(actor_identity) = actor_identity {
-        return Ok(PairedSessionRetryResult { actor_identity: Some(actor_identity), ..retry_res });
+        return Ok(PairedSessionRetryResult {
+            actor_identity: Some(actor_identity),
+            ..retry_res
+        });
     }
 
     Ok(retry_res)
@@ -156,8 +195,14 @@ pub struct PairedHostReachabilityList {
 /// error, so the renderer falls back to the legacy `online` flag.
 pub async fn reachability_list_view(daemon: &DaemonClient) -> Result<PairedHostReachabilityList> {
     Ok(match daemon.paired_host_reachability_list().await? {
-        Some(entries) => PairedHostReachabilityList { supported: true, entries },
-        None => PairedHostReachabilityList { supported: false, entries: Vec::new() },
+        Some(entries) => PairedHostReachabilityList {
+            supported: true,
+            entries,
+        },
+        None => PairedHostReachabilityList {
+            supported: false,
+            entries: Vec::new(),
+        },
     })
 }
 
@@ -178,8 +223,14 @@ pub struct PairedHostPlatformList {
 
 pub async fn platform_list_view(daemon: &DaemonClient) -> Result<PairedHostPlatformList> {
     Ok(match daemon.paired_host_platform_list().await? {
-        Some(entries) => PairedHostPlatformList { supported: true, entries },
-        None => PairedHostPlatformList { supported: false, entries: Vec::new() },
+        Some(entries) => PairedHostPlatformList {
+            supported: true,
+            entries,
+        },
+        None => PairedHostPlatformList {
+            supported: false,
+            entries: Vec::new(),
+        },
     })
 }
 
@@ -203,8 +254,14 @@ pub struct PairedHostRouteList {
 /// the renderer keeps the transport label it showed before.
 pub async fn route_list_view(daemon: &DaemonClient) -> Result<PairedHostRouteList> {
     Ok(match daemon.paired_host_route_list().await? {
-        Some(entries) => PairedHostRouteList { supported: true, entries },
-        None => PairedHostRouteList { supported: false, entries: Vec::new() },
+        Some(entries) => PairedHostRouteList {
+            supported: true,
+            entries,
+        },
+        None => PairedHostRouteList {
+            supported: false,
+            entries: Vec::new(),
+        },
     })
 }
 
@@ -470,7 +527,6 @@ pub async fn cmd_paired_file_fetch<R: tauri::Runtime>(
         byte_length,
     })
 }
-
 
 #[cfg(feature = "desktop")]
 #[tauri::command]

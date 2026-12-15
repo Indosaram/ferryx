@@ -198,7 +198,9 @@ impl TestServer {
         let addr = listener.local_addr().unwrap();
         let mut tasks = tokio::task::JoinSet::new();
         tasks.spawn(async move {
-            axum::serve(listener, create_remote_router(state)).await.unwrap();
+            axum::serve(listener, create_remote_router(state))
+                .await
+                .unwrap();
         });
         Self { addr, tasks }
     }
@@ -267,8 +269,7 @@ impl MachineTestFixture {
                     .get(&workspace)
                     .ok_or_else(|| crate::ipc::IpcError::internal("workspace row missing"))?;
                 assert_eq!(
-                    row.repo_root,
-                    expected_root,
+                    row.repo_root, expected_root,
                     "registered workspace repo_root must match isolated test project directory"
                 );
 
@@ -326,7 +327,10 @@ impl MachineTestFixture {
         assert_eq!(status, 201, "failed to create machine session: {body}");
         let created: serde_json::Value = serde_json::from_str(&body).unwrap();
         let session_id = created["target"]["sessionId"].as_str().unwrap().to_string();
-        let epoch = created["target"]["daemonEpoch"].as_str().unwrap().to_string();
+        let epoch = created["target"]["daemonEpoch"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         Self {
             _root: root,
@@ -354,17 +358,28 @@ impl MachineTestFixture {
 async fn machine_socket_full_replay_strips_queries_but_preserves_cursor_requests() {
     let fixture = MachineTestFixture::new().await;
     let raw = b"T8_FULL_START\x1b[5n\x1b[c\x1b]11;?\x07\x1b[6n\x1b[?6n\x1b[1;1RT8_FULL_END";
-    fixture.owner.terminal_service().output_hub()
-        .publish(&fixture.session_id, raw.to_vec()).expect("publish full replay");
+    fixture
+        .owner
+        .terminal_service()
+        .output_hub()
+        .publish(&fixture.session_id, raw.to_vec())
+        .expect("publish full replay");
     let mut socket = open_ws(
         fixture.server.addr,
-        &format!("/api/v1/terminal/{}?daemonEpoch={}", fixture.session_id, fixture.epoch),
+        &format!(
+            "/api/v1/terminal/{}?daemonEpoch={}",
+            fixture.session_id, fixture.epoch
+        ),
         Some(&fixture.token),
-    ).await;
+    )
+    .await;
     let _ = read_attached_frame(&mut socket).await;
     let replay = read_binary_frame_matching(&mut socket, |bytes| {
-        bytes.windows(b"T8_FULL_END".len()).any(|part| part == b"T8_FULL_END")
-    }).await;
+        bytes
+            .windows(b"T8_FULL_END".len())
+            .any(|part| part == b"T8_FULL_END")
+    })
+    .await;
     let expected = b"T8_FULL_START\x1b[6n\x1b[?6n\x1b[1;1RT8_FULL_END";
     assert!(replay.windows(expected.len()).any(|part| part == expected));
     for query in [b"\x1b[5n".as_slice(), b"\x1b[c", b"\x1b]11;?\x07"] {
@@ -378,23 +393,40 @@ async fn machine_socket_full_replay_strips_queries_but_preserves_cursor_requests
 async fn machine_socket_delta_replay_preserves_split_utf8_and_device_queries() {
     let fixture = MachineTestFixture::new().await;
     let hub = fixture.owner.terminal_service().output_hub();
-    let lead = hub.publish(&fixture.session_id, vec![0xe2]).expect("publish lead").sequence;
+    let lead = hub
+        .publish(&fixture.session_id, vec![0xe2])
+        .expect("publish lead")
+        .sequence;
     let tail = b"\x82\xac\x1b[5nT8_DELTA_END";
-    hub.publish(&fixture.session_id, tail.to_vec()).expect("publish tail");
+    hub.publish(&fixture.session_id, tail.to_vec())
+        .expect("publish tail");
     let mut socket = open_ws(
         fixture.server.addr,
-        &format!("/api/v1/terminal/{}?daemonEpoch={}&afterSequence={lead}", fixture.session_id, fixture.epoch),
+        &format!(
+            "/api/v1/terminal/{}?daemonEpoch={}&afterSequence={lead}",
+            fixture.session_id, fixture.epoch
+        ),
         Some(&fixture.token),
-    ).await;
+    )
+    .await;
     let _ = read_attached_frame(&mut socket).await;
     let replay = read_binary_frame_matching(&mut socket, |bytes| {
-        bytes.windows(b"T8_DELTA_END".len()).any(|part| part == b"T8_DELTA_END")
-    }).await;
+        bytes
+            .windows(b"T8_DELTA_END".len())
+            .any(|part| part == b"T8_DELTA_END")
+    })
+    .await;
     assert!(replay.windows(tail.len()).any(|part| part == tail));
-    let position = replay.windows(tail.len()).position(|part| part == tail).expect("tail present");
+    let position = replay
+        .windows(tail.len())
+        .position(|part| part == tail)
+        .expect("tail present");
     let mut character = vec![0xe2];
     character.extend_from_slice(&replay[position..position + 2]);
-    assert_eq!(String::from_utf8(character).expect("valid UTF-8"), "\u{20ac}");
+    assert_eq!(
+        String::from_utf8(character).expect("valid UTF-8"),
+        "\u{20ac}"
+    );
     socket.close(None).await.expect("close socket");
     fixture.stop().await;
 }
@@ -428,7 +460,10 @@ async fn machine_terminal_rejects_malformed_render_and_geometry() {
 
     let status = ws_status(
         fixture.server.addr,
-        &format!("{base_path}?daemonEpoch={}&render=grid&cols=100&rows=40", fixture.epoch),
+        &format!(
+            "{base_path}?daemonEpoch={}&render=grid&cols=100&rows=40",
+            fixture.epoch
+        ),
         Some(&fixture.token),
     )
     .await;
@@ -452,7 +487,10 @@ async fn machine_terminal_rejects_malformed_render_and_geometry() {
 
     let status = ws_status(
         fixture.server.addr,
-        &format!("/api/v1/terminal/peer::{}?daemonEpoch={}&render=grid", fixture.session_id, fixture.epoch),
+        &format!(
+            "/api/v1/terminal/peer::{}?daemonEpoch={}&render=grid",
+            fixture.session_id, fixture.epoch
+        ),
         Some(&fixture.token),
     )
     .await;
@@ -468,22 +506,41 @@ async fn machine_terminal_grid_emits_initial_replay_and_live_grid() {
         .owner
         .terminal_service()
         .output_hub()
-        .publish(&fixture.session_id, b"\x1b[32mINITIAL_REPLAY_GRID\x1b[0m\r\n".to_vec())
+        .publish(
+            &fixture.session_id,
+            b"\x1b[32mINITIAL_REPLAY_GRID\x1b[0m\r\n".to_vec(),
+        )
         .expect("publish replay output");
 
     let mut socket = open_ws(
         fixture.server.addr,
-        &format!("/api/v1/terminal/{}?daemonEpoch={}&render=grid", fixture.session_id, fixture.epoch),
+        &format!(
+            "/api/v1/terminal/{}?daemonEpoch={}&render=grid",
+            fixture.session_id, fixture.epoch
+        ),
         Some(&fixture.token),
     )
     .await;
 
     let attached = read_attached_frame(&mut socket).await;
-    assert!(matches!(attached, Attached::Attached { cols: 80, rows: 24, .. }));
+    assert!(matches!(
+        attached,
+        Attached::Attached {
+            cols: 80,
+            rows: 24,
+            ..
+        }
+    ));
 
     let initial_frame = read_grid_frame_matching(&mut socket, |f| {
-        matches!(f, RemoteGridFrame::Grid { cols: 80, rows: 24, .. })
-            && frame_contains_text(f, "INITIAL_REPLAY_GRID")
+        matches!(
+            f,
+            RemoteGridFrame::Grid {
+                cols: 80,
+                rows: 24,
+                ..
+            }
+        ) && frame_contains_text(f, "INITIAL_REPLAY_GRID")
     })
     .await;
     assert!(frame_contains_text(&initial_frame, "INITIAL_REPLAY_GRID"));
@@ -492,19 +549,19 @@ async fn machine_terminal_grid_emits_initial_replay_and_live_grid() {
         .owner
         .terminal_service()
         .output_hub()
-        .publish(&fixture.session_id, b"\x1b[31mLIVE_GRID_OUTPUT\x1b[0m\r\n".to_vec())
+        .publish(
+            &fixture.session_id,
+            b"\x1b[31mLIVE_GRID_OUTPUT\x1b[0m\r\n".to_vec(),
+        )
         .expect("publish live output");
 
-    let live_frame = read_grid_frame_matching(&mut socket, |f| {
-        frame_contains_text(f, "LIVE_GRID_OUTPUT")
-    })
-    .await;
+    let live_frame =
+        read_grid_frame_matching(&mut socket, |f| frame_contains_text(f, "LIVE_GRID_OUTPUT")).await;
     assert!(frame_contains_text(&live_frame, "LIVE_GRID_OUTPUT"));
 
     let _ = socket.close(None).await;
     fixture.stop().await;
 }
-
 
 #[tokio::test]
 async fn machine_terminal_preserves_raw_mode_and_rejects_scroll() {
@@ -513,12 +570,18 @@ async fn machine_terminal_preserves_raw_mode_and_rejects_scroll() {
         .owner
         .terminal_service()
         .output_hub()
-        .publish(&fixture.session_id, b"\x1b[34mRAW_MODE_REPLAY\x1b[0m\r\n".to_vec())
+        .publish(
+            &fixture.session_id,
+            b"\x1b[34mRAW_MODE_REPLAY\x1b[0m\r\n".to_vec(),
+        )
         .expect("publish replay output");
 
     let mut socket = open_ws(
         fixture.server.addr,
-        &format!("/api/v1/terminal/{}?daemonEpoch={}", fixture.session_id, fixture.epoch),
+        &format!(
+            "/api/v1/terminal/{}?daemonEpoch={}",
+            fixture.session_id, fixture.epoch
+        ),
         Some(&fixture.token),
     )
     .await;
@@ -555,7 +618,10 @@ async fn machine_terminal_tags_only_acknowledgement_rejections() {
     let fixture = MachineTestFixture::new().await;
     let mut socket = open_ws(
         fixture.server.addr,
-        &format!("/api/v1/terminal/{}?daemonEpoch={}", fixture.session_id, fixture.epoch),
+        &format!(
+            "/api/v1/terminal/{}?daemonEpoch={}",
+            fixture.session_id, fixture.epoch
+        ),
         Some(&fixture.token),
     )
     .await;
@@ -571,7 +637,8 @@ async fn machine_terminal_tags_only_acknowledgement_rejections() {
     assert_eq!(error["code"], "INVALID_CONTROL_OR_GENERATION");
     assert_eq!(error["op"], "acknowledgeAgentOutcome");
 
-    let stale_resize = serde_json::json!({"type": "resize", "generation": stale, "cols": 80, "rows": 24});
+    let stale_resize =
+        serde_json::json!({"type": "resize", "generation": stale, "cols": 80, "rows": 24});
     socket
         .send(Message::Text(stale_resize.to_string().into()))
         .await
@@ -598,7 +665,8 @@ async fn machine_grid_controller_fencing_and_revocation() {
     let Attached::Attached { generation, .. } = attached;
     let gen_str = generation.0.to_string();
 
-    let _ = read_grid_frame_matching(&mut socket_a, |f| matches!(f, RemoteGridFrame::Grid { .. })).await;
+    let _ = read_grid_frame_matching(&mut socket_a, |f| matches!(f, RemoteGridFrame::Grid { .. }))
+        .await;
 
     let status_b = ws_status(fixture.server.addr, &path, Some(&fixture.other_token)).await;
     assert_eq!(status_b, 409);
@@ -627,10 +695,14 @@ async fn machine_grid_controller_fencing_and_revocation() {
         .await
         .expect("send valid scroll");
 
-    let _ = read_grid_frame_matching(&mut socket_a, |f| matches!(f, RemoteGridFrame::Grid { .. })).await;
+    let _ = read_grid_frame_matching(&mut socket_a, |f| matches!(f, RemoteGridFrame::Grid { .. }))
+        .await;
 
     let state = fixture.owner.remote_state();
-    state.auth_manager.revoke_device(&fixture.device_id).expect("revoke device");
+    state
+        .auth_manager
+        .revoke_device(&fixture.device_id)
+        .expect("revoke device");
 
     let close_observed = tokio::time::timeout(DEADLINE, async {
         while let Some(msg) = socket_a.next().await {
@@ -716,7 +788,10 @@ async fn machine_grid_rejects_oversized_resize_and_allows_raw_resize() {
     );
     let mut socket_raw = open_ws(fixture.server.addr, &path_raw, Some(&fixture.token)).await;
     let attached_raw = read_attached_frame(&mut socket_raw).await;
-    let Attached::Attached { generation: raw_gen, .. } = attached_raw;
+    let Attached::Attached {
+        generation: raw_gen,
+        ..
+    } = attached_raw;
 
     let raw_resize = serde_json::json!({
         "type": "resize",
@@ -797,7 +872,12 @@ async fn machine_grid_rejects_historical_invalid_geometry_segments() {
         "PTY must remain at current 80x24 size, isolating historical vs current guard"
     );
 
-    let services = fixture.owner.remote_state().machine_services.as_ref().unwrap();
+    let services = fixture
+        .owner
+        .remote_state()
+        .machine_services
+        .as_ref()
+        .unwrap();
     let attachment = services
         .sessions
         .attach_machine_output(&fixture.session_id, None)
@@ -921,9 +1001,12 @@ async fn machine_output_gap_replays_and_charges_full_history() {
 
     hub.publish(session_id, b"\x1b[?2004hxy".to_vec())
         .expect("publish 1");
-    hub.publish(session_id, b"abcdefghij".to_vec()).expect("publish 2");
-    hub.publish(session_id, b"klmnopqrst".to_vec()).expect("publish 3");
-    hub.publish(session_id, b"uvwxyz1234".to_vec()).expect("publish 4");
+    hub.publish(session_id, b"abcdefghij".to_vec())
+        .expect("publish 2");
+    hub.publish(session_id, b"klmnopqrst".to_vec())
+        .expect("publish 3");
+    hub.publish(session_id, b"uvwxyz1234".to_vec())
+        .expect("publish 4");
 
     // Requesting after seq 1 (evicted) triggers gap and forces full history replay
     let attachment = hub

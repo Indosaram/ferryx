@@ -769,13 +769,9 @@ pub(crate) fn classify_bridge_error(err: &crate::ssh::bridge::BridgeError) -> Ss
                     || lower_stderr.contains("host key verification failed")
                     || lower_stderr.contains("authentication failed"))
             {
-                SshWatchFailureKind::Authentication(format!(
-                    "SSH authentication failed: {stderr}"
-                ))
+                SshWatchFailureKind::Authentication(format!("SSH authentication failed: {stderr}"))
             } else {
-                SshWatchFailureKind::Transport(format!(
-                    "SSH process exited ({code:?}): {stderr}"
-                ))
+                SshWatchFailureKind::Transport(format!("SSH process exited ({code:?}): {stderr}"))
             }
         }
         crate::ssh::bridge::BridgeError::HostMismatch { expected, actual } => {
@@ -813,7 +809,11 @@ pub(crate) fn decide_ssh_watch_step(
         failure,
         consecutive_terminal_failures,
         consecutive_transport_failures,
-        SshWatchTarget { host_id, project_path, generation },
+        SshWatchTarget {
+            host_id,
+            project_path,
+            generation,
+        },
         SshWatchBudget {
             terminal: DEFAULT_TERMINAL_FAILURE_BUDGET,
             transport: DEFAULT_TRANSPORT_FAILURE_BUDGET,
@@ -840,8 +840,15 @@ pub(crate) fn decide_ssh_watch_step_with_budget(
     target: SshWatchTarget<'_>,
     budget: SshWatchBudget,
 ) -> SshWatchDecision {
-    let SshWatchTarget { host_id, project_path, generation } = target;
-    let SshWatchBudget { terminal: terminal_budget, transport: transport_budget } = budget;
+    let SshWatchTarget {
+        host_id,
+        project_path,
+        generation,
+    } = target;
+    let SshWatchBudget {
+        terminal: terminal_budget,
+        transport: transport_budget,
+    } = budget;
     if cancelled {
         return SshWatchDecision::Cancel;
     }
@@ -1102,12 +1109,8 @@ pub async fn dag_watch_ssh_project<R: tauri::Runtime>(
                     }
                 };
 
-                let prepared_location = prepare_qualified_dag_helper(
-                    &app_clone,
-                    &host,
-                    &environment,
-                )
-                .await;
+                let prepared_location =
+                    prepare_qualified_dag_helper(&app_clone, &host, &environment).await;
 
                 let location = match prepared_location {
                     Ok(loc) => loc,
@@ -1899,7 +1902,8 @@ mod tests {
 
         // Iteration 1: 1500ms delay -> advances virtual time by at least 1500ms, doubles to 3000ms
         let start = tokio::time::Instant::now();
-        let action = wait_ssh_capability_retry(&mut cancel_rx, &mut retry_delay, max_retry_delay).await;
+        let action =
+            wait_ssh_capability_retry(&mut cancel_rx, &mut retry_delay, max_retry_delay).await;
         assert_eq!(action, SshCapabilityRetryAction::Retry);
         assert!(start.elapsed() >= tokio::time::Duration::from_millis(1500));
         assert!(start.elapsed() < tokio::time::Duration::from_millis(1600));
@@ -1907,7 +1911,8 @@ mod tests {
 
         // Iteration 2: 3000ms delay -> advances virtual time by at least 3000ms, doubles to 6000ms
         let start = tokio::time::Instant::now();
-        let action = wait_ssh_capability_retry(&mut cancel_rx, &mut retry_delay, max_retry_delay).await;
+        let action =
+            wait_ssh_capability_retry(&mut cancel_rx, &mut retry_delay, max_retry_delay).await;
         assert_eq!(action, SshCapabilityRetryAction::Retry);
         assert!(start.elapsed() >= tokio::time::Duration::from_millis(3000));
         assert!(start.elapsed() < tokio::time::Duration::from_millis(3100));
@@ -1915,7 +1920,8 @@ mod tests {
 
         // Iteration 3: 6000ms delay -> advances virtual time by at least 6000ms, capped at 10000ms
         let start = tokio::time::Instant::now();
-        let action = wait_ssh_capability_retry(&mut cancel_rx, &mut retry_delay, max_retry_delay).await;
+        let action =
+            wait_ssh_capability_retry(&mut cancel_rx, &mut retry_delay, max_retry_delay).await;
         assert_eq!(action, SshCapabilityRetryAction::Retry);
         assert!(start.elapsed() >= tokio::time::Duration::from_millis(6000));
         assert!(start.elapsed() < tokio::time::Duration::from_millis(6100));
@@ -1960,7 +1966,8 @@ mod tests {
         let mut retry_delay = tokio::time::Duration::from_secs(30);
         let max_retry_delay = tokio::time::Duration::from_secs(60);
 
-        let action = wait_ssh_capability_retry(&mut cancel_rx, &mut retry_delay, max_retry_delay).await;
+        let action =
+            wait_ssh_capability_retry(&mut cancel_rx, &mut retry_delay, max_retry_delay).await;
         assert_eq!(action, SshCapabilityRetryAction::Cancel);
     }
 
@@ -2018,7 +2025,8 @@ mod tests {
         );
 
         // When: consecutive attempts reach terminal budget (3 attempts)
-        let decision = decide_ssh_watch_step(false, &failure, 2, 0, host_id, project_path, Some(10));
+        let decision =
+            decide_ssh_watch_step(false, &failure, 2, 0, host_id, project_path, Some(10));
 
         // Then: it surfaces structured capability_missing failure
         match decision {
@@ -2030,7 +2038,10 @@ mod tests {
                 let json = serde_json::to_string_pretty(&payload).unwrap();
                 println!("STRUCTURED PAYLOAD [capability_missing]:\n{json}");
             }
-            other => panic!("Expected Terminal decision for capability_missing, got: {:?}", other),
+            other => panic!(
+                "Expected Terminal decision for capability_missing, got: {:?}",
+                other
+            ),
         }
     }
 
@@ -2043,15 +2054,8 @@ mod tests {
 
         // When: plain transport failure occurs on attempt 1, 2, or 3
         for attempt in 0..3 {
-            let decision = decide_ssh_watch_step(
-                false,
-                &failure,
-                0,
-                attempt,
-                host_id,
-                project_path,
-                Some(1),
-            );
+            let decision =
+                decide_ssh_watch_step(false, &failure, 0, attempt, host_id, project_path, Some(1));
             // Then: plain transport failure must NOT be terminal, it must continue retrying
             assert_eq!(
                 decision,
@@ -2168,14 +2172,19 @@ mod tests {
         let host_id = "paired-host-1";
         let project_path = "paired:ws-9:/remote/repo";
 
-        let host_failure =
-            classify_paired_watch_failure("PAIRED_HOST_UNAVAILABLE", "Paired host list unavailable");
+        let host_failure = classify_paired_watch_failure(
+            "PAIRED_HOST_UNAVAILABLE",
+            "Paired host list unavailable",
+        );
         assert!(matches!(host_failure, SshWatchFailureKind::Transport(_)));
         assert!(host_failure.message().contains("PAIRED_HOST_UNAVAILABLE"));
 
         let grant_failure =
             classify_paired_watch_failure("PAIRED_HOST_UNAUTHORIZED", "grant revoked");
-        assert!(matches!(grant_failure, SshWatchFailureKind::Authentication(_)));
+        assert!(matches!(
+            grant_failure,
+            SshWatchFailureKind::Authentication(_)
+        ));
         assert!(grant_failure.message().contains("PAIRED_HOST_UNAUTHORIZED"));
 
         // Authorization-class failures report at the exact bound, not before it.
@@ -2341,7 +2350,10 @@ mod tests {
         // A code forwarded from the host survives verbatim in the structured failure.
         let forwarded = IpcError::new(IpcErrorCode::InternalError, "PAIRED_PROXY_MISSING");
         let forwarded_failure = classify_paired_watch_error(&forwarded);
-        assert!(matches!(forwarded_failure, SshWatchFailureKind::Transport(_)));
+        assert!(matches!(
+            forwarded_failure,
+            SshWatchFailureKind::Transport(_)
+        ));
         assert_eq!(forwarded_failure.message(), "PAIRED_PROXY_MISSING");
 
         // An unauthorized attach is authorization-class, not transport-class.

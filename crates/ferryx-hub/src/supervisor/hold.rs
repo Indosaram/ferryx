@@ -38,17 +38,25 @@ pub async fn slack_thread_command(
     owner: &str,
 ) -> Result<Vec<String>, RequestFailure> {
     let thread = crate::lanes::threads::thread_ref(channel, thread_ts);
-    let mut tx = pool.begin_write().await.map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?;
+    let mut tx = pool
+        .begin_write()
+        .await
+        .map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?;
     let lanes: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT key, status, lead_session_key FROM lanes WHERE thread_channel_id = ? AND status IN ('working', 'waiting') ORDER BY key",
     ).bind(&thread).fetch_all(&mut *tx).await.map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?;
     let mut changed = Vec::new();
     for (key, _status, lead) in lanes {
-        if crate::lanes::pause::pause_in(&mut tx, rt, &key, owner).await.map_err(|error| RequestFailure::new(HOLD_UNCONFIRMED, format!("not held: {error}")))? {
+        if crate::lanes::pause::pause_in(&mut tx, rt, &key, owner)
+            .await
+            .map_err(|error| RequestFailure::new(HOLD_UNCONFIRMED, format!("not held: {error}")))?
+        {
             changed.push(format!("{key}:{lead}"));
         }
     }
-    tx.commit().await.map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?;
     Ok(changed)
 }
 
@@ -56,7 +64,12 @@ pub async fn slack_thread_command(
 /// same transaction ([`crate::lanes::pause::pause_in`]); a failed read-back is `HOLD_UNCONFIRMED`
 /// and changes nothing. `Ok(false)` when the lane was already held. Only an explicit continue
 /// releases it.
-pub async fn hold_lane(pool: &SqlitePool, rt: &super::SupervisorRuntime, lane: &str, by: &str) -> Result<bool, RequestFailure> {
+pub async fn hold_lane(
+    pool: &SqlitePool,
+    rt: &super::SupervisorRuntime,
+    lane: &str,
+    by: &str,
+) -> Result<bool, RequestFailure> {
     let mut tx = pool.begin_write().await?;
     let changed = crate::lanes::pause::pause_in(&mut tx, rt, lane, by)
         .await
@@ -76,30 +89,58 @@ pub async fn confirm(
     if let Some(binding) = &binding {
         match binding.kind {
             ExecutionKind::Mhc => {
-                return Err(RequestFailure::new(HOLD_UNCONFIRMED,
-                    "not held: native goal hold/readback capability is unavailable"));
+                return Err(RequestFailure::new(
+                    HOLD_UNCONFIRMED,
+                    "not held: native goal hold/readback capability is unavailable",
+                ));
             }
             ExecutionKind::Pty => {}
         }
     }
     let mut tx = pool.begin_write().await?;
-    if let Err(error) = crate::lanes::pause::pause_in(&mut tx, &context.runtime, &goal.lane_key, context.adapter.as_str()).await {
-        return Err(RequestFailure::new(HOLD_UNCONFIRMED, format!("not held: {error}")));
+    if let Err(error) = crate::lanes::pause::pause_in(
+        &mut tx,
+        &context.runtime,
+        &goal.lane_key,
+        context.adapter.as_str(),
+    )
+    .await
+    {
+        return Err(RequestFailure::new(
+            HOLD_UNCONFIRMED,
+            format!("not held: {error}"),
+        ));
     }
     super::transition_goal_in(
-        &mut tx, &context.runtime, &goal.goal_id, goal.revision, goal.run_state, RunState::Paused,
+        &mut tx,
+        &context.runtime,
+        &goal.goal_id,
+        goal.revision,
+        goal.run_state,
+        RunState::Paused,
         Some(super::request::OWNER_PAUSED),
-    ).await?;
+    )
+    .await?;
     sqlx::query("UPDATE supervisor_goals SET held_from = ?, held_detail = ? WHERE goal_id = ?")
-        .bind(goal.run_state.as_str()).bind(&goal.state_detail).bind(&goal.goal_id)
-        .execute(&mut *tx).await?;
+        .bind(goal.run_state.as_str())
+        .bind(&goal.state_detail)
+        .bind(&goal.goal_id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     if let (Some(control), Some(binding)) = (&context.control, binding) {
         if let Some(session_id) = binding.provider_session_id {
             if goal.run_state == RunState::Running {
-                if let Err(error) = control.execute(Some(&binding.host_id), crate::agent_control::AgentOp::Stop {
-                    session_id, request_id: format!("{}-hold-r{}", goal.goal_id, goal.revision),
-                }).await {
+                if let Err(error) = control
+                    .execute(
+                        Some(&binding.host_id),
+                        crate::agent_control::AgentOp::Stop {
+                            session_id,
+                            request_id: format!("{}-hold-r{}", goal.goal_id, goal.revision),
+                        },
+                    )
+                    .await
+                {
                     // The confirmed loop fence remains set even when interruption fails.
                     tracing::warn!(%error, goal = %goal.goal_id, "held worker interruption failed");
                 }
@@ -150,17 +191,25 @@ pub async fn session_held(pool: &SqlitePool, session: &SessionRef) -> crate::err
 pub async fn lane_held(pool: &SqlitePool, lane: &str) -> crate::error::Result<bool> {
     // `paused` is a scheduling sub-state of the goal; whether the lane is still open at all is
     // the lane's own status.
-    Ok(crate::lanes::pause::is_paused(pool, lane).await? || sqlx::query_scalar::<_, bool>(&format!(
-        "SELECT EXISTS(SELECT 1 FROM supervisor_goals g JOIN lanes l ON l.key = g.lane_key
+    Ok(crate::lanes::pause::is_paused(pool, lane).await?
+        || sqlx::query_scalar::<_, bool>(&format!(
+            "SELECT EXISTS(SELECT 1 FROM supervisor_goals g JOIN lanes l ON l.key = g.lane_key
           WHERE g.lane_key = ? AND g.run_state = 'paused' AND l.status NOT IN {}
         )",
-        crate::lanes::view::ENDED_SQL
-    )).bind(lane).fetch_one(pool).await?)
+            crate::lanes::view::ENDED_SQL
+        ))
+        .bind(lane)
+        .fetch_one(pool)
+        .await?)
 }
 
 /// Release only explicitly held lanes in a Slack thread; each release resets its quiet clock
 /// and its active-stretch marker, so a lane held again alerts its lead again.
-pub async fn resume_slack_thread(pool: &SqlitePool, channel: &str, thread_ts: &str) -> crate::error::Result<Vec<String>> {
+pub async fn resume_slack_thread(
+    pool: &SqlitePool,
+    channel: &str,
+    thread_ts: &str,
+) -> crate::error::Result<Vec<String>> {
     let thread = crate::lanes::threads::thread_ref(channel, thread_ts);
     let keys: Vec<String> = sqlx::query_scalar("SELECT l.key FROM lanes l JOIN lane_pauses p ON p.lane_key=l.key AND p.resumed_at IS NULL WHERE l.thread_channel_id=? AND l.status IN ('working','waiting') ORDER BY l.key")
         .bind(thread).fetch_all(pool).await?;
@@ -179,17 +228,28 @@ pub async fn resume_slack_thread(pool: &SqlitePool, channel: &str, thread_ts: &s
 /// Once per active stretch, surface a held worker that starts independently. Never release it.
 /// The lead hears it through the lane's own event queue, so a held lane that comes back to life
 /// on its own is news exactly once per stretch rather than a log line nobody reads.
-pub async fn observe(pool: &SqlitePool, session: &super::panel_contract::FleetSession) -> crate::error::Result<bool> {
-    if !session_held(pool, &session.session_ref).await? { return Ok(false); }
+pub async fn observe(
+    pool: &SqlitePool,
+    session: &super::panel_contract::FleetSession,
+) -> crate::error::Result<bool> {
+    if !session_held(pool, &session.session_ref).await? {
+        return Ok(false);
+    }
     let key = format!("{ACTIVE_KEY}{}", session.session_ref);
     let mut tx = pool.begin_write().await?;
     if session.state != "working" {
-        sqlx::query("DELETE FROM hub_meta WHERE key = ?").bind(key).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM hub_meta WHERE key = ?")
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         return Ok(false);
     }
-    let inserted = sqlx::query("INSERT INTO hub_meta(key, value) VALUES(?, '1') ON CONFLICT(key) DO NOTHING")
-        .bind(&key).execute(&mut *tx).await?;
+    let inserted =
+        sqlx::query("INSERT INTO hub_meta(key, value) VALUES(?, '1') ON CONFLICT(key) DO NOTHING")
+            .bind(&key)
+            .execute(&mut *tx)
+            .await?;
     if inserted.rows_affected() == 0 {
         tx.commit().await?;
         return Ok(false);
@@ -268,7 +328,10 @@ pub(crate) async fn clear_active_in(
     .fetch_optional(&mut *conn)
     .await?;
     if let Some((lead, session_key, thread)) = lane {
-        for id in [Some(lead), Some(session_key), thread].into_iter().flatten() {
+        for id in [Some(lead), Some(session_key), thread]
+            .into_iter()
+            .flatten()
+        {
             keys.push(format!("{ACTIVE_KEY}{}", SessionRef::new("local", &id)));
         }
     }

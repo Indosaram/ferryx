@@ -206,7 +206,11 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(guard.path()).expect("meta").permissions().mode() & 0o777;
+            let mode = std::fs::metadata(guard.path())
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, 0o600, "lock file mode {mode:o}");
         }
         drop(guard);
@@ -299,7 +303,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let _first = acquire(dir.path()).expect("first");
         let second = try_acquire(dir.path()).expect("try_acquire");
-        assert!(second.is_none(), "no-reentry lock must reject nested same-thread acquire");
+        assert!(
+            second.is_none(),
+            "no-reentry lock must reject nested same-thread acquire"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -321,7 +328,10 @@ mod tests {
         let reacquired = tokio::task::spawn_blocking(move || try_acquire(&home).expect("try"))
             .await
             .expect("spawn_blocking");
-        assert!(reacquired.is_some(), "lock should be releasable after await/drop");
+        assert!(
+            reacquired.is_some(),
+            "lock should be releasable after await/drop"
+        );
     }
 
     #[test]

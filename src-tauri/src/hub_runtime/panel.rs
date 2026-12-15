@@ -36,9 +36,14 @@ pub async fn supervisor_snapshot(state: &RemoteGatewayState) -> Value {
     let running = running.lock().await.is_some() && !HUB_TASKS.is_retired();
     let lanes = ferryx_hub::lanes::supervised::supervised_lanes(&hub.pool).await;
     let watched = ferryx_hub::lanes::supervised::watched_local_sessions(&hub.pool).await;
-    let error = lanes.as_ref().err().or(watched.as_ref().err()).map(ToString::to_string);
+    let error = lanes
+        .as_ref()
+        .err()
+        .or(watched.as_ref().err())
+        .map(ToString::to_string);
     let lease = live_lease(Some(&hub.pool)).await;
-    let config_owner = supervisor_launch().and_then(|launch| launch.config.owner_telegram_id.clone());
+    let config_owner =
+        supervisor_launch().and_then(|launch| launch.config.owner_telegram_id.clone());
     let telegram = snapshot_telegram(&hub.pool, &telegram_setup(config_owner).await).await;
     json!({
         "hub": snapshot_hub(json!({ "available": true, "running": running, "error": error, "telegram": telegram }), &lease),
@@ -53,7 +58,10 @@ pub async fn supervisor_snapshot(state: &RemoteGatewayState) -> Value {
 /// The snapshot's `hub.telegram` object (camelCase), null when no Telegram bot token is set:
 /// whether the owner id is set, whether the connector runs and polls, the HTTP 409 hint and
 /// how many Telegram messages are held as uncertain. No token and no message text.
-pub(super) async fn snapshot_telegram(pool: &ferryx_hub::goals::SqlitePool, setup: &TelegramSetup) -> Value {
+pub(super) async fn snapshot_telegram(
+    pool: &ferryx_hub::goals::SqlitePool,
+    setup: &TelegramSetup,
+) -> Value {
     if !setup.token {
         return Value::Null;
     }
@@ -62,7 +70,9 @@ pub(super) async fn snapshot_telegram(pool: &ferryx_hub::goals::SqlitePool, setu
     let status = ferryx_hub::chat::telegram::connector_status();
     #[cfg(not(feature = "hub-telegram"))]
     let status = ferryx_hub::chat::telegram::ConnectorStatus::default();
-    let held = ferryx_hub::chat::telegram::uncertain_rows(pool).await.unwrap_or(0);
+    let held = ferryx_hub::chat::telegram::uncertain_rows(pool)
+        .await
+        .unwrap_or(0);
     json!({
         "configured": true,
         "owner": owner,
@@ -86,7 +96,9 @@ pub(super) async fn snapshot_setup_unless_standby(pool: &ferryx_hub::goals::Sqli
 /// them `holderPaired`, and next to it `holderPairing` (`"paired"`, `"not paired to holder"`
 /// or `"no holder"`).
 pub(super) fn snapshot_hub(mut base: Value, lease: &ferryx_hub::control::LiveLease) -> Value {
-    if let (Some(hub), Ok(Value::Object(fields))) = (base.as_object_mut(), serde_json::to_value(lease)) {
+    if let (Some(hub), Ok(Value::Object(fields))) =
+        (base.as_object_mut(), serde_json::to_value(lease))
+    {
         hub.extend(fields);
         hub.insert("holderPairing".into(), json!(holder_pairing_state()));
         if let Some(reason) = holder_pairing_reason() {
@@ -105,7 +117,9 @@ pub(super) const PANEL_LOG_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 pub(super) fn unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 /// This computer's sessions in the fleet shape (`GET /api/v1/fleet/sessions`).
@@ -113,26 +127,31 @@ pub(super) fn unix_ms() -> i64 {
 /// This computer only, mapped exactly as the hub's `fleet::merge_sessions` maps one machine of
 /// many. A failed local list is a stale, empty machine rather than an error. Readers of the
 /// whole fleet use [`panel_autonomy::fleet_sessions`], which adds the paired hosts.
-pub async fn local_fleet_sessions(state: &Arc<RemoteGatewayState>) -> Vec<ferryx_hub::supervisor::panel_contract::FleetSession> {
+pub async fn local_fleet_sessions(
+    state: &Arc<RemoteGatewayState>,
+) -> Vec<ferryx_hub::supervisor::panel_contract::FleetSession> {
     let host_id = crate::remote::reference_chat::files::reference_host_id();
-    let entry = match crate::remote::server::agent_control_service::handle(state, AgentControlOp::List).await {
-        Ok(result) => ferryx_hub::fleet::InventoryEntry {
-            host_id: host_id.clone(),
-            sessions: result
-                .get("sessions")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-            error: None,
-            stale: false,
-        },
-        Err(error) => ferryx_hub::fleet::InventoryEntry {
-            host_id: host_id.clone(),
-            sessions: Vec::new(),
-            error: Some(error.message),
-            stale: true,
-        },
-    };
+    let entry =
+        match crate::remote::server::agent_control_service::handle(state, AgentControlOp::List)
+            .await
+        {
+            Ok(result) => ferryx_hub::fleet::InventoryEntry {
+                host_id: host_id.clone(),
+                sessions: result
+                    .get("sessions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                error: None,
+                stale: false,
+            },
+            Err(error) => ferryx_hub::fleet::InventoryEntry {
+                host_id: host_id.clone(),
+                sessions: Vec::new(),
+                error: Some(error.message),
+                stale: true,
+            },
+        };
     let labels = std::collections::HashMap::from([(host_id, LOCAL_FLEET_LABEL.to_string())]);
     ferryx_hub::fleet::merge_sessions(&labels, &[entry], unix_ms())
 }
@@ -155,7 +174,9 @@ pub(crate) async fn local_fleet_session_over(
 ) -> Option<ferryx_hub::supervisor::panel_contract::FleetSession> {
     let read = crate::remote::server::agent_control_service::handle(
         state,
-        AgentControlOp::Read { session_id: session_id.to_string() },
+        AgentControlOp::Read {
+            session_id: session_id.to_string(),
+        },
     )
     .await
     .ok()?;
@@ -169,7 +190,14 @@ pub(crate) async fn local_fleet_session_over(
     };
     let labels = std::collections::HashMap::from([(host_id, LOCAL_FLEET_LABEL.to_string())]);
     let session = ferryx_hub::fleet::merge_sessions(&labels, &[one], unix_ms()).pop()?;
-    Some(ferryx_hub::fleet::overlay_attention_from_sources(session, sources, unix_ms() - PANEL_LOG_WINDOW_MS).await)
+    Some(
+        ferryx_hub::fleet::overlay_attention_from_sources(
+            session,
+            sources,
+            unix_ms() - PANEL_LOG_WINDOW_MS,
+        )
+        .await,
+    )
 }
 
 /// A paired host's session with this computer's handling entries and decisions overlaid, the
@@ -182,7 +210,12 @@ pub(crate) async fn overlay_paired_session(
     if sources.log.is_none() && sources.escalations.is_none() {
         return session;
     }
-    ferryx_hub::fleet::overlay_attention_from_sources(session, &sources, unix_ms() - PANEL_LOG_WINDOW_MS).await
+    ferryx_hub::fleet::overlay_attention_from_sources(
+        session,
+        &sources,
+        unix_ms() - PANEL_LOG_WINDOW_MS,
+    )
+    .await
 }
 
 /// Publishes a freshly overlaid `panel.session` for `session_ref`: its handling or decision
@@ -202,7 +235,9 @@ pub(crate) fn refresh_panel_session(
         }
         return;
     }
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
     let session_id = session_ref.backend_session_id().to_string();
     runtime.spawn(async move {
         let Some(state) = state.upgrade() else { return };
@@ -217,7 +252,8 @@ pub(crate) fn refresh_panel_session(
 }
 
 /// The supervisor pause flag the panel reports. The pause route sets it.
-pub(super) static PANEL_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(super) static PANEL_PAUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Event types of the owner panel channel besides `panel.session` (see
 /// `docs/plans/SUPERVISOR_PANEL_CONTRACT.md`).
@@ -295,7 +331,9 @@ pub fn publish_panel_prs(lane: &ferryx_hub::supervisor::pr_lane::PrLane) {
         let mut slot = PR_LANE
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = slot.as_ref().is_none_or(|previous| !previous.same_content(lane));
+        let changed = slot
+            .as_ref()
+            .is_none_or(|previous| !previous.same_content(lane));
         *slot = Some(lane.clone());
         changed
     };
@@ -328,7 +366,9 @@ pub fn publish_panel_lanes(model: &ferryx_hub::lanes::lifecycle::LaneLifecycleMo
 
 /// The head branches live agent sessions are on, which mark a PR `agent_working`: the whole
 /// fleet (this computer and paired hosts), read the way the panel reads it.
-pub(super) async fn live_session_branches(state: Arc<RemoteGatewayState>) -> std::collections::HashSet<String> {
+pub(super) async fn live_session_branches(
+    state: Arc<RemoteGatewayState>,
+) -> std::collections::HashSet<String> {
     ferryx_hub::supervisor::pr_lane::live_branches(&panel_autonomy::fleet_sessions(&state).await)
 }
 
@@ -353,7 +393,9 @@ pub(super) async fn hub_running(state: &RemoteGatewayState) -> bool {
 
 /// Everything the Supervisor panel renders, in one snapshot. With no hub running it asks for
 /// setup (`setupRequired`); the fleet still lists this computer's sessions.
-pub async fn supervisor_panel(state: &Arc<RemoteGatewayState>) -> ferryx_hub::supervisor::panel_contract::PanelSnapshot {
+pub async fn supervisor_panel(
+    state: &Arc<RemoteGatewayState>,
+) -> ferryx_hub::supervisor::panel_contract::PanelSnapshot {
     let sessions = panel_autonomy::fleet_sessions(state).await;
     // What the panel reads besides the fleet: the current hub's stores, or empty sections.
     let mut sources = panel_autonomy::panel_sources();
@@ -362,7 +404,9 @@ pub async fn supervisor_panel(state: &Arc<RemoteGatewayState>) -> ferryx_hub::su
     let paused = match supervisor_service(state).await {
         Ok((pool, _, _)) => {
             let paused = ferryx_hub::control::is_paused(&pool).await.unwrap_or(false);
-            sources.work = Some(Arc::new(ferryx_hub::supervisor::work_list::SqliteWorkList::new(pool)));
+            sources.work = Some(Arc::new(
+                ferryx_hub::supervisor::work_list::SqliteWorkList::new(pool),
+            ));
             paused
         }
         Err(_) => PANEL_PAUSED.load(std::sync::atomic::Ordering::Acquire),

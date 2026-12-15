@@ -9,7 +9,11 @@ pub const MAX_BODY: usize = crate::replica::S_MAX + 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientOut {
     Resync,
-    Applied { revision: u64, events: Vec<UiEvent>, ui_event_gap: bool },
+    Applied {
+        revision: u64,
+        events: Vec<UiEvent>,
+        ui_event_gap: bool,
+    },
     DigestMismatch,
 }
 
@@ -79,7 +83,9 @@ impl ReplicaClient {
     }
 
     pub fn on_snapshot(&mut self, f: &SnapshotFrame) -> Option<ClientOut> {
-        if Some(f.subscription_id) != self.subscription_id || f.session_incarnation != self.incarnation {
+        if Some(f.subscription_id) != self.subscription_id
+            || f.session_incarnation != self.incarnation
+        {
             return None;
         }
         if f.snapshot_id <= self.last_applied_snapshot.max(self.discarded_snapshot) {
@@ -96,9 +102,23 @@ impl ReplicaClient {
         }
         match &f.payload {
             SnapshotPayload::Full(body) => Some(self.install(f.snapshot_id, body.clone())),
-            SnapshotPayload::Chunk { index, total, total_len, bytes } => {
-                let a = self.assembly.get_or_insert(Assembly { snapshot_id: f.snapshot_id, total: *total, total_len: *total_len, next_index: 0, bytes: Vec::new() });
-                let consistent = a.total == *total && a.total_len == *total_len && a.next_index == *index && *total_len as usize <= MAX_BODY
+            SnapshotPayload::Chunk {
+                index,
+                total,
+                total_len,
+                bytes,
+            } => {
+                let a = self.assembly.get_or_insert(Assembly {
+                    snapshot_id: f.snapshot_id,
+                    total: *total,
+                    total_len: *total_len,
+                    next_index: 0,
+                    bytes: Vec::new(),
+                });
+                let consistent = a.total == *total
+                    && a.total_len == *total_len
+                    && a.next_index == *index
+                    && *total_len as usize <= MAX_BODY
                     && a.bytes.len() + bytes.0.len() <= *total_len as usize;
                 if !consistent {
                     return Some(self.discard(f.snapshot_id));
@@ -135,7 +155,10 @@ impl ReplicaClient {
         }
         let buffered = std::mem::take(&mut self.buffered);
         let mut events = Vec::new();
-        let mut sorted: Vec<Delta> = buffered.into_iter().filter(|d| d.base_revision >= body.revision).collect();
+        let mut sorted: Vec<Delta> = buffered
+            .into_iter()
+            .filter(|d| d.base_revision >= body.revision)
+            .collect();
         sorted.sort_by_key(|d| d.base_revision);
         for d in sorted {
             match self.apply(&d) {
@@ -144,7 +167,11 @@ impl ReplicaClient {
                 None => {}
             }
         }
-        ClientOut::Applied { revision: self.local_revision, events, ui_event_gap: body.ui_event_gap }
+        ClientOut::Applied {
+            revision: self.local_revision,
+            events,
+            ui_event_gap: body.ui_event_gap,
+        }
     }
 
     pub fn on_delta(&mut self, d: &Delta) -> Option<ClientOut> {
@@ -173,6 +200,10 @@ impl ReplicaClient {
                 events.push(e);
             }
         }
-        Some(ClientOut::Applied { revision: self.local_revision, events, ui_event_gap: false })
+        Some(ClientOut::Applied {
+            revision: self.local_revision,
+            events,
+            ui_event_gap: false,
+        })
     }
 }

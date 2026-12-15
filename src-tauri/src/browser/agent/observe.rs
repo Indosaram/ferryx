@@ -31,8 +31,11 @@ pub fn split_frame_ref(reference: &str) -> (Option<&str>, &str) {
 
 /// `f<n>` with `n` a positive decimal.
 pub fn is_frame_key(key: &str) -> bool {
-    key.strip_prefix('f')
-        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) && !digits.starts_with('0'))
+    key.strip_prefix('f').is_some_and(|digits| {
+        !digits.is_empty()
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && !digits.starts_with('0')
+    })
 }
 
 /// The ref an agent sees for `inner` in the frame `frame`.
@@ -50,9 +53,8 @@ pub const MAX_OBSERVED_ELEMENTS: u32 = 1000;
 /// Window property holding the page's ref store. Random per app run, so page code cannot
 /// pre-seed it before the first observe.
 fn store_key() -> &'static str {
-    static KEY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        format!("__ferryxAgent{}", uuid::Uuid::new_v4().simple())
-    });
+    static KEY: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("__ferryxAgent{}", uuid::Uuid::new_v4().simple()));
     &KEY
 }
 
@@ -61,7 +63,9 @@ fn store_key() -> &'static str {
 fn script(mut op: Value) -> String {
     if let Value::Object(fields) = &mut op {
         fields.insert("key".into(), Value::from(store_key()));
-        for name in ["isolated", "max", "ref", "expect", "action", "check", "mode", "maxChars"] {
+        for name in [
+            "isolated", "max", "ref", "expect", "action", "check", "mode", "maxChars",
+        ] {
             fields.entry(name).or_insert(Value::Null);
         }
     }
@@ -108,19 +112,36 @@ fn page_action(action: &BrowserAutomationAction) -> Option<(&str, Value)> {
         A::ScrollIntoView { reference } => (reference, json!({ "type": "scrollIntoView" })),
         A::Fill { reference, value } => (reference, json!({ "type": "fill", "value": value })),
         A::Select { reference, value } => (reference, json!({ "type": "select", "value": value })),
-        A::Scroll { reference: Some(reference), x, y } => {
-            (reference, json!({ "type": "scroll", "x": x.unwrap_or(0), "y": y.unwrap_or(0) }))
+        A::Scroll {
+            reference: Some(reference),
+            x,
+            y,
+        } => (
+            reference,
+            json!({ "type": "scroll", "x": x.unwrap_or(0), "y": y.unwrap_or(0) }),
+        ),
+        A::Type {
+            reference: Some(reference),
+            text,
+        } => (reference, json!({ "type": "type", "text": text })),
+        A::Keypress { .. }
+        | A::Scroll {
+            reference: None, ..
         }
-        A::Type { reference: Some(reference), text } => (reference, json!({ "type": "type", "text": text })),
-        A::Keypress { .. } | A::Scroll { reference: None, .. } | A::Type { reference: None, .. } | A::Drag { .. } => {
-            return None
+        | A::Type {
+            reference: None, ..
         }
+        | A::Drag { .. } => return None,
     };
     Some((reference.as_str(), body))
 }
 
 /// The act script for an element action, bound to the fingerprint the issuing observe recorded.
-pub fn act_script(action: &BrowserAutomationAction, expect: &str, isolated: bool) -> Option<String> {
+pub fn act_script(
+    action: &BrowserAutomationAction,
+    expect: &str,
+    isolated: bool,
+) -> Option<String> {
     let (reference, body) = page_action(action)?;
     Some(script(json!({
         "op": "act",
@@ -203,7 +224,10 @@ pub fn upload_webview_script(
 
 /// The same action addressing `reference` instead; `None` for an action that addresses no
 /// element.
-pub fn with_reference(action: &BrowserAutomationAction, reference: &str) -> Option<BrowserAutomationAction> {
+pub fn with_reference(
+    action: &BrowserAutomationAction,
+    reference: &str,
+) -> Option<BrowserAutomationAction> {
     use BrowserAutomationAction as A;
     let mut action = action.clone();
     match &mut action {
@@ -214,11 +238,20 @@ pub fn with_reference(action: &BrowserAutomationAction, reference: &str) -> Opti
         | A::Check { reference: target }
         | A::Uncheck { reference: target }
         | A::ScrollIntoView { reference: target }
-        | A::Fill { reference: target, .. }
-        | A::Select { reference: target, .. } => *target = reference.to_string(),
-        A::Scroll { reference: Some(target), .. } | A::Type { reference: Some(target), .. } => {
-            *target = reference.to_string()
+        | A::Fill {
+            reference: target, ..
         }
+        | A::Select {
+            reference: target, ..
+        } => *target = reference.to_string(),
+        A::Scroll {
+            reference: Some(target),
+            ..
+        }
+        | A::Type {
+            reference: Some(target),
+            ..
+        } => *target = reference.to_string(),
         _ => return None,
     }
     Some(action)
@@ -236,7 +269,9 @@ pub fn postcondition_script(
     isolated: bool,
 ) -> Result<(String, Option<u64>), BrowserError> {
     let (condition, timeout_ms) = match condition {
-        BrowserWaitCondition::WithTimeout { inner, timeout_ms } => (inner.as_ref(), Some(*timeout_ms)),
+        BrowserWaitCondition::WithTimeout { inner, timeout_ms } => {
+            (inner.as_ref(), Some(*timeout_ms))
+        }
         other => (other, None),
     };
     let (kind, value) = match condition {
@@ -297,7 +332,11 @@ impl ObservedElement {
     /// What the page compares before acting; mirrors `fingerprint` in observe.js (a text box's
     /// own content may name it, so its name is left out).
     pub fn fingerprint(&self) -> String {
-        let name = if matches!(self.role.as_str(), "textbox" | "searchbox") { "" } else { &self.name };
+        let name = if matches!(self.role.as_str(), "textbox" | "searchbox") {
+            ""
+        } else {
+            &self.name
+        };
         format!("{}\n{}\n{}", self.tag_name, self.role, name)
     }
 
@@ -339,9 +378,9 @@ impl PageFrame {
             entered: self.entered,
             frame: None,
             origin: None,
-            reason: self
-                .reason
-                .map(|token| AutomationLimit::from_token(&token).unwrap_or(AutomationLimit::FrameUnsupported)),
+            reason: self.reason.map(|token| {
+                AutomationLimit::from_token(&token).unwrap_or(AutomationLimit::FrameUnsupported)
+            }),
         }
     }
 }
@@ -368,8 +407,9 @@ fn value_of(raw: &str) -> Result<Value, BrowserError> {
     let value: Value = serde_json::from_str(raw.trim())
         .map_err(|error| BrowserError::AutomationFailed(format!("invalid page result: {error}")))?;
     match value {
-        Value::String(text) => serde_json::from_str(&text)
-            .map_err(|error| BrowserError::AutomationFailed(format!("invalid page result: {error}"))),
+        Value::String(text) => serde_json::from_str(&text).map_err(|error| {
+            BrowserError::AutomationFailed(format!("invalid page result: {error}"))
+        }),
         other => Ok(other),
     }
 }
@@ -380,11 +420,15 @@ fn checked(value: Value) -> Result<Value, BrowserError> {
     if envelope.ok {
         return Ok(value);
     }
-    let message = envelope.message.unwrap_or_else(|| "the page refused the action".into());
+    let message = envelope
+        .message
+        .unwrap_or_else(|| "the page refused the action".into());
     match envelope.code.as_deref() {
         // A ref from another document, a removed or replaced node, or a node that changed
         // identity: the caller must observe again.
-        Some("BROWSER_CREDENTIAL_BLOCKED") => Err(BrowserError::Authority(super::AuthorityError::CredentialBlocked)),
+        Some("BROWSER_CREDENTIAL_BLOCKED") => Err(BrowserError::Authority(
+            super::AuthorityError::CredentialBlocked,
+        )),
         Some("stale" | "changed") => Err(BrowserError::AutomationSnapshotStale),
         Some("unknown") => Err(BrowserError::AutomationTargetNotFound(message)),
         _ => Err(BrowserError::AutomationFailed(message)),
@@ -411,7 +455,10 @@ pub fn parse_point(raw: &str) -> Result<Option<(f64, f64)>, BrowserError> {
 /// Reads a postcondition check: whether the page matched it.
 pub fn parse_check(raw: &str) -> Result<bool, BrowserError> {
     let value = checked(value_of(raw)?)?;
-    Ok(value.get("matched").and_then(Value::as_bool).unwrap_or(false))
+    Ok(value
+        .get("matched")
+        .and_then(Value::as_bool)
+        .unwrap_or(false))
 }
 
 #[cfg(test)]
@@ -443,7 +490,10 @@ mod tests {
         assert!(observe.contains(r#""op":"observe""#));
         assert!(observe.contains(r#""max":1000"#));
         let fill = act_script(
-            &BrowserAutomationAction::Fill { reference: "d1.4".into(), value: "x\"); alert(1); //".into() },
+            &BrowserAutomationAction::Fill {
+                reference: "d1.4".into(),
+                value: "x\"); alert(1); //".into(),
+            },
             "input\ntextbox\n",
             true,
         )
@@ -451,19 +501,37 @@ mod tests {
         assert!(fill.contains(r#""ref":"d1.4""#));
         assert!(fill.contains(r#""value":"x\"); alert(1); //""#));
         assert!(fill.contains(r#""isolated":true"#));
-        assert!(act_script(&BrowserAutomationAction::Keypress { key: "Enter".into() }, "", false).is_none());
+        assert!(act_script(
+            &BrowserAutomationAction::Keypress {
+                key: "Enter".into()
+            },
+            "",
+            false
+        )
+        .is_none());
         assert_eq!(
-            action_reference(&BrowserAutomationAction::Type { reference: Some("d1.2".into()), text: "a".into() }),
+            action_reference(&BrowserAutomationAction::Type {
+                reference: Some("d1.2".into()),
+                text: "a".into()
+            }),
             Some("d1.2")
         );
-        assert_eq!(action_reference(&BrowserAutomationAction::Scroll { reference: None, x: None, y: Some(9) }), None);
+        assert_eq!(
+            action_reference(&BrowserAutomationAction::Scroll {
+                reference: None,
+                x: None,
+                y: Some(9)
+            }),
+            None
+        );
     }
 
     #[test]
     fn observations_parse_from_both_engines_result_shapes() {
         let page = r#"{"ok":true,"url":"https://a.test/","title":"A","doc":"d1","elements":[{"reference":"d1.1","role":"button","name":"Save","tagName":"button","disabled":false,"checked":null}],"frames":[{"kind":"iframe","title":"Other","src":"https://b.test/frame"}],"truncated":true}"#;
         let direct = parse_observation(page).expect("object result");
-        let wrapped = parse_observation(&serde_json::to_string(page).unwrap()).expect("string result");
+        let wrapped =
+            parse_observation(&serde_json::to_string(page).unwrap()).expect("string result");
         assert_eq!(direct, wrapped);
         assert!(direct.truncated);
         assert_eq!(direct.frames[0].src, "https://b.test/frame");
@@ -477,7 +545,10 @@ mod tests {
         assert!(text.contains(r#""mode":"text""#) && text.contains(r#""maxChars":20000"#));
         assert!(observe_text_script(false, Some(u32::MAX)).contains(r#""maxChars":200000"#));
         assert!(observe_text_script(false, Some(0)).contains(r#""maxChars":1"#));
-        assert!(observe_script(false).contains(r#""mode":null"#), "an element observe names no mode");
+        assert!(
+            observe_script(false).contains(r#""mode":null"#),
+            "an element observe names no mode"
+        );
         let page = r##"{"ok":true,"url":"https://a.test/","title":"A","doc":"d1","elements":[{"reference":"d1.1","role":"button","name":"Save","tagName":"button"}],"frames":[],"truncated":false,"text":"# Docs\n[d1.1] button \"Save\""}"##;
         let observed = parse_observation(page).expect("text observe");
         assert_eq!(observed.text, "# Docs\n[d1.1] button \"Save\"");
@@ -489,11 +560,21 @@ mod tests {
         let stale = r#"{"ok":false,"code":"stale","message":"the element was removed or replaced; observe again"}"#;
         assert_eq!(parse_act(stale), Err(BrowserError::AutomationSnapshotStale));
         let changed = r#"{"ok":false,"code":"changed","message":"x"}"#;
-        assert_eq!(parse_act(changed), Err(BrowserError::AutomationSnapshotStale));
+        assert_eq!(
+            parse_act(changed),
+            Err(BrowserError::AutomationSnapshotStale)
+        );
         let unknown = r#"{"ok":false,"code":"unknown","message":"no element has this ref"}"#;
-        assert!(matches!(parse_act(unknown), Err(BrowserError::AutomationTargetNotFound(_))));
-        let refused = r#"{"ok":false,"code":"noOption","message":"no option has this value or text"}"#;
-        assert!(matches!(parse_act(refused), Err(BrowserError::AutomationFailed(_))));
+        assert!(matches!(
+            parse_act(unknown),
+            Err(BrowserError::AutomationTargetNotFound(_))
+        ));
+        let refused =
+            r#"{"ok":false,"code":"noOption","message":"no option has this value or text"}"#;
+        assert!(matches!(
+            parse_act(refused),
+            Err(BrowserError::AutomationFailed(_))
+        ));
         assert_eq!(parse_act(r#"{"ok":true}"#), Ok(()));
         assert!(parse_act("undefined").is_err());
     }
@@ -511,8 +592,12 @@ mod tests {
             {"kind":"iframe","title":"","src":"https://x.test/","entered":false,"reason":"frame_unsupported"},
             {"kind":"iframe","title":"","src":"","entered":false,"reason":"made-up"},
             {"kind":"iframe","title":"","src":"","entered":true}]}"#;
-        let frames: Vec<BrowserAutomationFrame> =
-            parse_observation(page).unwrap().frames.into_iter().map(PageFrame::into_frame).collect();
+        let frames: Vec<BrowserAutomationFrame> = parse_observation(page)
+            .unwrap()
+            .frames
+            .into_iter()
+            .map(PageFrame::into_frame)
+            .collect();
         use super::super::limits::AutomationLimit;
         assert_eq!(frames[0].reason, Some(AutomationLimit::FrameUnsupported));
         assert_eq!(frames[1].reason, Some(AutomationLimit::FrameUnsupported));
@@ -522,13 +607,22 @@ mod tests {
 
     #[test]
     fn a_text_box_is_matched_without_its_name() {
-        assert_eq!(element("d.1", "textbox", "typed text", "div").fingerprint(), "div\ntextbox\n");
-        assert_eq!(element("d.2", "link", "Docs", "a").fingerprint(), "a\nlink\nDocs");
+        assert_eq!(
+            element("d.1", "textbox", "typed text", "div").fingerprint(),
+            "div\ntextbox\n"
+        );
+        assert_eq!(
+            element("d.2", "link", "Docs", "a").fingerprint(),
+            "a\nlink\nDocs"
+        );
     }
 
     #[test]
     fn points_and_checks_read_their_values() {
-        assert_eq!(parse_point(r#"{"ok":true,"point":{"x":4.5,"y":8}}"#), Ok(Some((4.5, 8.0))));
+        assert_eq!(
+            parse_point(r#"{"ok":true,"point":{"x":4.5,"y":8}}"#),
+            Ok(Some((4.5, 8.0)))
+        );
         assert_eq!(parse_point(r#"{"ok":true,"point":null}"#), Ok(None));
         assert_eq!(parse_check(r#"{"ok":true,"matched":true}"#), Ok(true));
         assert_eq!(parse_check(r#"{"ok":true,"matched":false}"#), Ok(false));
@@ -538,7 +632,9 @@ mod tests {
     fn postconditions_take_page_state_only() {
         let (text, timeout) = postcondition_script(
             &BrowserWaitCondition::WithTimeout {
-                inner: Box::new(BrowserWaitCondition::Text { text: "Saved".into() }),
+                inner: Box::new(BrowserWaitCondition::Text {
+                    text: "Saved".into(),
+                }),
                 timeout_ms: 2000,
             },
             false,
@@ -546,10 +642,27 @@ mod tests {
         .expect("text");
         assert!(text.contains(r#""kind":"text","value":"Saved""#));
         assert_eq!(timeout, Some(2000));
-        let (load, _) =
-            postcondition_script(&BrowserWaitCondition::LoadState { state: "DOMContentLoaded".into() }, true).unwrap();
+        let (load, _) = postcondition_script(
+            &BrowserWaitCondition::LoadState {
+                state: "DOMContentLoaded".into(),
+            },
+            true,
+        )
+        .unwrap();
         assert!(load.contains(r#""value":"interactive""#));
-        assert!(postcondition_script(&BrowserWaitCondition::Function { script: "true".into() }, false).is_err());
-        assert!(postcondition_script(&BrowserWaitCondition::LoadState { state: "networkidle".into() }, false).is_err());
+        assert!(postcondition_script(
+            &BrowserWaitCondition::Function {
+                script: "true".into()
+            },
+            false
+        )
+        .is_err());
+        assert!(postcondition_script(
+            &BrowserWaitCondition::LoadState {
+                state: "networkidle".into()
+            },
+            false
+        )
+        .is_err());
     }
 }

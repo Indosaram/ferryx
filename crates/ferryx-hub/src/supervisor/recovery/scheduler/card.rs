@@ -13,7 +13,9 @@ impl RecoveryScheduler {
     /// This is the owner's own action, so it does not wait for the pause flag.
     pub async fn answer_card(&self, prompt_id: &str, option_index: usize) -> Result<(), CardError> {
         let now = self.deps.clock.now_ms();
-        let key = prompt_id.strip_prefix(CARD_PREFIX).ok_or(CardError::NotOpen)?;
+        let key = prompt_id
+            .strip_prefix(CARD_PREFIX)
+            .ok_or(CardError::NotOpen)?;
         let mut st = self.state.lock().await;
         let open_at = st
             .incidents
@@ -48,7 +50,8 @@ impl RecoveryScheduler {
                     inc.next_at_ms = now;
                 }
                 let summary = format!("Keeping on with {} at the owner's request", inc.title);
-                self.row(&mut inc, ActionKind::Retried, summary, true, now).await;
+                self.row(&mut inc, ActionKind::Retried, summary, true, now)
+                    .await;
                 st.incidents.push(inc);
             }
             Choice::Stop => {
@@ -69,14 +72,16 @@ impl RecoveryScheduler {
                 }
                 let n = inc.stopped.len();
                 let summary = format!("Stopped {} at the owner's request", sessions(n));
-                self.row(&mut inc, ActionKind::Stopped, summary, false, now).await;
+                self.row(&mut inc, ActionKind::Stopped, summary, false, now)
+                    .await;
                 st.dismissed.extend(inc.ever.iter().cloned());
                 self.finish(&mut inc);
                 self.settle(&mut st, inc, refused);
             }
             Choice::Leave => {
                 let summary = format!("Left {} alone at the owner's request", inc.title);
-                self.row(&mut inc, ActionKind::Finished, summary, false, now).await;
+                self.row(&mut inc, ActionKind::Finished, summary, false, now)
+                    .await;
                 st.dismissed.extend(inc.ever.iter().cloned());
                 self.finish(&mut inc);
                 self.settle(&mut st, inc, refused);

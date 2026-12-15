@@ -265,9 +265,9 @@ pub(crate) fn validate_branch(raw: &str) -> Result<String, IpcError> {
         || branch
             .chars()
             .any(|ch| ch.is_control() || ch.is_whitespace())
-        || !branch.chars().all(|ch| {
-            ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | '+')
-        })
+        || !branch
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | '+'))
     {
         return Err(invalid());
     }
@@ -293,10 +293,7 @@ fn gh_pr_view_args(target: &PrTarget) -> Vec<String> {
     ]
 }
 
-fn fetch_pr(
-    program: &Path,
-    target: &PrTarget,
-) -> Result<Option<LanePullRequestView>, IpcError> {
+fn fetch_pr(program: &Path, target: &PrTarget) -> Result<Option<LanePullRequestView>, IpcError> {
     let stdout = match run_gh(
         program,
         &gh_pr_view_args(target),
@@ -587,7 +584,11 @@ fn classify_gh_failure(stderr: &str, repository: &str) -> IpcError {
             "The GitHub CLI is not authenticated. Run `gh auth login` and try again.",
         );
     }
-    if mentions(&["http 404", "could not resolve to a pull request", "not found"]) {
+    if mentions(&[
+        "http 404",
+        "could not resolve to a pull request",
+        "not found",
+    ]) {
         return IpcError::new(
             IpcErrorCode::NotFound,
             format!("The GitHub CLI could not find that pull request in {repository}."),
@@ -683,7 +684,11 @@ fn parse_pr_url(raw: &str) -> Option<(String, String, u64)> {
     if !matches!(url.scheme(), "http" | "https") || !is_github_host(url.host_str()) {
         return None;
     }
-    let segments: Vec<&str> = url.path().split('/').filter(|part| !part.is_empty()).collect();
+    let segments: Vec<&str> = url
+        .path()
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
     let [owner, repository, kind, number] = segments[..] else {
         return None;
     };
@@ -896,8 +901,14 @@ pub(crate) mod tests {
             parse_pr_url("https://github.com/acme/widgets/pull/12"),
             Some(("acme".to_string(), "widgets".to_string(), 12))
         );
-        assert_eq!(parse_pr_url("https://github.com/acme/widgets/issues/12"), None);
-        assert_eq!(parse_pr_url("https://gitlab.com/acme/widgets/pull/12"), None);
+        assert_eq!(
+            parse_pr_url("https://github.com/acme/widgets/issues/12"),
+            None
+        );
+        assert_eq!(
+            parse_pr_url("https://gitlab.com/acme/widgets/pull/12"),
+            None
+        );
     }
 
     /// The hub's sync contract, checked on the classifier the sync itself uses: the four ordinary
@@ -971,7 +982,10 @@ pub(crate) mod tests {
                 .arg(&path)
                 .status()
                 .unwrap();
-            assert!(status.success(), "installing the {name} fixture failed: {status}");
+            assert!(
+                status.success(),
+                "installing the {name} fixture failed: {status}"
+            );
             path
         }
 
@@ -1031,7 +1045,10 @@ pub(crate) mod tests {
                 None,
             );
             assert_eq!(
-                fetch_pr(&gh, &target("lane/ledger")).unwrap().unwrap().state,
+                fetch_pr(&gh, &target("lane/ledger"))
+                    .unwrap()
+                    .unwrap()
+                    .state,
                 "merged"
             );
         }

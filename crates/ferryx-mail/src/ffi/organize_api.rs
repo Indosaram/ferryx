@@ -318,7 +318,12 @@ pub(crate) fn email_note(db: &rusqlite::Connection, email_id: &str) -> Result<Op
     match db.query_row(
         "SELECT body, updated_at FROM email_notes WHERE account_id = ?1 AND message_id = ?2",
         params![account_id, message_id],
-        |row| Ok(EmailNote { body: row.get(0)?, updated_at: row.get(1)? }),
+        |row| {
+            Ok(EmailNote {
+                body: row.get(0)?,
+                updated_at: row.get(1)?,
+            })
+        },
     ) {
         Ok(note) => Ok(Some(note)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
@@ -327,7 +332,11 @@ pub(crate) fn email_note(db: &rusqlite::Connection, email_id: &str) -> Result<Op
 }
 
 /// Stores `body` as the message's note; a blank body removes the note.
-pub(crate) fn set_email_note(db: &rusqlite::Connection, email_id: &str, body: &str) -> Result<Option<EmailNote>> {
+pub(crate) fn set_email_note(
+    db: &rusqlite::Connection,
+    email_id: &str,
+    body: &str,
+) -> Result<Option<EmailNote>> {
     let (account_id, message_id) = note_key(db, email_id)?;
     if body.trim().is_empty() {
         db.execute(
@@ -357,7 +366,10 @@ pub extern "C" fn MahoMailGetEmailNote(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                let conn = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                let conn = ctx
+                    .pool
+                    .get()
+                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
                 email_note(&conn, &email_id)
             })
         })
@@ -380,7 +392,10 @@ pub extern "C" fn MahoMailSetEmailNote(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                let conn = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                let conn = ctx
+                    .pool
+                    .get()
+                    .map_err(|e| MailFfiError::Pool(e.to_string()))?;
                 set_email_note(&conn, &email_id, &body)
             })
         })
@@ -715,10 +730,12 @@ fn map_rule(row: &rusqlite::Row) -> rusqlite::Result<MailRule> {
     let is_enabled: i64 = row.get("is_enabled")?;
     let stop_processing: i64 = row.get("stop_processing")?;
 
-    let conditions: Vec<RuleCondition> = serde_json::from_str(&conditions_json)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e)))?;
-    let actions: Vec<RuleAction> = serde_json::from_str(&actions_json)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e)))?;
+    let conditions: Vec<RuleCondition> = serde_json::from_str(&conditions_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let actions: Vec<RuleAction> = serde_json::from_str(&actions_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+    })?;
 
     Ok(MailRule {
         id: row.get("id")?,
@@ -1135,9 +1152,15 @@ fn execute_action(
     email_id: &str,
     action: &RuleAction,
 ) -> std::result::Result<bool, ferryx_mail_core::error::AppError> {
-    if matches!(action.action_type.as_str(), "mark_read" | "mark_unread" | "add_star" | "remove_star") {
-        db.execute("UPDATE folders SET reconciliation_version=reconciliation_version+1
-            WHERE id=(SELECT folder_id FROM emails WHERE id=?1)", [email_id])?;
+    if matches!(
+        action.action_type.as_str(),
+        "mark_read" | "mark_unread" | "add_star" | "remove_star"
+    ) {
+        db.execute(
+            "UPDATE folders SET reconciliation_version=reconciliation_version+1
+            WHERE id=(SELECT folder_id FROM emails WHERE id=?1)",
+            [email_id],
+        )?;
     }
     match action.action_type.as_str() {
         "mark_read" => {
@@ -1148,7 +1171,12 @@ fn execute_action(
             )?;
             if uid > 0 {
                 ferryx_mail_core::services::offline_queue::queue_mutation(
-                    db, &account_id, uid, &folder_path, "mark_read", None,
+                    db,
+                    &account_id,
+                    uid,
+                    &folder_path,
+                    "mark_read",
+                    None,
                 )?;
             }
         }
@@ -1160,7 +1188,12 @@ fn execute_action(
             )?;
             if uid > 0 {
                 ferryx_mail_core::services::offline_queue::queue_mutation(
-                    db, &account_id, uid, &folder_path, "mark_unread", None,
+                    db,
+                    &account_id,
+                    uid,
+                    &folder_path,
+                    "mark_unread",
+                    None,
                 )?;
             }
         }
@@ -1172,7 +1205,12 @@ fn execute_action(
             )?;
             if uid > 0 {
                 ferryx_mail_core::services::offline_queue::queue_mutation(
-                    db, &account_id, uid, &folder_path, "star", None,
+                    db,
+                    &account_id,
+                    uid,
+                    &folder_path,
+                    "star",
+                    None,
                 )?;
             }
         }
@@ -1184,7 +1222,12 @@ fn execute_action(
             )?;
             if uid > 0 {
                 ferryx_mail_core::services::offline_queue::queue_mutation(
-                    db, &account_id, uid, &folder_path, "unstar", None,
+                    db,
+                    &account_id,
+                    uid,
+                    &folder_path,
+                    "unstar",
+                    None,
                 )?;
             }
         }
@@ -1192,16 +1235,26 @@ fn execute_action(
             let (account_id, folder_path, uid) = get_email_scope(db, email_id)?;
             if uid > 0 {
                 ferryx_mail_core::services::offline_queue::queue_mutation(
-                    db, &account_id, uid, &folder_path, "delete", None,
+                    db,
+                    &account_id,
+                    uid,
+                    &folder_path,
+                    "delete",
+                    None,
                 )?;
             }
-            db.execute("DELETE FROM attachments WHERE email_id = ?1", params![email_id])?;
+            db.execute(
+                "DELETE FROM attachments WHERE email_id = ?1",
+                params![email_id],
+            )?;
             db.execute("DELETE FROM emails WHERE id = ?1", params![email_id])?;
             return Ok(true);
         }
         "move_to_folder" => {
             let folder_name = action.value.as_deref().ok_or_else(|| {
-                ferryx_mail_core::error::AppError::Validation("move_to_folder action missing target folder name".to_string())
+                ferryx_mail_core::error::AppError::Validation(
+                    "move_to_folder action missing target folder name".to_string(),
+                )
             })?;
             let (account_id, current_folder_path, uid) = get_email_scope(db, email_id)?;
             let target_result: rusqlite::Result<(String, String)> = db.query_row(
@@ -1559,9 +1612,11 @@ fn validate_scheduled_at(scheduled_at: &str) -> Result<()> {
     if dt.with_timezone(&chrono::Utc)
         <= chrono::Utc::now() - chrono::Duration::seconds(SCHEDULE_PAST_GRACE_SECS)
     {
-        return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(
-            "Scheduled time must be in the future".to_string(),
-        )));
+        return Err(MailFfiError::Core(
+            ferryx_mail_core::error::AppError::Validation(
+                "Scheduled time must be in the future".to_string(),
+            ),
+        ));
     }
     Ok(())
 }
@@ -1730,7 +1785,11 @@ pub struct SendLaterChange {
 fn send_later_status(conn: &rusqlite::Connection, id: &str) -> Result<Option<String>> {
     use rusqlite::OptionalExtension;
     Ok(conn
-        .query_row("SELECT status FROM send_later WHERE id = ?1", params![id], |r| r.get(0))
+        .query_row(
+            "SELECT status FROM send_later WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
         .optional()?)
 }
 
@@ -1738,7 +1797,10 @@ fn send_later_status(conn: &rusqlite::Connection, id: &str) -> Result<Option<Str
 /// task is delivering). A `sending` row whose attempt is live cannot be cancelled: the answer
 /// has `changed: false, status: "sending"`, and the UI should tell the user it is already
 /// going out.
-pub(crate) fn cancel_scheduled_send(conn: &rusqlite::Connection, id: &str) -> Result<SendLaterChange> {
+pub(crate) fn cancel_scheduled_send(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> Result<SendLaterChange> {
     let stuck = !scheduler_delivery::attempt_is_live(id);
     let changed = conn.execute(
         "UPDATE send_later SET status = 'cancelled'
@@ -2036,10 +2098,22 @@ pub(crate) async fn run_scheduler_once(
     .await
     .map_err(|e| MailFfiError::Internal(format!("scheduler database task: {e}")))??;
     for (email_id, account_id) in &snoozed {
-        emit_scheduler_event("snoozeTriggered", email_id, Some(account_id), Some(email_id), None);
+        emit_scheduler_event(
+            "snoozeTriggered",
+            email_id,
+            Some(account_id),
+            Some(email_id),
+            None,
+        );
     }
     for (email_id, account_id) in &reminders {
-        emit_scheduler_event("reminderTriggered", email_id, Some(account_id), Some(email_id), None);
+        emit_scheduler_event(
+            "reminderTriggered",
+            email_id,
+            Some(account_id),
+            Some(email_id),
+            None,
+        );
     }
     scheduler_delivery::run(ctx, &now).await
 }
@@ -2099,17 +2173,13 @@ pub extern "C" fn MahoMailStopScheduler(
 
 // === [W-E] ===
 
-fn apply_smart_categories(
-    conn: &rusqlite::Connection,
-    updates: &[(String, String)],
-) -> Result<()> {
+fn apply_smart_categories(conn: &rusqlite::Connection, updates: &[(String, String)]) -> Result<()> {
     if updates.is_empty() {
         return Ok(());
     }
     let tx = conn.unchecked_transaction()?;
     {
-        let mut stmt =
-            tx.prepare_cached("UPDATE emails SET smart_category = ?1 WHERE id = ?2")?;
+        let mut stmt = tx.prepare_cached("UPDATE emails SET smart_category = ?1 WHERE id = ?2")?;
         for (id, category) in updates {
             let _ = stmt.execute(rusqlite::params![category, id]);
         }
@@ -2133,9 +2203,7 @@ pub extern "C" fn MahoMailClassifyEmailsSmart(
                 let pool = ctx.pool.clone();
                 let emails = tokio::task::spawn_blocking(
                     move || -> Result<Vec<(String, String, String, String)>> {
-                        let db = pool
-                            .get()
-                            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                        let db = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
                         let mut stmt = db
                             .prepare(
                                 "SELECT id, from_address, subject, snippet FROM emails
@@ -2204,9 +2272,7 @@ pub extern "C" fn MahoMailClassifyEmailsSmart(
 
                 let pool = ctx.pool.clone();
                 tokio::task::spawn_blocking(move || -> Result<()> {
-                    let db = pool
-                        .get()
-                        .map_err(|e| MailFfiError::Pool(e.to_string()))?;
+                    let db = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
                     apply_smart_categories(&db, &updates)
                 })
                 .await
@@ -2379,12 +2445,14 @@ pub extern "C" fn MahoMailListBySmartCategory(
                 params.push(rusqlite::types::Value::Integer(limit));
                 params.push(rusqlite::types::Value::Integer(offset));
 
-                let mut stmt = db
-                    .prepare(&sql)
-                    .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
+                let mut stmt = db.prepare(&sql).map_err(|e| {
+                    MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e))
+                })?;
                 let rows = stmt
                     .query_map(rusqlite::params_from_iter(params), map_email_summary)
-                    .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
+                    .map_err(|e| {
+                        MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e))
+                    })?;
 
                 let mut res = Vec::new();
                 for val in rows.flatten() {
@@ -2405,14 +2473,22 @@ mod email_note_tests {
         let pool = crate::test_support::pool_with_seeded_data();
         let conn = pool.get().unwrap();
         assert!(email_note(&conn, "em1").unwrap().is_none());
-        let saved = set_email_note(&conn, "em1", "call back Tuesday").unwrap().unwrap();
+        let saved = set_email_note(&conn, "em1", "call back Tuesday")
+            .unwrap()
+            .unwrap();
         assert_eq!(saved.body, "call back Tuesday");
         set_email_note(&conn, "em1", "call back Wednesday").unwrap();
         // Re-synced under a new row id, the same Message-ID still finds its note.
-        conn.execute("UPDATE emails SET id = 'em1-resynced' WHERE id = 'em1'", []).unwrap();
-        assert_eq!(email_note(&conn, "em1-resynced").unwrap().unwrap().body, "call back Wednesday");
+        conn.execute("UPDATE emails SET id = 'em1-resynced' WHERE id = 'em1'", [])
+            .unwrap();
+        assert_eq!(
+            email_note(&conn, "em1-resynced").unwrap().unwrap().body,
+            "call back Wednesday"
+        );
         assert!(email_note(&conn, "em2").unwrap().is_none());
-        assert!(set_email_note(&conn, "em1-resynced", "  ").unwrap().is_none());
+        assert!(set_email_note(&conn, "em1-resynced", "  ")
+            .unwrap()
+            .is_none());
         assert!(email_note(&conn, "em1-resynced").unwrap().is_none());
     }
 

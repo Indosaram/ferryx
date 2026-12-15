@@ -187,7 +187,10 @@ fn run_pipewire(
     )?;
     let frame = Rc::new(RefCell::new(None));
     let cursor = Rc::new(RefCell::new(
-        None::<(ferryx_rd_proto::CursorUpdate, Option<ferryx_rd_proto::CursorShape>)>,
+        None::<(
+            ferryx_rd_proto::CursorUpdate,
+            Option<ferryx_rd_proto::CursorShape>,
+        )>,
     ));
     let cursor_output = cursor.clone();
     let error = Rc::new(RefCell::new(None));
@@ -455,7 +458,10 @@ unsafe fn read_cursor(
     buffer: *const spa::sys::spa_buffer,
     width: u32,
     height: u32,
-) -> Option<(ferryx_rd_proto::CursorUpdate, Option<ferryx_rd_proto::CursorShape>)> {
+) -> Option<(
+    ferryx_rd_proto::CursorUpdate,
+    Option<ferryx_rd_proto::CursorShape>,
+)> {
     let buffer = unsafe { buffer.as_ref()? };
     if buffer.metas.is_null() {
         return None;

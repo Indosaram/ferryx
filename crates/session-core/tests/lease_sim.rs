@@ -48,7 +48,13 @@ impl Sim {
                 Out::Acquire { id, .. } => ToHost::Acquire(id),
                 Out::Reclaim { id, epoch, .. } => ToHost::Reclaim(id, epoch),
                 Out::Release { id, epoch, .. } => ToHost::Release(id, epoch),
-                Out::Resize { epoch, seq, cols, rows, .. } => ToHost::Resize(epoch, seq, cols, rows),
+                Out::Resize {
+                    epoch,
+                    seq,
+                    cols,
+                    rows,
+                    ..
+                } => ToHost::Resize(epoch, seq, cols, rows),
             };
             self.net.push((i, self.conn[i], Ok(m)));
         }
@@ -101,8 +107,12 @@ impl Sim {
             }
             ToHost::Resize(epoch, seq, c, r) => match self.host.resize(who(i), epoch, seq, c, r) {
                 Ok(a) => self.reply(i, ToPane::Ack(a.epoch, a.seq)),
-                Err(ResizeError::StaleResize(a)) => self.reply(i, ToPane::StaleResize(a.epoch, a.seq)),
-                Err(ResizeError::StaleLease { current_epoch }) => self.reply(i, ToPane::StaleLease(epoch, current_epoch)),
+                Err(ResizeError::StaleResize(a)) => {
+                    self.reply(i, ToPane::StaleResize(a.epoch, a.seq))
+                }
+                Err(ResizeError::StaleLease { current_epoch }) => {
+                    self.reply(i, ToPane::StaleLease(epoch, current_epoch))
+                }
             },
         }
     }
@@ -128,7 +138,11 @@ impl Sim {
             let e = &self.net[k];
             (e.0, e.1, e.2.is_ok())
         };
-        let head = self.net.iter().position(|e| e.0 == pi && e.1 == pc && e.2.is_ok() == to_host).unwrap();
+        let head = self
+            .net
+            .iter()
+            .position(|e| e.0 == pi && e.1 == pc && e.2.is_ok() == to_host)
+            .unwrap();
         let (i, c, m) = self.net.remove(head);
         let dead = c != self.conn[i];
         match m {
@@ -144,7 +158,14 @@ impl Sim {
 }
 
 fn policy(focused: bool, generation: u64) -> Policy {
-    Policy { bound_session: Some(SESSION), generation, visible_focused: focused, visible_applied_generation: Some(generation), gpu_ready: true, tombstoned: false }
+    Policy {
+        bound_session: Some(SESSION),
+        generation,
+        visible_focused: focused,
+        visible_applied_generation: Some(generation),
+        gpu_ready: true,
+        tombstoned: false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -172,7 +193,15 @@ fn step() -> impl Strategy<Value = Step> {
 
 fn run(steps: Vec<Step>) -> Result<(), TestCaseError> {
     let n = 3;
-    let mut s = Sim { host: ResizeLease::new(80, 24), panes: (0..n).map(|_| PaneLease::new()).collect(), conn: vec![0; n], net: Vec::new(), req_conn: 0, grants_after_quiet: 0, quiet: false };
+    let mut s = Sim {
+        host: ResizeLease::new(80, 24),
+        panes: (0..n).map(|_| PaneLease::new()).collect(),
+        conn: vec![0; n],
+        net: Vec::new(),
+        req_conn: 0,
+        grants_after_quiet: 0,
+        quiet: false,
+    };
     let mut gens = vec![1u64; n];
     let mut focus = vec![false; n];
     let mut want = vec![(80u16, 24u16); n];
@@ -190,7 +219,13 @@ fn run(steps: Vec<Step>) -> Result<(), TestCaseError> {
             }
             Step::Rebind(i) => {
                 gens[i] += 1;
-                s.panes[i].set_policy(Policy { visible_applied_generation: None, ..policy(focus[i], gens[i]) }, false);
+                s.panes[i].set_policy(
+                    Policy {
+                        visible_applied_generation: None,
+                        ..policy(focus[i], gens[i])
+                    },
+                    false,
+                );
                 s.panes[i].on_visible_applied(want[i].0, want[i].1);
                 s.flush(i);
             }
@@ -256,18 +291,41 @@ fn run(steps: Vec<Step>) -> Result<(), TestCaseError> {
     }
     let (epoch, holder) = s.host.current();
     let lease = s.panes[0].lease;
-    let states: Vec<_> = s.panes.iter().map(|p| (p.lease, p.pending, p.suppressed, p.disowned.clone())).collect();
-    prop_assert!(lease.is_some(), "focused pane has no lease: host=({epoch}, {holder:?}) panes={states:?}");
+    let states: Vec<_> = s
+        .panes
+        .iter()
+        .map(|p| (p.lease, p.pending, p.suppressed, p.disowned.clone()))
+        .collect();
+    prop_assert!(
+        lease.is_some(),
+        "focused pane has no lease: host=({epoch}, {holder:?}) panes={states:?}"
+    );
     prop_assert_eq!(holder, Some(who(0)));
     prop_assert_eq!(lease.unwrap().epoch, epoch);
-    prop_assert_eq!((s.host.applied.cols, s.host.applied.rows), want[0], "PTY size did not converge");
+    prop_assert_eq!(
+        (s.host.applied.cols, s.host.applied.rows),
+        want[0],
+        "PTY size did not converge"
+    );
     for i in 1..n {
-        prop_assert!(s.panes[i].lease.is_none(), "unfocused pane {} still holds a lease", i);
+        prop_assert!(
+            s.panes[i].lease.is_none(),
+            "unfocused pane {} still holds a lease",
+            i
+        );
     }
     for (i, p) in s.panes.iter().enumerate() {
-        prop_assert!(p.disowned.is_empty() && p.pending.is_none(), "pane {i} not settled: {:?}", states[i]);
+        prop_assert!(
+            p.disowned.is_empty() && p.pending.is_none(),
+            "pane {i} not settled: {:?}",
+            states[i]
+        );
     }
-    prop_assert!(s.grants_after_quiet == 0, "lease churn after quiescence: {}", s.grants_after_quiet);
+    prop_assert!(
+        s.grants_after_quiet == 0,
+        "lease churn after quiescence: {}",
+        s.grants_after_quiet
+    );
     Ok(())
 }
 

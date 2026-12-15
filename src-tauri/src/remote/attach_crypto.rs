@@ -9,8 +9,8 @@ mod tests {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use ferryx_attach_core::identity::AttachIdentity;
     use snow::Builder;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Mutex;
     include!("attach_probe.rs");
 
@@ -33,7 +33,11 @@ mod tests {
 
     /// A splicing proxy that records every byte it forwards, standing in for the
     /// relay's data-socket bridge.
-    async fn splicing_proxy() -> (tokio::io::DuplexStream, tokio::io::DuplexStream, Arc<Mutex<Vec<u8>>>) {
+    async fn splicing_proxy() -> (
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+        Arc<Mutex<Vec<u8>>>,
+    ) {
         let (client_side, mut proxy_client) = tokio::io::duplex(64 * 1024);
         let (mut proxy_daemon, daemon_side) = tokio::io::duplex(64 * 1024);
         let recorded = Arc::new(Mutex::new(Vec::new()));
@@ -69,9 +73,14 @@ mod tests {
 
     async fn attach_pair(
         session: &str,
-    ) -> (SecureStream<tokio::io::DuplexStream>, SecureStream<tokio::io::DuplexStream>, Arc<Mutex<Vec<u8>>>) {
+    ) -> (
+        SecureStream<tokio::io::DuplexStream>,
+        SecureStream<tokio::io::DuplexStream>,
+        Arc<Mutex<Vec<u8>>>,
+    ) {
         let (machine, device) = identities();
-        let responder = AttachResponder::new(&machine, "machine-1", session, "3").expect("responder");
+        let responder =
+            AttachResponder::new(&machine, "machine-1", session, "3").expect("responder");
         let device_private: [u8; 32] = decode_key(&device.private_key).expect("device key");
         let initiator = AttachInitiator::new(
             &device_private,
@@ -89,12 +98,18 @@ mod tests {
                 .accept(daemon_side, move |key| *key == device_public)
                 .await
         });
-        let (client_stream, _) = initiator.connect(client_side).await.expect("client handshake");
+        let (client_stream, _) = initiator
+            .connect(client_side)
+            .await
+            .expect("client handshake");
         let (server_stream, observed) = responder_task
             .await
             .expect("join")
             .expect("server handshake");
-        assert_eq!(observed, device_public, "the responder learns the device key");
+        assert_eq!(
+            observed, device_public,
+            "the responder learns the device key"
+        );
         (client_stream, server_stream, recorded)
     }
 
@@ -129,7 +144,8 @@ mod tests {
     #[tokio::test]
     async fn attach_crypto_runs_over_a_websocket_pair() {
         let (machine, device) = identities();
-        let responder = AttachResponder::new(&machine, "machine-1", "ws-session", "1").expect("responder");
+        let responder =
+            AttachResponder::new(&machine, "machine-1", "ws-session", "1").expect("responder");
         let device_private: [u8; 32] = decode_key(&device.private_key).expect("device key");
         let initiator = AttachInitiator::new(
             &device_private,
@@ -154,7 +170,10 @@ mod tests {
                 .accept(server_ws, move |key| *key == device_public)
                 .await
         });
-        let (mut client, _) = initiator.connect(client_ws).await.expect("handshake over ws");
+        let (mut client, _) = initiator
+            .connect(client_ws)
+            .await
+            .expect("handshake over ws");
         let (mut server, observed) = responder_task
             .await
             .expect("join")
@@ -167,7 +186,11 @@ mod tests {
             .await
             .expect("send large frame");
         let received = server.recv_frame().await.expect("recv large frame");
-        assert_eq!(received, payload.as_bytes(), "a frame larger than one websocket message survives intact");
+        assert_eq!(
+            received,
+            payload.as_bytes(),
+            "a frame larger than one websocket message survives intact"
+        );
 
         server.send_frame(b"ack").await.expect("reply");
         let reply = client.recv_frame().await.expect("reply");
@@ -177,7 +200,8 @@ mod tests {
     #[tokio::test]
     async fn attach_rejects_an_unbound_initiator_key() {
         let (machine, device) = identities();
-        let responder = AttachResponder::new(&machine, "machine-1", "session-2", "1").expect("responder");
+        let responder =
+            AttachResponder::new(&machine, "machine-1", "session-2", "1").expect("responder");
         let device_private: [u8; 32] = decode_key(&device.private_key).expect("device key");
         let initiator = AttachInitiator::new(
             &device_private,
@@ -188,9 +212,8 @@ mod tests {
         )
         .expect("initiator");
         let (mut client_side, daemon_side) = tokio::io::duplex(64 * 1024);
-        let responder_task = tokio::spawn(async move {
-            responder.accept(daemon_side, |_key| false).await
-        });
+        let responder_task =
+            tokio::spawn(async move { responder.accept(daemon_side, |_key| false).await });
         let outcome = initiator.connect(&mut client_side).await;
         assert!(matches!(outcome, Err(AttachError::KeyNotBound)));
         let outcome = responder_task.await.expect("join");
@@ -210,11 +233,11 @@ mod tests {
             "1",
         )
         .expect("initiator");
-        let responder = AttachResponder::new(&machine, "machine-1", "session-3", "1").expect("responder");
+        let responder =
+            AttachResponder::new(&machine, "machine-1", "session-3", "1").expect("responder");
         let (client_side, daemon_side) = tokio::io::duplex(64 * 1024);
-        let responder_task = tokio::spawn(async move {
-            responder.accept(daemon_side, |_key| true).await
-        });
+        let responder_task =
+            tokio::spawn(async move { responder.accept(daemon_side, |_key| true).await });
         let client = initiator.connect(client_side).await;
         let server = responder_task.await.expect("join");
         assert!(
@@ -230,18 +253,12 @@ mod tests {
         let first = server.recv_frame().await.expect("recv");
         assert_eq!(first, b"alpha");
 
-        let wrong_prologue = AttachResponder::new(
-            &identities().0,
-            "machine-1",
-            "session-4",
-            "1",
-        )
-        .expect("responder");
+        let wrong_prologue = AttachResponder::new(&identities().0, "machine-1", "session-4", "1")
+            .expect("responder");
 
         let (mut plain, daemon_side) = tokio::io::duplex(64 * 1024);
-        let responder_task = tokio::spawn(async move {
-            wrong_prologue.accept(daemon_side, |_key| true).await
-        });
+        let responder_task =
+            tokio::spawn(async move { wrong_prologue.accept(daemon_side, |_key| true).await });
         plain
             .write_all(b"\x00\x00\x00\x05alpha")
             .await
@@ -393,7 +410,10 @@ mod tests {
             "transport_ciphertext_hex": encode_hex(&transport_buf[..written_transport]),
         });
 
-        println!("{}", serde_json::to_string(&output).expect("json serialization"));
+        println!(
+            "{}",
+            serde_json::to_string(&output).expect("json serialization")
+        );
     }
 
     #[test]
@@ -414,7 +434,10 @@ mod tests {
         let priv_key: [u8; 32] = golden_initiator_priv.clone().try_into().unwrap();
         let authorize = |key: &[u8; 32]| key == &pub_key;
         assert!(authorize(&pub_key), "registered public key must authorize");
-        assert!(!authorize(&priv_key), "private key presented as remote static must FAIL to authorize");
+        assert!(
+            !authorize(&priv_key),
+            "private key presented as remote static must FAIL to authorize"
+        );
 
         // 2) Any corruption of the s-token ciphertext in msg1 fails snow's read_message with a decrypt error.
         let responder_static_priv = decode_hex(GOLDEN_RESPONDER_STATIC_PRIV_HEX);
@@ -431,6 +454,9 @@ mod tests {
         tampered_msg1[40] ^= 0x5a;
         let mut payload = vec![0u8; MAX_HANDSHAKE_MESSAGE];
         let outcome = responder.read_message(&tampered_msg1, &mut payload);
-        assert!(outcome.is_err(), "tampered s-token ciphertext must fail snow's read_message");
+        assert!(
+            outcome.is_err(),
+            "tampered s-token ciphertext must fail snow's read_message"
+        );
     }
 }

@@ -4,14 +4,16 @@ use crate::account::enroll_client::AccountEnrollmentRecord;
 use crate::remote::auth::{load_or_generate_machine_identity, MachineIdentity};
 use crate::remote::direct_lease::{
     host_account_enrolled, renew_host_lease, request_lease_from_account,
-    spawn_lease_cancellation_watch, unix_now_secs, HostLeaseContext, HostLeaseState, HostLeaseWiring,
-    LeaseAttempt,
+    spawn_lease_cancellation_watch, unix_now_secs, HostLeaseContext, HostLeaseState,
+    HostLeaseWiring, LeaseAttempt,
 };
 use ed25519_dalek::SigningKey;
 
 #[test]
 fn lease_retry_backs_off_from_one_minute_to_thirty_minutes() {
-    use crate::remote::direct_lease::{renewal_retry_after, RENEWAL_RETRY_INTERVAL, RENEWAL_RETRY_MAX};
+    use crate::remote::direct_lease::{
+        renewal_retry_after, RENEWAL_RETRY_INTERVAL, RENEWAL_RETRY_MAX,
+    };
     use std::time::Duration;
     assert_eq!(renewal_retry_after(1), RENEWAL_RETRY_INTERVAL);
     assert_eq!(renewal_retry_after(2), RENEWAL_RETRY_INTERVAL * 2);
@@ -239,7 +241,8 @@ async fn generation_aware_expiry_timer_cannot_revoke_newer_lease() {
     assert_eq!(current.unwrap().expires_at, expiry_new);
 }
 
-type LeaseBodySlot = Arc<parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<serde_json::Value>>>>;
+type LeaseBodySlot =
+    Arc<parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<serde_json::Value>>>>;
 
 async fn capture_lease_body(
     axum::extract::State(slot): axum::extract::State<LeaseBodySlot>,
@@ -273,14 +276,10 @@ async fn lease_request_signature_verifies_as_a_machine_challenge() {
         let _ = axum::serve(listener, app).await;
     });
 
-    let result = request_lease_from_account(
-        &lease_http(),
-        &format!("http://{addr}"),
-        &machine,
-        now_secs,
-    )
-    .await
-    .expect("the stub answers");
+    let result =
+        request_lease_from_account(&lease_http(), &format!("http://{addr}"), &machine, now_secs)
+            .await
+            .expect("the stub answers");
     assert!(result.is_ok(), "a 200 with a lease body is not a refusal");
 
     let body = tokio::time::timeout(Duration::from_secs(5), body_rx)
@@ -498,7 +497,6 @@ async fn network_error_keeps_lease_until_expiry() {
     assert!(host_lease.get_valid_lease(now_secs + 3601).is_none());
 }
 
-
 /// A revoked enrollment: the account answers 404 for the machine. The host must drop its lease
 /// at once instead of serving the direct path until the 24 hour lease expires on its own.
 #[tokio::test]
@@ -512,7 +510,9 @@ async fn revoked_enrollment_drops_the_lease_immediately() {
         .set_lease(&account_public_key, "mach-1", &lease, now_secs)
         .expect("valid lease");
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind lease stub");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind lease stub");
     let addr = listener.local_addr().expect("stub address");
     let app = axum::Router::new().route(
         "/api/account/v1/billing/lease",
@@ -528,7 +528,10 @@ async fn revoked_enrollment_drops_the_lease_immediately() {
         &account_public_key,
         now_secs,
     );
-    assert_eq!(renew_host_lease(&host_lease, &context).await, LeaseAttempt::Revoked);
+    assert_eq!(
+        renew_host_lease(&host_lease, &context).await,
+        LeaseAttempt::Revoked
+    );
     assert!(
         host_lease.get_valid_lease(now_secs).is_none(),
         "a machine the account no longer has must not keep its direct-path lease"
@@ -539,7 +542,11 @@ async fn revoked_enrollment_drops_the_lease_immediately() {
 /// Serves `GET /api/account/v1/public-key` with `key`, counting requests.
 async fn public_key_stub(
     key: String,
-) -> (String, Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>) {
+) -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind public key stub");
@@ -593,7 +600,10 @@ async fn enrolled_machine_pins_account_key_and_lease_context_resolves_without_en
     let wiring = HostLeaseWiring::resolve(Some(dir));
     assert!(wiring.required);
     assert_eq!(
-        wiring.context.and_then(|context| context.account_public_key).as_deref(),
+        wiring
+            .context
+            .and_then(|context| context.account_public_key)
+            .as_deref(),
         Some(key.as_str()),
         "the lease context uses the pinned key"
     );
@@ -601,7 +611,11 @@ async fn enrolled_machine_pins_account_key_and_lease_context_resolves_without_en
     crate::remote::direct_lease::ensure_account_public_key(Some(dir), &lease_http())
         .await
         .expect("pin reused");
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "a pin is fetched once");
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a pin is fetched once"
+    );
     stub.abort();
 }
 
@@ -621,8 +635,9 @@ async fn pinned_account_key_is_not_replaced_by_a_different_key() {
     stub.abort();
 
     // Same origin now serves another key: the existing pin must win.
-    let rewritten = std::fs::read_to_string(dir.join(crate::remote::direct_lease::ACCOUNT_KEY_PIN_FILE))
-        .expect("pin file");
+    let rewritten =
+        std::fs::read_to_string(dir.join(crate::remote::direct_lease::ACCOUNT_KEY_PIN_FILE))
+            .expect("pin file");
     let key = crate::remote::direct_lease::ensure_account_public_key(Some(dir), &lease_http())
         .await
         .expect("existing pin");
@@ -653,12 +668,18 @@ async fn pin_for_another_origin_is_ignored_and_bad_keys_are_refused() {
     // Re-enrolled elsewhere: the old origin's pin no longer applies.
     let (other, _other_hits, other_stub) = public_key_stub("not-a-key".to_string()).await;
     write_enrollment(&fx, &other);
-    assert_eq!(crate::remote::direct_lease::pinned_account_public_key_in(Some(dir)), None);
+    assert_eq!(
+        crate::remote::direct_lease::pinned_account_public_key_in(Some(dir)),
+        None
+    );
     assert_eq!(
         crate::remote::direct_lease::ensure_account_public_key(Some(dir), &lease_http()).await,
         Err(crate::remote::direct_lease::AccountKeyPinError::BadKey)
     );
-    assert_eq!(crate::remote::direct_lease::pinned_account_public_key_in(Some(dir)), None);
+    assert_eq!(
+        crate::remote::direct_lease::pinned_account_public_key_in(Some(dir)),
+        None
+    );
     other_stub.abort();
 }
 
@@ -669,7 +690,8 @@ async fn unenrolled_machine_fetches_nothing() {
     }
     let fx = fixture(true);
     assert_eq!(
-        crate::remote::direct_lease::ensure_account_public_key(Some(fx._dir.path()), &lease_http()).await,
+        crate::remote::direct_lease::ensure_account_public_key(Some(fx._dir.path()), &lease_http())
+            .await,
         Err(crate::remote::direct_lease::AccountKeyPinError::NotEnrolled)
     );
 }

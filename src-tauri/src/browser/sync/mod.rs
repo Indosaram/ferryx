@@ -80,7 +80,11 @@ pub enum SyncError {
     #[error("the vault is not available: {0}")]
     Vault(String),
     #[error("the sync server refused the request ({code}): {message}")]
-    Server { status: u16, code: String, message: String },
+    Server {
+        status: u16,
+        code: String,
+        message: String,
+    },
     #[error("the sync server could not be reached: {0}")]
     Network(String),
     #[error("local sync storage failed: {0}")]

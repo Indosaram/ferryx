@@ -42,7 +42,11 @@ fn a_new_store_is_created_encrypted_and_reopens_with_its_key() {
     insert_account(&opened.pool.get().unwrap(), "acc1");
     drop(opened);
 
-    assert_ne!(header(&path), b"SQLite format 3\0", "the file must not be plaintext SQLite");
+    assert_ne!(
+        header(&path),
+        b"SQLite format 3\0",
+        "the file must not be plaintext SQLite"
+    );
 
     let reopened = init_encrypted_database_pool(&path, KEY).expect("reopen");
     let count: i64 = reopened
@@ -84,7 +88,10 @@ fn a_plaintext_store_is_converted_in_place_with_every_row() {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .filter(|name| name.contains("plaintext-backup") || name.contains(".encrypting"))
         .collect();
-    assert!(leftovers.is_empty(), "no plaintext copy is left beside the store: {leftovers:?}");
+    assert!(
+        leftovers.is_empty(),
+        "no plaintext copy is left beside the store: {leftovers:?}"
+    );
 }
 
 #[test]
@@ -92,7 +99,8 @@ fn a_store_keyed_differently_is_quarantined_not_overwritten() {
     let path = temp_db_path("wrongkey");
     drop(init_encrypted_database_pool(&path, KEY).expect("open"));
     let other = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
-    let opened = init_encrypted_database_pool(&path, other).expect("a store keyed differently must not block startup");
+    let opened = init_encrypted_database_pool(&path, other)
+        .expect("a store keyed differently must not block startup");
     assert!(opened.encrypted);
     let dir = path.parent().unwrap();
     let quarantined = std::fs::read_dir(dir)

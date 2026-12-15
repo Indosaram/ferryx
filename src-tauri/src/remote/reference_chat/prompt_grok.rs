@@ -21,19 +21,25 @@ pub const REFERENCE_GROK_AGENT: &str = "grok";
 
 fn row_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| Regex::new(r"^(\d) \(([○●])\) (.+)$").expect("the grok row pattern is valid"))
+    CELL.get_or_init(|| {
+        Regex::new(r"^(\d) \(([○●])\) (.+)$").expect("the grok row pattern is valid")
+    })
 }
 
 fn footer_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r"^1/(\d):select\s+│\s+Tab:next option\b").expect("the grok footer pattern is valid")
+        Regex::new(r"^1/(\d):select\s+│\s+Tab:next option\b")
+            .expect("the grok footer pattern is valid")
     })
 }
 
 /// The frozen detector shape.
 pub fn detect_reference_grok_prompt(agent: &str, screen: &str) -> Option<ReferencePrompt> {
-    (agent == REFERENCE_GROK_AGENT).then(|| parse_grok_prompt(screen)).flatten().map(|card| card.prompt)
+    (agent == REFERENCE_GROK_AGENT)
+        .then(|| parse_grok_prompt(screen))
+        .flatten()
+        .map(|card| card.prompt)
 }
 
 /// The permission rows, while their footer is the last line of the screen.
@@ -97,7 +103,10 @@ mod tests {
     const WORKING: &str = include_str!("fixtures/grok/prompt/working.screen");
 
     fn pick(index: u32) -> ReferencePromptAnswer {
-        ReferencePromptAnswer { option_index: Some(index), ..Default::default() }
+        ReferencePromptAnswer {
+            option_index: Some(index),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -110,7 +119,12 @@ mod tests {
             card.prompt.body.as_deref(),
             Some("rm -f parity-approval-probe.txt && curl -s https://example.com -o /dev/null\n← → narrow scope")
         );
-        let labels: Vec<&str> = card.prompt.options.iter().map(|o| o.label.as_str()).collect();
+        let labels: Vec<&str> = card
+            .prompt
+            .options
+            .iter()
+            .map(|o| o.label.as_str())
+            .collect();
         assert_eq!(
             labels,
             vec![
@@ -120,10 +134,20 @@ mod tests {
                 "Never allow: rm -f",
             ]
         );
-        assert_eq!(card.selected_index, Some(1), "the `(●)` row is the highlighted one");
+        assert_eq!(
+            card.selected_index,
+            Some(1),
+            "the `(●)` row is the highlighted one"
+        );
         // Measured: `2` approved the call.
-        assert_eq!(card.answer_steps(&pick(1)).unwrap(), vec![ReferenceKeyStep::typed("2")]);
-        assert_eq!(card.answer_steps(&pick(2)).unwrap(), vec![ReferenceKeyStep::typed("3")]);
+        assert_eq!(
+            card.answer_steps(&pick(1)).unwrap(),
+            vec![ReferenceKeyStep::typed("2")]
+        );
+        assert_eq!(
+            card.answer_steps(&pick(2)).unwrap(),
+            vec![ReferenceKeyStep::typed("3")]
+        );
     }
 
     #[test]

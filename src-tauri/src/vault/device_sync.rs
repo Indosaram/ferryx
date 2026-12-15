@@ -31,17 +31,17 @@ pub(crate) use enrollment::{
 };
 // Only the removal tests bind and read the principal index directly; production code reaches it
 // through `approve_device_join_with_sink` and `remove_device_with_sink`.
-#[cfg(test)]
-pub(crate) use enrollment::{bind_device_principal, device_principals};
 pub use enrollment::{
     approve_device_join, open_authorized_store, pending_device_join, reject_device_join,
     remove_device, request_device_join,
 };
-pub(crate) use types::AuditSink;
+#[cfg(test)]
+pub(crate) use enrollment::{bind_device_principal, device_principals};
 pub(crate) use types::normalize_sas;
+pub(crate) use types::AuditSink;
 pub use types::{
-    compute_sas_code, device_principal, DevicePubkeys, DeviceSyncError, EnrollmentResult,
-    joiner_sas_code, MergeResult, PendingDeviceJoin, RemovalResult, SyncContext, SyncItemRecord,
+    compute_sas_code, device_principal, joiner_sas_code, DevicePubkeys, DeviceSyncError,
+    EnrollmentResult, MergeResult, PendingDeviceJoin, RemovalResult, SyncContext, SyncItemRecord,
     VaultDeviceJoinV1, VaultSyncV1, MAX_DEVICES, MAX_SYNC_BATCH_BYTES, MAX_SYNC_ITEMS,
     VAULT_SYNC_CAPABILITY,
 };
@@ -258,10 +258,8 @@ fn load_tracked_item_ids(store: &Store<'_>) -> Result<BTreeSet<String>, DeviceSy
         .get_meta(SYNC_ITEM_INDEX_KEY)
         .map_err(|_| DeviceSyncError::Store)?
     {
-        Some(bytes) if !bytes.is_empty() => {
-            Ok(serde_json::from_slice::<BTreeSet<String>>(&bytes)
-                .map_err(|_| DeviceSyncError::Store)?)
-        }
+        Some(bytes) if !bytes.is_empty() => Ok(serde_json::from_slice::<BTreeSet<String>>(&bytes)
+            .map_err(|_| DeviceSyncError::Store)?),
         _ => Ok(BTreeSet::new()),
     }
 }

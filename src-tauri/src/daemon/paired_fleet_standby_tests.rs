@@ -15,7 +15,9 @@
 //!
 //! Included as a private daemon test module; never compiled into production.
 use super::*;
-use crate::daemon::{agent_state::AgentState, protocol::AgentStateOrigin, protocol::DaemonRemoteEvent};
+use crate::daemon::{
+    agent_state::AgentState, protocol::AgentStateOrigin, protocol::DaemonRemoteEvent,
+};
 use crate::paired_host::{
     client::{MachineClient, Operation, OperationRequest, OperationResult},
     inventory::HostView,
@@ -68,7 +70,9 @@ impl Link {
         let task = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
-                let Ok((mut inbound, _)) = listener.accept().await else { return };
+                let Ok((mut inbound, _)) = listener.accept().await else {
+                    return;
+                };
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let mut state = states.clone();
                 let at = *state.borrow_and_update();
@@ -76,7 +80,9 @@ impl Link {
                     continue;
                 }
                 connections.spawn(async move {
-                    let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await else { return };
+                    let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await else {
+                        return;
+                    };
                     tokio::select! {
                         _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
                         _ = state.wait_for(|now| now.cuts != at.cuts) => {}
@@ -85,7 +91,12 @@ impl Link {
                 while connections.try_join_next().is_some() {}
             }
         });
-        Self { origin, control, accepted, task }
+        Self {
+            origin,
+            control,
+            accepted,
+            task,
+        }
     }
 
     fn accepted(&self) -> u64 {
@@ -124,7 +135,9 @@ struct Machines {
 impl Machines {
     /// A with one shell session and B paired to it; neither watcher is started yet.
     async fn new() -> Self {
-        let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap())).await.unwrap();
+        let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+            .await
+            .unwrap();
         let relay_keys = root.path().join("relay-keys.json");
         let relay_state = crate::ipc::run_blocking(move || {
             crate::remote::relay_server::RelayState::new_with_key_store(vec![], relay_keys)
@@ -147,12 +160,21 @@ impl Machines {
         });
         let link = Link::start(relay_address).await;
 
-        let (a_dir, b_dir, workspace) = (root.path().join("a"), root.path().join("b"), root.path().join("workspace"));
+        let (a_dir, b_dir, workspace) = (
+            root.path().join("a"),
+            root.path().join("b"),
+            root.path().join("workspace"),
+        );
         let (a, b) = crate::ipc::run_blocking(move || {
-            std::fs::create_dir_all(&workspace).map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?;
-            let a = DaemonServer::new_with_paths(Some(a_dir.join("config")), Some(a_dir.join("auth")));
-            let mut b = DaemonServer::new_with_paths(Some(b_dir.join("config")), Some(b_dir.join("auth")));
-            b.set_paired_hosts_for_test(PairedHostService::open_test_loopback(b_dir.join("paired")));
+            std::fs::create_dir_all(&workspace)
+                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?;
+            let a =
+                DaemonServer::new_with_paths(Some(a_dir.join("config")), Some(a_dir.join("auth")));
+            let mut b =
+                DaemonServer::new_with_paths(Some(b_dir.join("config")), Some(b_dir.join("auth")));
+            b.set_paired_hosts_for_test(PairedHostService::open_test_loopback(
+                b_dir.join("paired"),
+            ));
             Ok((Arc::new(a), Arc::new(b)))
         })
         .await
@@ -176,7 +198,11 @@ impl Machines {
             .map(|pairing| pairing.coordinator.clone())
             .expect("A published its relay pairing coordinator");
         let issued = coordinator
-            .generate_scoped_pairing(Duration::from_secs(60), DevicePermission::Control, DeviceAccessScope::Machine)
+            .generate_scoped_pairing(
+                Duration::from_secs(60),
+                DevicePermission::Control,
+                DeviceAccessScope::Machine,
+            )
             .await
             .unwrap();
         let host = b
@@ -190,10 +216,18 @@ impl Machines {
             .unwrap_or_else(|error| panic!("B pairs with A: {}", error.code));
         assert!(host.online, "pairing reached A");
 
-        let workspaces = Arc::clone(&a.remote_state().machine_services.as_ref().unwrap().workspaces);
+        let workspaces = Arc::clone(
+            &a.remote_state()
+                .machine_services
+                .as_ref()
+                .unwrap()
+                .workspaces,
+        );
         let workspace = root.path().join("workspace").to_string_lossy().into_owned();
         let workspace_id = crate::ipc::run_blocking(move || {
-            workspaces.register_machine(&workspace).map_err(crate::ipc::IpcError::internal)
+            workspaces
+                .register_machine(&workspace)
+                .map_err(crate::ipc::IpcError::internal)
         })
         .await
         .unwrap();
@@ -225,7 +259,8 @@ impl Machines {
         };
 
         // B's desktop is connected, so B probes its paired hosts at the watched cadence.
-        b.paired_inventory_watchers.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        b.paired_inventory_watchers
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let b_probe = b.spawn_paired_host_probe(crate::paired_host::client::PROBE_CADENCE);
         Self {
             _root: root,
@@ -242,29 +277,33 @@ impl Machines {
     /// A's agent reports `state` (its extension's word) and A's observer records the transition
     /// the event socket carries. The report is what A's own read of the session answers with.
     fn report(&self, state: &str, observed: crate::agent_control::AgentControlState) {
-        self.a.session_service().publish_agent_state_for_test(AgentState {
-            session_id: self.session.clone(),
-            state: state.into(),
-            agent: Some("claude".into()),
-            provider_session: None,
-            detail: None,
-            origin: AgentStateOrigin::Agent,
-            outcome: None,
-            kind: None,
-        });
-        self.a.remote_state().agent_events.publish(crate::agent_control::events::ObservationDraft {
-            session_id: self.session.clone(),
-            state: observed,
-            state_source: crate::agent_control::AgentStateSource::Provider,
-            tier: crate::agent_control::AgentTier::Native,
-            prompt_id: None,
-            kind: None,
-            screen_revision: None,
-            workspace_id: None,
-            outcome: None,
-            lease_expires_at_ms: None,
-            interrupted: false,
-        });
+        self.a
+            .session_service()
+            .publish_agent_state_for_test(AgentState {
+                session_id: self.session.clone(),
+                state: state.into(),
+                agent: Some("claude".into()),
+                provider_session: None,
+                detail: None,
+                origin: AgentStateOrigin::Agent,
+                outcome: None,
+                kind: None,
+            });
+        self.a.remote_state().agent_events.publish(
+            crate::agent_control::events::ObservationDraft {
+                session_id: self.session.clone(),
+                state: observed,
+                state_source: crate::agent_control::AgentStateSource::Provider,
+                tier: crate::agent_control::AgentTier::Native,
+                prompt_id: None,
+                kind: None,
+                screen_revision: None,
+                workspace_id: None,
+                outcome: None,
+                lease_expires_at_ms: None,
+                interrupted: false,
+            },
+        );
     }
 
     fn row(&self) -> Option<ferryx_hub::supervisor::panel_contract::FleetSession> {
@@ -278,7 +317,10 @@ impl Machines {
     }
 
     async fn close(self) {
-        for fleet in [self.a.paired_fleet(), self.b.paired_fleet()].into_iter().flatten() {
+        for fleet in [self.a.paired_fleet(), self.b.paired_fleet()]
+            .into_iter()
+            .flatten()
+        {
             fleet.stop();
         }
         self.b_probe.abort();
@@ -345,7 +387,9 @@ async fn a_standby_machine_sees_paired_agent_state_changes_live() {
 
     // B is a standby: no hub runs there, so its panel asks for setup.
     assert!(
-        crate::hub_runtime::supervisor_panel(machines.b.remote_state()).await.setup_required,
+        crate::hub_runtime::supervisor_panel(machines.b.remote_state())
+            .await
+            .setup_required,
         "B runs no hub"
     );
 
@@ -353,17 +397,47 @@ async fn a_standby_machine_sees_paired_agent_state_changes_live() {
     let mut desktop = machines.b.remote_event_tx.subscribe();
     machines.a.start_paired_fleet();
     machines.b.start_paired_fleet();
-    let (a_fleet, b_fleet) = (machines.a.paired_fleet().unwrap(), machines.b.paired_fleet().unwrap());
-    assert!(!Arc::ptr_eq(a_fleet, b_fleet), "each daemon owns its own watcher");
+    let (a_fleet, b_fleet) = (
+        machines.a.paired_fleet().unwrap(),
+        machines.b.paired_fleet().unwrap(),
+    );
+    assert!(
+        !Arc::ptr_eq(a_fleet, b_fleet),
+        "each daemon owns its own watcher"
+    );
 
-    let (seeded, took) = row_frame(&mut desktop, &reference, Instant::now(), ATTACH, "seeded row", |_| true).await;
+    let (seeded, took) = row_frame(
+        &mut desktop,
+        &reference,
+        Instant::now(),
+        ATTACH,
+        "seeded row",
+        |_| true,
+    )
+    .await;
     assert_eq!(seeded["hostLabel"], "Machine A", "{seeded}");
-    eprintln!("T4 seeded state={} after_ms={}", seeded["state"], took.as_millis());
+    eprintln!(
+        "T4 seeded state={} after_ms={}",
+        seeded["state"],
+        took.as_millis()
+    );
 
     for (word, observed, shown) in [
-        ("working", crate::agent_control::AgentControlState::Working, "working"),
-        ("waiting", crate::agent_control::AgentControlState::Blocked, "blocked"),
-        ("idle", crate::agent_control::AgentControlState::Idle, "idle"),
+        (
+            "working",
+            crate::agent_control::AgentControlState::Working,
+            "working",
+        ),
+        (
+            "waiting",
+            crate::agent_control::AgentControlState::Blocked,
+            "blocked",
+        ),
+        (
+            "idle",
+            crate::agent_control::AgentControlState::Idle,
+            "idle",
+        ),
     ] {
         let since = Instant::now();
         machines.report(word, observed);
@@ -380,12 +454,24 @@ async fn a_standby_machine_sees_paired_agent_state_changes_live() {
     let since = Instant::now();
     machines.link.cut();
     machines.report("working", crate::agent_control::AgentControlState::Working);
-    let (session, took) = row_frame(&mut desktop, &reference, since, RECOVER, "working after a drop", |session| {
-        session["state"] == "working" && session["stale"] == false
-    })
+    let (session, took) = row_frame(
+        &mut desktop,
+        &reference,
+        since,
+        RECOVER,
+        "working after a drop",
+        |session| session["state"] == "working" && session["stale"] == false,
+    )
     .await;
-    assert!(machines.link.accepted() > before, "B reached A again over a new connection");
-    eprintln!("T4 drop_recovered state={} after_ms={}", session["state"], took.as_millis());
+    assert!(
+        machines.link.accepted() > before,
+        "B reached A again over a new connection"
+    );
+    eprintln!(
+        "T4 drop_recovered state={} after_ms={}",
+        session["state"],
+        took.as_millis()
+    );
 
     // A is unreachable: B keeps the row, marked stale.
     let since = Instant::now();
@@ -394,22 +480,35 @@ async fn a_standby_machine_sees_paired_agent_state_changes_live() {
         session["stale"] == true
     })
     .await;
-    assert_eq!(session["state"], "working", "a stale row keeps its last state: {session}");
-    let row = machines.row().expect("B still holds the row while A is unreachable");
+    assert_eq!(
+        session["state"], "working",
+        "a stale row keeps its last state: {session}"
+    );
+    let row = machines
+        .row()
+        .expect("B still holds the row while A is unreachable");
     assert!(row.stale);
     eprintln!("T4 stale after_ms={}", took.as_millis());
 
     // A is reachable again: the row is fresh.
     let since = Instant::now();
     machines.link.restore();
-    let (session, took) = row_frame(&mut desktop, &reference, since, RECOVER, "fresh", |session| {
-        session["stale"] == false
-    })
+    let (session, took) = row_frame(
+        &mut desktop,
+        &reference,
+        since,
+        RECOVER,
+        "fresh",
+        |session| session["stale"] == false,
+    )
     .await;
     assert_eq!(session["state"], "working", "{session}");
     assert!(!machines.row().expect("B holds the row").stale);
     eprintln!("T4 fresh after_ms={}", took.as_millis());
 
-    assert!(a_fleet.snapshot().is_empty(), "A has no paired hosts, so its own watcher holds no rows");
+    assert!(
+        a_fleet.snapshot().is_empty(),
+        "A has no paired hosts, so its own watcher holds no rows"
+    );
     machines.close().await;
 }

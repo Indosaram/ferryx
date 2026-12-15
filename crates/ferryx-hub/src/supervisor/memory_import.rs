@@ -69,7 +69,16 @@ const HUB_MARKERS: [&str; 9] = [
 /// the start of a token, a run of letters, digits, `_` and `-`, so a key inside quotes, JSON or
 /// `NAME=value` is still found while ordinary words such as "task-based" are not taken for one.
 const SECRET_PREFIXES: [&str; 10] = [
-    "sk-", "ghp_", "github_pat_", "xox", "AKIA", "xapp-", "sk_live_", "glpat-", "AIza", "eyJ",
+    "sk-",
+    "ghp_",
+    "github_pat_",
+    "xox",
+    "AKIA",
+    "xapp-",
+    "sk_live_",
+    "glpat-",
+    "AIza",
+    "eyJ",
 ];
 
 /// A credential recognized by its shape rather than its prefix: a secret, token, password or
@@ -77,7 +86,8 @@ const SECRET_PREFIXES: [&str; 10] = [
 /// bearer credential. A name with no `=` or `:` after it ("token-efficient answers", "rotate
 /// secrets quarterly") is ordinary prose and still teaches.
 static SECRET_SHAPE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(secret|token|passw|api[_-]?key)\w*\s*["']?\s*[=:]|\bbearer\s+\S{8,}"#).unwrap()
+    Regex::new(r#"(?i)(secret|token|passw|api[_-]?key)\w*\s*["']?\s*[=:]|\bbearer\s+\S{8,}"#)
+        .unwrap()
 });
 
 /// One user turn of a provider session, in session order.
@@ -158,7 +168,11 @@ pub fn looks_like_secret(text: &str) -> bool {
         || SECRET_SHAPE.is_match(text)
         || text
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-            .any(|token| SECRET_PREFIXES.iter().any(|prefix| token.starts_with(prefix)))
+            .any(|token| {
+                SECRET_PREFIXES
+                    .iter()
+                    .any(|prefix| token.starts_with(prefix))
+            })
 }
 
 /// The learnable owner text of one user turn, or `None` when it must not teach: empty, a
@@ -314,7 +328,9 @@ pub async fn import_sessions_budgeted(
         let mut kept: Vec<(usize, String)> = session
             .turns
             .iter()
-            .filter_map(|turn| owner_turn_text(&turn.text, bounds.max_chars).map(|text| (turn.ordinal, text)))
+            .filter_map(|turn| {
+                owner_turn_text(&turn.text, bounds.max_chars).map(|text| (turn.ordinal, text))
+            })
             .collect();
         if kept.len() > bounds.max_turns_per_session {
             kept.drain(..kept.len() - bounds.max_turns_per_session);
@@ -325,7 +341,11 @@ pub async fn import_sessions_budgeted(
             .collect::<Vec<_>>()
             .join("\u{1}");
         let hash = crate::usage::sha256_hex(&content);
-        if stored_hash(pool, &session.provider, &session.session_id).await?.as_deref() == Some(hash.as_str()) {
+        if stored_hash(pool, &session.provider, &session.session_id)
+            .await?
+            .as_deref()
+            == Some(hash.as_str())
+        {
             let state: Option<String> = sqlx::query_scalar(
                 "SELECT state FROM supervisor_memory_imports WHERE provider = ? AND provider_session_id = ?",
             )
@@ -352,8 +372,15 @@ pub async fn import_sessions_budgeted(
             }
             let source = source_message_id(&session.provider, &session.session_id, *ordinal);
             let fenced = crate::chat::fence::fence_untrusted(&origin, text);
-            let outcome =
-                queue_owner_text(pool, principal, ChannelProvider::Import, &source, project.as_deref(), &fenced).await;
+            let outcome = queue_owner_text(
+                pool,
+                principal,
+                ChannelProvider::Import,
+                &source,
+                project.as_deref(),
+                &fenced,
+            )
+            .await;
             match outcome["state"].as_str() {
                 Some(_) if outcome["duplicate"] == true => {
                     report.duplicates += 1;
@@ -431,7 +458,10 @@ pub async fn record_pass(
 }
 
 /// The pass [`record_pass`] last recorded under `key`, if any.
-pub async fn last_pass(pool: &SqlitePool, key: &str) -> Result<Option<serde_json::Value>, SupervisorError> {
+pub async fn last_pass(
+    pool: &SqlitePool,
+    key: &str,
+) -> Result<Option<serde_json::Value>, SupervisorError> {
     let stored: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
         .bind(key)
         .fetch_optional(pool)
@@ -475,10 +505,12 @@ pub const READER_VERSION_KEY: &str = "supervisor_memory_import_reader";
 
 /// The reader version the last completed seed recorded, if any.
 pub async fn reader_version(pool: &SqlitePool) -> Result<Option<String>, SupervisorError> {
-    Ok(sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
-        .bind(READER_VERSION_KEY)
-        .fetch_optional(pool)
-        .await?)
+    Ok(
+        sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+            .bind(READER_VERSION_KEY)
+            .fetch_optional(pool)
+            .await?,
+    )
 }
 
 /// Records that a seed completed with reader `version`.

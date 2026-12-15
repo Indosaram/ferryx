@@ -187,7 +187,9 @@ fn test_outbound_client_pairing_rejected_as_host_authorization() {
         // and drop the TLS stream BEFORE awaiting server done and join,
         // so the server cleanly terminates the connection without hanging or erroring.
         let mut stream2 = connect_res2.unwrap();
-        let disconnect_payload = ferryx_rd_proto::ControlMessage::Disconnect.encode().unwrap();
+        let disconnect_payload = ferryx_rd_proto::ControlMessage::Disconnect
+            .encode()
+            .unwrap();
         let mut disconnect_packet =
             ferryx_rd_proto::PacketHeader::new(ferryx_rd_proto::PacketType::Control, 0, 0, 0)
                 .encode()

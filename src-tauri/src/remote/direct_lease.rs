@@ -286,7 +286,12 @@ pub async fn renew_host_lease(state: &HostLeaseState, context: &HostLeaseContext
         .await
     {
         Ok(Ok((raw_lease, _expires_at))) => {
-            match state.set_lease(account_public_key, &machine.machine_id, &raw_lease, now_secs) {
+            match state.set_lease(
+                account_public_key,
+                &machine.machine_id,
+                &raw_lease,
+                now_secs,
+            ) {
                 Ok(_) => LeaseAttempt::Renewed,
                 Err(reason) => {
                     tracing::warn!(
@@ -302,7 +307,9 @@ pub async fn renew_host_lease(state: &HostLeaseState, context: &HostLeaseContext
             LeaseAttempt::Revoked
         }
         Ok(Err(LeaseRefusal::NotEnrolled)) => {
-            tracing::warn!("account has no enrollment for this machine; dropping the direct-path lease");
+            tracing::warn!(
+                "account has no enrollment for this machine; dropping the direct-path lease"
+            );
             state.revoke();
             LeaseAttempt::Revoked
         }
@@ -435,7 +442,9 @@ pub fn pinned_account_public_key_in(identity_dir: Option<&Path>) -> Option<Strin
 fn account_key_pin_path(identity_dir: Option<&Path>) -> Option<PathBuf> {
     match identity_dir {
         Some(dir) => Some(dir.join(ACCOUNT_KEY_PIN_FILE)),
-        None => crate::remote::auth::canonical_remote_dir().map(|dir| dir.join(ACCOUNT_KEY_PIN_FILE)),
+        None => {
+            crate::remote::auth::canonical_remote_dir().map(|dir| dir.join(ACCOUNT_KEY_PIN_FILE))
+        }
     }
 }
 
@@ -492,13 +501,14 @@ pub async fn ensure_account_public_key(
     }
     // One fetch per process per window: every direct attempt calls this, and an unreachable
     // account service must not be asked again on each one.
-    static LAST_FETCH: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+    static LAST_FETCH: parking_lot::Mutex<Option<std::time::Instant>> =
+        parking_lot::Mutex::new(None);
     {
         let mut last = LAST_FETCH.lock();
-        if identity_dir.is_none()
-            && last.is_some_and(|at| at.elapsed() < ACCOUNT_KEY_FETCH_RETRY)
-        {
-            return Err(AccountKeyPinError::Transport("recently failed; retry later".into()));
+        if identity_dir.is_none() && last.is_some_and(|at| at.elapsed() < ACCOUNT_KEY_FETCH_RETRY) {
+            return Err(AccountKeyPinError::Transport(
+                "recently failed; retry later".into(),
+            ));
         }
         *last = Some(std::time::Instant::now());
     }
@@ -546,7 +556,9 @@ fn enrollment_path(identity_dir: Option<&Path>) -> Option<PathBuf> {
     // would let a scoped state (and its tests) pick up the developer's real enrollment.
     match identity_dir {
         Some(dir) => Some(dir.join(ACCOUNT_ENROLLMENT_FILE)).filter(|path| path.exists()),
-        None => crate::account::enroll_client::enrollment_record_path().filter(|path| path.exists()),
+        None => {
+            crate::account::enroll_client::enrollment_record_path().filter(|path| path.exists())
+        }
     }
 }
 

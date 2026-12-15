@@ -57,7 +57,9 @@ pub fn parse_theme_cli(args: &[String]) -> Result<ThemeCliCommand, String> {
         }
         "guide" => {
             if rest.len() > 1 {
-                return Err(format!("Unexpected arguments to `theme guide`.\n{THEME_USAGE}"));
+                return Err(format!(
+                    "Unexpected arguments to `theme guide`.\n{THEME_USAGE}"
+                ));
             }
             Ok(ThemeCliCommand::Guide)
         }
@@ -74,7 +76,9 @@ pub fn parse_theme_cli(args: &[String]) -> Result<ThemeCliCommand, String> {
                     }
                     "--appearance" => {
                         let Some(val) = rest.get(idx + 1) else {
-                            return Err(format!("Missing value for `--appearance`.\n{THEME_USAGE}"));
+                            return Err(format!(
+                                "Missing value for `--appearance`.\n{THEME_USAGE}"
+                            ));
                         };
                         appearance = Some(val.clone());
                         idx += 2;
@@ -84,7 +88,9 @@ pub fn parse_theme_cli(args: &[String]) -> Result<ThemeCliCommand, String> {
                     }
                     arg => {
                         if target.is_some() {
-                            return Err(format!("Unexpected extra argument `{arg}`.\n{THEME_USAGE}"));
+                            return Err(format!(
+                                "Unexpected extra argument `{arg}`.\n{THEME_USAGE}"
+                            ));
                         }
                         target = Some(arg.to_string());
                         idx += 1;
@@ -102,7 +108,9 @@ pub fn parse_theme_cli(args: &[String]) -> Result<ThemeCliCommand, String> {
                 json: json_out,
             })
         }
-        other => Err(format!("Unknown theme subcommand `{other}`.\n{THEME_USAGE}")),
+        other => Err(format!(
+            "Unknown theme subcommand `{other}`.\n{THEME_USAGE}"
+        )),
     }
 }
 

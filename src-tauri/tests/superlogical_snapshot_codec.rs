@@ -2,11 +2,10 @@ use ferryx_lib::native_terminal::snapshot_codec::{
     decode_terminal_snapshot, enable_raw_continuation_tracking, encode_raw_terminal_snapshot,
     encode_terminal_snapshot, encode_terminal_snapshot_buf, query_raw_continuation_max_bytes,
     validate_snapshot_bounds, validate_snapshot_envelope, validate_snapshot_envelope_bounded,
-    DecodedTerminal, IncrementalSnapshotDecoder, SnapshotCodecOptions,
-    SnapshotProgressKind, DEFAULT_MAX_SNAPSHOT_WIRE_BYTES, KITTY_GRAPHICS_IN_SNAPSHOT_SUPPORTED,
+    DecodedTerminal, IncrementalSnapshotDecoder, SnapshotCodecOptions, SnapshotProgressKind,
+    DEFAULT_MAX_SNAPSHOT_WIRE_BYTES, KITTY_GRAPHICS_IN_SNAPSHOT_SUPPORTED,
     KITTY_IMAGE_STORAGE_LIMIT, KITTY_VIRTUAL_PLACEHOLDER_CODEPOINT, MAX_CONTINUATION_CEILING,
-    MIN_SNAPSHOT_WIRE_BYTES,
-    SNAPSHOT_MAGIC, SNAPSHOT_VERSION_CURRENT,
+    MIN_SNAPSHOT_WIRE_BYTES, SNAPSHOT_MAGIC, SNAPSHOT_VERSION_CURRENT,
 };
 use ferryx_lib::native_terminal::NativeTerminalError;
 
@@ -103,7 +102,9 @@ fn test_pre_ffi_dimension_and_count_bounding() {
 fn absent_scrollback_policies_do_not_exceed_decode_limits() {
     let mut term = DecodedTerminal::new(80, 24).expect("new terminal");
     term.vt_write(b"snapshot policy\r\n");
-    let snapshot = term.encode(DEFAULT_MAX_SNAPSHOT_WIRE_BYTES).expect("snapshot");
+    let snapshot = term
+        .encode(DEFAULT_MAX_SNAPSHOT_WIRE_BYTES)
+        .expect("snapshot");
     let options = SnapshotCodecOptions {
         max_scrollback_rows: 0,
         ..Default::default()
@@ -112,7 +113,10 @@ fn absent_scrollback_policies_do_not_exceed_decode_limits() {
 
     let mut explicit = snapshot.clone();
     explicit[115..123].copy_from_slice(&1_u64.to_le_bytes());
-    assert!(matches!(validate_snapshot_bounds(&explicit, &options), Err(NativeTerminalError::LimitExceeded)));
+    assert!(matches!(
+        validate_snapshot_bounds(&explicit, &options),
+        Err(NativeTerminalError::LimitExceeded)
+    ));
 }
 
 #[test]
@@ -159,9 +163,8 @@ fn test_incomplete_utf8_continuation_preservation() {
     assert!(snapshot.len() >= MIN_SNAPSHOT_WIRE_BYTES);
     assert_eq!(&snapshot[0..8], SNAPSHOT_MAGIC);
 
-    let mut decoded =
-        decode_terminal_snapshot(&snapshot, SnapshotCodecOptions::default())
-            .expect("decode snapshot");
+    let mut decoded = decode_terminal_snapshot(&snapshot, SnapshotCodecOptions::default())
+        .expect("decode snapshot");
     assert_eq!(decoded.cols().unwrap(), 80);
     assert_eq!(decoded.rows().unwrap(), 24);
 
@@ -186,9 +189,8 @@ fn test_incomplete_csi_continuation_preservation() {
         .encode(DEFAULT_MAX_SNAPSHOT_WIRE_BYTES)
         .expect("encode snapshot with incomplete csi");
 
-    let mut decoded =
-        decode_terminal_snapshot(&snapshot, SnapshotCodecOptions::default())
-            .expect("decode snapshot");
+    let mut decoded = decode_terminal_snapshot(&snapshot, SnapshotCodecOptions::default())
+        .expect("decode snapshot");
 
     let csi_suffix = b"255mColoredText\x1b[0m";
     decoded.vt_write(csi_suffix);
@@ -214,16 +216,19 @@ fn test_primary_alternate_screen_and_saved_state() {
         .encode(DEFAULT_MAX_SNAPSHOT_WIRE_BYTES)
         .expect("encode alt screen snapshot");
 
-    let alt_incremental = IncrementalSnapshotDecoder::start(&snapshot, SnapshotCodecOptions::default())
-        .expect("start incremental decoder with alt screen");
+    let alt_incremental =
+        IncrementalSnapshotDecoder::start(&snapshot, SnapshotCodecOptions::default())
+            .expect("start incremental decoder with alt screen");
     assert!(
-        alt_incremental.history_rows_alternate().expect("history alternate query").is_some(),
+        alt_incremental
+            .history_rows_alternate()
+            .expect("history alternate query")
+            .is_some(),
         "declared alternate screen must provide alternate history rows"
     );
 
-    let mut decoded =
-        decode_terminal_snapshot(&snapshot, SnapshotCodecOptions::default())
-            .expect("decode alt screen snapshot");
+    let mut decoded = decode_terminal_snapshot(&snapshot, SnapshotCodecOptions::default())
+        .expect("decode alt screen snapshot");
     assert!(decoded.is_alternate_screen().expect("decoded alt screen"));
 
     decoded.vt_write(b"\x1b8");
@@ -308,7 +313,10 @@ fn test_wire_limits_and_controlled_encode() {
     let ceil_err = decode_terminal_snapshot(&snapshot, high_continuation_opts);
     match ceil_err {
         Err(NativeTerminalError::LimitExceeded) => {}
-        other => panic!("expected LimitExceeded on continuation ceiling, got {:?}", other.err()),
+        other => panic!(
+            "expected LimitExceeded on continuation ceiling, got {:?}",
+            other.err()
+        ),
     }
 }
 
@@ -335,7 +343,9 @@ fn test_incremental_decoder_and_next_page() {
 
     let _ = incremental.history_rows_primary().expect("history primary");
     assert_eq!(
-        incremental.history_rows_alternate().expect("history alternate"),
+        incremental
+            .history_rows_alternate()
+            .expect("history alternate"),
         None,
         "snapshot without alternate screen returns None for alternate history rows"
     );
@@ -350,11 +360,12 @@ fn test_incremental_decoder_and_next_page() {
 fn test_incremental_decoder_early_drop_safety() {
     let mut term = DecodedTerminal::new(80, 24).expect("new terminal");
     term.vt_write(b"Early drop test\r\n");
-    let snapshot = term.encode(DEFAULT_MAX_SNAPSHOT_WIRE_BYTES).expect("encode");
+    let snapshot = term
+        .encode(DEFAULT_MAX_SNAPSHOT_WIRE_BYTES)
+        .expect("encode");
 
-    let incremental =
-        IncrementalSnapshotDecoder::start(&snapshot, SnapshotCodecOptions::default())
-            .expect("start incremental decoder");
+    let incremental = IncrementalSnapshotDecoder::start(&snapshot, SnapshotCodecOptions::default())
+        .expect("start incremental decoder");
     drop(incremental);
 }
 
@@ -366,7 +377,8 @@ fn kitty_image_round_trips_through_snapshot() {
     let mut term = DecodedTerminal::new(80, 24).expect("new terminal");
     term.vt_write(KITTY_RGBA_1X1);
     assert_eq!(
-        term.kitty_image_pixels(KITTY_IMAGE_ID).expect("source image query"),
+        term.kitty_image_pixels(KITTY_IMAGE_ID)
+            .expect("source image query"),
         Some(vec![0, 0, 0, 255]),
         "source terminal stores the transmitted image"
     );
@@ -378,7 +390,12 @@ fn kitty_image_round_trips_through_snapshot() {
     let mut incremental =
         IncrementalSnapshotDecoder::start(&snapshot, SnapshotCodecOptions::default())
             .expect("start incremental decoder");
-    assert_eq!(incremental.kitty_images_primary().expect("kitty images primary"), 1);
+    assert_eq!(
+        incremental
+            .kitty_images_primary()
+            .expect("kitty images primary"),
+        1
+    );
 
     let mut image_records = 0;
     while incremental.next_page().expect("next record") {
@@ -386,11 +403,19 @@ fn kitty_image_round_trips_through_snapshot() {
             SnapshotProgressKind::Image => {
                 image_records += 1;
                 assert_eq!(incremental.progress_rows().expect("rows on image"), None);
-                assert_eq!(incremental.progress_remaining().expect("remaining on image"), None);
+                assert_eq!(
+                    incremental
+                        .progress_remaining()
+                        .expect("remaining on image"),
+                    None
+                );
             }
             SnapshotProgressKind::Page => {
                 assert!(incremental.progress_rows().expect("rows on page").is_some());
-                assert!(incremental.progress_remaining().expect("remaining on page").is_some());
+                assert!(incremental
+                    .progress_remaining()
+                    .expect("remaining on page")
+                    .is_some());
             }
         }
     }
@@ -398,7 +423,9 @@ fn kitty_image_round_trips_through_snapshot() {
 
     let decoded = incremental.finish();
     assert_eq!(
-        decoded.kitty_image_pixels(KITTY_IMAGE_ID).expect("decoded image query"),
+        decoded
+            .kitty_image_pixels(KITTY_IMAGE_ID)
+            .expect("decoded image query"),
         Some(vec![0, 0, 0, 255]),
         "decoded terminal holds the Kitty image with its pixels"
     );
@@ -406,7 +433,10 @@ fn kitty_image_round_trips_through_snapshot() {
 
 #[test]
 fn kitty_image_storage_limit_is_explicit_on_snapshot_terminals() {
-    assert_eq!(KITTY_IMAGE_STORAGE_LIMIT, EXPECTED_KITTY_IMAGE_STORAGE_LIMIT);
+    assert_eq!(
+        KITTY_IMAGE_STORAGE_LIMIT,
+        EXPECTED_KITTY_IMAGE_STORAGE_LIMIT
+    );
 
     let mut term = DecodedTerminal::new(80, 24).expect("new terminal");
     assert_eq!(
@@ -422,23 +452,32 @@ fn kitty_image_storage_limit_is_explicit_on_snapshot_terminals() {
         IncrementalSnapshotDecoder::start(&snapshot, SnapshotCodecOptions::default())
             .expect("start incremental decoder");
     assert_eq!(
-        incremental.kitty_image_storage_limit().expect("decoder limit"),
+        incremental
+            .kitty_image_storage_limit()
+            .expect("decoder limit"),
         EXPECTED_KITTY_IMAGE_STORAGE_LIMIT
     );
     while incremental.next_page().expect("next record") {}
     assert_eq!(
-        incremental.kitty_image_storage_limit().expect("decoder limit after records"),
+        incremental
+            .kitty_image_storage_limit()
+            .expect("decoder limit after records"),
         EXPECTED_KITTY_IMAGE_STORAGE_LIMIT
     );
     assert_eq!(
-        incremental.finish().kitty_image_storage_limit().expect("incremental restored limit"),
+        incremental
+            .finish()
+            .kitty_image_storage_limit()
+            .expect("incremental restored limit"),
         Some(EXPECTED_KITTY_IMAGE_STORAGE_LIMIT)
     );
 
     let decoded = decode_terminal_snapshot(&snapshot, SnapshotCodecOptions::default())
         .expect("one-shot decode");
     assert_eq!(
-        decoded.kitty_image_storage_limit().expect("one-shot restored limit"),
+        decoded
+            .kitty_image_storage_limit()
+            .expect("one-shot restored limit"),
         Some(EXPECTED_KITTY_IMAGE_STORAGE_LIMIT)
     );
 }
@@ -462,13 +501,17 @@ fn kitty_image_storage_limit_evicts_older_image() {
     let mut term = DecodedTerminal::new(80, 24).expect("new terminal");
     term.vt_write(&transmit(1));
     assert_eq!(
-        term.kitty_image_pixels(1).expect("first image").map(|p| p.len()),
+        term.kitty_image_pixels(1)
+            .expect("first image")
+            .map(|p| p.len()),
         Some(PIXEL_BYTES),
         "a 40 MiB image fits under the 64 MiB limit"
     );
     term.vt_write(&transmit(2));
     assert_eq!(
-        term.kitty_image_pixels(2).expect("newest image").map(|p| p.len()),
+        term.kitty_image_pixels(2)
+            .expect("newest image")
+            .map(|p| p.len()),
         Some(PIXEL_BYTES),
         "the newest image is stored"
     );

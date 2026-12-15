@@ -60,8 +60,9 @@ struct LinuxClickWaiterJob {
 #[cfg(target_os = "linux")]
 fn linux_waiter_sender(
 ) -> Result<&'static tokio::sync::mpsc::UnboundedSender<LinuxClickWaiterJob>, String> {
-    static SENDER: OnceLock<Result<tokio::sync::mpsc::UnboundedSender<LinuxClickWaiterJob>, String>> =
-        OnceLock::new();
+    static SENDER: OnceLock<
+        Result<tokio::sync::mpsc::UnboundedSender<LinuxClickWaiterJob>, String>,
+    > = OnceLock::new();
     SENDER
         .get_or_init(|| {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<LinuxClickWaiterJob>();
@@ -125,9 +126,9 @@ fn linux_waiter_sender(
                     }));
                 })
                 .map_err(|error| error.to_string())?;
-            ready_rx
-                .recv()
-                .map_err(|_| "notification click waiter thread exited before starting".to_string())??;
+            ready_rx.recv().map_err(|_| {
+                "notification click waiter thread exited before starting".to_string()
+            })??;
             Ok(tx)
         })
         .as_ref()
@@ -342,9 +343,11 @@ pub fn submit_with_click_routing(
         let spawned = std::thread::Builder::new()
             .name("ferryx-notify-click".into())
             .spawn(move || {
-                if let Err(error) = handle.wait_for_response(move |response: &NotificationResponse| {
-                    route_action(classify_action(response), &target, activations.as_ref());
-                }) {
+                if let Err(error) =
+                    handle.wait_for_response(move |response: &NotificationResponse| {
+                        route_action(classify_action(response), &target, activations.as_ref());
+                    })
+                {
                     tracing::error!("notification click response failed: {error}");
                 }
             });

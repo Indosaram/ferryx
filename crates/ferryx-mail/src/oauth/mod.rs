@@ -439,9 +439,7 @@ impl<C: ConnSource> OAuthCompletion<'_, C> {
         };
         let credential_key = self.credential_key;
         let conn = &mut self.conn;
-        if entry.provider == "outlook"
-            && entry.scope_profile.as_deref() == Some("calendar")
-        {
+        if entry.provider == "outlook" && entry.scope_profile.as_deref() == Some("calendar") {
             if let Some(account_id) = entry.reauthorize_account_id {
                 let access_token = request.oauth2_access_token.unwrap_or_default();
                 let refresh_token = request.oauth2_refresh_token;
@@ -462,12 +460,9 @@ impl<C: ConnSource> OAuthCompletion<'_, C> {
         }
         completion.commit(|| {
             conn.with_conn(|conn| match entry.reauthorize_account_id {
-                Some(account_id) => account::replace_oauth_credentials(
-                    conn,
-                    credential_key,
-                    &account_id,
-                    request,
-                ),
+                Some(account_id) => {
+                    account::replace_oauth_credentials(conn, credential_key, &account_id, request)
+                }
                 None => account::create_account(conn, credential_key, request),
             })
         })

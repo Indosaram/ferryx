@@ -5,7 +5,7 @@
 //! kill, and deletes the file so nothing is applied twice.
 
 use cef::*;
-use ferryx_browser_engine_protocol::cookies::{SameSite, StagedCookie, STAGED_COOKIES_FILE};
+use ferryx_browser_engine_protocol::cookies::{STAGED_COOKIES_FILE, SameSite, StagedCookie};
 use std::path::Path;
 
 /// Microseconds between 1601-01-01 (CEF's base time) and 1970-01-01.
@@ -13,7 +13,9 @@ const WINDOWS_EPOCH_DELTA_MICROS: i64 = 11_644_473_600_000_000;
 
 fn to_cef(cookie: &StagedCookie) -> Cookie {
     let expires = cookie.expires_unix.map(|unix| Basetime {
-        val: unix.saturating_mul(1_000_000).saturating_add(WINDOWS_EPOCH_DELTA_MICROS),
+        val: unix
+            .saturating_mul(1_000_000)
+            .saturating_add(WINDOWS_EPOCH_DELTA_MICROS),
     });
     Cookie {
         name: CefString::from(cookie.name.as_str()),
@@ -52,7 +54,10 @@ pub fn apply(path: &Path) -> usize {
     }
     manager.flush_store(None);
     if let Err(error) = std::fs::remove_file(path) {
-        eprintln!("ferryx-engine: could not remove {}: {error}", path.display());
+        eprintln!(
+            "ferryx-engine: could not remove {}: {error}",
+            path.display()
+        );
     }
     applied
 }

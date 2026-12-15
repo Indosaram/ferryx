@@ -8,8 +8,8 @@ use serde_json::{json, Value};
 use crate::account::peer_record::test_support::http;
 use crate::account::service::{router, AccountState};
 use crate::account::store::{
-    now_secs, random_token, token_hash, GrantRecord, LoginCodeRecord, MachineRecord,
-    SessionRecord, SubscriptionRecord, UserRecord,
+    now_secs, random_token, token_hash, GrantRecord, LoginCodeRecord, MachineRecord, SessionRecord,
+    SubscriptionRecord, UserRecord,
 };
 
 const LIMIT: Duration = Duration::from_secs(10);
@@ -32,7 +32,9 @@ impl Drop for Fixture {
 
 async fn spawn() -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
-    let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+    let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+        tmp.path().join("mail"),
+    ));
     let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
     let app = router(Arc::clone(&state));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -133,7 +135,13 @@ fn seed_subscription(fx: &Fixture, status: &str, ends_at: Option<u64>) {
         .unwrap();
 }
 
-async fn send(fx: &Fixture, method: reqwest::Method, path: &str, token: Option<&str>, body: Option<Value>) -> (u16, Value) {
+async fn send(
+    fx: &Fixture,
+    method: reqwest::Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (u16, Value) {
     let mut builder = http().request(method, format!("{}{path}", fx.url));
     if let Some(token) = token {
         builder = builder.bearer_auth(token);
@@ -150,11 +158,26 @@ async fn send(fx: &Fixture, method: reqwest::Method, path: &str, token: Option<&
 }
 
 async fn delete(fx: &Fixture, token: Option<&str>, confirm: &str) -> (u16, Value) {
-    send(fx, reqwest::Method::POST, DELETE, token, Some(json!({ "confirmEmail": confirm }))).await
+    send(
+        fx,
+        reqwest::Method::POST,
+        DELETE,
+        token,
+        Some(json!({ "confirmEmail": confirm })),
+    )
+    .await
 }
 
 async fn list_machines(fx: &Fixture, token: &str) -> u16 {
-    send(fx, reqwest::Method::GET, "/api/account/v1/machines", Some(token), None).await.0
+    send(
+        fx,
+        reqwest::Method::GET,
+        "/api/account/v1/machines",
+        Some(token),
+        None,
+    )
+    .await
+    .0
 }
 
 #[tokio::test]
@@ -229,7 +252,10 @@ async fn delete_account_lets_the_email_sign_up_as_a_new_account() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["email"], EMAIL);
     assert_ne!(body["accountId"], USER);
-    assert_eq!(list_machines(&fx, body["token"].as_str().unwrap()).await, 200);
+    assert_eq!(
+        list_machines(&fx, body["token"].as_str().unwrap()).await,
+        200
+    );
 }
 
 #[tokio::test]

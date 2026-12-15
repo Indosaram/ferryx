@@ -1,4 +1,6 @@
-use crate::daemon::protocol::{AgentBlockedKind, AgentOutcome, AgentProviderSession, AgentStateOrigin};
+use crate::daemon::protocol::{
+    AgentBlockedKind, AgentOutcome, AgentProviderSession, AgentStateOrigin,
+};
 use crate::terminal::program_status::{BlockedKind, ProgramState, ProgramStatusSummary};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -79,7 +81,11 @@ impl AgentStateHub {
     /// Sends one update with the session's current last action. Callers hold `retained`.
     fn broadcast(&self, state: AgentState, is_snapshot: bool) {
         let last_action = self.last_actions.lock().get(&state.session_id).cloned();
-        let _ = self.tx.send(AgentStateUpdate { state, is_snapshot, last_action });
+        let _ = self.tx.send(AgentStateUpdate {
+            state,
+            is_snapshot,
+            last_action,
+        });
     }
 
     pub fn publish_canonical(&self, state: AgentState) {
@@ -88,7 +94,11 @@ impl AgentStateHub {
 
     /// Publishes an agent's own report together with the action it named. `None` (or blank)
     /// keeps the previously reported action: a state change without one did not undo it.
-    pub(crate) fn publish_canonical_with_action(&self, state: AgentState, last_action: Option<String>) {
+    pub(crate) fn publish_canonical_with_action(
+        &self,
+        state: AgentState,
+        last_action: Option<String>,
+    ) {
         let mut retained = self.retained.lock();
         self.note_last_action_locked(&state.session_id, last_action);
         retained.insert(state.session_id.clone(), state.clone());
@@ -104,7 +114,9 @@ impl AgentStateHub {
 
     fn note_last_action_locked(&self, session_id: &str, last_action: Option<String>) {
         if let Some(action) = last_action.filter(|action| !action.trim().is_empty()) {
-            self.last_actions.lock().insert(session_id.to_string(), action);
+            self.last_actions
+                .lock()
+                .insert(session_id.to_string(), action);
         }
     }
 
@@ -124,7 +136,11 @@ impl AgentStateHub {
     ///
     /// Returns `false` for a removed session, a changed expectation, or a cleared publication; the
     /// caller then re-reads, because a correction is never applied to state it did not observe.
-    pub(crate) fn correct_identity(&self, session_id: &str, correction: IdentityCorrection) -> bool {
+    pub(crate) fn correct_identity(
+        &self,
+        session_id: &str,
+        correction: IdentityCorrection,
+    ) -> bool {
         let mut retained = self.retained.lock();
         let Some(previous) = retained.get(session_id) else {
             return false;
@@ -217,7 +233,8 @@ impl AgentStateHub {
                     ProgramState::Error => ("idle", Some(AgentOutcome::Error)),
                     ProgramState::Idle | ProgramState::Clear => ("idle", None),
                 };
-                let blocked = Some(reported).filter(|summary| summary.state == ProgramState::Blocked);
+                let blocked =
+                    Some(reported).filter(|summary| summary.state == ProgramState::Blocked);
                 AgentState {
                     session_id: session_id.to_string(),
                     state: word.to_string(),
@@ -229,11 +246,13 @@ impl AgentStateHub {
                     detail: blocked.and_then(|summary| summary.message.clone()),
                     origin: AgentStateOrigin::Protocol,
                     outcome,
-                    kind: blocked.and_then(|summary| summary.kind).map(|kind| match kind {
-                        BlockedKind::Permission => AgentBlockedKind::Permission,
-                        BlockedKind::Question => AgentBlockedKind::Question,
-                        BlockedKind::Auth => AgentBlockedKind::Auth,
-                    }),
+                    kind: blocked
+                        .and_then(|summary| summary.kind)
+                        .map(|kind| match kind {
+                            BlockedKind::Permission => AgentBlockedKind::Permission,
+                            BlockedKind::Question => AgentBlockedKind::Question,
+                            BlockedKind::Auth => AgentBlockedKind::Auth,
+                        }),
                 }
             }
             None => {
@@ -596,7 +615,10 @@ mod tests {
             assert_eq!(current.origin, AgentStateOrigin::ProcessDiscovered);
             // A second discovery does not overwrite the first.
             assert!(!hub.publish_discovered(discovered(&session, agent, "id-2"), None));
-            assert_eq!(hub.current(&session).unwrap().provider_session, Some(provider("id-1")));
+            assert_eq!(
+                hub.current(&session).unwrap().provider_session,
+                Some(provider("id-1"))
+            );
         }
         // A retained activity word and detail survive the discovery.
         hub.publish_canonical(AgentState {
@@ -620,11 +642,20 @@ mod tests {
         let leftover = hub.current("s3").unwrap().provider_session;
         assert_eq!(leftover, Some(provider("old")));
         // A new agent process starts with the leftover as its baseline: that one may be replaced.
-        assert!(!holds_live_provider(hub.current("s3").as_ref(), leftover.as_ref()));
+        assert!(!holds_live_provider(
+            hub.current("s3").as_ref(),
+            leftover.as_ref()
+        ));
         assert!(hub.publish_discovered(discovered("s3", "gjc", "new"), leftover.as_ref()));
-        assert_eq!(hub.current("s3").unwrap().provider_session, Some(provider("new")));
+        assert_eq!(
+            hub.current("s3").unwrap().provider_session,
+            Some(provider("new"))
+        );
         // Anything published since the baseline is live.
-        assert!(holds_live_provider(hub.current("s3").as_ref(), leftover.as_ref()));
+        assert!(holds_live_provider(
+            hub.current("s3").as_ref(),
+            leftover.as_ref()
+        ));
         assert!(!hub.publish_discovered(discovered("s3", "gjc", "newer"), leftover.as_ref()));
         assert!(!holds_live_provider(None, None));
     }
@@ -683,7 +714,10 @@ mod tests {
             }
         ));
         // Same conversation, different hosting program: still the baseline, still replaceable.
-        assert!(!holds_live_provider(hub.current("s4").as_ref(), leftover.as_ref()));
+        assert!(!holds_live_provider(
+            hub.current("s4").as_ref(),
+            leftover.as_ref()
+        ));
         assert!(hub.publish_discovered(discovered("s4", "maho", "new"), leftover.as_ref()));
         assert_eq!(
             hub.current("s4").unwrap().provider_session,
@@ -895,15 +929,17 @@ mod tests {
             }
         ));
         let after = hub.current("s10").unwrap();
-        assert_eq!((after.state, after.detail, after.outcome, after.kind), (
-            original.state,
-            original.detail,
-            original.outcome,
-            original.kind
-        ));
+        assert_eq!(
+            (after.state, after.detail, after.outcome, after.kind),
+            (
+                original.state,
+                original.detail,
+                original.outcome,
+                original.kind
+            )
+        );
         assert!(matches!(after.origin, AgentStateOrigin::Agent));
     }
-
 
     #[tokio::test]
     async fn manual_reset_clears_state_and_recovers_on_next_transition() {
@@ -945,7 +981,10 @@ mod tests {
         let mut subscription = hub.subscribe("s1");
         let mut transition = ProcessTransition::default();
         assert_eq!(
-            transition.observe(Some(Foreground::Agent { pid: 42, agent: "omo" })),
+            transition.observe(Some(Foreground::Agent {
+                pid: 42,
+                agent: "omo"
+            })),
             Some(AgentProcessEdge::Observed)
         );
         if transition.observe(Some(Foreground::Shell)) == Some(AgentProcessEdge::Released) {
@@ -1040,7 +1079,10 @@ mod tests {
         hub.observe_foreground_agent("s1", Some("codex"), false);
         let current = hub.current("s1").unwrap();
         assert_eq!(current.agent.as_deref(), Some("codex"));
-        assert_eq!(current.provider_session, None, "the old conversation is not codex's");
+        assert_eq!(
+            current.provider_session, None,
+            "the old conversation is not codex's"
+        );
         assert_eq!(current.origin, AgentStateOrigin::ProcessObserved);
         assert_eq!(current.state, "idle");
 
@@ -1109,9 +1151,15 @@ mod tests {
         let mut subscription = hub.subscribe("s1");
         let mut transition = ProcessTransition::default();
         for observation in [
-            Some(Foreground::Agent { pid: 42, agent: "omo" }),
+            Some(Foreground::Agent {
+                pid: 42,
+                agent: "omo",
+            }),
             None,
-            Some(Foreground::Agent { pid: 42, agent: "omo" }),
+            Some(Foreground::Agent {
+                pid: 42,
+                agent: "omo",
+            }),
         ] {
             if transition.observe(observation) == Some(AgentProcessEdge::Released) {
                 hub.release_foreground("s1");
@@ -1136,7 +1184,11 @@ mod tests {
     }
 
     /// Publishes under a fresh revision, as the screen mirror numbers each change.
-    fn protocol(hub: &AgentStateHub, session_id: &str, summary: Option<&ProgramStatusSummary>) -> bool {
+    fn protocol(
+        hub: &AgentStateHub,
+        session_id: &str,
+        summary: Option<&ProgramStatusSummary>,
+    ) -> bool {
         hub.publish_protocol(
             session_id,
             crate::terminal::program_status_ingest::next_revision(),
@@ -1149,8 +1201,14 @@ mod tests {
         let hub = AgentStateHub::new(16);
         assert!(protocol(&hub, "p", Some(&summary(ProgramState::Working))));
         let working = hub.current("p").unwrap();
-        assert_eq!((working.state.as_str(), working.origin), ("working", AgentStateOrigin::Protocol));
-        assert_eq!((working.detail, working.kind, working.outcome), (None, None, None));
+        assert_eq!(
+            (working.state.as_str(), working.origin),
+            ("working", AgentStateOrigin::Protocol)
+        );
+        assert_eq!(
+            (working.detail, working.kind, working.outcome),
+            (None, None, None)
+        );
         assert_eq!(working.agent.as_deref(), Some("claude"));
 
         assert!(protocol(&hub, "p", Some(&summary(ProgramState::Blocked))));
@@ -1161,7 +1219,10 @@ mod tests {
 
         assert!(protocol(&hub, "p", Some(&summary(ProgramState::Done))));
         let done = hub.current("p").unwrap();
-        assert_eq!((done.state.as_str(), done.outcome), ("idle", Some(AgentOutcome::Done)));
+        assert_eq!(
+            (done.state.as_str(), done.outcome),
+            ("idle", Some(AgentOutcome::Done))
+        );
         assert_eq!((done.detail, done.kind), (None, None));
 
         assert!(protocol(&hub, "p", Some(&summary(ProgramState::Error))));
@@ -1191,15 +1252,24 @@ mod tests {
         assert!(!released.origin.claims_activity(), "{:?}", released.origin);
         assert!(!released.origin.is_provider_report());
         assert_eq!(released.agent.as_deref(), Some("claude"));
-        assert_eq!((released.detail, released.outcome, released.kind), (None, None, None));
-        assert!(!protocol(&hub, "p", None), "a second clear is not a new edge");
+        assert_eq!(
+            (released.detail, released.outcome, released.kind),
+            (None, None, None)
+        );
+        assert!(
+            !protocol(&hub, "p", None),
+            "a second clear is not a new edge"
+        );
         // A later report claims the session again.
         assert!(protocol(&hub, "p", Some(&summary(ProgramState::Working))));
         assert_eq!(hub.current("p").unwrap().origin, AgentStateOrigin::Protocol);
 
         hub.release_foreground("r");
         assert!(!protocol(&hub, "r", None));
-        assert_eq!(hub.current("r").unwrap().origin, AgentStateOrigin::ProcessReleased);
+        assert_eq!(
+            hub.current("r").unwrap().origin,
+            AgentStateOrigin::ProcessReleased
+        );
     }
 
     #[test]
@@ -1208,7 +1278,10 @@ mod tests {
         assert!(protocol(&hub, "p", Some(&summary(ProgramState::Blocked))));
         assert!(hub.publish_discovered(discovered("p", "claude", "id-1"), None));
         assert!(protocol(&hub, "p", None));
-        assert_eq!(hub.current("p").unwrap().provider_session, Some(provider("id-1")));
+        assert_eq!(
+            hub.current("p").unwrap().provider_session,
+            Some(provider("id-1"))
+        );
 
         // An extension report that took the session over is never released by the protocol.
         hub.publish_canonical(state("p", "working"));
@@ -1224,9 +1297,15 @@ mod tests {
         assert!(hub.publish_protocol("p", 10, Some(&summary(ProgramState::Working))));
         assert!(!hub.publish_protocol("p", 9, None), "stale clear");
         assert_eq!(hub.current("p").unwrap().state, "working");
-        assert!(!hub.publish_protocol("p", 10, Some(&summary(ProgramState::Done))), "same revision");
+        assert!(
+            !hub.publish_protocol("p", 10, Some(&summary(ProgramState::Done))),
+            "same revision"
+        );
         assert!(hub.publish_protocol("p", 12, None));
-        assert!(!hub.publish_protocol("p", 11, Some(&summary(ProgramState::Working))), "stale working");
+        assert!(
+            !hub.publish_protocol("p", 11, Some(&summary(ProgramState::Working))),
+            "stale working"
+        );
         assert!(!hub.current("p").unwrap().origin.claims_activity());
 
         // A replacement session under the same id is not held back by the old one's revisions.
@@ -1250,7 +1329,10 @@ mod tests {
         // Once the extension's agent is released, the protocol may report again.
         hub.release_foreground("s1");
         assert!(protocol(&hub, "s1", Some(&summary(ProgramState::Working))));
-        assert_eq!(hub.current("s1").unwrap().origin, AgentStateOrigin::Protocol);
+        assert_eq!(
+            hub.current("s1").unwrap().origin,
+            AgentStateOrigin::Protocol
+        );
         // And an extension report takes the session back.
         hub.publish_canonical(state("s1", "idle"));
         assert!(!protocol(&hub, "s1", Some(&summary(ProgramState::Working))));
@@ -1405,12 +1487,31 @@ mod tests {
 
         // A later report without an action (or a blank one) keeps the newest named action.
         hub.publish_canonical_with_action(state("pty-1", "idle"), Some("  ".into()));
-        assert_eq!(subscription.receiver.try_recv().unwrap().last_action.as_deref(), Some("Edited auth.rs"));
+        assert_eq!(
+            subscription
+                .receiver
+                .try_recv()
+                .unwrap()
+                .last_action
+                .as_deref(),
+            Some("Edited auth.rs")
+        );
         hub.release_manual("pty-1");
-        assert_eq!(subscription.receiver.try_recv().unwrap().last_action.as_deref(), Some("Edited auth.rs"));
+        assert_eq!(
+            subscription
+                .receiver
+                .try_recv()
+                .unwrap()
+                .last_action
+                .as_deref(),
+            Some("Edited auth.rs")
+        );
 
         // A new attach reads the action with its snapshot; other sessions have none.
-        assert_eq!(hub.subscribe("pty-1").snapshot_last_action.as_deref(), Some("Edited auth.rs"));
+        assert_eq!(
+            hub.subscribe("pty-1").snapshot_last_action.as_deref(),
+            Some("Edited auth.rs")
+        );
         assert_eq!(hub.last_action("pty-2"), None);
 
         hub.note_last_action("pty-1", Some("Ran cargo test".into()));

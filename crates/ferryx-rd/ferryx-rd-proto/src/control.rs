@@ -1703,7 +1703,14 @@ mod tests {
                 custom_allowed: true,
                 changed: true,
                 current: mode,
-                modes: vec![mode, DisplayMode { width: 1920, height: 1080, ..mode }],
+                modes: vec![
+                    mode,
+                    DisplayMode {
+                        width: 1920,
+                        height: 1080,
+                        ..mode
+                    },
+                ],
             }),
             ControlMessage::DisplayModeRequest(DisplayModeRequest {
                 request_id: 9,
@@ -1733,7 +1740,10 @@ mod tests {
             current: mode,
             modes: vec![mode; MAX_DISPLAY_MODES + 1],
         };
-        assert!(matches!(too_many.encode(), Err(CodecError::LengthLimit { .. })));
+        assert!(matches!(
+            too_many.encode(),
+            Err(CodecError::LengthLimit { .. })
+        ));
 
         let mut bad_flags = ControlMessage::DisplayModeList(DisplayModeList {
             modes: vec![],

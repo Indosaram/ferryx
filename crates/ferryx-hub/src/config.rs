@@ -364,7 +364,9 @@ pub fn store_secret_at(name: &str, value: &str, home: &Path) -> Result<PathBuf> 
         .ok_or_else(|| HubError::message(format!("{name} has no hub secret file")))?;
     let value = value.trim();
     if value.is_empty() {
-        return Err(HubError::message(format!("{name}: an empty secret is not stored")));
+        return Err(HubError::message(format!(
+            "{name}: an empty secret is not stored"
+        )));
     }
     let dir = path.parent().expect("a secret file has a directory");
     let mut builder = std::fs::DirBuilder::new();
@@ -496,7 +498,9 @@ mod tests {
             config.owner_locale_exports(env),
             [("FERRYX_HUB_OWNER_TIMEZONE", "Europe/Paris".to_owned())]
         );
-        assert!(HubConfig::default().owner_locale_exports(|_| None).is_empty());
+        assert!(HubConfig::default()
+            .owner_locale_exports(|_| None)
+            .is_empty());
     }
 
     #[test]
@@ -592,27 +596,47 @@ mod tests {
         assert_eq!(home_platform_from(Some("  "), Some("Discord")), "discord");
         assert_eq!(home_platform_from(Some("slack"), Some("discord")), "slack");
         assert_eq!(home_platform_from(None, None), "slack");
-        assert_eq!(home_platform_from(Some("telegram"), Some("discord")), "telegram");
+        assert_eq!(
+            home_platform_from(Some("telegram"), Some("discord")),
+            "telegram"
+        );
         assert_eq!(home_platform_from(None, Some("telegram")), "telegram");
-        assert_eq!(home_platform_from(Some("whatsapp"), Some("telegram")), "telegram");
+        assert_eq!(
+            home_platform_from(Some("whatsapp"), Some("telegram")),
+            "telegram"
+        );
         assert_eq!(home_platform_from(Some("whatsapp"), None), "slack");
     }
 
     #[test]
     fn the_telegram_owner_is_a_numeric_user_id_from_the_file_or_the_environment() {
-        assert_eq!(telegram_owner_from(" 123456789 ").as_deref(), Some("123456789"));
-        for raw in ["", "  ", "@owner", "-100123", "12a", "123456789012345678901"] {
+        assert_eq!(
+            telegram_owner_from(" 123456789 ").as_deref(),
+            Some("123456789")
+        );
+        for raw in [
+            "",
+            "  ",
+            "@owner",
+            "-100123",
+            "12a",
+            "123456789012345678901",
+        ] {
             assert_eq!(telegram_owner_from(raw), None, "{raw:?} is not a user id");
         }
         let parsed: HubConfig =
             serde_json::from_str(r#"{"ownerTelegramId":"42","homePlatform":"telegram"}"#).unwrap();
         assert_eq!(parsed.owner_telegram_id.as_deref(), Some("42"));
-        assert_eq!(home_platform_from(None, parsed.home_platform.as_deref()), "telegram");
+        assert_eq!(
+            home_platform_from(None, parsed.home_platform.as_deref()),
+            "telegram"
+        );
     }
 
     #[test]
     fn a_stored_telegram_token_is_read_back_from_a_private_file() {
-        let dir = std::env::temp_dir().join(format!("ferryx-hub-telegram-store-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ferryx-hub-telegram-store-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(store_secret_at("FERRYX_HUB_TELEGRAM_TOKEN", "  ", &dir).is_err());
         assert!(store_secret_at("NOT_A_SECRET", "x", &dir).is_err());
@@ -623,7 +647,11 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
-            let dir_mode = std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+            let dir_mode = std::fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(dir_mode, 0o700);
         }
         let read = |path: &Path| std::fs::read_to_string(path).ok();
@@ -633,7 +661,10 @@ mod tests {
         );
         assert!(remove_secret_at("FERRYX_HUB_TELEGRAM_TOKEN", &dir).unwrap());
         assert!(!remove_secret_at("FERRYX_HUB_TELEGRAM_TOKEN", &dir).unwrap());
-        assert_eq!(secret_from_lookup("FERRYX_HUB_TELEGRAM_TOKEN", |_| None, read, Some(&dir)), None);
+        assert_eq!(
+            secret_from_lookup("FERRYX_HUB_TELEGRAM_TOKEN", |_| None, read, Some(&dir)),
+            None
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -642,13 +673,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ferryx-hub-telegram-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".ferryx/hub/secrets")).unwrap();
-        std::fs::write(dir.join(".ferryx/hub/secrets/telegram-bot-token"), "123:from-file\n").unwrap();
+        std::fs::write(
+            dir.join(".ferryx/hub/secrets/telegram-bot-token"),
+            "123:from-file\n",
+        )
+        .unwrap();
         let read = |path: &Path| std::fs::read_to_string(path).ok();
         assert_eq!(
             secret_from_lookup("FERRYX_HUB_TELEGRAM_TOKEN", |_| None, read, Some(&dir)).as_deref(),
             Some("123:from-file")
         );
-        let env = |key: &str| (key == "FERRYX_HUB_TELEGRAM_TOKEN").then(|| " 123:from-env ".to_owned());
+        let env =
+            |key: &str| (key == "FERRYX_HUB_TELEGRAM_TOKEN").then(|| " 123:from-env ".to_owned());
         assert_eq!(
             secret_from_lookup("FERRYX_HUB_TELEGRAM_TOKEN", env, read, Some(&dir)).as_deref(),
             Some("123:from-env")

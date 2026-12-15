@@ -170,8 +170,13 @@ mod tests {
     #[test]
     fn sealed_offer_round_trips_and_hides_the_token() {
         let daemon = attach_identity();
-        let sealed = seal_offer(&daemon.public_key, "machine-1", "3", PAIRING_TOKEN.as_bytes())
-            .expect("seal");
+        let sealed = seal_offer(
+            &daemon.public_key,
+            "machine-1",
+            "3",
+            PAIRING_TOKEN.as_bytes(),
+        )
+        .expect("seal");
         let opened = open_offer(&daemon, "machine-1", "3", &sealed).expect("open");
         assert_eq!(opened, PAIRING_TOKEN.as_bytes());
         assert!(
@@ -213,7 +218,8 @@ mod tests {
             SealError::DecryptFailed
         );
         assert_eq!(
-            open_offer(&daemon, "machine-1", "3", &sealed[..SEALED_OFFER_HEADER]).expect_err("short"),
+            open_offer(&daemon, "machine-1", "3", &sealed[..SEALED_OFFER_HEADER])
+                .expect_err("short"),
             SealError::ShortSealed
         );
     }

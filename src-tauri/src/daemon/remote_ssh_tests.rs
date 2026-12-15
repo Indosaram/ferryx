@@ -38,7 +38,11 @@ async fn remote_persistence_migration_child() {
     };
     let root = PathBuf::from(root);
     let legacy_dir = crate::daemon::get_runtime_dir();
-    assert_eq!(legacy_dir, root.join("runtime"), "child runs with a fake runtime dir");
+    assert_eq!(
+        legacy_dir,
+        root.join("runtime"),
+        "child runs with a fake runtime dir"
+    );
     std::fs::create_dir_all(&legacy_dir).unwrap();
     let descriptor = serde_json::json!({
         "backendSessionId": "migrated-remote-session",
@@ -69,18 +73,12 @@ async fn remote_persistence_migration_child() {
     if std::env::var_os(PERSISTENCE_PARTIAL).is_some() {
         // Leftover from an interrupted earlier migration: an unparseable tail that
         // must not suppress re-migration (the reboot-volatile source may be gone).
-        std::fs::write(
-            &durable,
-            b"{\"version\":3,\"timestamp\":0,\"activeWorkspa",
-        )
-        .unwrap();
+        std::fs::write(&durable, b"{\"version\":3,\"timestamp\":0,\"activeWorkspa").unwrap();
     } else {
         assert!(!durable.exists(), "durable location starts empty");
     }
-    let daemon = DaemonServer::new_with_paths(
-        Some(isolated.join("config")),
-        Some(isolated.join("auth")),
-    );
+    let daemon =
+        DaemonServer::new_with_paths(Some(isolated.join("config")), Some(isolated.join("auth")));
     daemon
         .restore_remote_sessions_at(durable.clone())
         .await
@@ -90,10 +88,8 @@ async fn remote_persistence_migration_child() {
         durable.is_file(),
         "legacy remote_sessions.json must be migrated to the durable path"
     );
-    serde_json::from_str::<serde_json::Value>(
-        &std::fs::read_to_string(&durable).unwrap(),
-    )
-    .expect("migrated durable snapshot must parse");
+    serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&durable).unwrap())
+        .expect("migrated durable snapshot must parse");
     assert!(
         isolated.join("paired_descriptors.json").is_file(),
         "paired descriptors must be migrated alongside remote sessions"
@@ -111,7 +107,10 @@ async fn remote_persistence_migration_child() {
         details.state,
         crate::terminal::remote::RemoteConnectionState::Reconnecting
     );
-    assert_eq!(details.descriptor.target.backend_session_id, "migrated-target");
+    assert_eq!(
+        details.descriptor.target.backend_session_id,
+        "migrated-target"
+    );
 }
 
 /// An unparseable leftover (e.g. from an interrupted earlier migration) must not
@@ -320,10 +319,18 @@ async fn direct_ssh_real_transport_registration_and_pty() {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => panic!("failed waiting for child test {child_pid:?}: {e}"),
         Err(_) => {
-            child.kill().await.expect("kill timed-out child test process");
-            let _ = child.wait().await.expect("reap timed-out child test process");
-            let child_stdout = std::fs::read_to_string(dir.path().join("child_stdout.log")).unwrap();
-            let child_stderr = std::fs::read_to_string(dir.path().join("child_stderr.log")).unwrap();
+            child
+                .kill()
+                .await
+                .expect("kill timed-out child test process");
+            let _ = child
+                .wait()
+                .await
+                .expect("reap timed-out child test process");
+            let child_stdout =
+                std::fs::read_to_string(dir.path().join("child_stdout.log")).unwrap();
+            let child_stderr =
+                std::fs::read_to_string(dir.path().join("child_stderr.log")).unwrap();
             let log = std::fs::read_to_string(&log_path).unwrap();
             panic!(
                 "bounded child test timeout ({CHILD_TIMEOUT:?}) for PID {child_pid:?}\nchild stdout:\n{child_stdout}\nchild stderr:\n{child_stderr}\nsshd:\n{log}"
@@ -334,7 +341,10 @@ async fn direct_ssh_real_transport_registration_and_pty() {
     let child_stderr = std::fs::read_to_string(dir.path().join("child_stderr.log")).unwrap();
     let log = std::fs::read_to_string(&log_path).unwrap();
     // Acceptance markers (`QA_MUX_*`) are evidence even on success.
-    for line in child_stdout.lines().filter(|line| line.starts_with("QA_MUX_")) {
+    for line in child_stdout
+        .lines()
+        .filter(|line| line.starts_with("QA_MUX_"))
+    {
         println!("{line}");
     }
     assert!(
@@ -409,12 +419,10 @@ impl Drop for OwnedTestHelper {
 }
 
 async fn install_test_helper(host: &SshHost, home: &Path) -> OwnedTestHelper {
-    let mut environment = crate::ssh::runtime::detect_for(
-        host,
-        Some(crate::ssh::runtime::RemotePlatform::Posix),
-    )
-    .await
-    .unwrap();
+    let mut environment =
+        crate::ssh::runtime::detect_for(host, Some(crate::ssh::runtime::RemotePlatform::Posix))
+            .await
+            .unwrap();
     environment.home = home.to_string_lossy().into_owned();
     let location = crate::ssh::helper_setup::qualified_location(
         host,
@@ -564,12 +572,22 @@ async fn exercise_child(root: &Path) {
         };
         // The retained pane uses a distinctive desktop size so takeover and restart
         // cannot pass merely because a fresh terminal defaults to 80x24.
-        let (cols, rows) = if request_id == "split-restore" { (101, 33) } else { (80, 24) };
+        let (cols, rows) = if request_id == "split-restore" {
+            (101, 33)
+        } else {
+            (80, 24)
+        };
         let id = daemon
             .handle_spawn(
                 request_id,
                 &response.workspace_id,
-                crate::daemon::session_service::SpawnOptions { worktree: None, cwd: spawn_cwd, cols, rows, shell: None },
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: spawn_cwd,
+                    cols,
+                    rows,
+                    shell: None,
+                },
                 Some(startup.clone()),
             )
             .await
@@ -620,25 +638,49 @@ async fn exercise_child(root: &Path) {
         agent_type: "ferryx-test-agent".into(),
         provider_session: serde_json::from_value(serde_json::json!({
             "key": "session_id", "id": "remote-conversation-original"
-        })).unwrap(),
+        }))
+        .unwrap(),
     };
-    let resumed = daemon.handle_spawn(
-        "agent-resume", &response.workspace_id,
-        crate::daemon::session_service::SpawnOptions {
-            worktree: None, cwd: Some(response.repo_root.clone()), cols: 80, rows: 24, shell: None,
-        }, Some(resume_startup.clone()),
-    ).await.expect("agent resumes on SSH host");
+    let resumed = daemon
+        .handle_spawn(
+            "agent-resume",
+            &response.workspace_id,
+            crate::daemon::session_service::SpawnOptions {
+                worktree: None,
+                cwd: Some(response.repo_root.clone()),
+                cols: 80,
+                rows: 24,
+                shell: None,
+            },
+            Some(resume_startup.clone()),
+        )
+        .await
+        .expect("agent resumes on SSH host");
     wait_remote_connected(&daemon, &resumed).await;
     assert!(daemon.terminal_service.get_session(&resumed).is_none());
     let details = daemon.terminal_service.remote().details(&resumed).unwrap();
-    assert_eq!(details.descriptor.config.agent_identity.as_ref().unwrap()["providerSession"]["id"], "remote-conversation-original");
-    let duplicate = daemon.handle_spawn(
-        "agent-resume-duplicate", &response.workspace_id,
-        crate::daemon::session_service::SpawnOptions {
-            worktree: None, cwd: Some(response.repo_root.clone()), cols: 80, rows: 24, shell: None,
-        }, Some(resume_startup),
-    ).await;
-    assert!(matches!(duplicate, Err(crate::daemon::session_service::SpawnError::AgentSessionConflict { .. })));
+    assert_eq!(
+        details.descriptor.config.agent_identity.as_ref().unwrap()["providerSession"]["id"],
+        "remote-conversation-original"
+    );
+    let duplicate = daemon
+        .handle_spawn(
+            "agent-resume-duplicate",
+            &response.workspace_id,
+            crate::daemon::session_service::SpawnOptions {
+                worktree: None,
+                cwd: Some(response.repo_root.clone()),
+                cols: 80,
+                rows: 24,
+                shell: None,
+            },
+            Some(resume_startup),
+        )
+        .await;
+    assert!(matches!(
+        duplicate,
+        Err(crate::daemon::session_service::SpawnError::AgentSessionConflict { .. })
+    ));
     daemon.handle_close(&resumed).await.unwrap();
 
     let wt_dir = Path::new(&response.repo_root)
@@ -655,7 +697,13 @@ async fn exercise_child(root: &Path) {
         .handle_spawn(
             "remote-worktree-tab",
             &response.workspace_id,
-            crate::daemon::session_service::SpawnOptions { worktree: Some(wt_identity.clone()), cwd: Some(wt_dir.to_str().unwrap().into()), cols: 80, rows: 24, shell: None },
+            crate::daemon::session_service::SpawnOptions {
+                worktree: Some(wt_identity.clone()),
+                cwd: Some(wt_dir.to_str().unwrap().into()),
+                cols: 80,
+                rows: 24,
+                shell: None,
+            },
             Some(startup.clone()),
         )
         .await
@@ -706,7 +754,13 @@ async fn exercise_child(root: &Path) {
         .handle_spawn(
             "remote-shell-override",
             &response.workspace_id,
-            crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: Some("/bin/zsh".into()) },
+            crate::daemon::session_service::SpawnOptions {
+                worktree: None,
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                shell: Some("/bin/zsh".into()),
+            },
             Some(startup.clone()),
         )
         .await
@@ -720,7 +774,14 @@ async fn exercise_child(root: &Path) {
 
     let retained = retained.unwrap();
     phase!("Phase 7b: Many panes share one SSH transport; transport loss recovers all");
-    host_mux_fanout_and_transport_loss(&daemon, &response.workspace_id, &response.repo_root, &startup, &retained).await;
+    host_mux_fanout_and_transport_loss(
+        &daemon,
+        &response.workspace_id,
+        &response.repo_root,
+        &startup,
+        &retained,
+    )
+    .await;
 
     phase!("Phase 8: Restart and session persistence restore");
     machine_qa::exercise(&daemon, &retained, &host_store, false).await;
@@ -734,7 +795,11 @@ async fn exercise_child(root: &Path) {
         .await
         .unwrap();
     phase!("Phase 8c: Persist complete; dropping daemon");
-    let mut teardown = daemon.terminal_service.remote().subscribe(&retained).unwrap();
+    let mut teardown = daemon
+        .terminal_service
+        .remote()
+        .subscribe(&retained)
+        .unwrap();
     teardown.borrow_and_update();
     let old_runtime = Arc::downgrade(daemon.terminal_service.remote());
     drop(daemon);
@@ -810,7 +875,13 @@ async fn exercise_child(root: &Path) {
         .handle_spawn(
             "disabled",
             &response.workspace_id,
-            crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None },
+            crate::daemon::session_service::SpawnOptions {
+                worktree: None,
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                shell: None
+            },
             Some(startup.clone())
         )
         .await
@@ -820,7 +891,13 @@ async fn exercise_child(root: &Path) {
         .handle_spawn(
             "deleted",
             &response.workspace_id,
-            crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None },
+            crate::daemon::session_service::SpawnOptions {
+                worktree: None,
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                shell: None
+            },
             Some(startup)
         )
         .await
@@ -829,7 +906,13 @@ async fn exercise_child(root: &Path) {
         .handle_spawn(
             "no-fallback",
             &response.workspace_id,
-            crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None },
+            crate::daemon::session_service::SpawnOptions {
+                worktree: None,
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                shell: None
+            },
             None
         )
         .await
@@ -884,7 +967,12 @@ async fn wait_for_marker(
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("marker {marker} never arrived; output: {}", String::from_utf8_lossy(history)));
+    .unwrap_or_else(|_| {
+        panic!(
+            "marker {marker} never arrived; output: {}",
+            String::from_utf8_lossy(history)
+        )
+    });
 }
 
 /// Design acceptance for host multiplexing on a real sshd: many panes from one daemon ride one
@@ -932,7 +1020,10 @@ async fn host_mux_fanout_and_transport_loss(
         let (mut history, mut events) = daemon.terminal_service.attach(id).unwrap();
         // `\136` is `^`: the marker only appears in output, never in the echoed input.
         daemon
-            .write_session_input(id, format!("printf '\\136MUX-BEFORE-{index}\\n'\n").into_bytes())
+            .write_session_input(
+                id,
+                format!("printf '\\136MUX-BEFORE-{index}\\n'\n").into_bytes(),
+            )
             .await
             .unwrap();
         wait_for_marker(&mut history, &mut events, &format!("^MUX-BEFORE-{index}")).await;
@@ -953,7 +1044,10 @@ async fn host_mux_fanout_and_transport_loss(
         PANES + 1
     );
     let transport = pids[0];
-    println!("QA_MUX_FANOUT panes={} ssh_clients=1 transport_pid={transport}", PANES + 1);
+    println!(
+        "QA_MUX_FANOUT panes={} ssh_clients=1 transport_pid={transport}",
+        PANES + 1
+    );
 
     let mut states = Vec::new();
     for id in panes.iter().chain(std::iter::once(&retained.to_string())) {
@@ -962,7 +1056,10 @@ async fn host_mux_fanout_and_transport_loss(
         states.push((id.clone(), updates, generation));
     }
     // SAFETY: `transport` is the pid of the ssh child this daemon's mux spawned and owns.
-    assert_eq!(unsafe { libc::kill(transport as libc::pid_t, libc::SIGKILL) }, 0);
+    assert_eq!(
+        unsafe { libc::kill(transport as libc::pid_t, libc::SIGKILL) },
+        0
+    );
     // Recovered means connected again on a newer generation: panes are checked one by one, so a
     // later pane may already have lost and regained its connection before it is looked at.
     for (id, updates, before) in &mut states {
@@ -990,10 +1087,18 @@ async fn host_mux_fanout_and_transport_loss(
     }
 
     let after = crate::ssh::mux_client::live_transport_pids();
-    assert_eq!(after.len(), 1, "reconnects coalesce into one new mux: {after:?}");
+    assert_eq!(
+        after.len(),
+        1,
+        "reconnects coalesce into one new mux: {after:?}"
+    );
     assert_ne!(after[0], transport, "the killed transport is replaced");
     let clients = loopback_ssh_clients(port);
-    assert_eq!(clients.len(), 1, "all panes recovered through one ssh client: {clients:#?}");
+    assert_eq!(
+        clients.len(),
+        1,
+        "all panes recovered through one ssh client: {clients:#?}"
+    );
 
     for (index, id) in panes.iter().enumerate() {
         // Replay: a fresh attach after recovery still holds the pre-loss output.
@@ -1001,12 +1106,19 @@ async fn host_mux_fanout_and_transport_loss(
         wait_for_marker(&mut replay, &mut events, &format!("^MUX-BEFORE-{index}")).await;
         // And the PTY is the same live shell: new input runs in it.
         daemon
-            .write_session_input(id, format!("printf '\\136MUX-AFTER-{index}\\n'\n").into_bytes())
+            .write_session_input(
+                id,
+                format!("printf '\\136MUX-AFTER-{index}\\n'\n").into_bytes(),
+            )
             .await
             .unwrap();
         wait_for_marker(&mut replay, &mut events, &format!("^MUX-AFTER-{index}")).await;
     }
-    println!("QA_MUX_RECOVERED panes={} new_transport_pid={}", PANES + 1, after[0]);
+    println!(
+        "QA_MUX_RECOVERED panes={} new_transport_pid={}",
+        PANES + 1,
+        after[0]
+    );
     for id in &panes {
         daemon.handle_close(id).await.unwrap();
     }
@@ -1298,7 +1410,10 @@ async fn remote_ssh_first_spawn_provisions_qualified_helper_child() {
         .trim()
         .parse()
         .unwrap();
-    let user = std::process::Command::new("id").arg("-un").output().unwrap();
+    let user = std::process::Command::new("id")
+        .arg("-un")
+        .output()
+        .unwrap();
     assert!(user.status.success());
     let host = SshHost {
         os: None,
@@ -1336,12 +1451,10 @@ async fn remote_ssh_first_spawn_provisions_qualified_helper_child() {
         Some(root.join("gateway.json")),
         Some(root.join("auth.json")),
     );
-    let mut environment = crate::ssh::runtime::detect_for(
-        &host,
-        Some(crate::ssh::runtime::RemotePlatform::Posix),
-    )
-    .await
-    .unwrap();
+    let mut environment =
+        crate::ssh::runtime::detect_for(&host, Some(crate::ssh::runtime::RemotePlatform::Posix))
+            .await
+            .unwrap();
     environment.home = root.to_string_lossy().into_owned();
     let qualified = crate::ssh::helper_setup::qualified_location(
         &host,
@@ -1422,7 +1535,13 @@ async fn remote_ssh_first_spawn_provisions_qualified_helper_child() {
         .handle_spawn(
             "auto-provision-first-spawn",
             &response.workspace_id,
-            crate::daemon::session_service::SpawnOptions { worktree: None, cwd: Some(response.repo_root.clone()), cols: 80, rows: 24, shell: None },
+            crate::daemon::session_service::SpawnOptions {
+                worktree: None,
+                cwd: Some(response.repo_root.clone()),
+                cols: 80,
+                rows: 24,
+                shell: None,
+            },
             Some(startup),
         )
         .await
@@ -1505,13 +1624,22 @@ async fn regression_handover_2_restore_remote_sessions_skips_invalid_record_and_
 
     let daemon = DaemonServer::new();
     let res = daemon.restore_remote_sessions_at(durable).await;
-    assert!(res.is_ok(), "restore_remote_sessions_at should not fail the entire restore: {res:?}");
     assert!(
-        daemon.terminal_service.remote().contains("valid-remote-session"),
+        res.is_ok(),
+        "restore_remote_sessions_at should not fail the entire restore: {res:?}"
+    );
+    assert!(
+        daemon
+            .terminal_service
+            .remote()
+            .contains("valid-remote-session"),
         "the valid remote session following an invalid one must be restored"
     );
     assert!(
-        !daemon.terminal_service.remote().contains("invalid-remote-session"),
+        !daemon
+            .terminal_service
+            .remote()
+            .contains("invalid-remote-session"),
         "the invalid remote session must not be present"
     );
 }
@@ -1546,15 +1674,23 @@ async fn regression_daemon_remote_spawn_5_session_is_live_false_for_expired_remo
 
     let daemon = DaemonServer::new();
     daemon.restore_remote_sessions_at(durable).await.unwrap();
-    assert!(daemon.session_service.session_is_live("expired-remote-session"));
+    assert!(daemon
+        .session_service
+        .session_is_live("expired-remote-session"));
 
-    let entry = daemon.terminal_service.remote().entry_for_test("expired-remote-session").unwrap();
+    let entry = daemon
+        .terminal_service
+        .remote()
+        .entry_for_test("expired-remote-session")
+        .unwrap();
     {
         let mut s = entry.state.lock();
         s.details.state = crate::terminal::remote::RemoteConnectionState::Expired;
     }
     assert!(
-        !daemon.session_service.session_is_live("expired-remote-session"),
+        !daemon
+            .session_service
+            .session_is_live("expired-remote-session"),
         "session_is_live must return false for an Expired remote session"
     );
 }
@@ -1592,7 +1728,10 @@ async fn regression_daemon_remote_spawn_3_close_with_unreachable_host_forgets_th
     assert!(daemon.session_router.is_local_session(session_id));
 
     let closed = daemon.handle_close(session_id).await;
-    assert!(closed.is_err(), "an unreachable target cannot be confirmed stopped");
+    assert!(
+        closed.is_err(),
+        "an unreachable target cannot be confirmed stopped"
+    );
     assert!(
         !daemon.terminal_service.remote().contains(session_id),
         "a closed remote session must not stay in the runtime (and be restored and redialed)"
@@ -1640,7 +1779,10 @@ async fn regression_daemon_remote_spawn_7_uncommitted_remote_session_is_stopped_
         .abandon_uncommitted_remote_session(id, Err("disk full".into()))
         .await;
 
-    assert!(result.is_err(), "the spawn must still report the commit failure");
+    assert!(
+        result.is_err(),
+        "the spawn must still report the commit failure"
+    );
     assert!(
         !daemon.terminal_service.remote().contains(id),
         "a remote session nobody can reach must not keep running"

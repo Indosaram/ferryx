@@ -153,12 +153,13 @@ pub(super) async fn handover_turn(
             message: "the session tools are not installed".into(),
         });
     };
-    let fleet = sessions.fleet().await.map_err(|error| {
-        AdmissionError::Refused {
+    let fleet = sessions
+        .fleet()
+        .await
+        .map_err(|error| AdmissionError::Refused {
             code: "SUPERVISOR_FLEET_UNAVAILABLE",
             message: format!("the fleet was not listed: {error}"),
-        }
-    })?;
+        })?;
     let Some(fleet_session) = fleet
         .iter()
         .find(|session_of_fleet| session_of_fleet.session_ref == session)
@@ -174,7 +175,8 @@ pub(super) async fn handover_turn(
             message: "no supervisor identity for this owner".into(),
         });
     };
-    let resolved_project = project_of_mentions(pool, &identity.supervisor_id, &mentions, Some(sessions)).await;
+    let resolved_project =
+        project_of_mentions(pool, &identity.supervisor_id, &mentions, Some(sessions)).await;
     let resolved = match resolved_project {
         Some(project_id) => Some(ProjectResolution {
             host_id: single_host(pool, &project_id).await?,
@@ -227,7 +229,10 @@ pub(super) async fn handover_turn(
         pool,
         rt,
         request,
-        super::BoundSession { host_id, session_id },
+        super::BoundSession {
+            host_id,
+            session_id,
+        },
         fleet_session.agent.trim().is_empty(),
         hub_dispatched,
     )

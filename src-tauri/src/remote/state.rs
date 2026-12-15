@@ -887,7 +887,8 @@ pub struct RemoteGatewayState {
     /// The daemon's watcher over its paired hosts' agent sessions, set once at boot. The panel and
     /// fleet routes read paired sessions from it whether or not a hub runs. Held weakly: the
     /// daemon owns it, and a gateway that outlives the daemon must not keep its feed open.
-    paired_fleet: RwLock<Option<std::sync::Weak<crate::paired_host::fleet_watcher::PairedFleetWatcher>>>,
+    paired_fleet:
+        RwLock<Option<std::sync::Weak<crate::paired_host::fleet_watcher::PairedFleetWatcher>>>,
     /// The daemon generation's vault broker slot, set once by the daemon.
     ///
     /// Every `vaultSyncV1` route needs it: enrollment and sync are owner operations, and the
@@ -987,7 +988,10 @@ impl RemoteGatewayState {
     /// Whether the vault broker is present and ready to serve remote lease requests.
     #[must_use]
     pub fn vault_remote_lease_ready(&self) -> bool {
-        self.vault.read().as_ref().is_some_and(|slot| slot.is_ready())
+        self.vault
+            .read()
+            .as_ref()
+            .is_some_and(|slot| slot.is_ready())
     }
 
     /// Attaches (or replaces) the vault broker slot after construction.
@@ -1009,7 +1013,9 @@ impl RemoteGatewayState {
         self.agent_events.clear_stamp_sink();
         if let Some(writer) = self.agent_stamp_writer.lock().take() {
             if writer.join().is_err() {
-                tracing::error!("the agent stamp writer panicked; its last stamps were not written");
+                tracing::error!(
+                    "the agent stamp writer panicked; its last stamps were not written"
+                );
             }
         }
     }
@@ -1140,15 +1146,16 @@ impl RemoteGatewayState {
         let agent_control_path = identity_dir
             .as_ref()
             .map(|dir| dir.join(crate::agent_control::policy::AGENT_CONTROL_FILE));
-        let agent_control_policy = Arc::new(crate::agent_control::policy::AgentControlPolicy::load(
-            agent_control_path.as_deref(),
-            || {
-                auth_manager.list_devices().iter().any(|device| {
-                    device.access_scope == crate::remote::auth::DeviceAccessScope::Machine
-                        && device.permission == crate::remote::auth::DevicePermission::Control
-                })
-            },
-        ));
+        let agent_control_policy =
+            Arc::new(crate::agent_control::policy::AgentControlPolicy::load(
+                agent_control_path.as_deref(),
+                || {
+                    auth_manager.list_devices().iter().any(|device| {
+                        device.access_scope == crate::remote::auth::DeviceAccessScope::Machine
+                            && device.permission == crate::remote::auth::DevicePermission::Control
+                    })
+                },
+            ));
         let agent_control_audit =
             Arc::new(crate::agent_control::policy::AgentControlAudit::default());
         let supervisor_fence = Arc::new(crate::agent_control::fence::FenceRatchet::load(
@@ -1156,7 +1163,9 @@ impl RemoteGatewayState {
                 .as_ref()
                 .map(|dir| dir.join(crate::agent_control::fence::SUPERVISOR_FENCE_FILE)),
         ));
-        let push = Arc::new(crate::remote::push::PushService::new(identity_dir.as_deref()));
+        let push = Arc::new(crate::remote::push::PushService::new(
+            identity_dir.as_deref(),
+        ));
         // A device pruned while the daemon was down (idle expiry, revocation journal) must not
         // keep receiving pushes after a restart. Both transports are pruned: an iOS install has
         // only an APNs row, so pruning the Web Push map alone leaves its token live forever.
@@ -1176,7 +1185,9 @@ impl RemoteGatewayState {
             let push = Arc::clone(&push);
             auth_manager.on_device_revoked(Arc::new(move |device_id: &str| {
                 if let Err(error) = push.store.revoke_device(device_id) {
-                    tracing::warn!("dropping a revoked device's push subscriptions failed: {error}");
+                    tracing::warn!(
+                        "dropping a revoked device's push subscriptions failed: {error}"
+                    );
                 }
                 if let Err(error) = push.store.revoke_apns_device(device_id) {
                     tracing::warn!("dropping a revoked device's APNs tokens failed: {error}");
@@ -1319,8 +1330,13 @@ impl RemoteGatewayState {
         *self.paired_fleet.write() = Some(Arc::downgrade(watcher));
     }
 
-    pub(crate) fn paired_fleet(&self) -> Option<Arc<crate::paired_host::fleet_watcher::PairedFleetWatcher>> {
-        self.paired_fleet.read().as_ref().and_then(std::sync::Weak::upgrade)
+    pub(crate) fn paired_fleet(
+        &self,
+    ) -> Option<Arc<crate::paired_host::fleet_watcher::PairedFleetWatcher>> {
+        self.paired_fleet
+            .read()
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
     }
 
     #[cfg(test)]
@@ -1512,12 +1528,16 @@ impl RemoteGatewayState {
         }
         let session_id = selection.session_id.clone();
         let payload = serde_json::to_value(&selection).unwrap_or(serde_json::Value::Null);
-        let focus_changed = self.active_selection.read().as_ref().is_none_or(|previous| {
-            previous.workspace_id != selection.workspace_id
-                || previous.worktree_slug != selection.worktree_slug
-                || previous.session_id != selection.session_id
-                || previous.tab_id != selection.tab_id
-        });
+        let focus_changed = self
+            .active_selection
+            .read()
+            .as_ref()
+            .is_none_or(|previous| {
+                previous.workspace_id != selection.workspace_id
+                    || previous.worktree_slug != selection.worktree_slug
+                    || previous.session_id != selection.session_id
+                    || previous.tab_id != selection.tab_id
+            });
         let published_workspace = selection.workspace_id.clone();
         let published_worktree = selection.worktree_slug.clone();
         self.active_selection_tx
@@ -1587,7 +1607,10 @@ impl RemoteGatewayState {
     }
 
     /// [`Self::start_panel_push_dispatch`] over an explicit frame source.
-    pub(crate) fn start_panel_push_from(self: &Arc<Self>, mut frames: broadcast::Receiver<serde_json::Value>) {
+    pub(crate) fn start_panel_push_from(
+        self: &Arc<Self>,
+        mut frames: broadcast::Receiver<serde_json::Value>,
+    ) {
         if self.panel_push_started.load(Ordering::Acquire) {
             return;
         }
@@ -1621,26 +1644,33 @@ impl RemoteGatewayState {
     /// decision (`decision: null`) re-arms its session. A `panel.session` frame that takes the
     /// session out of `needsYou` withdraws its held push. Returns how many sends were made now.
     pub async fn handle_panel_frame(self: &Arc<Self>, frame: &serde_json::Value) -> usize {
-        use ferryx_hub::supervisor::push_policy::{classify_attention_edge, classify_frame, PanelFrame};
+        use ferryx_hub::supervisor::push_policy::{
+            classify_attention_edge, classify_frame, PanelFrame,
+        };
         // A session frame can carry a finished/error attention edge as well as leave needsYou.
         let edge_sends = match classify_attention_edge(frame) {
             Some(edge) => self.push_attention(&edge, std::time::Instant::now()).await,
             None => 0,
         };
-        edge_sends + match classify_frame(frame) {
-            PanelFrame::Ignore => 0,
-            PanelFrame::Resolved { session_ref } => {
-                self.decision_gate.resolved(&session_ref);
-                0
+        edge_sends
+            + match classify_frame(frame) {
+                PanelFrame::Ignore => 0,
+                PanelFrame::Resolved { session_ref } => {
+                    self.decision_gate.resolved(&session_ref);
+                    0
+                }
+                PanelFrame::LeftNeedsYou { session_ref } => {
+                    self.decision_gate.left_needs_you(&session_ref);
+                    0
+                }
+                PanelFrame::Decision {
+                    session_ref,
+                    prompt_id,
+                } => {
+                    self.push_decision(&session_ref, &prompt_id, std::time::Instant::now())
+                        .await
+                }
             }
-            PanelFrame::LeftNeedsYou { session_ref } => {
-                self.decision_gate.left_needs_you(&session_ref);
-                0
-            }
-            PanelFrame::Decision { session_ref, prompt_id } => {
-                self.push_decision(&session_ref, &prompt_id, std::time::Instant::now()).await
-            }
-        }
     }
 
     /// The hub generation's task that turns a settled goal asked from the phone into one push
@@ -1664,7 +1694,9 @@ impl RemoteGatewayState {
                     Err(broadcast::error::RecvError::Closed) => return,
                 };
                 let Some(state) = state.upgrade() else { return };
-                state.push_goal_report(&notice, std::time::Instant::now()).await;
+                state
+                    .push_goal_report(&notice, std::time::Instant::now())
+                    .await;
             }
         })
     }
@@ -1675,7 +1707,9 @@ impl RemoteGatewayState {
         notice: &ferryx_hub::supervisor::goal_report::ReportNotice,
         now: std::time::Instant,
     ) -> usize {
-        let Some(report) = ferryx_hub::supervisor::push_policy::report_push(notice, self.panel_shown(now)) else {
+        let Some(report) =
+            ferryx_hub::supervisor::push_policy::report_push(notice, self.panel_shown(now))
+        else {
             return 0;
         };
         let notification = crate::remote::push::AgentStateNotification {
@@ -1701,18 +1735,27 @@ impl RemoteGatewayState {
             .store
             .list_apns()
             .into_iter()
-            .filter(|sub| sub.needs_input && self.auth_manager.live_device(&sub.device_id).is_some())
+            .filter(|sub| {
+                sub.needs_input && self.auth_manager.live_device(&sub.device_id).is_some()
+            })
             .collect();
-        let mut sends: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = crate::remote::push::SendOutcome> + Send + '_>>> =
-            Vec::new();
+        let mut sends: Vec<
+            std::pin::Pin<
+                Box<dyn std::future::Future<Output = crate::remote::push::SendOutcome> + Send + '_>,
+            >,
+        > = Vec::new();
         for sub in &subs {
             let notification = &notification;
-            sends.push(Box::pin(async move { self.push.send(sub, notification).await }));
+            sends.push(Box::pin(
+                async move { self.push.send(sub, notification).await },
+            ));
         }
         if let Some(sender) = &apns {
             for sub in &apns_subs {
                 let notification = &notification;
-                sends.push(Box::pin(async move { self.push.send_apns(sender, sub, notification).await }));
+                sends.push(Box::pin(async move {
+                    self.push.send_apns(sender, sub, notification).await
+                }));
             }
         }
         let outcomes = futures_util::future::join_all(sends).await;
@@ -1732,16 +1775,23 @@ impl RemoteGatewayState {
 
     /// A paired client reports whether it shows the panel (sent on show, hide and a heartbeat).
     pub fn set_panel_visible(&self, device_id: &str, visible: bool) {
-        self.panel_presence.report(device_id, visible, std::time::Instant::now());
+        self.panel_presence
+            .report(device_id, visible, std::time::Instant::now());
     }
 
     /// [`Self::set_panel_visible`] plus the client's capture and privacy state (the
     /// `panel-presence` payload's `screenCaptured` and `privacySilence`). Either one suppresses
     /// every alert surface for that device.
-    pub fn set_panel_presence(&self, device_id: &str, visible: bool, guard: crate::notification::capture_guard::CaptureGuard) {
+    pub fn set_panel_presence(
+        &self,
+        device_id: &str,
+        visible: bool,
+        guard: crate::notification::capture_guard::CaptureGuard,
+    ) {
         let now = std::time::Instant::now();
         self.panel_presence.report(device_id, visible, now);
-        self.panel_presence.report_flags(device_id, guard.presence_flags());
+        self.panel_presence
+            .report_flags(device_id, guard.presence_flags());
     }
 
     /// What one recipient device looks like to alert arbitration at `now`.
@@ -1783,7 +1833,9 @@ impl RemoteGatewayState {
             if !kind.wanted_by(&sub, edge.turn_duration_ms) {
                 continue;
             }
-            let Some(device) = self.auth_manager.live_device(&sub.device_id) else { continue };
+            let Some(device) = self.auth_manager.live_device(&sub.device_id) else {
+                continue;
+            };
             if !device_sees_session(&device, machine_owned) {
                 continue;
             }
@@ -1796,7 +1848,9 @@ impl RemoteGatewayState {
                 if !kind.wanted_by_apns(&sub, edge.turn_duration_ms) {
                     continue;
                 }
-                let Some(device) = self.auth_manager.live_device(&sub.device_id) else { continue };
+                let Some(device) = self.auth_manager.live_device(&sub.device_id) else {
+                    continue;
+                };
                 if device_sees_session(&device, machine_owned) {
                     apns_subs.push(sub);
                 }
@@ -1816,8 +1870,15 @@ impl RemoteGatewayState {
         let mut chipped = std::collections::HashSet::new();
         for sub in web {
             let key = web_alert_key(&sub.endpoint);
-            let presence = self.recipient_presence(&sub.device_id, muted, sub.loudness.get(kind), now);
-            match self.decision_gate.claim_alert_surface(&edge.episode_id, &key, &presence, desktop_focused, edge.kind) {
+            let presence =
+                self.recipient_presence(&sub.device_id, muted, sub.loudness.get(kind), now);
+            match self.decision_gate.claim_alert_surface(
+                &edge.episode_id,
+                &key,
+                &presence,
+                desktop_focused,
+                edge.kind,
+            ) {
                 AlertSurface::Suppress { .. } => {}
                 AlertSurface::ForegroundChip => {
                     if chipped.insert(sub.device_id.clone()) {
@@ -1825,16 +1886,27 @@ impl RemoteGatewayState {
                         chips += 1;
                     }
                 }
-                AlertSurface::BackgroundPush { .. } => match self.decision_gate.alert_window(&key, held(), now) {
-                    WindowVerdict::Send => web_now.push(sub),
-                    WindowVerdict::Held { flush_in } => flushes.extend(flush_in.map(|wait| (key, wait))),
-                },
+                AlertSurface::BackgroundPush { .. } => {
+                    match self.decision_gate.alert_window(&key, held(), now) {
+                        WindowVerdict::Send => web_now.push(sub),
+                        WindowVerdict::Held { flush_in } => {
+                            flushes.extend(flush_in.map(|wait| (key, wait)))
+                        }
+                    }
+                }
             }
         }
         for sub in apns_subs {
             let key = apns_alert_key(&sub.token);
-            let presence = self.recipient_presence(&sub.device_id, muted, sub.loudness.get(kind), now);
-            match self.decision_gate.claim_alert_surface(&edge.episode_id, &key, &presence, desktop_focused, edge.kind) {
+            let presence =
+                self.recipient_presence(&sub.device_id, muted, sub.loudness.get(kind), now);
+            match self.decision_gate.claim_alert_surface(
+                &edge.episode_id,
+                &key,
+                &presence,
+                desktop_focused,
+                edge.kind,
+            ) {
                 AlertSurface::Suppress { .. } => {}
                 AlertSurface::ForegroundChip => {
                     if chipped.insert(sub.device_id.clone()) {
@@ -1842,10 +1914,14 @@ impl RemoteGatewayState {
                         chips += 1;
                     }
                 }
-                AlertSurface::BackgroundPush { .. } => match self.decision_gate.alert_window(&key, held(), now) {
-                    WindowVerdict::Send => apns_now.push(sub),
-                    WindowVerdict::Held { flush_in } => flushes.extend(flush_in.map(|wait| (key, wait))),
-                },
+                AlertSurface::BackgroundPush { .. } => {
+                    match self.decision_gate.alert_window(&key, held(), now) {
+                        WindowVerdict::Send => apns_now.push(sub),
+                        WindowVerdict::Held { flush_in } => {
+                            flushes.extend(flush_in.map(|wait| (key, wait)))
+                        }
+                    }
+                }
             }
         }
         for (key, wait) in flushes {
@@ -1853,7 +1929,9 @@ impl RemoteGatewayState {
             tokio::spawn(async move {
                 tokio::time::sleep(wait).await;
                 if let Some(state) = state.upgrade() {
-                    state.flush_alert_batch(&key, std::time::Instant::now()).await;
+                    state
+                        .flush_alert_batch(&key, std::time::Instant::now())
+                        .await;
                 }
             });
         }
@@ -1881,9 +1959,23 @@ impl RemoteGatewayState {
         if held.is_empty() {
             return 0;
         }
-        let web = self.push.store.list_subscriptions().into_iter().find(|sub| web_alert_key(&sub.endpoint) == key);
-        let apns = self.push.store.list_apns().into_iter().find(|sub| apns_alert_key(&sub.token) == key);
-        let Some(device_id) = web.as_ref().map(|sub| sub.device_id.clone()).or_else(|| apns.as_ref().map(|sub| sub.device_id.clone())) else {
+        let web = self
+            .push
+            .store
+            .list_subscriptions()
+            .into_iter()
+            .find(|sub| web_alert_key(&sub.endpoint) == key);
+        let apns = self
+            .push
+            .store
+            .list_apns()
+            .into_iter()
+            .find(|sub| apns_alert_key(&sub.token) == key);
+        let Some(device_id) = web
+            .as_ref()
+            .map(|sub| sub.device_id.clone())
+            .or_else(|| apns.as_ref().map(|sub| sub.device_id.clone()))
+        else {
             return 0;
         };
         let presence = self.recipient_presence(&device_id, false, None, now);
@@ -1899,7 +1991,10 @@ impl RemoteGatewayState {
         for kind in [PushKind::Error, PushKind::Finished] {
             let refs = |wanted: &dyn Fn(Option<u64>) -> bool| -> Vec<String> {
                 held.iter()
-                    .filter(|alert| PushKind::from_alert_kind(alert.kind) == kind && wanted(alert.turn_duration_ms))
+                    .filter(|alert| {
+                        PushKind::from_alert_kind(alert.kind) == kind
+                            && wanted(alert.turn_duration_ms)
+                    })
                     .map(|alert| alert.session_ref.clone())
                     .collect()
             };
@@ -1941,8 +2036,11 @@ impl RemoteGatewayState {
         refs: &[String],
     ) -> usize {
         let (agent, worktree) = self.attention_labels(refs).await;
-        let notification = crate::remote::push::attention_notification(kind, refs, &agent, worktree.as_deref());
-        if let crate::remote::push::SendOutcome::Failed(error) = self.push.send(sub, &notification).await {
+        let notification =
+            crate::remote::push::attention_notification(kind, refs, &agent, worktree.as_deref());
+        if let crate::remote::push::SendOutcome::Failed(error) =
+            self.push.send(sub, &notification).await
+        {
             tracing::warn!("attention push failed: {error}");
         }
         1
@@ -1956,8 +2054,11 @@ impl RemoteGatewayState {
         refs: &[String],
     ) -> usize {
         let (agent, worktree) = self.attention_labels(refs).await;
-        let notification = crate::remote::push::attention_notification(kind, refs, &agent, worktree.as_deref());
-        if let crate::remote::push::SendOutcome::Failed(error) = self.push.send_apns(sender, sub, &notification).await {
+        let notification =
+            crate::remote::push::attention_notification(kind, refs, &agent, worktree.as_deref());
+        if let crate::remote::push::SendOutcome::Failed(error) =
+            self.push.send_apns(sender, sub, &notification).await
+        {
             tracing::warn!("attention push failed: {error}");
         }
         1
@@ -1965,8 +2066,15 @@ impl RemoteGatewayState {
 
     /// The foreground surface: an in-app chip event for the recipient device's open app, on the
     /// machine event stream. It names the kind, the session and its canonical link, nothing more.
-    fn publish_alert_chip(&self, device_id: &str, kind: crate::remote::push::PushKind, session_ref: &str) {
-        let Some(services) = &self.machine_services else { return };
+    fn publish_alert_chip(
+        &self,
+        device_id: &str,
+        kind: crate::remote::push::PushKind,
+        session_ref: &str,
+    ) {
+        let Some(services) = &self.machine_services else {
+            return;
+        };
         services.workspaces.machine_events.publish(
             "alertChip",
             None,
@@ -2001,9 +2109,15 @@ impl RemoteGatewayState {
     ) -> usize {
         use ferryx_hub::supervisor::push_policy::Admission;
         let muted = self.push.store.is_session_muted(session_ref);
-        match self.decision_gate.admit(session_ref, prompt_id, muted, self.panel_shown(now), now) {
+        match self
+            .decision_gate
+            .admit(session_ref, prompt_id, muted, self.panel_shown(now), now)
+        {
             Admission::Skipped(_) => 0,
-            Admission::Send => self.dispatch_decision_push(&[session_ref.to_string()]).await,
+            Admission::Send => {
+                self.dispatch_decision_push(&[session_ref.to_string()])
+                    .await
+            }
             Admission::Held { flush_in } => {
                 if let Some(wait) = flush_in {
                     let state = Arc::downgrade(self);
@@ -2039,9 +2153,14 @@ impl RemoteGatewayState {
         session_ref: &str,
         muted: bool,
     ) -> Result<(), crate::ipc::IpcError> {
-        ferryx_hub::supervisor::panel_contract::SessionRef::parse(session_ref).map_err(|error| {
-            crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::InvalidRequest, error.to_string())
-        })?;
+        ferryx_hub::supervisor::panel_contract::SessionRef::parse(session_ref).map_err(
+            |error| {
+                crate::ipc::IpcError::new(
+                    crate::ipc::IpcErrorCode::InvalidRequest,
+                    error.to_string(),
+                )
+            },
+        )?;
         let state = Arc::clone(self);
         let session_ref = session_ref.to_string();
         crate::ipc::run_blocking(move || {
@@ -2113,8 +2232,11 @@ impl RemoteGatewayState {
             return 0;
         }
         // The two senders return different futures, so the fan-out joins them as one boxed type.
-        let mut sends: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = crate::remote::push::SendOutcome> + Send>>> =
-            Vec::new();
+        let mut sends: Vec<
+            std::pin::Pin<
+                Box<dyn std::future::Future<Output = crate::remote::push::SendOutcome> + Send>,
+            >,
+        > = Vec::new();
         for (sub, refs) in &targets {
             let (agent, worktree) = match refs.as_slice() {
                 [only] => {
@@ -2127,7 +2249,9 @@ impl RemoteGatewayState {
             };
             let notification =
                 crate::remote::push::decision_notification(refs, &agent, worktree.as_deref());
-            sends.push(Box::pin(async move { self.push.send(sub, &notification).await }));
+            sends.push(Box::pin(
+                async move { self.push.send(sub, &notification).await },
+            ));
         }
         if let Some(sender) = &apns {
             for (sub, refs) in &apns_targets {
@@ -2365,7 +2489,9 @@ fn install_agent_stamp_persistence(
     use crate::agent_control::events::JournalUpdate;
     match workspaces.journal.agent_stamps() {
         Ok(stamps) => bus.seed_stamps(stamps),
-        Err(error) => tracing::warn!(%error, "agent stamps were not loaded from the machine journal"),
+        Err(error) => {
+            tracing::warn!(%error, "agent stamps were not loaded from the machine journal")
+        }
     }
     // Resume the durable tail before the observers start. A bus that already issued a sequence
     // keeps its own epoch: its first reading replaces the stored tail (`ObservationHistory::push`
@@ -2374,11 +2500,15 @@ fn install_agent_stamp_persistence(
     match workspaces.journal.observation_history() {
         Ok(history) if !history.is_empty() => {
             if !bus.adopt_history(history) {
-                tracing::debug!("agent observations were not resumed: this bus already issued a sequence");
+                tracing::debug!(
+                    "agent observations were not resumed: this bus already issued a sequence"
+                );
             }
         }
         Ok(_) => {}
-        Err(error) => tracing::warn!(%error, "agent observations were not loaded from the machine journal"),
+        Err(error) => {
+            tracing::warn!(%error, "agent observations were not loaded from the machine journal")
+        }
     }
     let (queue, updates) = std::sync::mpsc::channel();
     let sink_queue = Arc::new(std::sync::Mutex::new(queue));
@@ -2386,7 +2516,10 @@ fn install_agent_stamp_persistence(
         let stamp_queue = Arc::clone(&sink_queue);
         bus.set_stamp_sink(Arc::new(move |session_id, stamps| {
             if let Ok(queue) = stamp_queue.lock() {
-                let _ = queue.send(JournalUpdate::Stamps(session_id.to_string(), stamps.clone()));
+                let _ = queue.send(JournalUpdate::Stamps(
+                    session_id.to_string(),
+                    stamps.clone(),
+                ));
             }
         }));
     }
@@ -2786,27 +2919,49 @@ mod tests {
         let config_path = dir.path().join("config.json");
         let auth_path = dir.path().join("auth.json");
         let (state, registry, terminal) = test_state(config_path.clone(), auth_path.clone());
-        assert!(!state.agent_control_settings().enabled, "a fresh state starts off");
+        assert!(
+            !state.agent_control_settings().enabled,
+            "a fresh state starts off"
+        );
 
         let saved = state
             .set_agent_control(true, vec!["dev-b".into(), " dev-a ".into(), "dev-b".into()])
             .expect("save the agent control setting");
         assert!(saved.enabled);
-        assert_eq!(saved.excluded_device_ids, vec!["dev-a".to_string(), "dev-b".to_string()]);
-        let file = dir.path().join(crate::agent_control::policy::AGENT_CONTROL_FILE);
+        assert_eq!(
+            saved.excluded_device_ids,
+            vec!["dev-a".to_string(), "dev-b".to_string()]
+        );
+        let file = dir
+            .path()
+            .join(crate::agent_control::policy::AGENT_CONTROL_FILE);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(&file).expect("setting file").permissions().mode();
+            let mode = std::fs::metadata(&file)
+                .expect("setting file")
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
         drop(state);
 
-        let reopened =
-            RemoteGatewayState::new_with_paths(terminal, registry, Some(config_path), Some(auth_path));
+        let reopened = RemoteGatewayState::new_with_paths(
+            terminal,
+            registry,
+            Some(config_path),
+            Some(auth_path),
+        );
         let settings = reopened.agent_control_settings();
-        assert!(settings.enabled, "the switch is read back from {}", file.display());
-        assert_eq!(settings.excluded_device_ids, vec!["dev-a".to_string(), "dev-b".to_string()]);
+        assert!(
+            settings.enabled,
+            "the switch is read back from {}",
+            file.display()
+        );
+        assert_eq!(
+            settings.excluded_device_ids,
+            vec!["dev-a".to_string(), "dev-b".to_string()]
+        );
         assert!(reopened.agent_control_policy.permits("dev-c"));
         assert!(!reopened.agent_control_policy.permits("dev-a"));
     }
@@ -2816,7 +2971,9 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let config_path = dir.path().join("config.json");
         let auth_path = dir.path().join("auth.json");
-        let file = dir.path().join(crate::agent_control::policy::AGENT_CONTROL_FILE);
+        let file = dir
+            .path()
+            .join(crate::agent_control::policy::AGENT_CONTROL_FILE);
         let device_id = {
             let auth = AuthManager::with_persistence(Some(auth_path.clone()));
             let pin = auth
@@ -2828,28 +2985,46 @@ mod tests {
             let (_token, device) = auth.exchange_pairing_code(&pin, "hub").expect("exchange");
             device.id
         };
-        assert!(!file.exists(), "a build before this one never wrote the setting");
+        assert!(
+            !file.exists(),
+            "a build before this one never wrote the setting"
+        );
 
         let (state, registry, terminal) = test_state(config_path.clone(), auth_path.clone());
-        assert!(state.agent_control_policy.permits(&device_id), "an existing Control grant keeps working");
-        let written: crate::agent_control::policy::PersistedAgentControl =
-            serde_json::from_slice(&std::fs::read(&file).expect("the kept setting is written once"))
-                .expect("parse the kept setting");
+        assert!(
+            state.agent_control_policy.permits(&device_id),
+            "an existing Control grant keeps working"
+        );
+        let written: crate::agent_control::policy::PersistedAgentControl = serde_json::from_slice(
+            &std::fs::read(&file).expect("the kept setting is written once"),
+        )
+        .expect("parse the kept setting");
         assert!(written.enabled);
 
-        state.set_agent_control(false, Vec::new()).expect("turn it off");
+        state
+            .set_agent_control(false, Vec::new())
+            .expect("turn it off");
         drop(state);
-        let reopened =
-            RemoteGatewayState::new_with_paths(terminal, registry, Some(config_path), Some(auth_path));
+        let reopened = RemoteGatewayState::new_with_paths(
+            terminal,
+            registry,
+            Some(config_path),
+            Some(auth_path),
+        );
         assert!(
             !reopened.agent_control_policy.permits(&device_id),
             "the upgrade rule runs only while the file is missing"
         );
 
         let fresh = tempfile::TempDir::new().expect("tempdir");
-        let (fresh_state, _, _) =
-            test_state(fresh.path().join("config.json"), fresh.path().join("auth.json"));
-        assert!(!fresh_state.agent_control_settings().enabled, "no grant, no file: off");
+        let (fresh_state, _, _) = test_state(
+            fresh.path().join("config.json"),
+            fresh.path().join("auth.json"),
+        );
+        assert!(
+            !fresh_state.agent_control_settings().enabled,
+            "no grant, no file: off"
+        );
     }
 
     #[test]
@@ -3348,12 +3523,10 @@ mod tests {
         // Browser backend defaults to unavailable; inject absent private temp socket to test deterministically
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let absent_socket = temp_dir.path().join("absent-browser.sock");
-        let local_backend = Arc::new(
-            crate::remote::browser_backend::LocalIpcBrowserBackend::new(
-                absent_socket.to_string_lossy().to_string(),
-                None,
-            ),
-        );
+        let local_backend = Arc::new(crate::remote::browser_backend::LocalIpcBrowserBackend::new(
+            absent_socket.to_string_lossy().to_string(),
+            None,
+        ));
         state.set_browser_backend(local_backend);
         let caps = state.browser_backend().capabilities().await;
         assert!(!caps.browser_available);

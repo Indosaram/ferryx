@@ -6,7 +6,9 @@
 //!
 //! Exits 0 when the app would accept the release, 1 with the typed reason when it would not.
 
-use ferryx_lib::browser::engine_install::{parse_public_key, verify_file, verify_manifest, InstallError};
+use ferryx_lib::browser::engine_install::{
+    parse_public_key, verify_file, verify_manifest, InstallError,
+};
 use std::path::Path;
 
 fn check(dir: &Path, key: &ed25519_dalek::VerifyingKey) -> Result<String, InstallError> {
@@ -35,7 +37,10 @@ fn main() {
     match check(&dir, &key) {
         Ok(version) => println!("ACCEPTED manifest {version}"),
         Err(error) => {
-            println!("REJECTED {}", serde_json::to_string(&error).unwrap_or_default());
+            println!(
+                "REJECTED {}",
+                serde_json::to_string(&error).unwrap_or_default()
+            );
             std::process::exit(1);
         }
     }

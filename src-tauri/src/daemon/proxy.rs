@@ -1,7 +1,7 @@
-#[path = "machine_peer.rs"]
-mod machine_peer;
 #[path = "legacy_peer_liveness.rs"]
 mod legacy_peer_liveness;
+#[path = "machine_peer.rs"]
+mod machine_peer;
 use crate::daemon::agent_state::{AgentState, AgentStateHub, AgentStateSubscription};
 use crate::daemon::client::read_transport_token;
 use crate::daemon::manifest::{get_manifest_path, HandoverManifest};
@@ -34,10 +34,12 @@ pub struct LegacyPeer {
     manifest_path: Option<PathBuf>,
     /// One predecessor attach per session, shared by every recovery reader. See
     /// [`LegacyPeer::recovery_subscription`].
-    recovery_feeds: Arc<parking_lot::Mutex<std::collections::HashMap<String, std::sync::Weak<RecoveryFeed>>>>,
+    recovery_feeds:
+        Arc<parking_lot::Mutex<std::collections::HashMap<String, std::sync::Weak<RecoveryFeed>>>>,
 }
 
-type RecoveryFeed = tokio::sync::watch::Sender<Option<crate::remote::backend::RemoteRecoveryStatus>>;
+type RecoveryFeed =
+    tokio::sync::watch::Sender<Option<crate::remote::backend::RemoteRecoveryStatus>>;
 
 #[cfg(unix)]
 type LegacyReadHalf = tokio::net::unix::OwnedReadHalf;
@@ -223,7 +225,11 @@ impl LegacyPeer {
         Ok(response)
     }
 
-    fn forget_explicitly_missing_session(&self, req: &DaemonRequest, response: &DaemonResponse) -> bool {
+    fn forget_explicitly_missing_session(
+        &self,
+        req: &DaemonRequest,
+        response: &DaemonResponse,
+    ) -> bool {
         let queried_id = match req {
             DaemonRequest::RemoteSessionDetails { session_id }
             | DaemonRequest::DescribeSession { session_id } => session_id,
@@ -242,18 +248,27 @@ impl LegacyPeer {
     }
 
     pub(crate) async fn persist_sessions(&self) -> Result<(), String> {
-        let Some(path) = self.manifest_path.clone() else { return Ok(()); };
+        let Some(path) = self.manifest_path.clone() else {
+            return Ok(());
+        };
         let socket = self.socket_path.clone();
         let sessions = self.known_sessions.read().clone();
         crate::ipc::run_blocking(move || {
             HandoverManifest::update_at_path(&path, |manifest| {
-                if let Some(route) = manifest.routes.iter_mut().find(|route| route.legacy_socket_path == socket) {
+                if let Some(route) = manifest
+                    .routes
+                    .iter_mut()
+                    .find(|route| route.legacy_socket_path == socket)
+                {
                     route.sessions.retain(|id| sessions.contains(id));
                 }
                 manifest.routes.retain(|route| !route.sessions.is_empty());
-            }).map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?;
+            })
+            .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?;
             Ok(())
-        }).await.map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())
     }
 
     pub async fn list_sessions(&self) -> Result<Vec<String>, String> {
@@ -299,14 +314,20 @@ impl LegacyPeer {
         &self,
         session_id: &str,
     ) -> Result<(DaemonSessionDetails, Option<String>), String> {
-        match self.send_request(&DaemonRequest::DescribeSession {
-            session_id: session_id.into(),
-        }).await? {
-            DaemonResponse::DescribeSessionOk { session, daemon_epoch } => {
-                Ok((session, daemon_epoch))
-            }
+        match self
+            .send_request(&DaemonRequest::DescribeSession {
+                session_id: session_id.into(),
+            })
+            .await?
+        {
+            DaemonResponse::DescribeSessionOk {
+                session,
+                daemon_epoch,
+            } => Ok((session, daemon_epoch)),
             DaemonResponse::Error { message, .. } => Err(message),
-            other => Err(format!("Unexpected identity description response: {other:?}")),
+            other => Err(format!(
+                "Unexpected identity description response: {other:?}"
+            )),
         }
     }
 
@@ -604,7 +625,8 @@ impl LegacyPeer {
         session_id: &str,
         after_sequence: Option<u64>,
     ) -> Result<SessionAttachment, String> {
-        let (snapshot, mut reader, write_half) = self.request_attach(session_id, after_sequence).await?;
+        let (snapshot, mut reader, write_half) =
+            self.request_attach(session_id, after_sequence).await?;
         let (tx, rx) = broadcast::channel(2048);
 
         tokio::spawn(async move {
@@ -686,7 +708,14 @@ impl LegacyPeer {
         &self,
         session_id: &str,
         after_sequence: Option<u64>,
-    ) -> Result<(AttachmentSnapshot, BufReader<LegacyReadHalf>, LegacyWriteHalf), String> {
+    ) -> Result<
+        (
+            AttachmentSnapshot,
+            BufReader<LegacyReadHalf>,
+            LegacyWriteHalf,
+        ),
+        String,
+    > {
         let (mut reader, mut write_half) = self.connect_and_handshake().await?;
 
         let mut line = String::new();
@@ -726,7 +755,11 @@ impl LegacyPeer {
             } => {
                 crate::daemon::perf_counters::note_legacy_attach_snapshot(
                     session_id,
-                    history.len() + history_segments.iter().map(|segment| segment.bytes.len()).sum::<usize>(),
+                    history.len()
+                        + history_segments
+                            .iter()
+                            .map(|segment| segment.bytes.len())
+                            .sum::<usize>(),
                 );
                 let segments = history_segments
                     .into_iter()
@@ -788,7 +821,11 @@ impl LegacyPeer {
         &self,
         id: &str,
     ) -> Result<crate::remote::backend::RecoveryStream, String> {
-        let shared = self.recovery_feeds.lock().get(id).and_then(std::sync::Weak::upgrade);
+        let shared = self
+            .recovery_feeds
+            .lock()
+            .get(id)
+            .and_then(std::sync::Weak::upgrade);
         let receiver = match shared {
             Some(feed) => feed.subscribe(),
             None => {
@@ -938,15 +975,21 @@ impl SessionRouter {
     /// Only predecessor retirement calls it, and that exists on unix only.
     #[cfg(unix)]
     pub(crate) fn remove_legacy_peer(&self, peer: &Arc<LegacyPeer>) {
-        self.legacy_peers.write().retain(|known| !Arc::ptr_eq(known, peer));
+        self.legacy_peers
+            .write()
+            .retain(|known| !Arc::ptr_eq(known, peer));
     }
 
     pub async fn adopt_routes_from_manifest(&self) -> Result<(), String> {
-        self.adopt_routes_from_manifest_at(get_manifest_path()).await
+        self.adopt_routes_from_manifest_at(get_manifest_path())
+            .await
     }
 
     /// adopt_routes_from_manifest for an explicit manifest (in-process fixtures).
-    pub(crate) async fn adopt_routes_from_manifest_at(&self, manifest_path: PathBuf) -> Result<(), String> {
+    pub(crate) async fn adopt_routes_from_manifest_at(
+        &self,
+        manifest_path: PathBuf,
+    ) -> Result<(), String> {
         let pruned_path = manifest_path.clone();
         if !manifest_path.exists() {
             return Ok(());
@@ -972,10 +1015,8 @@ impl SessionRouter {
             {
                 continue;
             }
-            let mut peer = LegacyPeer::new(
-                route.legacy_socket_path.clone(),
-                route.sessions.clone(),
-            );
+            let mut peer =
+                LegacyPeer::new(route.legacy_socket_path.clone(), route.sessions.clone());
             peer.manifest_path = Some(pruned_path.clone());
             let peer = Arc::new(peer);
             match peer.list_sessions().await {
@@ -1056,7 +1097,9 @@ impl SessionRouter {
                         }
                     }
                 }
-                Err(error) => tracing::warn!(%error, "A legacy daemon did not list its sessions; they are missing from this listing"),
+                Err(error) => {
+                    tracing::warn!(%error, "A legacy daemon did not list its sessions; they are missing from this listing")
+                }
             }
         }
         all_sessions
@@ -1075,15 +1118,23 @@ impl RemoteSessionBackend for SessionRouter {
         id: &'a str,
     ) -> BoxFuture<'a, Result<(), OutcomeAckError>> {
         Box::pin(async move {
-            self.validate_ssh_workspace(id).await.map_err(OutcomeAckError::Unreachable)?;
+            self.validate_ssh_workspace(id)
+                .await
+                .map_err(OutcomeAckError::Unreachable)?;
             if self.is_local_session(id) {
                 return self.terminal_service.acknowledge_agent_outcome(id).await;
             }
-            let peer = self.find_legacy_peer_for_session(id).ok_or(OutcomeAckError::UnknownSession)?;
-            match peer.send_request(&DaemonRequest::AcknowledgeAgentOutcome {
-                session_id: id.into(),
-                expected_episode: None,
-            }).await.map_err(OutcomeAckError::Unreachable)? {
+            let peer = self
+                .find_legacy_peer_for_session(id)
+                .ok_or(OutcomeAckError::UnknownSession)?;
+            match peer
+                .send_request(&DaemonRequest::AcknowledgeAgentOutcome {
+                    session_id: id.into(),
+                    expected_episode: None,
+                })
+                .await
+                .map_err(OutcomeAckError::Unreachable)?
+            {
                 DaemonResponse::AcknowledgeAgentOutcomeOk => Ok(()),
                 DaemonResponse::Error { message, code, .. } => {
                     Err(OutcomeAckError::from_daemon_code(code.as_deref(), message))
@@ -1213,7 +1264,10 @@ impl RemoteSessionBackend for SessionRouter {
                     Some(session) => (
                         session.get_size().0,
                         session.get_size().1,
-                        matches!(session.state(), PtySessionState::Running | PtySessionState::Starting),
+                        matches!(
+                            session.state(),
+                            PtySessionState::Running | PtySessionState::Starting
+                        ),
                         session.worktree_path(),
                     ),
                     // Only the keeper is described this way. Any other id that reached this arm
@@ -1271,25 +1325,29 @@ impl RemoteSessionBackend for SessionRouter {
     fn paired_recovery_outcome<'a>(
         &'a self,
         session_id: &'a str,
-    ) -> BoxFuture<'a, Result<Option<crate::remote::backend::RemotePairedRecoveryOutcome>, String>> {
+    ) -> BoxFuture<'a, Result<Option<crate::remote::backend::RemotePairedRecoveryOutcome>, String>>
+    {
         Box::pin(async move {
             let outcome = self.terminal_service.paired().recovery_outcome(session_id);
-            Ok(outcome.filter(|outcome| {
-                outcome.backend_session_id == session_id
-                    && !outcome.incarnation.is_empty()
-                    && !outcome.daemon_epoch.is_empty()
-            }).map(|outcome| crate::remote::backend::RemotePairedRecoveryOutcome {
-                backend_session_id: outcome.backend_session_id,
-                daemon_epoch: outcome.daemon_epoch,
-                incarnation: outcome.incarnation,
-                generation: outcome.generation,
-                state: outcome.state,
-                blocked_reason: outcome.blocked_reason,
-                exit_code: outcome.exit_code,
-            }))
+            Ok(outcome
+                .filter(|outcome| {
+                    outcome.backend_session_id == session_id
+                        && !outcome.incarnation.is_empty()
+                        && !outcome.daemon_epoch.is_empty()
+                })
+                .map(
+                    |outcome| crate::remote::backend::RemotePairedRecoveryOutcome {
+                        backend_session_id: outcome.backend_session_id,
+                        daemon_epoch: outcome.daemon_epoch,
+                        incarnation: outcome.incarnation,
+                        generation: outcome.generation,
+                        state: outcome.state,
+                        blocked_reason: outcome.blocked_reason,
+                        exit_code: outcome.exit_code,
+                    },
+                ))
         })
     }
-
 
     fn attach_with_sequence(
         &self,
@@ -1408,9 +1466,14 @@ mod route_absence_tests {
     #[test]
     fn local_pty_without_remote_metadata_keeps_legacy_route() {
         let peer = LegacyPeer::new(PathBuf::from("unused-no-socket"), vec!["local".into()]);
-        let request = DaemonRequest::RemoteSessionDetails { session_id: "local".into() };
+        let request = DaemonRequest::RemoteSessionDetails {
+            session_id: "local".into(),
+        };
         for legacy_direct_ssh in [false, true] {
-            let response = DaemonResponse::RemoteSessionDetailsOk { details: None, legacy_direct_ssh };
+            let response = DaemonResponse::RemoteSessionDetailsOk {
+                details: None,
+                legacy_direct_ssh,
+            };
             assert!(!peer.forget_explicitly_missing_session(&request, &response));
             assert!(peer.contains_session("local"));
         }
@@ -1419,10 +1482,17 @@ mod route_absence_tests {
     #[test]
     fn only_explicit_query_absence_removes_legacy_route() {
         for request in [
-            DaemonRequest::RemoteSessionDetails { session_id: "gone".into() },
-            DaemonRequest::DescribeSession { session_id: "gone".into() },
+            DaemonRequest::RemoteSessionDetails {
+                session_id: "gone".into(),
+            },
+            DaemonRequest::DescribeSession {
+                session_id: "gone".into(),
+            },
         ] {
-            let peer = LegacyPeer::new(PathBuf::from("unused-no-socket"), vec!["gone".into(), "live".into()]);
+            let peer = LegacyPeer::new(
+                PathBuf::from("unused-no-socket"),
+                vec!["gone".into(), "live".into()],
+            );
             for code in [None, Some("INTERNAL_ERROR"), Some("REMOTE_UNAVAILABLE")] {
                 let response = DaemonResponse::Error {
                     message: "Session not found".into(),
@@ -1433,9 +1503,14 @@ mod route_absence_tests {
                 assert!(peer.contains_session("gone"));
             }
             let absent = DaemonResponse::Error {
-                message: "Gone".into(), code: Some("SESSION_NOT_FOUND".into()), details: None,
+                message: "Gone".into(),
+                code: Some("SESSION_NOT_FOUND".into()),
+                details: None,
             };
-            let write = DaemonRequest::Write { session_id: "gone".into(), data: vec![] };
+            let write = DaemonRequest::Write {
+                session_id: "gone".into(),
+                data: vec![],
+            };
             assert!(!peer.forget_explicitly_missing_session(&write, &absent));
             assert!(peer.contains_session("gone"));
             assert!(peer.forget_explicitly_missing_session(&request, &absent));
@@ -1455,31 +1530,61 @@ mod attach_snapshot_tests {
 
     #[tokio::test]
     async fn legacy_attach_stream_is_not_counted_when_the_predecessor_cannot_be_reached() {
-        let socket_dir = tempfile::Builder::new().prefix("fx").tempdir_in("/tmp").unwrap();
-        std::fs::set_permissions(socket_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let peer = LegacyPeer::new(socket_dir.path().join("missing.sock"), vec!["stream-unreachable".into()]);
+        let socket_dir = tempfile::Builder::new()
+            .prefix("fx")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(socket_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let peer = LegacyPeer::new(
+            socket_dir.path().join("missing.sock"),
+            vec!["stream-unreachable".into()],
+        );
         let hub = Arc::new(AgentStateHub::default());
         let states = hub.subscribe("stream-unreachable");
         let (_client, mut writer) = tokio::io::duplex(64);
         let (_input, mut reader) = tokio::io::duplex(64);
         let result = peer
-            .attach_and_stream("stream-unreachable", None, &mut writer, &mut reader, states, hub)
+            .attach_and_stream(
+                "stream-unreachable",
+                None,
+                &mut writer,
+                &mut reader,
+                states,
+                hub,
+            )
             .await;
-        assert!(result.is_err(), "a missing predecessor socket must fail the attach");
-        assert_eq!(crate::daemon::perf_counters::attaches_for_test("stream-unreachable"), 0);
+        assert!(
+            result.is_err(),
+            "a missing predecessor socket must fail the attach"
+        );
+        assert_eq!(
+            crate::daemon::perf_counters::attaches_for_test("stream-unreachable"),
+            0
+        );
     }
 
     #[tokio::test]
-    async fn daemon_session_service_snapshot_uses_attach_snapshot_and_closes_the_legacy_connection() {
-        let socket_dir = tempfile::Builder::new().prefix("fx").tempdir_in("/tmp").unwrap();
-        std::fs::set_permissions(socket_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    async fn daemon_session_service_snapshot_uses_attach_snapshot_and_closes_the_legacy_connection()
+    {
+        let socket_dir = tempfile::Builder::new()
+            .prefix("fx")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(socket_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
         let socket_path = socket_dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket_path).unwrap();
         let predecessor = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (read, mut write) = stream.into_split();
             let mut lines = BufReader::new(read).lines();
-            assert!(lines.next_line().await.unwrap().unwrap().contains("handshake"));
+            assert!(lines
+                .next_line()
+                .await
+                .unwrap()
+                .unwrap()
+                .contains("handshake"));
             write
                 .write_all(b"{\"type\":\"handshakeOk\",\"version\":6,\"pid\":1,\"epoch\":1}\n")
                 .await
@@ -1507,7 +1612,10 @@ mod attach_snapshot_tests {
         );
         daemon
             .session_router
-            .add_legacy_peer(Arc::new(LegacyPeer::new(socket_path, vec!["legacy-screen".into()])));
+            .add_legacy_peer(Arc::new(LegacyPeer::new(
+                socket_path,
+                vec!["legacy-screen".into()],
+            )));
 
         let snapshot = RemoteSessionBackend::snapshot_with_sequence(
             daemon.session_service.as_ref(),
@@ -1527,7 +1635,9 @@ mod attach_snapshot_tests {
         assert_eq!(after_ack, None, "the caller sent more after AttachOk");
         // One connection only: no second attach was opened for a stream.
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err(),
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
             "a second legacy connection was opened"
         );
     }
@@ -1578,10 +1688,12 @@ mod ssh_projection_tests {
                         + 'a,
                 >,
             > {
-                Box::pin(std::future::pending::<Result<
-                    Arc<dyn crate::terminal::remote::Transport>,
-                    crate::ssh::bridge::BridgeError,
-                >>())
+                Box::pin(std::future::pending::<
+                    Result<
+                        Arc<dyn crate::terminal::remote::Transport>,
+                        crate::ssh::bridge::BridgeError,
+                    >,
+                >())
             }
             fn delay(
                 &self,
@@ -1611,7 +1723,11 @@ mod ssh_projection_tests {
         // `restore` publishes `Reconnecting` synchronously, and the unanswered dial can only
         // leave it there.
         assert_eq!(
-            terminals.remote().details("reconnecting-ssh").unwrap().state,
+            terminals
+                .remote()
+                .details("reconnecting-ssh")
+                .unwrap()
+                .state,
             crate::terminal::remote::RemoteConnectionState::Reconnecting
         );
 
@@ -1644,7 +1760,10 @@ mod legacy_recovery_tests {
 
     /// Fake predecessor: answers handshakes, `RemoteSessionDetails` with a live session, and an
     /// `Attach` with `attachOk` followed by `frames`.
-    fn fake_predecessor(listener: UnixListener, frames: Vec<String>) -> tokio::task::JoinHandle<()> {
+    fn fake_predecessor(
+        listener: UnixListener,
+        frames: Vec<String>,
+    ) -> tokio::task::JoinHandle<()> {
         let details: crate::terminal::remote::RemoteSessionDetails = serde_json::from_value(serde_json::json!({
             "descriptor": {
                 "backendSessionId": "s",
@@ -1662,7 +1781,9 @@ mod legacy_recovery_tests {
         .unwrap();
         tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else { return };
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
                 let frames = frames.clone();
                 let details_line = details_line.clone();
                 tokio::spawn(async move {
@@ -1671,7 +1792,8 @@ mod legacy_recovery_tests {
                     while let Ok(Some(line)) = lines.next_line().await {
                         let mut reply = match serde_json::from_str::<DaemonRequest>(&line) {
                             Ok(DaemonRequest::Handshake { .. }) => {
-                                "{\"type\":\"handshakeOk\",\"version\":3,\"pid\":1,\"epoch\":1}".to_string()
+                                "{\"type\":\"handshakeOk\",\"version\":3,\"pid\":1,\"epoch\":1}"
+                                    .to_string()
                             }
                             Ok(DaemonRequest::RemoteSessionDetails { .. }) => details_line.clone(),
                             Ok(DaemonRequest::Attach { .. }) => {
@@ -1699,7 +1821,8 @@ mod legacy_recovery_tests {
         let null = serde_json::Value::Null;
         let failure = serde_json::json!({"kind":"transport","message":"reset"});
         let output = |sequence: u64| {
-            serde_json::json!({"type":"output","sessionId":"s","sequence":sequence,"data":"eA=="}).to_string()
+            serde_json::json!({"type":"output","sessionId":"s","sequence":sequence,"data":"eA=="})
+                .to_string()
         };
         let mut frames = Vec::new();
         for cursor in 0..500u64 {
@@ -1715,12 +1838,19 @@ mod legacy_recovery_tests {
             // Never read: exit ends the stream.
             status("expired", 3, 504, null),
         ]);
-        let dir = tempfile::Builder::new().prefix("fx").tempdir_in("/tmp").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("fx")
+            .tempdir_in("/tmp")
+            .unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.path().join("daemon.sock");
         let predecessor = fake_predecessor(UnixListener::bind(&path).unwrap(), frames);
         let peer = LegacyPeer::new(path, vec!["s".into()]);
-        let stream = peer.recovery("s").await.unwrap().expect("a live predecessor session has a recovery stream");
+        let stream = peer
+            .recovery("s")
+            .await
+            .unwrap()
+            .expect("a live predecessor session has a recovery stream");
         let statuses: Vec<RemoteRecoveryStatus> =
             tokio::time::timeout(Duration::from_secs(10), stream.collect())
                 .await
@@ -1733,7 +1863,10 @@ mod legacy_recovery_tests {
         );
         assert_eq!(
             statuses.last(),
-            Some(&RemoteRecoveryStatus { state: S::Reconnecting, generation: 2 })
+            Some(&RemoteRecoveryStatus {
+                state: S::Reconnecting,
+                generation: 2
+            })
         );
         predecessor.abort();
     }

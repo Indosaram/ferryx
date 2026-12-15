@@ -34,21 +34,25 @@ fn agent_project_state_dir(
     project_path: &Path,
     get_env: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Option<PathBuf> {
-    let agent_dir = ["OMO_CODING_AGENT_DIR", "SENPI_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"]
-        .iter()
-        .find_map(|key| {
-            get_env(key)
-                .and_then(|value| value.into_string().ok())
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        })
-        .or_else(|| {
-            get_env("HOME")
-                .filter(|value| !value.is_empty())
-                .or_else(|| get_env("USERPROFILE").filter(|value| !value.is_empty()))
-                .map(|home| PathBuf::from(home).join(".omo").join("agent"))
-        })?;
+    let agent_dir = [
+        "OMO_CODING_AGENT_DIR",
+        "SENPI_CODING_AGENT_DIR",
+        "PI_CODING_AGENT_DIR",
+    ]
+    .iter()
+    .find_map(|key| {
+        get_env(key)
+            .and_then(|value| value.into_string().ok())
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    })
+    .or_else(|| {
+        get_env("HOME")
+            .filter(|value| !value.is_empty())
+            .or_else(|| get_env("USERPROFILE").filter(|value| !value.is_empty()))
+            .map(|home| PathBuf::from(home).join(".omo").join("agent"))
+    })?;
     let real_text = project_path.to_string_lossy();
     let digest = {
         use sha2::{Digest, Sha256};
@@ -71,7 +75,11 @@ fn agent_project_state_dir(
             }
         })
         .collect();
-    let name = if name.is_empty() { "root".to_string() } else { name };
+    let name = if name.is_empty() {
+        "root".to_string()
+    } else {
+        name
+    };
     Some(
         agent_dir
             .join("projects")
@@ -158,7 +166,9 @@ mod tests {
             "HOME" => Some(temp.path().join("home").into_os_string()),
             _ => None,
         };
-        assert!(resolve_dag_runs_dir_with_env(&project, env).starts_with(override_dir.join("projects")));
+        assert!(
+            resolve_dag_runs_dir_with_env(&project, env).starts_with(override_dir.join("projects"))
+        );
     }
 
     #[test]
@@ -180,17 +190,18 @@ mod tests {
         let project = temp.path().join("p");
         std::fs::create_dir_all(project.join(".omo/senpi-task/tasks")).expect("bare dirs");
         assert!(!has_records(&project.join(".omo/senpi-task")));
-        assert!(resolve_dag_runs_dir_with_env(&project, env_with_home(&temp.path().join("home")))
-            .starts_with(temp.path().join("home/.omo/agent/projects")));
+        assert!(
+            resolve_dag_runs_dir_with_env(&project, env_with_home(&temp.path().join("home")))
+                .starts_with(temp.path().join("home/.omo/agent/projects"))
+        );
     }
 
     #[test]
     fn known_omo_hash_matches_node_for_an_absent_path() {
         // Exercise hashing directly: this fixed vector may be a real project on the host.
-        let resolved = agent_project_state_dir(
-            Path::new("/home/projects/mhc"),
-            |key| (key == "HOME").then(|| std::ffi::OsString::from("/home/indo")),
-        )
+        let resolved = agent_project_state_dir(Path::new("/home/projects/mhc"), |key| {
+            (key == "HOME").then(|| std::ffi::OsString::from("/home/indo"))
+        })
         .expect("injected home")
         .join("dag/runs");
         assert_eq!(

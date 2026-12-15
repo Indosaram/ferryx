@@ -76,11 +76,15 @@ impl SyncKey {
         let mut hash = Sha256::new();
         hash.update(KEY_ID_DOMAIN);
         hash.update(self.0.as_ref());
-        hash.finalize()[..16].iter().map(|byte| format!("{byte:02x}")).collect()
+        hash.finalize()[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
     fn record_key(&self) -> Zeroizing<[u8; KEY_LEN]> {
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.0.as_ref()).expect("hmac takes any key length");
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.0.as_ref())
+            .expect("hmac takes any key length");
         mac.update(ENC_LABEL);
         let mut out = Zeroizing::new([0u8; KEY_LEN]);
         out.copy_from_slice(&mac.finalize().into_bytes());
@@ -118,8 +122,11 @@ impl SyncKey {
                 other => other,
             })
             .collect();
-        let body = cleaned.strip_prefix(RECOVERY_PREFIX).ok_or(SyncCryptoError::InvalidRecoverySecret)?;
-        let bytes = Zeroizing::new(base32_decode(body).ok_or(SyncCryptoError::InvalidRecoverySecret)?);
+        let body = cleaned
+            .strip_prefix(RECOVERY_PREFIX)
+            .ok_or(SyncCryptoError::InvalidRecoverySecret)?;
+        let bytes =
+            Zeroizing::new(base32_decode(body).ok_or(SyncCryptoError::InvalidRecoverySecret)?);
         if bytes.len() != KEY_LEN + 2 {
             return Err(SyncCryptoError::InvalidRecoverySecret);
         }
@@ -144,14 +151,26 @@ fn aad(collection: &str, id: &str, version: i64) -> Vec<u8> {
 
 /// Encrypts one record for `(collection, id, version)`.
 #[must_use]
-pub fn seal_record(key: &SyncKey, collection: &str, id: &str, version: i64, plaintext: &[u8]) -> Vec<u8> {
+pub fn seal_record(
+    key: &SyncKey,
+    collection: &str,
+    id: &str,
+    version: i64,
+    plaintext: &[u8],
+) -> Vec<u8> {
     let record_key = key.record_key();
     let cipher = XChaCha20Poly1305::new(record_key.as_ref().into());
     let mut nonce = [0u8; NONCE_LEN];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
     let aad = aad(collection, id, version);
     let sealed = cipher
-        .encrypt(XNonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad })
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
         .expect("XChaCha20-Poly1305 encryption of an in-memory buffer cannot fail");
     let mut out = Vec::with_capacity(MAGIC.len() + NONCE_LEN + sealed.len());
     out.extend_from_slice(MAGIC);
@@ -180,7 +199,13 @@ pub fn open_record(
     let cipher = XChaCha20Poly1305::new(record_key.as_ref().into());
     let aad = aad(collection, id, version);
     cipher
-        .decrypt(XNonce::from_slice(nonce), Payload { msg: sealed, aad: &aad })
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: sealed,
+                aad: &aad,
+            },
+        )
         .map(Zeroizing::new)
         .map_err(|_| SyncCryptoError::Authentication)
 }
@@ -206,7 +231,9 @@ fn base32_decode(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 5 / 8);
     let (mut buffer, mut bits) = (0u32, 0u32);
     for c in text.chars() {
-        let value = CROCKFORD.iter().position(|candidate| *candidate as char == c)? as u32;
+        let value = CROCKFORD
+            .iter()
+            .position(|candidate| *candidate as char == c)? as u32;
         buffer = (buffer << 5) | value;
         bits += 5;
         if bits >= 8 {

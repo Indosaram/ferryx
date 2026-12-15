@@ -28,7 +28,9 @@ impl std::fmt::Display for AttachError {
         match self {
             Self::BadKeyEncoding => write!(formatter, "ATTACH_KEY_INVALID"),
             Self::KeyNotBound => write!(formatter, "ATTACH_KEY_NOT_BOUND"),
-            Self::HandshakeFailed(message) => write!(formatter, "ATTACH_HANDSHAKE_FAILED: {message}"),
+            Self::HandshakeFailed(message) => {
+                write!(formatter, "ATTACH_HANDSHAKE_FAILED: {message}")
+            }
             Self::FrameTooLarge(size) => write!(formatter, "ATTACH_FRAME_TOO_LARGE: {size}"),
             Self::StreamClosed => write!(formatter, "ATTACH_STREAM_CLOSED"),
             Self::DecryptFailed(message) => write!(formatter, "ATTACH_DECRYPT_FAILED: {message}"),
@@ -106,7 +108,11 @@ impl AttachResponder {
         // Carry refusal inside the authenticated Noise response, never as relay-controlled
         // plaintext. Legacy initiators ignore the handshake payload and observe EOF; they
         // still never reach the gateway. An accepted response retains the old empty payload.
-        let response_payload: &[u8] = if authorized { &[] } else { b"ATTACH_KEY_NOT_BOUND" };
+        let response_payload: &[u8] = if authorized {
+            &[]
+        } else {
+            b"ATTACH_KEY_NOT_BOUND"
+        };
         let mut second = vec![0u8; MAX_HANDSHAKE_MESSAGE];
         let written = handshake
             .write_message(response_payload, &mut second)
@@ -317,9 +323,7 @@ where
         let this = self.get_mut();
         match Pin::new(&mut this.inner).poll_flush(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(error)) => {
-                Poll::Ready(Err(std::io::Error::other(error.to_string())))
-            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(std::io::Error::other(error.to_string()))),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -328,15 +332,16 @@ where
         let this = self.get_mut();
         match Pin::new(&mut this.inner).poll_close(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(error)) => {
-                Poll::Ready(Err(std::io::Error::other(error.to_string())))
-            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(std::io::Error::other(error.to_string()))),
             Poll::Pending => Poll::Pending,
         }
     }
 }
 
-pub async fn write_frame<S: AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8]) -> Result<(), AttachError> {
+pub async fn write_frame<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+) -> Result<(), AttachError> {
     if bytes.len() > MAX_ATTACH_FRAME {
         return Err(AttachError::FrameTooLarge(bytes.len()));
     }
@@ -349,7 +354,10 @@ pub async fn write_frame<S: AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8]) ->
         .write_all(&framed)
         .await
         .map_err(|_| AttachError::StreamClosed)?;
-    stream.flush().await.map_err(|_| AttachError::StreamClosed)?;
+    stream
+        .flush()
+        .await
+        .map_err(|_| AttachError::StreamClosed)?;
     Ok(())
 }
 

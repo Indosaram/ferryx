@@ -21,11 +21,14 @@ pub(super) async fn wait(
             return None;
         }
         match event.get("type").and_then(Value::as_str) {
-        Some("compaction_end") => Some(Ok(())),
-        Some("session_closed") => Some(Err(SupervisorFault::session_closed(
-            event.get("reason").and_then(Value::as_str).unwrap_or("unspecified"),
-        ))),
-        _ => None,
+            Some("compaction_end") => Some(Ok(())),
+            Some("session_closed") => Some(Err(SupervisorFault::session_closed(
+                event
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unspecified"),
+            ))),
+            _ => None,
         }
     };
     while let Ok(event) = events.try_recv() {
@@ -34,9 +37,14 @@ pub(super) async fn wait(
         }
     }
     let waiting = async {
-        let state = engine.client.request(
-            json!({"type": "get_state", "sessionId": handle}), request_timeout,
-        ).await.map_err(|error| request_fault("get_state", error))?;
+        let state = engine
+            .client
+            .request(
+                json!({"type": "get_state", "sessionId": handle}),
+                request_timeout,
+            )
+            .await
+            .map_err(|error| request_fault("get_state", error))?;
         if state.get("isCompacting").and_then(Value::as_bool) == Some(false) {
             return Ok(());
         }
@@ -45,17 +53,27 @@ pub(super) async fn wait(
                 return result;
             }
         }
-        Err(SupervisorFault::engine_exited("engine exited during memory compaction wait"))
+        Err(SupervisorFault::engine_exited(
+            "engine exited during memory compaction wait",
+        ))
     };
-    tokio::time::timeout(WAIT, waiting).await
+    tokio::time::timeout(WAIT, waiting)
+        .await
         .unwrap_or_else(|_| Err(SupervisorFault::timeout("owner memory compaction")))
 }
 
 impl Inner {
     /// Import callers must see usage in SQLite before they admit the next item. A failed
     /// meter write stops admission instead of silently opening the spend breaker.
-    pub(super) async fn meter_import(&self, call: crate::usage::ModelCall) -> Result<(), SupervisorFault> {
-        let pool = self.usage.read().unwrap_or_else(PoisonError::into_inner).clone();
+    pub(super) async fn meter_import(
+        &self,
+        call: crate::usage::ModelCall,
+    ) -> Result<(), SupervisorFault> {
+        let pool = self
+            .usage
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         match pool {
             Some((pool, runtime)) => crate::usage::record_call(&pool, runtime.roles(), &call).await.map_err(|error| {
                 tracing::warn!(%error, "memory import usage was not persisted; admission stops");

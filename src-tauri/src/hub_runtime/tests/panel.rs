@@ -7,42 +7,72 @@ async fn panel_lanes_suppresses_identical_content_but_publishes_pr_and_settle_ch
     use ferryx_hub::lanes::lifecycle::{self, LaneLifecycleModel, LifecycleOp};
     let pool = ferryx_hub::storage::memory().await.expect("database");
     let now = "2026-11-15T00:00:00Z";
-    lifecycle::apply(&pool, "w:publication/ledger", "publication", "/code/ledger", &LifecycleOp::Activate, None, now)
-        .await.expect("active row");
+    lifecycle::apply(
+        &pool,
+        "w:publication/ledger",
+        "publication",
+        "/code/ledger",
+        &LifecycleOp::Activate,
+        None,
+        now,
+    )
+    .await
+    .expect("active row");
     let mut model: LaneLifecycleModel = lifecycle::model(&pool, now).await.expect("model");
     let mut events = subscribe_panel_events();
     let mut next_lanes = || {
         while let Ok(frame) = events.try_recv() {
-            if frame["type"] == PANEL_LANES_EVENT { return Some(frame); }
+            if frame["type"] == PANEL_LANES_EVENT {
+                return Some(frame);
+            }
         }
         None
     };
     publish_panel_lanes(&model);
-    assert_eq!(next_lanes().expect("initial frame"), json!({ "type": PANEL_LANES_EVENT, "model": model }));
+    assert_eq!(
+        next_lanes().expect("initial frame"),
+        json!({ "type": PANEL_LANES_EVENT, "model": model })
+    );
     publish_panel_lanes(&model.clone());
     assert!(next_lanes().is_none(), "same content is not republished");
 
     let row = &mut model.sections[0].rows[0];
     row.pull_request = Some(ferryx_hub::lanes::pull_request::LanePullRequest {
-        lane_key: "ledger".into(), repo: "acme/ledger".into(), pr_number: 12, state: "merged".into(),
-        url: "https://github.com/acme/ledger/pull/12".into(), title: "Ledger".into(),
-        head_branch: "lane/ledger".into(), observed_at: now.into(),
+        lane_key: "ledger".into(),
+        repo: "acme/ledger".into(),
+        pr_number: 12,
+        state: "merged".into(),
+        url: "https://github.com/acme/ledger/pull/12".into(),
+        title: "Ledger".into(),
+        head_branch: "lane/ledger".into(),
+        observed_at: now.into(),
     });
     publish_panel_lanes(&model);
     let merged = next_lanes().expect("PR change frame");
-    assert_eq!(merged["model"]["sections"][0]["rows"][0]["pullRequest"]["state"], "merged");
+    assert_eq!(
+        merged["model"]["sections"][0]["rows"][0]["pullRequest"]["state"],
+        "merged"
+    );
     model.sections[0].rows[0].effective_state = "settled".into();
     model.sections[0].rows[0].state = "settled".into();
     publish_panel_lanes(&model);
-    assert_eq!(next_lanes().expect("settle frame")["model"]["sections"][0]["rows"][0]["effectiveState"], "settled");
+    assert_eq!(
+        next_lanes().expect("settle frame")["model"]["sections"][0]["rows"][0]["effectiveState"],
+        "settled"
+    );
     publish_panel_lanes(&model);
-    assert!(next_lanes().is_none(), "settled content is also deduplicated");
+    assert!(
+        next_lanes().is_none(),
+        "settled content is also deduplicated"
+    );
 }
 
 #[test]
 fn the_panel_snapshot_carries_the_pr_lane_feed_with_each_failing_check() {
     use ferryx_hub::supervisor::panel_contract::PanelSnapshot;
-    use ferryx_hub::supervisor::pr_lane::{CheckState, PrCheck, PrCheckState, PrLane, PrLaneKind, PullRequest};
+    use ferryx_hub::supervisor::pr_lane::{
+        CheckState, PrCheck, PrCheckState, PrLane, PrLaneKind, PullRequest,
+    };
     let empty = PanelSnapshot {
         decisions: Vec::new(),
         handling: Vec::new(),
@@ -55,7 +85,10 @@ fn the_panel_snapshot_carries_the_pr_lane_feed_with_each_failing_check() {
         pr_lane: None,
     };
     let before = serde_json::to_value(with_pr_lane(empty.clone(), None)).unwrap();
-    assert!(before.get("prLane").is_none(), "no lane before the first refresh");
+    assert!(
+        before.get("prLane").is_none(),
+        "no lane before the first refresh"
+    );
 
     let lane = PrLane {
         prs: vec![PullRequest {

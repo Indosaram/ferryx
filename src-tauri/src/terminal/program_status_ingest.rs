@@ -141,7 +141,9 @@ mod tests {
     }
 
     fn replies(hub: &TerminalOutputHub, bytes: &[u8]) -> Vec<Vec<u8>> {
-        hub.publish_with_replies("s", bytes.to_vec(), None).expect("session").1
+        hub.publish_with_replies("s", bytes.to_vec(), None)
+            .expect("session")
+            .1
     }
 
     #[test]
@@ -151,11 +153,18 @@ mod tests {
         let mut chunk = b"\x1b[c".to_vec();
         chunk.extend_from_slice(QUERY);
         assert_eq!(replies(&hub, &chunk), vec![QUERY_REPLY.to_vec()]);
-        assert!(replies(&hub, b"plain output\r\n").is_empty(), "a reply is handed out once");
+        assert!(
+            replies(&hub, b"plain output\r\n").is_empty(),
+            "a reply is handed out once"
+        );
 
         let mut two = QUERY.to_vec();
         two.extend_from_slice(QUERY);
-        assert_eq!(replies(&hub, &two).len(), 2, "each query gets its own reply");
+        assert_eq!(
+            replies(&hub, &two).len(),
+            2,
+            "each query gets its own reply"
+        );
     }
 
     #[test]
@@ -171,8 +180,12 @@ mod tests {
         assert_eq!(ingest.summary, None);
 
         // A seeded mirror opts in after its seed, as import does: the seed is never ingested.
-        let mut seeded =
-            ScreenMirror::from_seed(&ScreenSeed { cols: 80, rows: 24, bytes: replayed }).unwrap();
+        let mut seeded = ScreenMirror::from_seed(&ScreenSeed {
+            cols: 80,
+            rows: 24,
+            bytes: replayed,
+        })
+        .unwrap();
         assert!(seeded.enable_program_status());
         let ingest = seeded.take_program_status();
         assert!(ingest.replies.is_empty());
@@ -239,10 +252,16 @@ mod tests {
         let (hub, states) = answering_hub();
         replies(&hub, DONE_REPORT);
         let done = states.current("s").expect("published");
-        assert_eq!((done.state.as_str(), done.outcome), ("idle", Some(AgentOutcome::Done)));
+        assert_eq!(
+            (done.state.as_str(), done.outcome),
+            ("idle", Some(AgentOutcome::Done))
+        );
 
         // What the daemon's acknowledgeAgentOutcome handler does; the hub publishes itself.
-        assert_eq!(hub.acknowledge_program_outcome("s").expect("opted in"), None);
+        assert_eq!(
+            hub.acknowledge_program_outcome("s").expect("opted in"),
+            None
+        );
         assert_eq!(states.current("s").expect("published").outcome, None);
     }
 
@@ -265,16 +284,25 @@ mod tests {
         let mut mirror = ScreenMirror::new(80, 24).unwrap();
         assert!(mirror.enable_program_status());
         mirror.feed(WORKING_REPORT);
-        let working = mirror.take_program_status().summary.expect("working change");
+        let working = mirror
+            .take_program_status()
+            .summary
+            .expect("working change");
         mirror.feed(PROMPT_START);
-        let cleared = mirror.take_program_status().summary.expect("cleared change");
+        let cleared = mirror
+            .take_program_status()
+            .summary
+            .expect("cleared change");
         assert!(cleared.revision > working.revision);
         assert_eq!(cleared.summary, None);
 
         let states = AgentStateHub::default();
         // The pump that took `working` is preempted; the one that took `cleared` publishes first.
         states.publish("s", &cleared);
-        assert!(states.current("s").is_none(), "nothing the protocol installed to release");
+        assert!(
+            states.current("s").is_none(),
+            "nothing the protocol installed to release"
+        );
         // The stale working change arriving last is dropped instead of pinning `working`.
         states.publish("s", &working);
         assert!(states.current("s").is_none());
@@ -308,16 +336,27 @@ mod tests {
         assert!(hub.enable_program_status("s"));
         replies(&hub, DONE_REPORT);
         assert!(
-            hub.program_exited("s", u64::MAX).expect("opted in").is_some(),
+            hub.program_exited("s", u64::MAX)
+                .expect("opted in")
+                .is_some(),
             "done survives exit"
         );
-        assert_eq!(hub.acknowledge_program_outcome("s").expect("opted in"), None);
-        assert_eq!(hub.acknowledge_program_outcome("s").expect("opted in"), None);
+        assert_eq!(
+            hub.acknowledge_program_outcome("s").expect("opted in"),
+            None
+        );
+        assert_eq!(
+            hub.acknowledge_program_outcome("s").expect("opted in"),
+            None
+        );
         let changes = recorder.0.lock().clone();
         // The exit and the second acknowledgement changed nothing and publish nothing.
         assert_eq!(changes.len(), 2);
         assert!(changes[0].revision < changes[1].revision);
-        assert_eq!(changes[0].summary.as_ref().map(|s| s.state), Some(ProgramState::Done));
+        assert_eq!(
+            changes[0].summary.as_ref().map(|s| s.state),
+            Some(ProgramState::Done)
+        );
         assert_eq!(changes[1].summary, None);
     }
 
@@ -341,16 +380,29 @@ mod tests {
         hub.register_session("s");
         assert!(hub.enable_program_status("s"));
         replies(&hub, WORKING_REPORT);
-        let bound = recorder.0.lock().last().expect("working published").revision;
+        let bound = recorder
+            .0
+            .lock()
+            .last()
+            .expect("working published")
+            .revision;
         // The root record still wins the summary, so this report publishes nothing.
         replies(&hub, b"\x1b]7501;state=working:id=late:app=make\x1b\\");
         assert_eq!(recorder.0.lock().len(), 1);
 
-        let left = hub.program_exited("s", bound).expect("opted in").expect("late kept");
+        let left = hub
+            .program_exited("s", bound)
+            .expect("opted in")
+            .expect("late kept");
         assert_eq!(left.state, ProgramState::Working);
         assert_eq!(left.app.as_deref(), Some("make"));
         // Evidence gathered after the late report releases it too.
-        let newest = recorder.0.lock().last().expect("blocked published").revision;
+        let newest = recorder
+            .0
+            .lock()
+            .last()
+            .expect("blocked published")
+            .revision;
         assert!(newest > bound);
         assert_eq!(hub.program_exited("s", newest).expect("opted in"), None);
     }
@@ -374,7 +426,8 @@ mod tests {
                         ProgramState::Working | ProgramState::Blocked | ProgramState::Idle
                     )
                 });
-                self.0.reported(session_id, change.revision, transient, None);
+                self.0
+                    .reported(session_id, change.revision, transient, None);
             }
             fn transient_applied(&self, session_id: &str, revision: u64) {
                 self.0.transient_applied(session_id, revision, None);
@@ -417,7 +470,11 @@ mod tests {
         // The next listing is in flight when a newer repeat lands: it must not release it.
         let bound = requested();
         replies(&hub, WORKING_REPORT);
-        assert_eq!(lone_shell(bound), None, "a report newer than the listing stays pending");
+        assert_eq!(
+            lone_shell(bound),
+            None,
+            "a report newer than the listing stays pending"
+        );
 
         // A listing requested after the newest report proves its program gone and releases it.
         assert_eq!(lone_shell(requested()), Some(None));

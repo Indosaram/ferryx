@@ -98,7 +98,10 @@ pub fn exit_code_for_error_code(code: &str) -> i32 {
 
 /// Where the Mac keeps its account session token.
 pub fn account_session_token_path(home: &Path) -> PathBuf {
-    home.join(STATE_DIR).join("hub").join("secrets").join(ACCOUNT_SESSION_TOKEN_FILE)
+    home.join(STATE_DIR)
+        .join("hub")
+        .join("secrets")
+        .join(ACCOUNT_SESSION_TOKEN_FILE)
 }
 
 /// One step of provisioning: an `exec` on the box, named so a failure says which step broke and a
@@ -153,9 +156,17 @@ pub enum EnrollError {
     Step { step: BoxStep, detail: String },
     /// The relay holds no control channel for the record, so the record is not reachable.
     /// `retryable` is set while the box may still be connecting (a fresh `409 MACHINE_OFFLINE`).
-    Unreachable { record_id: String, machine_id: String, detail: String, retryable: bool },
+    Unreachable {
+        record_id: String,
+        machine_id: String,
+        detail: String,
+        retryable: bool,
+    },
     /// A local file could not be read, or a config could not be serialized.
-    Io { action: &'static str, message: String },
+    Io {
+        action: &'static str,
+        message: String,
+    },
 }
 
 impl EnrollError {
@@ -185,19 +196,26 @@ impl EnrollError {
     /// Whether another attempt could plausibly succeed: only an allocation the relay refused
     /// because no control channel exists yet.
     pub fn is_retryable_proof(&self) -> bool {
-        matches!(self, EnrollError::Unreachable { retryable: true, .. })
+        matches!(
+            self,
+            EnrollError::Unreachable {
+                retryable: true,
+                ..
+            }
+        )
     }
 
     fn session(source: impl Into<String>) -> Self {
-        EnrollError::SessionMissing { source: source.into() }
+        EnrollError::SessionMissing {
+            source: source.into(),
+        }
     }
 
     /// Append a fact the operator must know - typically a cleanup step that also failed, which
     /// means a one-use code may still be on the box - without hiding the failure that came first.
     fn note(mut self, note: &str) -> Self {
         match &mut self {
-            EnrollError::Step { detail, .. }
-            | EnrollError::Unreachable { detail, .. } => {
+            EnrollError::Step { detail, .. } | EnrollError::Unreachable { detail, .. } => {
                 detail.push_str("; ");
                 detail.push_str(note);
             }
@@ -213,8 +231,13 @@ impl EnrollError {
             }
             // The rest cannot own a cleanup failure: they either happen before the code exists or
             // carry a fixed message. Log it rather than drop it.
-            EnrollError::NoRelaySlot | EnrollError::Slot(_) | EnrollError::SessionMissing { .. } => {
-                tracing::warn!(note, "cloud provisioning failed and a cleanup step also failed");
+            EnrollError::NoRelaySlot
+            | EnrollError::Slot(_)
+            | EnrollError::SessionMissing { .. } => {
+                tracing::warn!(
+                    note,
+                    "cloud provisioning failed and a cleanup step also failed"
+                );
             }
         }
         self
@@ -333,13 +356,19 @@ impl RelayAccount {
             .map_err(|error| EnrollError::session(format!("{} ({error})", path.display())))?;
         let token = token.trim();
         if token.is_empty() {
-            return Err(EnrollError::session(format!("{} (the file is empty)", path.display())));
+            return Err(EnrollError::session(format!(
+                "{} (the file is empty)",
+                path.display()
+            )));
         }
         Self::with_token(origin, token)
     }
 
     /// An explicit origin and token, for a caller that already holds them.
-    pub fn with_token(origin: impl Into<String>, token: impl Into<String>) -> Result<Self, EnrollError> {
+    pub fn with_token(
+        origin: impl Into<String>,
+        token: impl Into<String>,
+    ) -> Result<Self, EnrollError> {
         let origin = origin.into();
         let origin = origin.trim().trim_end_matches('/').to_string();
         if origin.is_empty() {
@@ -355,7 +384,11 @@ impl RelayAccount {
             .timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_default();
-        Ok(Self { origin, token, client })
+        Ok(Self {
+            origin,
+            token,
+            client,
+        })
     }
 
     pub fn origin(&self) -> &str {
@@ -389,10 +422,13 @@ impl EnrollmentCodeIssuer for RelayAccount {
                 message: refusal_detail(status, &body),
             });
         }
-        let body: Value = response.json().await.map_err(|error| EnrollError::CodeIssue {
-            code: "BAD_RESPONSE".to_string(),
-            message: error.to_string(),
-        })?;
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|error| EnrollError::CodeIssue {
+                code: "BAD_RESPONSE".to_string(),
+                message: error.to_string(),
+            })?;
         body.get("code")
             .and_then(Value::as_str)
             .filter(|code| !code.is_empty())
@@ -428,13 +464,17 @@ impl AttachProver for RelayAccount {
         let status = response.status();
         if status.as_u16() == 409 {
             return Err(unreachable(
-                "409 MACHINE_OFFLINE: the relay holds no control channel for this record".to_string(),
+                "409 MACHINE_OFFLINE: the relay holds no control channel for this record"
+                    .to_string(),
                 true,
             ));
         }
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            return Err(unreachable(refusal_detail(status, &body), status.is_server_error()));
+            return Err(unreachable(
+                refusal_detail(status, &body),
+                status.is_server_error(),
+            ));
         }
         let body: Value = response
             .json()
@@ -445,7 +485,9 @@ impl AttachProver for RelayAccount {
             .and_then(Value::as_str)
             .filter(|session| !session.is_empty())
             .map(str::to_owned)
-            .ok_or_else(|| unreachable("the attach route returned no sessionId".to_string(), false))?;
+            .ok_or_else(|| {
+                unreachable("the attach route returned no sessionId".to_string(), false)
+            })?;
         Ok(Reachability {
             session_id,
             machine_id: machine_id.to_string(),
@@ -494,14 +536,20 @@ pub struct ProvePolicy {
 
 impl Default for ProvePolicy {
     fn default() -> Self {
-        Self { attempts: 8, delay: Duration::from_millis(2_500) }
+        Self {
+            attempts: 8,
+            delay: Duration::from_millis(2_500),
+        }
     }
 }
 
 impl ProvePolicy {
     /// One attempt: for a caller that has already waited, and for tests.
     pub fn once() -> Self {
-        Self { attempts: 1, delay: Duration::from_millis(0) }
+        Self {
+            attempts: 1,
+            delay: Duration::from_millis(0),
+        }
     }
 }
 
@@ -515,7 +563,10 @@ pub async fn provision_relay(
     lease: &SlotLease,
     issuer: &dyn EnrollmentCodeIssuer,
 ) -> Result<Provisioned, EnrollError> {
-    let box_control = ProviderBox { provider, sandbox_id };
+    let box_control = ProviderBox {
+        provider,
+        sandbox_id,
+    };
     provision(&box_control, lease, issuer, RELAY_ORIGIN).await
 }
 
@@ -593,7 +644,9 @@ struct ProviderBox<'a> {
 #[async_trait::async_trait]
 impl BoxControl for ProviderBox<'_> {
     async fn write(&self, path: &str, bytes: Vec<u8>, mode: u32) -> Result<(), SandboxError> {
-        self.provider.write_file(self.sandbox_id, path, bytes, mode).await
+        self.provider
+            .write_file(self.sandbox_id, path, bytes, mode)
+            .await
     }
 
     async fn run(
@@ -603,7 +656,9 @@ impl BoxControl for ProviderBox<'_> {
         timeout_seconds: u64,
     ) -> Result<ExecResult, SandboxError> {
         // `step` exists for the test double's bookkeeping; the provider sees one shell string.
-        self.provider.exec(self.sandbox_id, command, timeout_seconds).await
+        self.provider
+            .exec(self.sandbox_id, command, timeout_seconds)
+            .await
     }
 }
 
@@ -616,8 +671,11 @@ async fn provision(
     // 1. The record's two files, read here and never logged. `read_slot_file` keeps them in a local
     //    `Vec<u8>` that goes straight to `write_file` and is dropped with it.
     let identity = read_slot_file(lease.identity_path(), "read the relay slot identity").await?;
-    let attach =
-        read_slot_file(lease.attach_identity_path(), "read the relay slot attach identity").await?;
+    let attach = read_slot_file(
+        lease.attach_identity_path(),
+        "read the relay slot attach identity",
+    )
+    .await?;
 
     // 2. Where the box keeps them. `exec` is a shell string, so `$HOME` is the box's own answer and
     //    no image layout is assumed here.
@@ -690,7 +748,10 @@ struct Finish<'a> {
 }
 
 /// Enroll, start the daemon, configure it. Runs with a one-use code already on the box.
-async fn finish_provision(box_control: &dyn BoxControl, finish: Finish<'_>) -> Result<(), EnrollError> {
+async fn finish_provision(
+    box_control: &dyn BoxControl,
+    finish: Finish<'_>,
+) -> Result<(), EnrollError> {
     // 6a. Enroll. Only the path travels in argv; `--code-file` is what keeps the code out of `ps`.
     let enroll = format!(
         "{resolve} \"$FX_CLI\" account enroll --code-file {code} --origin {origin}",
@@ -698,7 +759,14 @@ async fn finish_provision(box_control: &dyn BoxControl, finish: Finish<'_>) -> R
         code = quote_posix(finish.code_path),
         origin = quote_posix(finish.relay_origin),
     );
-    run_ok(box_control, BoxStep::Enroll, &enroll, ENROLL_TIMEOUT, finish.code).await?;
+    run_ok(
+        box_control,
+        BoxStep::Enroll,
+        &enroll,
+        ENROLL_TIMEOUT,
+        finish.code,
+    )
+    .await?;
 
     // 6b. The relay client, detached. Its readiness is proved by the configure step below, which
     //     waits for the socket: a daemon that dies on start fails there, with its log line named.
@@ -708,13 +776,24 @@ async fn finish_provision(box_control: &dyn BoxControl, finish: Finish<'_>) -> R
         dir = quote_posix(finish.remote_dir),
         log = quote_posix(finish.log_path),
     );
-    run_ok(box_control, BoxStep::StartDaemon, &start, DAEMON_TIMEOUT, "").await?;
+    run_ok(
+        box_control,
+        BoxStep::StartDaemon,
+        &start,
+        DAEMON_TIMEOUT,
+        "",
+    )
+    .await?;
 
     // 6c. `remoteConfigure` over the daemon's unix socket. No shell can speak a unix socket, so the
     //     helper is a 0700 python file that is removed in the same command that runs it.
     let config = relay_config_json(finish.relay_origin)?;
     box_control
-        .write(finish.script_path, CONFIGURE_SCRIPT.as_bytes().to_vec(), 0o700)
+        .write(
+            finish.script_path,
+            CONFIGURE_SCRIPT.as_bytes().to_vec(),
+            0o700,
+        )
         .await
         .map_err(EnrollError::Provider)?;
     let configure = format!(
@@ -724,7 +803,14 @@ async fn finish_provision(box_control: &dyn BoxControl, finish: Finish<'_>) -> R
         config = quote_posix(&config),
         wait = DAEMON_READY_SECONDS,
     );
-    run_ok(box_control, BoxStep::ConfigureRelay, &configure, CONFIGURE_TIMEOUT, finish.code).await?;
+    run_ok(
+        box_control,
+        BoxStep::ConfigureRelay,
+        &configure,
+        CONFIGURE_TIMEOUT,
+        finish.code,
+    )
+    .await?;
     Ok(())
 }
 
@@ -757,7 +843,14 @@ async fn write_secret(
 
 async fn remove_code(box_control: &dyn BoxControl, code_path: &str) -> Result<(), EnrollError> {
     let command = format!("rm -f {}", quote_posix(code_path));
-    run_ok(box_control, BoxStep::RemoveCode, &command, REMOVE_TIMEOUT, "").await?;
+    run_ok(
+        box_control,
+        BoxStep::RemoveCode,
+        &command,
+        REMOVE_TIMEOUT,
+        "",
+    )
+    .await?;
     Ok(())
 }
 
@@ -779,11 +872,20 @@ async fn remove_quietly(box_control: &dyn BoxControl, path: &str) -> Result<(), 
 /// The box's `$HOME`, checked to be an absolute path: every path this module builds hangs off it,
 /// and a relative one would write into whatever directory the provider happened to start in.
 async fn box_home(box_control: &dyn BoxControl) -> Result<String, EnrollError> {
-    let result = run_ok(box_control, BoxStep::Home, "printf %s \"$HOME\"", HOME_TIMEOUT, "").await?;
+    let result = run_ok(
+        box_control,
+        BoxStep::Home,
+        "printf %s \"$HOME\"",
+        HOME_TIMEOUT,
+        "",
+    )
+    .await?;
     let home = result.stdout.trim().to_string();
     let usable = home.starts_with('/')
         && !home.contains('\'')
-        && !home.chars().any(|character| character.is_whitespace() || character.is_control());
+        && !home
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control());
     if !usable {
         return Err(EnrollError::Step {
             step: BoxStep::Home,
@@ -825,18 +927,28 @@ async fn run_ok(
     timeout_seconds: u64,
     secret: &str,
 ) -> Result<ExecResult, EnrollError> {
-    let result = box_control.run(step, command, timeout_seconds).await.map_err(EnrollError::Provider)?;
+    let result = box_control
+        .run(step, command, timeout_seconds)
+        .await
+        .map_err(EnrollError::Provider)?;
     if result.exit_code != Some(0) {
-        return Err(EnrollError::Step { step, detail: command_summary(&result, secret) });
+        return Err(EnrollError::Step {
+            step,
+            detail: command_summary(&result, secret),
+        });
     }
     Ok(result)
 }
 
 async fn read_slot_file(path: PathBuf, action: &'static str) -> Result<Vec<u8>, EnrollError> {
     let message_path = path.display().to_string();
-    let read = crate::ipc::run_blocking(move || Ok::<_, crate::ipc::IpcError>(std::fs::read(&path)))
-        .await
-        .map_err(|error| EnrollError::Io { action, message: error.message })?;
+    let read =
+        crate::ipc::run_blocking(move || Ok::<_, crate::ipc::IpcError>(std::fs::read(&path)))
+            .await
+            .map_err(|error| EnrollError::Io {
+                action,
+                message: error.message,
+            })?;
     read.map_err(|error| EnrollError::Io {
         action,
         message: format!("{message_path}: {error}"),
@@ -869,7 +981,10 @@ fn relay_config_json(relay_origin: &str) -> Result<String, EnrollError> {
     // listener (`restart_policy()`), and serde ignores the extra key. It is sent because the wire
     // shape is documented in the plan, so a reader of a box's log sees the whole intent.
     if let Value::Object(object) = &mut value {
-        object.insert("restartPolicy".to_string(), Value::String("restoreListener".to_string()));
+        object.insert(
+            "restartPolicy".to_string(),
+            Value::String("restoreListener".to_string()),
+        );
     }
     serde_json::to_string(&value).map_err(|error| EnrollError::Io {
         action: "serialize the relay gateway config",
@@ -979,7 +1094,9 @@ mod tests {
 
     use super::*;
     use crate::cloud_host::provider::fake::FakeProvider;
-    use crate::cloud_host::provider::{Capabilities, CreateSandbox, ErrorKind, ListedSandbox, SandboxInfo};
+    use crate::cloud_host::provider::{
+        Capabilities, CreateSandbox, ErrorKind, ListedSandbox, SandboxInfo,
+    };
     use crate::cloud_host::slots::{self, SlotRegistry};
 
     /// The one-use code the fake account hands out. It must never appear in a command string.
@@ -1088,7 +1205,11 @@ mod tests {
         }
 
         fn commands(&self) -> Vec<String> {
-            self.steps.lock().iter().map(|(_, command)| command.clone()).collect()
+            self.steps
+                .lock()
+                .iter()
+                .map(|(_, command)| command.clone())
+                .collect()
         }
 
         fn command_for(&self, step: BoxStep) -> Option<String> {
@@ -1117,7 +1238,10 @@ mod tests {
         }
 
         fn leaves_a_code_file(&self) -> bool {
-            self.files.lock().keys().any(|path| path.ends_with(CODE_FILE))
+            self.files
+                .lock()
+                .keys()
+                .any(|path| path.ends_with(CODE_FILE))
         }
 
         fn file_contents(&self, path: &str) -> Option<Vec<u8>> {
@@ -1162,7 +1286,11 @@ mod tests {
                     format!("the file was written but chmod failed: {path}"),
                 ));
             }
-            self.writes.lock().push(Write { path: path.to_string(), mode, bytes: bytes.clone() });
+            self.writes.lock().push(Write {
+                path: path.to_string(),
+                mode,
+                bytes: bytes.clone(),
+            });
             self.files.lock().insert(path.to_string(), bytes);
             Ok(())
         }
@@ -1233,7 +1361,10 @@ mod tests {
 
     impl FileProvider {
         fn new() -> Self {
-            Self { box_control: FakeBox::new(), inner: FakeProvider::new() }
+            Self {
+                box_control: FakeBox::new(),
+                inner: FakeProvider::new(),
+            }
         }
 
         async fn ready_machine(&self) -> String {
@@ -1330,7 +1461,10 @@ mod tests {
 
     impl FakeIssuer {
         fn new(code: &str) -> Self {
-            Self { code: code.to_string(), issued: AtomicUsize::new(0) }
+            Self {
+                code: code.to_string(),
+                issued: AtomicUsize::new(0),
+            }
         }
 
         fn issued(&self) -> usize {
@@ -1354,7 +1488,10 @@ mod tests {
     impl FakeProver {
         /// Offline for the first `offline_calls` allocations, reachable afterwards.
         fn offline_for(offline_calls: usize) -> Self {
-            Self { offline_calls, calls: AtomicUsize::new(0) }
+            Self {
+                offline_calls,
+                calls: AtomicUsize::new(0),
+            }
         }
 
         fn calls(&self) -> usize {
@@ -1430,8 +1567,9 @@ mod tests {
         let fake = FakeBox::new();
         let issuer = FakeIssuer::new(SECRET_CODE);
 
-        let provisioned =
-            provision(&fake, &lease, &issuer, RELAY_ORIGIN).await.expect("provision");
+        let provisioned = provision(&fake, &lease, &issuer, RELAY_ORIGIN)
+            .await
+            .expect("provision");
 
         assert_eq!(provisioned.record_id, "record-1");
         assert_eq!(provisioned.machine_id, "record-1-machine");
@@ -1448,11 +1586,18 @@ mod tests {
                 code_path(),
             ]
         );
-        assert_eq!(fake.path_with_mode(0o700), vec![remote_path(CONFIGURE_SCRIPT_FILE)]);
+        assert_eq!(
+            fake.path_with_mode(0o700),
+            vec![remote_path(CONFIGURE_SCRIPT_FILE)]
+        );
 
-        let identity = fake.file_contents(&remote_path(IDENTITY_FILE)).expect("identity written");
+        let identity = fake
+            .file_contents(&remote_path(IDENTITY_FILE))
+            .expect("identity written");
         assert!(String::from_utf8_lossy(&identity).contains("record-1-machine"));
-        let attach = fake.file_contents(&remote_path(ATTACH_IDENTITY_FILE)).expect("attach written");
+        let attach = fake
+            .file_contents(&remote_path(ATTACH_IDENTITY_FILE))
+            .expect("attach written");
         assert!(String::from_utf8_lossy(&attach).contains("YXR0YWNoLXB1YmxpYw=="));
         let code = fake
             .written_bytes(&code_path())
@@ -1475,14 +1620,22 @@ mod tests {
         // its helper already written: both are what make the steps meaningful.
         assert_eq!(*fake.enroll_saw_code.lock(), Some(true));
         assert_eq!(*fake.configure_saw_script.lock(), Some(true));
-        assert!(!fake.leaves_a_code_file(), "the one-use code does not stay on the box");
+        assert!(
+            !fake.leaves_a_code_file(),
+            "the one-use code does not stay on the box"
+        );
 
-        let enroll = fake.command_for(BoxStep::Enroll).expect("an enroll command");
+        let enroll = fake
+            .command_for(BoxStep::Enroll)
+            .expect("an enroll command");
         assert!(enroll.contains("account enroll"), "{enroll}");
         assert!(enroll.contains("--code-file"), "{enroll}");
         assert!(enroll.contains("--origin"), "{enroll}");
         assert!(enroll.contains(RELAY_ORIGIN), "{enroll}");
-        assert!(enroll.contains(&code_path()), "the path travels, never the code: {enroll}");
+        assert!(
+            enroll.contains(&code_path()),
+            "the path travels, never the code: {enroll}"
+        );
         assert!(!enroll.contains(SECRET_CODE), "{enroll}");
     }
 
@@ -1497,9 +1650,18 @@ mod tests {
             .expect("provision");
 
         for command in fake.commands() {
-            assert!(!command.contains(SECRET_CODE), "the code reached argv: {command}");
-            assert!(!command.contains(PLANTED_PRIVATE_KEY), "a key reached argv: {command}");
-            assert!(!command.contains("cHVibGljLWtleQ=="), "a key reached argv: {command}");
+            assert!(
+                !command.contains(SECRET_CODE),
+                "the code reached argv: {command}"
+            );
+            assert!(
+                !command.contains(PLANTED_PRIVATE_KEY),
+                "a key reached argv: {command}"
+            );
+            assert!(
+                !command.contains("cHVibGljLWtleQ=="),
+                "a key reached argv: {command}"
+            );
             assert!(!command.to_lowercase().contains("privatekey"), "{command}");
         }
         // Only the three steps that must name the code's path do.
@@ -1527,19 +1689,30 @@ mod tests {
             .await
             .expect("provision");
 
-        let configure = fake.command_for(BoxStep::ConfigureRelay).expect("a configure command");
+        let configure = fake
+            .command_for(BoxStep::ConfigureRelay)
+            .expect("a configure command");
         // The config is one quoted JSON literal in argv; the daemon reads exactly these keys.
         assert!(configure.contains("\"mode\":\"relay\""), "{configure}");
         assert!(configure.contains("\"allowControl\":true"), "{configure}");
-        assert!(configure.contains("\"relayUrl\":\"https://relay.ferryx.dev\""), "{configure}");
-        assert!(configure.contains("\"restartPolicy\":\"restoreListener\""), "{configure}");
+        assert!(
+            configure.contains("\"relayUrl\":\"https://relay.ferryx.dev\""),
+            "{configure}"
+        );
+        assert!(
+            configure.contains("\"restartPolicy\":\"restoreListener\""),
+            "{configure}"
+        );
         // The handshake the helper sends is the protocol this build speaks.
         assert!(
             configure.contains(&crate::daemon::protocol::DAEMON_PROTOCOL_VERSION.to_string()),
             "{configure}"
         );
         // The helper is removed by the same command that runs it.
-        assert!(configure.contains(&remote_path(CONFIGURE_SCRIPT_FILE)), "{configure}");
+        assert!(
+            configure.contains(&remote_path(CONFIGURE_SCRIPT_FILE)),
+            "{configure}"
+        );
         assert!(configure.contains("daemon.sock"), "{configure}");
         assert!(configure.contains("FERRYX_RUNTIME_DIR"), "{configure}");
     }
@@ -1561,9 +1734,15 @@ mod tests {
         assert!(error.to_string().starts_with("ENROLL_FAILED:"), "{error}");
         assert!(error.to_string().contains("enroll step failed"), "{error}");
         assert_eq!(error.exit_code(), 1);
-        assert!(!fake.leaves_a_code_file(), "a failed enroll must not leave the code behind");
+        assert!(
+            !fake.leaves_a_code_file(),
+            "a failed enroll must not leave the code behind"
+        );
         assert!(fake.steps().contains(&BoxStep::RemoveCode));
-        assert!(!fake.steps().contains(&BoxStep::StartDaemon), "no daemon after a failed enroll");
+        assert!(
+            !fake.steps().contains(&BoxStep::StartDaemon),
+            "no daemon after a failed enroll"
+        );
         // Provisioning never releases the lease: that is the lifecycle's decision.
         assert!(
             registry.lease_of("fx-a").await.unwrap().is_some(),
@@ -1601,8 +1780,14 @@ mod tests {
 
         assert_eq!(error.code(), "DAEMON_CONFIGURE_FAILED");
         assert!(error.to_string().contains("configure_relay"), "{error}");
-        assert!(!fake.leaves_a_code_file(), "the code is gone even when the daemon failed");
-        assert!(fake.steps().contains(&BoxStep::Enroll), "the enroll had already run");
+        assert!(
+            !fake.leaves_a_code_file(),
+            "the code is gone even when the daemon failed"
+        );
+        assert!(
+            fake.steps().contains(&BoxStep::Enroll),
+            "the enroll had already run"
+        );
     }
 
     #[tokio::test]
@@ -1619,7 +1804,10 @@ mod tests {
 
         assert_eq!(error.code(), "CODE_FILE_NOT_REMOVED");
         assert!(error.to_string().contains("remove_code"), "{error}");
-        assert!(fake.steps().contains(&BoxStep::ConfigureRelay), "the daemon was configured");
+        assert!(
+            fake.steps().contains(&BoxStep::ConfigureRelay),
+            "the daemon was configured"
+        );
     }
 
     #[tokio::test]
@@ -1636,7 +1824,10 @@ mod tests {
 
         // The step failure is the code, and the leftover credential is not lost.
         assert_eq!(error.code(), "DAEMON_CONFIGURE_FAILED");
-        assert!(error.to_string().contains("CODE_FILE_NOT_REMOVED"), "{error}");
+        assert!(
+            error.to_string().contains("CODE_FILE_NOT_REMOVED"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -1652,7 +1843,11 @@ mod tests {
             .expect_err("the identity could not be written");
 
         assert_eq!(error.code(), "PROVIDER_ERROR");
-        assert_eq!(issuer.issued(), 0, "no code is minted for a box that cannot hold the record");
+        assert_eq!(
+            issuer.issued(),
+            0,
+            "no code is minted for a box that cannot hold the record"
+        );
         assert!(!fake.leaves_a_code_file());
         assert!(!fake.steps().contains(&BoxStep::Enroll));
         assert!(fake.writes().is_empty(), "the refused write is not a write");
@@ -1675,10 +1870,13 @@ mod tests {
         assert_eq!(issuer.issued(), 1, "the code was minted; it expires unused");
         assert!(!fake.leaves_a_code_file());
         assert!(!fake.steps().contains(&BoxStep::Enroll));
-        assert_eq!(fake.path_with_mode(0o600), vec![
-            remote_path(IDENTITY_FILE),
-            remote_path(ATTACH_IDENTITY_FILE),
-        ]);
+        assert_eq!(
+            fake.path_with_mode(0o600),
+            vec![
+                remote_path(IDENTITY_FILE),
+                remote_path(ATTACH_IDENTITY_FILE),
+            ]
+        );
     }
 
     /// Every path the flow writes is spelled out literally here, not built from a production
@@ -1696,7 +1894,10 @@ mod tests {
             .expect("provision");
 
         assert_eq!(
-            fake.writes().iter().map(|(path, _, _)| path.clone()).collect::<Vec<_>>(),
+            fake.writes()
+                .iter()
+                .map(|(path, _, _)| path.clone())
+                .collect::<Vec<_>>(),
             vec![
                 "/home/tester/.ferryx/remote/identity.json".to_string(),
                 "/home/tester/.ferryx/remote/attach-identity.json".to_string(),
@@ -1707,8 +1908,13 @@ mod tests {
         );
         // The describe/rm commands name the same directory, so nothing is prepared or cleaned up
         // somewhere else than the files were written.
-        let prepare = fake.command_for(BoxStep::Prepare).expect("a prepare command");
-        assert!(prepare.contains("'/home/tester/.ferryx/remote'"), "{prepare}");
+        let prepare = fake
+            .command_for(BoxStep::Prepare)
+            .expect("a prepare command");
+        assert!(
+            prepare.contains("'/home/tester/.ferryx/remote'"),
+            "{prepare}"
+        );
         assert_eq!(
             fake.command_for(BoxStep::RemoveCode).as_deref(),
             Some("rm -f '/home/tester/.ferryx/remote/.enroll-code'"),
@@ -1721,8 +1927,14 @@ mod tests {
     /// the home directory happens to be.
     #[test]
     fn the_box_remote_dir_is_the_canonical_layout_under_the_box_home() {
-        assert_eq!(box_remote_dir("/home/tester"), "/home/tester/.ferryx/remote");
-        assert_eq!(box_remote_dir("/home/tester/"), "/home/tester/.ferryx/remote");
+        assert_eq!(
+            box_remote_dir("/home/tester"),
+            "/home/tester/.ferryx/remote"
+        );
+        assert_eq!(
+            box_remote_dir("/home/tester/"),
+            "/home/tester/.ferryx/remote"
+        );
         assert_eq!(box_remote_dir("/root"), "/root/.ferryx/remote");
         // A root-owned box: never a relative path.
         assert_eq!(box_remote_dir("/"), "/.ferryx/remote");
@@ -1732,7 +1944,10 @@ mod tests {
             (variable == "HOME").then(|| std::ffi::OsString::from("/home/tester"))
         })
         .expect("resolve");
-        assert_eq!(box_remote_dir("/home/tester"), canonical.to_string_lossy().as_ref());
+        assert_eq!(
+            box_remote_dir("/home/tester"),
+            canonical.to_string_lossy().as_ref()
+        );
     }
 
     /// A `write_file` that lands its bytes and then fails its `chmod` is exactly what the T2
@@ -1752,13 +1967,19 @@ mod tests {
 
         assert_eq!(error.code(), "PROVIDER_ERROR");
         assert!(error.to_string().contains("chmod_failed"), "{error}");
-        assert!(!fake.leaves_a_code_file(), "a half-written code must be removed, not left at 0644");
+        assert!(
+            !fake.leaves_a_code_file(),
+            "a half-written code must be removed, not left at 0644"
+        );
         assert_eq!(
             fake.command_for(BoxStep::RemoveCode).as_deref(),
             Some("rm -f '/home/tester/.ferryx/remote/.enroll-code'"),
             "the removal names the file that may have landed"
         );
-        assert!(!fake.steps().contains(&BoxStep::Enroll), "the code never reached enroll");
+        assert!(
+            !fake.steps().contains(&BoxStep::Enroll),
+            "the code never reached enroll"
+        );
     }
 
     /// The same shape on the record's own files: both private keys ate 0644 would otherwise stay on
@@ -1776,8 +1997,15 @@ mod tests {
             .expect_err("the identity's mode could not be applied");
 
         assert_eq!(error.code(), "PROVIDER_ERROR");
-        assert!(!fake.files.lock().contains_key(&remote_path(IDENTITY_FILE)), "the key must not stay");
-        assert_eq!(issuer.issued(), 0, "a box that cannot hold the record receives no code");
+        assert!(
+            !fake.files.lock().contains_key(&remote_path(IDENTITY_FILE)),
+            "the key must not stay"
+        );
+        assert_eq!(
+            issuer.issued(),
+            0,
+            "a box that cannot hold the record receives no code"
+        );
         assert!(!fake.steps().contains(&BoxStep::Enroll));
     }
 
@@ -1795,11 +2023,20 @@ mod tests {
             .await
             .expect_err("the code could not be written or removed");
 
-        assert_eq!(error.code(), "PROVIDER_ERROR", "the write is the failure the operator fixes");
+        assert_eq!(
+            error.code(),
+            "PROVIDER_ERROR",
+            "the write is the failure the operator fixes"
+        );
         assert!(error.to_string().contains("chmod_failed"), "{error}");
-        assert!(error.to_string().contains("may still be on the box"), "{error}");
         assert!(
-            error.to_string().contains("/home/tester/.ferryx/remote/.enroll-code"),
+            error.to_string().contains("may still be on the box"),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("/home/tester/.ferryx/remote/.enroll-code"),
             "the leftover is named: {error}"
         );
     }
@@ -1818,7 +2055,10 @@ mod tests {
         assert_eq!(error.code(), "BOX_STEP_FAILED");
         assert!(error.to_string().contains("HOME"), "{error}");
         assert_eq!(issuer.issued(), 0);
-        assert!(fake.writes().is_empty(), "no file is written to a guessed path");
+        assert!(
+            fake.writes().is_empty(),
+            "no file is written to a guessed path"
+        );
     }
 
     #[tokio::test]
@@ -1829,11 +2069,16 @@ mod tests {
         fake.fail_step(BoxStep::Prepare, 1);
         let issuer = FakeIssuer::new(SECRET_CODE);
 
-        let error =
-            provision(&fake, &lease, &issuer, RELAY_ORIGIN).await.expect_err("prepare failed");
+        let error = provision(&fake, &lease, &issuer, RELAY_ORIGIN)
+            .await
+            .expect_err("prepare failed");
 
         assert_eq!(error.code(), "BOX_STEP_FAILED");
-        assert_eq!(issuer.issued(), 0, "a directory that cannot be made mints nothing");
+        assert_eq!(
+            issuer.issued(),
+            0,
+            "a directory that cannot be made mints nothing"
+        );
         assert!(fake.writes().is_empty());
     }
 
@@ -1852,21 +2097,32 @@ mod tests {
 
         assert_eq!(provisioned.record_id, "record-1");
         assert_eq!(provisioned.machine_id, "record-1-machine");
-        assert_eq!(provider.box_control.steps(), vec![
-            BoxStep::Home,
-            BoxStep::Prepare,
-            BoxStep::Enroll,
-            BoxStep::StartDaemon,
-            BoxStep::ConfigureRelay,
-            BoxStep::RemoveCode,
-        ]);
+        assert_eq!(
+            provider.box_control.steps(),
+            vec![
+                BoxStep::Home,
+                BoxStep::Prepare,
+                BoxStep::Enroll,
+                BoxStep::StartDaemon,
+                BoxStep::ConfigureRelay,
+                BoxStep::RemoveCode,
+            ]
+        );
         assert!(!provider.box_control.leaves_a_code_file());
         // Nothing bypassed the trait: every command the provider saw is one this module sent, and
         // none of them carries the code.
         let commands = provider.box_control.commands();
         assert_eq!(commands.len(), 6, "{commands:?}");
-        assert!(commands.iter().all(|command| !command.contains(SECRET_CODE)), "{commands:?}");
-        assert!(registry.lease_of("fx-a").await.unwrap().is_some(), "the lease is untouched");
+        assert!(
+            commands
+                .iter()
+                .all(|command| !command.contains(SECRET_CODE)),
+            "{commands:?}"
+        );
+        assert!(
+            registry.lease_of("fx-a").await.unwrap().is_some(),
+            "the lease is untouched"
+        );
     }
 
     /// A provider that answers the `$HOME` probe but keeps `write_file` at its trait default, which
@@ -1933,8 +2189,17 @@ mod tests {
             _timeout_seconds: u64,
         ) -> Result<ExecResult, SandboxError> {
             self.execs.lock().push(command.to_string());
-            let stdout = if command == HOME_PROBE { self.home.clone() } else { String::new() };
-            Ok(ExecResult { exit_code: Some(0), stdout, stderr: String::new(), timed_out: false })
+            let stdout = if command == HOME_PROBE {
+                self.home.clone()
+            } else {
+                String::new()
+            };
+            Ok(ExecResult {
+                exit_code: Some(0),
+                stdout,
+                stderr: String::new(),
+                timed_out: false,
+            })
         }
 
         async fn list(&self) -> Result<Vec<ListedSandbox>, SandboxError> {
@@ -1978,7 +2243,9 @@ mod tests {
         assert_eq!(execs.len(), 3, "{execs:?}");
         assert_eq!(execs[0], HOME_PROBE);
         assert!(execs[2].starts_with("rm -f "), "{execs:?}");
-        assert!(execs.iter().all(|command| !command.contains("account enroll")));
+        assert!(execs
+            .iter()
+            .all(|command| !command.contains("account enroll")));
         assert_eq!(issuer.issued(), 0);
     }
 
@@ -2013,12 +2280,17 @@ mod tests {
         let (_registry, lease) = lease(&dir, "record-1", "fx-a").await;
         let prover = FakeProver::offline_for(0);
 
-        let reachability =
-            prove_reachable(&prover, &lease, ProvePolicy::once()).await.expect("reachable");
+        let reachability = prove_reachable(&prover, &lease, ProvePolicy::once())
+            .await
+            .expect("reachable");
 
         assert_eq!(reachability.session_id, "session-1");
         assert_eq!(reachability.machine_id, "record-1-machine");
-        assert_eq!(prover.calls(), 1, "a live record is proved on the first allocation");
+        assert_eq!(
+            prover.calls(),
+            1,
+            "a live record is proved on the first allocation"
+        );
     }
 
     #[tokio::test]
@@ -2027,8 +2299,9 @@ mod tests {
         let (_registry, lease) = lease(&dir, "record-1", "fx-a").await;
         let prover = FakeProver::offline_for(usize::MAX);
 
-        let error =
-            prove_reachable(&prover, &lease, ProvePolicy::once()).await.expect_err("offline");
+        let error = prove_reachable(&prover, &lease, ProvePolicy::once())
+            .await
+            .expect_err("offline");
 
         assert_eq!(error.code(), "REMOTE_ATTACH_UNPROVEN");
         // Both ids are in the message, because they are two different things an operator must
@@ -2037,7 +2310,10 @@ mod tests {
         assert!(error.to_string().contains("record-1-machine"), "{error}");
         assert_eq!(error.exit_code(), 1, "only NO_RELAY_SLOT gets its own code");
         assert_eq!(prover.calls(), 1, "one attempt when the policy says once");
-        assert!(error.is_retryable_proof(), "an offline record may yet connect");
+        assert!(
+            error.is_retryable_proof(),
+            "an offline record may yet connect"
+        );
     }
 
     #[tokio::test]
@@ -2049,7 +2325,10 @@ mod tests {
         let reachability = prove_reachable(
             &prover,
             &lease,
-            ProvePolicy { attempts: 4, delay: Duration::from_millis(0) },
+            ProvePolicy {
+                attempts: 4,
+                delay: Duration::from_millis(0),
+            },
         )
         .await
         .expect("reachable on the third attempt");
@@ -2067,7 +2346,10 @@ mod tests {
         let error = prove_reachable(
             &prover,
             &lease,
-            ProvePolicy { attempts: 3, delay: Duration::from_millis(0) },
+            ProvePolicy {
+                attempts: 3,
+                delay: Duration::from_millis(0),
+            },
         )
         .await
         .expect_err("still offline");
@@ -2103,12 +2385,18 @@ mod tests {
         let error = prove_reachable(
             &Refusing,
             &lease,
-            ProvePolicy { attempts: 8, delay: Duration::from_millis(0) },
+            ProvePolicy {
+                attempts: 8,
+                delay: Duration::from_millis(0),
+            },
         )
         .await
         .expect_err("a refused credential is not a waiting game");
 
-        assert!(!error.is_retryable_proof(), "a 401 must not be retried eight times");
+        assert!(
+            !error.is_retryable_proof(),
+            "a 401 must not be retried eight times"
+        );
     }
 
     // ---- the account session, over a stub that speaks the real routes --------------------------
@@ -2188,7 +2476,9 @@ mod tests {
             .route("/api/account/v1/enrollment-codes", post(codes))
             .route("/api/v1/attach/session", post(attach))
             .with_state(stub.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let address = listener.local_addr().expect("address");
         tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
@@ -2199,34 +2489,48 @@ mod tests {
     #[tokio::test]
     async fn the_account_session_mints_a_code_over_the_real_route() {
         let (origin, stub) = stub_origin().await;
-        let account = RelayAccount::with_token(origin.as_str(), "session-token-1").expect("account");
+        let account =
+            RelayAccount::with_token(origin.as_str(), "session-token-1").expect("account");
 
         let code = account.issue_code().await.expect("mint a code");
 
         assert_eq!(code, SECRET_CODE);
-        assert_eq!(stub.code_route_bearers.lock().clone(), vec!["session-token-1".to_string()]);
+        assert_eq!(
+            stub.code_route_bearers.lock().clone(),
+            vec!["session-token-1".to_string()]
+        );
     }
 
     #[tokio::test]
     async fn a_session_held_for_the_record_is_the_proof() {
         let (origin, stub) = stub_origin().await;
-        let account = RelayAccount::with_token(origin.as_str(), "session-token-1").expect("account");
+        let account =
+            RelayAccount::with_token(origin.as_str(), "session-token-1").expect("account");
 
-        let reachability =
-            account.prove_attach("record-1", "record-1-machine").await.expect("reachable");
+        let reachability = account
+            .prove_attach("record-1", "record-1-machine")
+            .await
+            .expect("reachable");
 
         assert_eq!(reachability.session_id, "relay-session-1");
         assert_eq!(reachability.machine_id, "record-1-machine");
         assert_eq!(reachability.relay_origin, origin);
         // The route is asked about the machineId, and the account session authorizes it.
-        assert_eq!(stub.allocations.lock().clone(), vec![json!({ "machineId": "record-1-machine" })]);
-        assert_eq!(stub.attach_bearers.lock().clone(), vec!["session-token-1".to_string()]);
+        assert_eq!(
+            stub.allocations.lock().clone(),
+            vec![json!({ "machineId": "record-1-machine" })]
+        );
+        assert_eq!(
+            stub.attach_bearers.lock().clone(),
+            vec!["session-token-1".to_string()]
+        );
     }
 
     #[tokio::test]
     async fn an_offline_record_is_a_retryable_unproven_attach() {
         let (origin, _stub) = stub_origin().await;
-        let account = RelayAccount::with_token(origin.as_str(), "session-token-1").expect("account");
+        let account =
+            RelayAccount::with_token(origin.as_str(), "session-token-1").expect("account");
 
         let error = account
             .prove_attach("record-1", "offline-machine")
@@ -2241,27 +2545,35 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_record_and_a_refused_session_are_not_retried() {
         let (origin, _stub) = stub_origin().await;
-        let account = RelayAccount::with_token(origin.as_str(), "session-token-1").expect("account");
+        let account =
+            RelayAccount::with_token(origin.as_str(), "session-token-1").expect("account");
 
         let unknown = account
             .prove_attach("record-1", "unknown-machine")
             .await
             .expect_err("the account does not hold this record");
         assert!(!unknown.is_retryable_proof());
-        assert!(unknown.to_string().contains("MACHINE_NOT_FOUND"), "{unknown}");
+        assert!(
+            unknown.to_string().contains("MACHINE_NOT_FOUND"),
+            "{unknown}"
+        );
 
         let refused = account
             .prove_attach("record-1", "refused-machine")
             .await
             .expect_err("the session was refused");
-        assert!(!refused.is_retryable_proof(), "a refused credential is not retried");
+        assert!(
+            !refused.is_retryable_proof(),
+            "a refused credential is not retried"
+        );
         assert!(refused.to_string().contains("UNAUTHORIZED"), "{refused}");
     }
 
     #[tokio::test]
     async fn a_two_hundred_without_a_session_id_is_not_proof() {
         let (origin, stub) = stub_origin().await;
-        let account = RelayAccount::with_token(origin.as_str(), "session-token-1").expect("account");
+        let account =
+            RelayAccount::with_token(origin.as_str(), "session-token-1").expect("account");
 
         let error = account
             .prove_attach("record-1", "online-only-machine")
@@ -2271,9 +2583,16 @@ mod tests {
         // The route answered successfully and even called the record online; only an allocated
         // session is the relay saying it holds a live control channel.
         assert_eq!(error.code(), "REMOTE_ATTACH_UNPROVEN");
-        assert!(!error.is_retryable_proof(), "an answer with no session is not a waiting game");
+        assert!(
+            !error.is_retryable_proof(),
+            "an answer with no session is not a waiting game"
+        );
         assert!(error.to_string().contains("sessionId"), "{error}");
-        assert_eq!(stub.allocations.lock().len(), 1, "the route was asked exactly once");
+        assert_eq!(
+            stub.allocations.lock().len(),
+            1,
+            "the route was asked exactly once"
+        );
     }
 
     #[tokio::test]
@@ -2283,11 +2602,16 @@ mod tests {
         let router = axum::Router::new().route(
             "/api/account/v1/enrollment-codes",
             axum::routing::post(|| async {
-                (axum::http::StatusCode::UNAUTHORIZED, axum::Json(json!({ "code": "UNAUTHORIZED" })))
+                (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    axum::Json(json!({ "code": "UNAUTHORIZED" })),
+                )
                     .into_response()
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let address = listener.local_addr().expect("address");
         tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
@@ -2327,12 +2651,23 @@ mod tests {
             (BoxStep::Prepare, "prepare", "BOX_STEP_FAILED"),
             (BoxStep::Enroll, "enroll", "ENROLL_FAILED"),
             (BoxStep::RemoveCode, "remove_code", "CODE_FILE_NOT_REMOVED"),
-            (BoxStep::StartDaemon, "start_daemon", "DAEMON_CONFIGURE_FAILED"),
-            (BoxStep::ConfigureRelay, "configure_relay", "DAEMON_CONFIGURE_FAILED"),
+            (
+                BoxStep::StartDaemon,
+                "start_daemon",
+                "DAEMON_CONFIGURE_FAILED",
+            ),
+            (
+                BoxStep::ConfigureRelay,
+                "configure_relay",
+                "DAEMON_CONFIGURE_FAILED",
+            ),
         ];
         for (step, name, code) in cases {
             assert_eq!(step.as_str(), name);
-            let error = EnrollError::Step { step, detail: "x".into() };
+            let error = EnrollError::Step {
+                step,
+                detail: "x".into(),
+            };
             assert_eq!(error.code(), code, "{name}");
             assert_eq!(error.exit_code(), 1);
             assert!(error.to_string().contains(name), "{error}");
@@ -2344,7 +2679,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = RelayAccount::at(dir.path(), RELAY_ORIGIN).expect_err("no session file");
         assert_eq!(missing.code(), "ACCOUNT_SESSION_MISSING");
-        assert!(missing.to_string().contains(ACCOUNT_SESSION_TOKEN_FILE), "{missing}");
+        assert!(
+            missing.to_string().contains(ACCOUNT_SESSION_TOKEN_FILE),
+            "{missing}"
+        );
 
         // An empty file is "not signed in" too, not an empty bearer.
         let empty = tempfile::tempdir().unwrap();
@@ -2365,19 +2703,30 @@ mod tests {
 
         let account = RelayAccount::at(home.path(), "https://relay.example/").expect("account");
 
-        assert_eq!(account.origin(), "https://relay.example", "a trailing slash is trimmed");
-        assert!(!format!("{account:?}").contains("a-real-looking-token"), "Debug must redact");
+        assert_eq!(
+            account.origin(),
+            "https://relay.example",
+            "a trailing slash is trimmed"
+        );
+        assert!(
+            !format!("{account:?}").contains("a-real-looking-token"),
+            "Debug must redact"
+        );
         assert!(format!("{account:?}").contains("https://relay.example"));
     }
 
     #[test]
     fn an_empty_token_or_origin_is_refused() {
         assert_eq!(
-            RelayAccount::with_token(RELAY_ORIGIN, "  ").expect_err("an empty token").code(),
+            RelayAccount::with_token(RELAY_ORIGIN, "  ")
+                .expect_err("an empty token")
+                .code(),
             "ACCOUNT_SESSION_MISSING"
         );
         assert_eq!(
-            RelayAccount::with_token("  ", "token").expect_err("an empty origin").code(),
+            RelayAccount::with_token("  ", "token")
+                .expect_err("an empty origin")
+                .code(),
             "ACCOUNT_SESSION_MISSING"
         );
     }
@@ -2449,7 +2798,10 @@ mod tests {
         assert!(CONFIGURE_SCRIPT.contains("handshakeOk"));
         // It never opens a file: the config arrives on argv and the helper writes nothing.
         assert!(!CONFIGURE_SCRIPT.contains("open("));
-        assert!(!CONFIGURE_SCRIPT.contains("relay.ferryx.dev"), "the origin arrives on argv");
+        assert!(
+            !CONFIGURE_SCRIPT.contains("relay.ferryx.dev"),
+            "the origin arrives on argv"
+        );
     }
 
     #[test]
@@ -2464,13 +2816,19 @@ mod tests {
         assert!(value.get("port").is_some());
         // A trailing slash never reaches the box.
         let trimmed = relay_config_json("https://relay.example/").expect("serialize");
-        assert!(trimmed.contains("\"relayUrl\":\"https://relay.example\""), "{trimmed}");
+        assert!(
+            trimmed.contains("\"relayUrl\":\"https://relay.example\""),
+            "{trimmed}"
+        );
     }
 
     #[test]
     fn a_prove_policy_once_does_not_wait() {
         assert_eq!(ProvePolicy::once().attempts, 1);
         assert_eq!(ProvePolicy::once().delay, Duration::from_millis(0));
-        assert!(ProvePolicy::default().attempts > 1, "a fresh box needs a few seconds");
+        assert!(
+            ProvePolicy::default().attempts > 1,
+            "a fresh box needs a few seconds"
+        );
     }
 }

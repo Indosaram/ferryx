@@ -2,9 +2,9 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use serde_json::json;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use std::time::Duration;
 
 use super::*;
 
@@ -12,7 +12,10 @@ const PRO: &str = "https://relay.test/host/mach-pro";
 const AIR_ON_PRO: &str = "https://relay.test/host/mach-air";
 
 fn holder(machine: &str) -> Holder {
-    Holder { machine_id: Some(machine.to_owned()), label: Some(machine.to_owned()) }
+    Holder {
+        machine_id: Some(machine.to_owned()),
+        label: Some(machine.to_owned()),
+    }
 }
 
 /// Air (standby) paired to Pro (holder); Pro names Air `AIR_ON_PRO`.
@@ -67,12 +70,19 @@ fn start(first: Option<Holder>, plan: Vec<Open>) -> Harness {
     let (holders, followed) = watch::channel(first);
     let (opened_tx, opened) = mpsc::unbounded_channel();
     let (desktop_tx, desktop) = mpsc::unbounded_channel();
-    let source = FakeSource { plan: Mutex::new(plan.into()), opened: opened_tx };
+    let source = FakeSource {
+        plan: Mutex::new(plan.into()),
+        opened: opened_tx,
+    };
     let sink = move |event: &'static str, payload: Value| {
         let _ = desktop_tx.send((event, payload));
     };
     tokio::spawn(async move { relay(followed, &source, &sink).await });
-    Harness { holders, opened, desktop }
+    Harness {
+        holders,
+        opened,
+        desktop,
+    }
 }
 
 fn socket() -> (mpsc::UnboundedSender<String>, Open) {
@@ -103,13 +113,44 @@ async fn holder_frames_reach_the_desktop_in_order_in_this_machines_names() {
     for _ in 0..6 {
         seen.push(harness.desktop.recv().await.unwrap());
     }
-    assert!(is_resync(&seen[0]), "a connect resyncs first: {:?}", seen[0]);
-    assert_eq!(seen[1], (SUPERVISOR_PANEL_EVENT, json!({"type": "panel.session", "sessionRef": format!("{PRO}:p1"), "session": {"sessionRef": format!("{PRO}:p1")}})));
+    assert!(
+        is_resync(&seen[0]),
+        "a connect resyncs first: {:?}",
+        seen[0]
+    );
+    assert_eq!(
+        seen[1],
+        (
+            SUPERVISOR_PANEL_EVENT,
+            json!({"type": "panel.session", "sessionRef": format!("{PRO}:p1"), "session": {"sessionRef": format!("{PRO}:p1")}})
+        )
+    );
     // Air's own pane session entry is dropped; the holder's decision and resync for it are kept.
-    assert_eq!(seen[2], (SUPERVISOR_PANEL_EVENT, json!({"type": "panel.decision", "sessionRef": "local:a1", "decision": {"question": "Run it?"}})));
-    assert_eq!(seen[3], (SUPERVISOR_PANEL_EVENT, json!({"type": "panel.resync", "reason": "sessionUnavailable", "sessionRef": "local:a1"})));
-    assert_eq!(seen[4], (SUPERVISOR_CHANGED_EVENT, json!({"sessionId": "p1"})));
-    assert_eq!(seen[5], (SUPERVISOR_PANEL_EVENT, json!({"type": "panel.sessionRemoved", "sessionRef": format!("{PRO}:p2")})));
+    assert_eq!(
+        seen[2],
+        (
+            SUPERVISOR_PANEL_EVENT,
+            json!({"type": "panel.decision", "sessionRef": "local:a1", "decision": {"question": "Run it?"}})
+        )
+    );
+    assert_eq!(
+        seen[3],
+        (
+            SUPERVISOR_PANEL_EVENT,
+            json!({"type": "panel.resync", "reason": "sessionUnavailable", "sessionRef": "local:a1"})
+        )
+    );
+    assert_eq!(
+        seen[4],
+        (SUPERVISOR_CHANGED_EVENT, json!({"sessionId": "p1"}))
+    );
+    assert_eq!(
+        seen[5],
+        (
+            SUPERVISOR_PANEL_EVENT,
+            json!({"type": "panel.sessionRemoved", "sessionRef": format!("{PRO}:p2")})
+        )
+    );
     assert!(harness.desktop.try_recv().is_err());
 }
 
@@ -120,54 +161,97 @@ async fn a_dropped_socket_reconnects_after_the_first_backoff_and_resyncs() {
     let mut harness = start(Some(holder("mach-pro")), vec![open_first, open_second]);
     assert!(is_resync(&harness.desktop.recv().await.unwrap()));
     let (_, opened_at) = harness.opened.recv().await.unwrap();
-    first.send(json!({"type": "panel.session", "sessionRef": "local:p1"}).to_string()).unwrap();
-    assert_eq!(harness.desktop.recv().await.unwrap().1["sessionRef"], format!("{PRO}:p1"));
+    first
+        .send(json!({"type": "panel.session", "sessionRef": "local:p1"}).to_string())
+        .unwrap();
+    assert_eq!(
+        harness.desktop.recv().await.unwrap().1["sessionRef"],
+        format!("{PRO}:p1")
+    );
     drop(first);
     let (_, reopened_at) = harness.opened.recv().await.unwrap();
     assert_eq!(reopened_at - opened_at, BACKOFF_FIRST);
-    assert!(is_resync(&harness.desktop.recv().await.unwrap()), "a reconnect resyncs");
-    second.send(json!({"type": "panel.session", "sessionRef": "local:p2"}).to_string()).unwrap();
-    assert_eq!(harness.desktop.recv().await.unwrap().1["sessionRef"], format!("{PRO}:p2"));
+    assert!(
+        is_resync(&harness.desktop.recv().await.unwrap()),
+        "a reconnect resyncs"
+    );
+    second
+        .send(json!({"type": "panel.session", "sessionRef": "local:p2"}).to_string())
+        .unwrap();
+    assert_eq!(
+        harness.desktop.recv().await.unwrap().1["sessionRef"],
+        format!("{PRO}:p2")
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn failed_opens_back_off_doubling_to_the_cap_and_a_success_resets_it() {
     let (frames, open) = socket();
-    let mut plan: Vec<Open> = (0..6).map(|_| Open::Refused(holder_link::SUPERVISOR_HOLDER_REPAIR_REQUIRED)).collect();
+    let mut plan: Vec<Open> = (0..6)
+        .map(|_| Open::Refused(holder_link::SUPERVISOR_HOLDER_REPAIR_REQUIRED))
+        .collect();
     plan.push(open);
     let mut harness = start(Some(holder("mach-pro")), plan);
     let mut at = Vec::new();
     for _ in 0..7 {
         at.push(harness.opened.recv().await.unwrap().1);
     }
-    let gaps: Vec<u64> = at.windows(2).map(|pair| (pair[1] - pair[0]).as_secs()).collect();
+    let gaps: Vec<u64> = at
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).as_secs())
+        .collect();
     assert_eq!(gaps, vec![1, 2, 4, 8, 16, 30]);
     let first = harness.desktop.recv().await.unwrap();
-    assert!(is_resync(&first) && first.1["reason"] == "holderUnreachable", "the first refusal says so: {first:?}");
+    assert!(
+        is_resync(&first) && first.1["reason"] == "holderUnreachable",
+        "the first refusal says so: {first:?}"
+    );
     let second = harness.desktop.recv().await.unwrap();
-    assert!(is_resync(&second) && second.1["reason"] == "holderConnected", "five more refusals say nothing: {second:?}");
+    assert!(
+        is_resync(&second) && second.1["reason"] == "holderConnected",
+        "five more refusals say nothing: {second:?}"
+    );
     drop(frames);
     let reopened = harness.opened.recv().await.unwrap().1;
-    assert_eq!(reopened - at[6], BACKOFF_FIRST, "a successful open resets the backoff");
+    assert_eq!(
+        reopened - at[6],
+        BACKOFF_FIRST,
+        "a successful open resets the backoff"
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_unreachable_holder_is_reported_once_per_outage_and_again_after_a_connect() {
     let (frames, open) = socket();
     let refused = || Open::Refused(holder_link::SUPERVISOR_HOLDER_REPAIR_REQUIRED);
-    let mut harness = start(Some(holder("mach-pro")), vec![refused(), refused(), refused(), open, refused(), refused()]);
+    let mut harness = start(
+        Some(holder("mach-pro")),
+        vec![refused(), refused(), refused(), open, refused(), refused()],
+    );
     let reason = |event: (&'static str, Value)| {
         assert!(is_resync(&event), "{event:?}");
         event.1["reason"].as_str().unwrap_or_default().to_owned()
     };
-    assert_eq!(reason(harness.desktop.recv().await.unwrap()), "holderUnreachable");
-    assert_eq!(reason(harness.desktop.recv().await.unwrap()), "holderConnected");
+    assert_eq!(
+        reason(harness.desktop.recv().await.unwrap()),
+        "holderUnreachable"
+    );
+    assert_eq!(
+        reason(harness.desktop.recv().await.unwrap()),
+        "holderConnected"
+    );
     drop(frames);
-    assert_eq!(reason(harness.desktop.recv().await.unwrap()), "holderUnreachable");
+    assert_eq!(
+        reason(harness.desktop.recv().await.unwrap()),
+        "holderUnreachable"
+    );
     for _ in 0..6 {
         harness.opened.recv().await.unwrap();
     }
-    assert!(harness.desktop.try_recv().is_err(), "a second refusal in the same outage says nothing");
+    assert!(
+        harness.desktop.try_recv().is_err(),
+        "a second refusal in the same outage says nothing"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -182,8 +266,13 @@ async fn a_holder_change_drops_the_socket_and_reconnects_to_the_new_holder_at_on
     assert_eq!(to, holder("mach-win"));
     assert_eq!(moved_at, first_at, "a new holder is not waited for");
     old.closed().await;
-    assert!(old.send("{\"type\":\"panel.session\",\"sessionRef\":\"local:stale\"}".into()).is_err());
-    assert!(is_resync(&harness.desktop.recv().await.unwrap()), "the new holder's socket resyncs");
+    assert!(old
+        .send("{\"type\":\"panel.session\",\"sessionRef\":\"local:stale\"}".into())
+        .is_err());
+    assert!(
+        is_resync(&harness.desktop.recv().await.unwrap()),
+        "the new holder's socket resyncs"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -196,8 +285,14 @@ async fn holding_the_lease_closes_the_socket_and_relays_nothing() {
     harness.holders.send_replace(None);
     frames.closed().await;
     tokio::time::sleep(BACKOFF_MAX * 4).await;
-    assert!(harness.opened.try_recv().is_err(), "a holder opens no socket");
-    assert!(harness.desktop.try_recv().is_err(), "a holder relays no frame");
+    assert!(
+        harness.opened.try_recv().is_err(),
+        "a holder opens no socket"
+    );
+    assert!(
+        harness.desktop.try_recv().is_err(),
+        "a holder relays no frame"
+    );
 }
 
 #[test]
@@ -205,7 +300,10 @@ fn a_frame_that_is_no_json_object_or_no_panel_frame_is_not_relayed() {
     let names = names();
     assert_eq!(relayed(&names, "not json"), None);
     assert_eq!(relayed(&names, "[]"), None);
-    assert_eq!(relayed(&names, &json!({"type": "agentPromptChanged"}).to_string()), None);
+    assert_eq!(
+        relayed(&names, &json!({"type": "agentPromptChanged"}).to_string()),
+        None
+    );
 }
 
 #[test]
@@ -213,10 +311,23 @@ fn only_session_entries_of_this_machines_panes_are_dropped() {
     let names = names();
     let air = format!("{AIR_ON_PRO}:a1");
     for kind in ["panel.session", "panel.sessionRemoved"] {
-        assert_eq!(relayed(&names, &json!({"type": kind, "sessionRef": air}).to_string()), None, "{kind}");
+        assert_eq!(
+            relayed(
+                &names,
+                &json!({"type": kind, "sessionRef": air}).to_string()
+            ),
+            None,
+            "{kind}"
+        );
     }
-    let decision = relayed(&names, &json!({"type": "panel.decision", "sessionRef": air, "decision": null}).to_string());
-    assert_eq!(decision.map(|(_, payload)| payload["sessionRef"].clone()), Some(json!("local:a1")));
+    let decision = relayed(
+        &names,
+        &json!({"type": "panel.decision", "sessionRef": air, "decision": null}).to_string(),
+    );
+    assert_eq!(
+        decision.map(|(_, payload)| payload["sessionRef"].clone()),
+        Some(json!("local:a1"))
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -227,8 +338,13 @@ async fn a_silent_socket_is_reopened_after_the_idle_bound() {
     let (_, opened_at) = harness.opened.recv().await.unwrap();
     assert!(is_resync(&harness.desktop.recv().await.unwrap()));
     tokio::time::sleep(HOLDER_EVENTS_IDLE - Duration::from_secs(30)).await;
-    frames.send(json!({"type": "panel.session", "sessionRef": "local:p1"}).to_string()).unwrap();
-    assert_eq!(harness.desktop.recv().await.unwrap().1["sessionRef"], format!("{PRO}:p1"));
+    frames
+        .send(json!({"type": "panel.session", "sessionRef": "local:p1"}).to_string())
+        .unwrap();
+    assert_eq!(
+        harness.desktop.recv().await.unwrap().1["sessionRef"],
+        format!("{PRO}:p1")
+    );
     let (_, reopened_at) = harness.opened.recv().await.unwrap();
     assert_eq!(
         reopened_at - opened_at,
@@ -256,14 +372,21 @@ async fn a_lease_client_that_ends_leaves_no_holder_until_the_next_is_installed()
     let (holders_tx, mut holders) = watch::channel(None);
     let (follow_slot, follow_installed) = (slot.clone(), installed.clone());
     tokio::spawn(async move {
-        let clients = LeaseClients { current: || follow_slot.lock().unwrap().take(), installed: &*follow_installed };
+        let clients = LeaseClients {
+            current: || follow_slot.lock().unwrap().take(),
+            installed: &*follow_installed,
+        };
         follow_roles(&holders_tx, "mach-air", &clients).await;
     });
     holders.changed().await.unwrap();
     assert_eq!(*holders.borrow_and_update(), Some(holder("mach-pro")));
     drop(roles_tx);
     holders.changed().await.unwrap();
-    assert_eq!(*holders.borrow_and_update(), None, "an ended client names no holder");
+    assert_eq!(
+        *holders.borrow_and_update(),
+        None,
+        "an ended client names no holder"
+    );
     let (_next_tx, next) = watch::channel(standby_under("mach-win"));
     *slot.lock().unwrap() = Some(next);
     installed.notify_waiters();

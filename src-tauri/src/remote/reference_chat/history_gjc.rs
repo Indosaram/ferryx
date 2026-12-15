@@ -43,10 +43,10 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::history_parse::{
-    reference_apply_native_tool_status, reference_assign_result_status, reference_bounded_tool_input,
-    reference_diff_part, reference_native_model, reference_native_patch_body, reference_native_tool_status,
-    reference_note_turn_meta, reference_push_orphan_result, reference_stamp_tool_call,
-    reference_usage_from_object,
+    reference_apply_native_tool_status, reference_assign_result_status,
+    reference_bounded_tool_input, reference_diff_part, reference_native_model,
+    reference_native_patch_body, reference_native_tool_status, reference_note_turn_meta,
+    reference_push_orphan_result, reference_stamp_tool_call, reference_usage_from_object,
 };
 use super::types::{
     ReferenceHistoryParser, ReferenceNativeHistoryKind, ReferencePart, ReferenceSkillActivity,
@@ -162,7 +162,10 @@ pub fn parse_reference_gjc_history(text: &str) -> Vec<ReferenceTurn> {
             if let Some(summary) = summary {
                 turns.push(user_turn(
                     timestamp(&record),
-                    vec![ReferencePart::Compact { text: summary.to_string() , id: None}],
+                    vec![ReferencePart::Compact {
+                        text: summary.to_string(),
+                        id: None,
+                    }],
                 ));
             }
             continue;
@@ -189,7 +192,9 @@ pub fn parse_reference_gjc_history(text: &str) -> Vec<ReferenceTurn> {
                 // (`transcript-records.ts:259`).
                 let invocation = gjc_skill_invocation(&prompt);
                 let asked = match &invocation {
-                    Some(invocation) if !invocation.request.is_empty() => invocation.request.clone(),
+                    Some(invocation) if !invocation.request.is_empty() => {
+                        invocation.request.clone()
+                    }
                     Some(invocation) => invocation
                         .skills
                         .iter()
@@ -198,7 +203,11 @@ pub fn parse_reference_gjc_history(text: &str) -> Vec<ReferenceTurn> {
                         .join(" "),
                     None => prompt,
                 };
-                let mut parts = vec![ReferencePart::Text { text: asked, phase: None , id: None}];
+                let mut parts = vec![ReferencePart::Text {
+                    text: asked,
+                    phase: None,
+                    id: None,
+                }];
                 if let Some(invocation) = &invocation {
                     parts.extend(
                         invocation
@@ -233,7 +242,11 @@ pub fn parse_reference_gjc_history(text: &str) -> Vec<ReferenceTurn> {
                                 if let Some(raw) = block.get("status").and_then(Value::as_str) {
                                     reference_apply_native_tool_status(&mut part, raw);
                                 }
-                                pending.push(PendingTool { id: id.to_string(), turn: at, part: index });
+                                pending.push(PendingTool {
+                                    id: id.to_string(),
+                                    turn: at,
+                                    part: index,
+                                });
                             }
                         } else if matches!(part, ReferencePart::Tool { .. }) {
                             reference_stamp_tool_call(&mut part, "");
@@ -241,9 +254,13 @@ pub fn parse_reference_gjc_history(text: &str) -> Vec<ReferenceTurn> {
                                 reference_apply_native_tool_status(&mut part, raw);
                             }
                         }
-                        let patch_body = block.get("name").and_then(Value::as_str).and_then(|name| {
-                            reference_native_patch_body(name, block.get("arguments").unwrap_or(&Value::Null))
-                        });
+                        let patch_body =
+                            block.get("name").and_then(Value::as_str).and_then(|name| {
+                                reference_native_patch_body(
+                                    name,
+                                    block.get("arguments").unwrap_or(&Value::Null),
+                                )
+                            });
                         turns[at].parts.push(part);
                         if let Some(body) = patch_body {
                             turns[at].parts.push(reference_diff_part(&body));
@@ -257,9 +274,11 @@ pub fn parse_reference_gjc_history(text: &str) -> Vec<ReferenceTurn> {
                 if message.get("stopReason").and_then(Value::as_str) == Some("error") {
                     let error = message.get("errorMessage").and_then(Value::as_str);
                     if let Some(error) = error.filter(|error| !error.is_empty()) {
-                        turns[at]
-                            .parts
-                            .push(ReferencePart::Text { text: format!("Error: {error}"), phase: None , id: None});
+                        turns[at].parts.push(ReferencePart::Text {
+                            text: format!("Error: {error}"),
+                            phase: None,
+                            id: None,
+                        });
                     }
                 }
                 settled = message.get("stopReason").and_then(Value::as_str) == Some("stop");
@@ -293,14 +312,19 @@ fn user_turn(started_at: Option<String>, parts: Vec<ReferencePart>) -> Reference
         source: None,
         parts,
         abandoned: None,
-    
-        id: None, meta: None,
+
+        id: None,
+        meta: None,
     }
 }
 
 /// The assistant turn a record belongs to: the last one while it has not stopped for good,
 /// else a new one. Returns its index in `turns`.
-fn assistant_turn(turns: &mut Vec<ReferenceTurn>, started_at: Option<String>, settled: bool) -> usize {
+fn assistant_turn(
+    turns: &mut Vec<ReferenceTurn>,
+    started_at: Option<String>,
+    settled: bool,
+) -> usize {
     let merge = matches!(
         turns.last(),
         Some(last) if last.role == ReferenceTurnRole::Assistant && !settled
@@ -315,8 +339,9 @@ fn assistant_turn(turns: &mut Vec<ReferenceTurn>, started_at: Option<String>, se
         source: None,
         parts: Vec::new(),
         abandoned: None,
-    
-        id: None, meta: None,
+
+        id: None,
+        meta: None,
     });
     turns.len() - 1
 }
@@ -326,7 +351,11 @@ fn assistant_block(block: &Value) -> Option<ReferencePart> {
     match block.get("type").and_then(Value::as_str)? {
         "text" => {
             let text = block.get("text").and_then(Value::as_str)?;
-            (!text.is_empty()).then(|| ReferencePart::Text { text: text.to_string(), phase: None , id: None})
+            (!text.is_empty()).then(|| ReferencePart::Text {
+                text: text.to_string(),
+                phase: None,
+                id: None,
+            })
         }
         "thinking" => {
             let thinking = block
@@ -334,7 +363,10 @@ fn assistant_block(block: &Value) -> Option<ReferencePart> {
                 .and_then(Value::as_str)
                 .or_else(|| block.get("text").and_then(Value::as_str))
                 .unwrap_or("");
-            (!thinking.is_empty()).then(|| ReferencePart::Thinking { text: thinking.to_string() , id: None})
+            (!thinking.is_empty()).then(|| ReferencePart::Thinking {
+                text: thinking.to_string(),
+                id: None,
+            })
         }
         "toolCall" => {
             let name = block.get("name").and_then(Value::as_str)?;
@@ -343,7 +375,10 @@ fn assistant_block(block: &Value) -> Option<ReferencePart> {
                 _ => Value::Object(serde_json::Map::new()),
             };
             // the call's own intent, else the first interesting argument
-            let intent = block.get("intent").and_then(Value::as_str).filter(|intent| !intent.is_empty());
+            let intent = block
+                .get("intent")
+                .and_then(Value::as_str)
+                .filter(|intent| !intent.is_empty());
             let summary = match intent {
                 Some(intent) => take_chars(intent, 120),
                 None => tool_summary(name, &input),
@@ -362,8 +397,11 @@ fn assistant_block(block: &Value) -> Option<ReferencePart> {
                 output_ref: None,
                 output_size: None,
                 images: Vec::new(),
-            
-                id: None, call_id: None, status: None, output_payload: Box::new(None),
+
+                id: None,
+                call_id: None,
+                status: None,
+                output_payload: Box::new(None),
             })
         }
         _ => None, // an unsupported transcript block is intentionally ignored
@@ -391,7 +429,10 @@ fn fold_message_results(
     let results: Vec<&serde_json::Map<String, Value>> = if own {
         std::iter::once(message).collect()
     } else {
-        blocks.iter().filter_map(|block| block.as_object()).collect()
+        blocks
+            .iter()
+            .filter_map(|block| block.as_object())
+            .collect()
     };
     for result in results {
         let Some(id) = result.get("toolCallId").and_then(Value::as_str) else {
@@ -399,7 +440,14 @@ fn fold_message_results(
         };
         let output = result_text(result.get("content"));
         let is_error = result.get("isError").and_then(Value::as_bool) == Some(true);
-        fold_result(turns, pending, id, &output, is_error, result.get("status").and_then(Value::as_str));
+        fold_result(
+            turns,
+            pending,
+            id,
+            &output,
+            is_error,
+            result.get("status").and_then(Value::as_str),
+        );
     }
 }
 
@@ -417,7 +465,10 @@ fn fold_result(
         return;
     };
     let tool = pending.remove(at);
-    let Some(part) = turns.get_mut(tool.turn).and_then(|turn| turn.parts.get_mut(tool.part)) else {
+    let Some(part) = turns
+        .get_mut(tool.turn)
+        .and_then(|turn| turn.parts.get_mut(tool.part))
+    else {
         return;
     };
     let ReferencePart::Tool {
@@ -478,8 +529,11 @@ fn notice_part(record: &Value) -> Option<ReferencePart> {
     }
     Some(ReferencePart::Notice {
         text,
-        source: record.get("customType").and_then(Value::as_str).map(str::to_string),
-    
+        source: record
+            .get("customType")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+
         id: None,
     })
 }
@@ -488,7 +542,10 @@ fn notice_part(record: &Value) -> Option<ReferencePart> {
 fn strip_system_notice(content: &str) -> String {
     let trimmed = content.trim();
     let body = trimmed.strip_prefix("<system-notice>").unwrap_or(trimmed);
-    body.strip_suffix("</system-notice>").unwrap_or(body).trim().to_string()
+    body.strip_suffix("</system-notice>")
+        .unwrap_or(body)
+        .trim()
+        .to_string()
 }
 
 /// A user record's prompt: a string content as it is, else its text blocks joined by newlines.
@@ -538,7 +595,15 @@ fn tool_summary(name: &str, input: &Value) -> String {
         }
     }
     // pi names a file `path` where Claude names it `file_path`, and a notebook `notebook_path`.
-    for key in ["command", "file_path", "notebook_path", "path", "pattern", "description", "url"] {
+    for key in [
+        "command",
+        "file_path",
+        "notebook_path",
+        "path",
+        "pattern",
+        "description",
+        "url",
+    ] {
         if let Some(text) = input.get(key).and_then(Value::as_str) {
             return take_chars(text, 120);
         }
@@ -548,7 +613,10 @@ fn tool_summary(name: &str, input: &Value) -> String {
 
 /// A record's `timestamp`, when it states one.
 fn timestamp(record: &Value) -> Option<String> {
-    record.get("timestamp").and_then(Value::as_str).map(str::to_string)
+    record
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 /// A string field's trimmed value, when it holds anything.
@@ -599,11 +667,24 @@ pub fn gjc_skill_invocation(prompt: &str) -> Option<GjcSkillInvocation> {
     let mut matched = instruction.captures(remainder);
 
     while let Some(captures) = matched {
-        let name = captures.get(1).map(|group| group.as_str()).unwrap_or_default();
-        let declared = captures.get(2).map(|group| group.as_str()).unwrap_or_default();
-        let location = captures.get(3).map(|group| group.as_str()).unwrap_or_default();
+        let name = captures
+            .get(1)
+            .map(|group| group.as_str())
+            .unwrap_or_default();
+        let declared = captures
+            .get(2)
+            .map(|group| group.as_str())
+            .unwrap_or_default();
+        let location = captures
+            .get(3)
+            .map(|group| group.as_str())
+            .unwrap_or_default();
         // the envelope must agree with itself about which skill it injected
-        let skill = if name == declared { loaded_skill(name, location) } else { None };
+        let skill = if name == declared {
+            loaded_skill(name, location)
+        } else {
+            None
+        };
         let skill = skill?;
         skills.push(skill);
         remainder = &remainder[captures.get(0)?.as_str().len()..];
@@ -617,29 +698,47 @@ pub fn gjc_skill_invocation(prompt: &str) -> Option<GjcSkillInvocation> {
 
     if !skills.is_empty() {
         if remainder.is_empty() {
-            return Some(GjcSkillInvocation { skills, request: String::new() });
+            return Some(GjcSkillInvocation {
+                skills,
+                request: String::new(),
+            });
         }
         let request = request_pattern.captures(remainder)?;
-        let request = request.get(1).map(|group| group.as_str().trim().to_string())?;
+        let request = request
+            .get(1)
+            .map(|group| group.as_str().trim().to_string())?;
         return Some(GjcSkillInvocation { skills, request });
     }
 
     let legacy = legacy_pattern.captures(prompt)?;
     let skill = loaded_skill(
-        legacy.get(1).map(|group| group.as_str()).unwrap_or_default(),
-        legacy.get(2).map(|group| group.as_str()).unwrap_or_default(),
+        legacy
+            .get(1)
+            .map(|group| group.as_str())
+            .unwrap_or_default(),
+        legacy
+            .get(2)
+            .map(|group| group.as_str())
+            .unwrap_or_default(),
     )?;
     let request = legacy
         .get(3)
         .map(|group| group.as_str().trim().to_string())
         .unwrap_or_default();
-    Some(GjcSkillInvocation { skills: vec![skill], request })
+    Some(GjcSkillInvocation {
+        skills: vec![skill],
+        request,
+    })
 }
 
 /// The skill file a prompt named (`skill-activity.ts:29-33`).
 fn loaded_skill(name: &str, location: &str) -> Option<ReferenceSkillActivity> {
     let name = skill_label(name)?;
-    if location.is_empty() || location.chars().count() > 4096 || location.contains('\n') || location.contains('\r') {
+    if location.is_empty()
+        || location.chars().count() > 4096
+        || location.contains('\n')
+        || location.contains('\r')
+    {
         return None;
     }
     Some(ReferenceSkillActivity {
@@ -695,8 +794,8 @@ fn legacy_skill_pattern() -> &'static Regex {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::types::ReferenceToolStatus;
+    use super::*;
 
     /// Fixtures live beside the family they pin, in this module's `fixtures/gjc/`.
     /// `include_str!` binds the bytes at compile time, so a fixture edit is a rebuild.
@@ -735,17 +834,47 @@ mod tests {
                 ReferenceTurnRole::Assistant
             ]
         );
-        assert_eq!(turns[0].started_at.as_deref(), Some("2026-10-06T09:00:01.000Z"));
-        assert_eq!(turns[0].parts, vec![ReferencePart::Text { text: "터미널 주소좀 줘봐".into(), phase: None , id: None}]);
+        assert_eq!(
+            turns[0].started_at.as_deref(),
+            Some("2026-10-06T09:00:01.000Z")
+        );
+        assert_eq!(
+            turns[0].parts,
+            vec![ReferencePart::Text {
+                text: "터미널 주소좀 줘봐".into(),
+                phase: None,
+                id: None
+            }]
+        );
         // the assistant records merge while the one before them did not stop for good, and
         // the last recorded activity — not the next user's timestamp — ends the turn
-        assert_eq!(turns[1].started_at.as_deref(), Some("2026-10-06T09:00:02.000Z"));
-        assert_eq!(turns[1].ended_at.as_deref(), Some("2026-10-06T09:00:05.000Z"));
+        assert_eq!(
+            turns[1].started_at.as_deref(),
+            Some("2026-10-06T09:00:02.000Z")
+        );
+        assert_eq!(
+            turns[1].ended_at.as_deref(),
+            Some("2026-10-06T09:00:05.000Z")
+        );
         assert_eq!(turns[1].parts.len(), 4);
-        assert_eq!(turns[1].parts[0], ReferencePart::Thinking { text: "internal reasoning stays private".into() , id: None});
-        assert!(matches!(turns[1].parts[3], ReferencePart::Text { ref text, .. } if text == "http://100.123.228.51:7317"));
+        assert_eq!(
+            turns[1].parts[0],
+            ReferencePart::Thinking {
+                text: "internal reasoning stays private".into(),
+                id: None
+            }
+        );
+        assert!(
+            matches!(turns[1].parts[3], ReferencePart::Text { ref text, .. } if text == "http://100.123.228.51:7317")
+        );
         // a result placed beside its call in the same assistant record folds into that call
-        let ReferencePart::Tool { name, summary, output, .. } = tool_part(&turns[1], "read") else {
+        let ReferencePart::Tool {
+            name,
+            summary,
+            output,
+            ..
+        } = tool_part(&turns[1], "read")
+        else {
             unreachable!("matched above")
         };
         assert_eq!(name, "read");
@@ -753,21 +882,46 @@ mod tests {
         assert_eq!(output, "127.0.0.1 localhost");
         // the tool part carries the call's own intent as its summary, its pretty-printed
         // arguments as its input, and the output of the result that answers it
-        let ReferencePart::Tool { name, summary, input, output, error, output_ref, output_size, .. } =
-            tool_part(&turns[1], "bash")
+        let ReferencePart::Tool {
+            name,
+            summary,
+            input,
+            output,
+            error,
+            output_ref,
+            output_size,
+            ..
+        } = tool_part(&turns[1], "bash")
         else {
             unreachable!("matched above")
         };
         assert_eq!(name, "bash");
         assert_eq!(summary, "Checking listening ports");
-        assert!(input.contains("ss -tlnp"), "input holds the call's arguments: {input}");
+        assert!(
+            input.contains("ss -tlnp"),
+            "input holds the call's arguments: {input}"
+        );
         assert_eq!(output, "LISTEN 0 512 100.123.228.51:7317");
         assert_eq!(*error, None, "a call that succeeded is not marked failed");
         assert_eq!(*output_ref, None);
         assert_eq!(*output_size, None);
         // the image-only user record is skipped, not an empty turn; the plain string prompt reads
-        assert_eq!(turns[2].parts, vec![ReferencePart::Text { text: "plain string prompt".into(), phase: None , id: None}]);
-        assert_eq!(turns[3].parts, vec![ReferencePart::Text { text: "Ack.".into(), phase: None , id: None}]);
+        assert_eq!(
+            turns[2].parts,
+            vec![ReferencePart::Text {
+                text: "plain string prompt".into(),
+                phase: None,
+                id: None
+            }]
+        );
+        assert_eq!(
+            turns[3].parts,
+            vec![ReferencePart::Text {
+                text: "Ack.".into(),
+                phase: None,
+                id: None
+            }]
+        );
         // the title, session and header_patch records are chrome, not turns
         let rendered = serde_json::to_string(&turns).expect("turns serialize");
         assert!(!rendered.contains("GJC reference chat parity"));
@@ -781,14 +935,52 @@ mod tests {
         let turns = parse(MALFORMED);
         assert_eq!(
             turns.iter().map(|turn| turn.role).collect::<Vec<_>>(),
-            vec![ReferenceTurnRole::User, ReferenceTurnRole::Assistant, ReferenceTurnRole::User]
+            vec![
+                ReferenceTurnRole::User,
+                ReferenceTurnRole::Assistant,
+                ReferenceTurnRole::User
+            ]
         );
-        assert_eq!(turns[0].parts, vec![ReferencePart::Text { text: "run the checks".into(), phase: None , id: None}]);
-        assert_eq!(turns[1].parts[0], ReferencePart::Thinking { text: "thinking about it".into() , id: None});
-        assert_eq!(turns[1].parts[1], ReferencePart::Text { text: "Starting now.".into(), phase: None , id: None});
+        assert_eq!(
+            turns[0].parts,
+            vec![ReferencePart::Text {
+                text: "run the checks".into(),
+                phase: None,
+                id: None
+            }]
+        );
+        assert_eq!(
+            turns[1].parts[0],
+            ReferencePart::Thinking {
+                text: "thinking about it".into(),
+                id: None
+            }
+        );
+        assert_eq!(
+            turns[1].parts[1],
+            ReferencePart::Text {
+                text: "Starting now.".into(),
+                phase: None,
+                id: None
+            }
+        );
         // the failed request is an error line, not an empty answer
-        assert_eq!(turns[1].parts[2], ReferencePart::Text { text: "Error: 401 Authentication Failed".into(), phase: None , id: None});
-        assert_eq!(turns[2].parts, vec![ReferencePart::Text { text: "retry".into(), phase: None , id: None}]);
+        assert_eq!(
+            turns[1].parts[2],
+            ReferencePart::Text {
+                text: "Error: 401 Authentication Failed".into(),
+                phase: None,
+                id: None
+            }
+        );
+        assert_eq!(
+            turns[2].parts,
+            vec![ReferencePart::Text {
+                text: "retry".into(),
+                phase: None,
+                id: None
+            }]
+        );
     }
 
     #[test]
@@ -806,13 +998,46 @@ mod tests {
             ]
         );
         let rendered = serde_json::to_string(&turns).expect("turns serialize");
-        assert!(!rendered.contains("first question"), "the reset dropped the turns before it");
+        assert!(
+            !rendered.contains("first question"),
+            "the reset dropped the turns before it"
+        );
         assert!(!rendered.contains("first answer"));
-        assert_eq!(turns[0].parts, vec![ReferencePart::Text { text: "after the reset".into(), phase: None , id: None}]);
-        assert_eq!(turns[1].parts, vec![ReferencePart::Text { text: "fresh answer".into(), phase: None , id: None}]);
-        assert_eq!(turns[2].parts, vec![ReferencePart::Compact { text: "Folded the earlier debugging session.".into() , id: None}]);
-        assert_eq!(turns[2].started_at.as_deref(), Some("2026-10-06T11:05:00.000Z"));
-        assert_eq!(turns[3].parts, vec![ReferencePart::Text { text: "carry on".into(), phase: None , id: None}]);
+        assert_eq!(
+            turns[0].parts,
+            vec![ReferencePart::Text {
+                text: "after the reset".into(),
+                phase: None,
+                id: None
+            }]
+        );
+        assert_eq!(
+            turns[1].parts,
+            vec![ReferencePart::Text {
+                text: "fresh answer".into(),
+                phase: None,
+                id: None
+            }]
+        );
+        assert_eq!(
+            turns[2].parts,
+            vec![ReferencePart::Compact {
+                text: "Folded the earlier debugging session.".into(),
+                id: None
+            }]
+        );
+        assert_eq!(
+            turns[2].started_at.as_deref(),
+            Some("2026-10-06T11:05:00.000Z")
+        );
+        assert_eq!(
+            turns[3].parts,
+            vec![ReferencePart::Text {
+                text: "carry on".into(),
+                phase: None,
+                id: None
+            }]
+        );
     }
 
     #[test]
@@ -827,15 +1052,22 @@ mod tests {
             ReferenceNativeHistoryKind::Unavailable,
         ] {
             let refused = parse_reference_gjc(kind, NORMAL);
-            assert!(refused.is_err(), "{} must not be answered by the gjc family", kind.as_str());
+            assert!(
+                refused.is_err(),
+                "{} must not be answered by the gjc family",
+                kind.as_str()
+            );
             assert!(refused.unwrap_err().contains(kind.as_str()));
         }
-        let answered = parse_reference_gjc(ReferenceNativeHistoryKind::Gjc, NORMAL).expect("gjc reads its own store");
+        let answered = parse_reference_gjc(ReferenceNativeHistoryKind::Gjc, NORMAL)
+            .expect("gjc reads its own store");
         assert_eq!(answered.len(), 4);
         assert!(REFERENCE_GJC_PARSER(ReferenceNativeHistoryKind::Gjc, NORMAL).is_ok());
         assert!(REFERENCE_GJC_PARSER(ReferenceNativeHistoryKind::Unavailable, "").is_err());
         // a genuinely empty file is an empty conversation, which is not a refusal
-        assert!(parse_reference_gjc(ReferenceNativeHistoryKind::Gjc, "").expect("empty reads").is_empty());
+        assert!(parse_reference_gjc(ReferenceNativeHistoryKind::Gjc, "")
+            .expect("empty reads")
+            .is_empty());
     }
 
     #[test]
@@ -843,9 +1075,15 @@ mod tests {
         // C4: gjc keeps no entry tree, and its page carries no image ref.
         for text in [NORMAL, MALFORMED, RESET, BOUNDARY] {
             for turn in parse(text) {
-                assert!(turn.abandoned.is_none(), "gjc discloses no abandoned branches");
+                assert!(
+                    turn.abandoned.is_none(),
+                    "gjc discloses no abandoned branches"
+                );
                 for part in parts_of(&turn) {
-                    assert!(!matches!(part, ReferencePart::Image { .. }), "no image part for gjc");
+                    assert!(
+                        !matches!(part, ReferencePart::Image { .. }),
+                        "no image part for gjc"
+                    );
                     if let ReferencePart::Tool { images, .. } = part {
                         assert!(images.is_empty(), "no tool images for gjc");
                     }
@@ -863,15 +1101,24 @@ mod tests {
             vec![ReferencePart::Notice {
                 text: "Background job bg_1 has completed.\nPASS all".into(),
                 source: Some("async-result".into()),
-            
+
                 id: None,
             }]
         );
         assert_eq!(turns[0].role, ReferenceTurnRole::User);
         let rendered = serde_json::to_string(&turns).expect("turns serialize");
-        assert!(!rendered.contains("omo-senpi:wake"), "OmO's wake is the omo family's");
-        assert!(!rendered.contains("senpi-monitor:notification"), "a hidden wake is not a turn");
-        assert!(!rendered.contains("taskResult"), "no task card is invented here");
+        assert!(
+            !rendered.contains("omo-senpi:wake"),
+            "OmO's wake is the omo family's"
+        );
+        assert!(
+            !rendered.contains("senpi-monitor:notification"),
+            "a hidden wake is not a turn"
+        );
+        assert!(
+            !rendered.contains("taskResult"),
+            "no task card is invented here"
+        );
     }
 
     #[test]
@@ -885,7 +1132,14 @@ mod tests {
         .join("\n");
         let turns = parse(&text);
         assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0].parts, vec![ReferencePart::Notice { text: "shown".into(), source: None , id: None}]);
+        assert_eq!(
+            turns[0].parts,
+            vec![ReferencePart::Notice {
+                text: "shown".into(),
+                source: None,
+                id: None
+            }]
+        );
     }
 
     #[test]
@@ -894,10 +1148,19 @@ mod tests {
         let turns = parse(BOUNDARY);
         let assistant = turns
             .iter()
-            .find(|turn| turn.parts.iter().any(|part| matches!(part, ReferencePart::Tool { .. })))
+            .find(|turn| {
+                turn.parts
+                    .iter()
+                    .any(|part| matches!(part, ReferencePart::Tool { .. }))
+            })
             .expect("the assistant turn holding the call");
-        let ReferencePart::Tool { summary, output, output_ref, output_size, .. } =
-            tool_part(assistant, "bash")
+        let ReferencePart::Tool {
+            summary,
+            output,
+            output_ref,
+            output_size,
+            ..
+        } = tool_part(assistant, "bash")
         else {
             unreachable!("matched above")
         };
@@ -926,9 +1189,13 @@ mod tests {
         // the skill is the text
         assert_eq!(
             user.parts[0],
-            ReferencePart::Text { text: "/skill:delegate-web".into(), phase: None , id: None}
+            ReferencePart::Text {
+                text: "/skill:delegate-web".into(),
+                phase: None,
+                id: None
+            }
         );
-        let ReferencePart::Skill { skill , id: None} = &user.parts[1] else {
+        let ReferencePart::Skill { skill, id: None } = &user.parts[1] else {
             panic!("the second part is the skill chip");
         };
         assert_eq!(skill.name, "delegate-web");
@@ -938,7 +1205,11 @@ mod tests {
             skill.path.as_deref(),
             Some("/home/dev/.agents/skills/delegate-web/SKILL.md")
         );
-        assert_eq!(user.parts.len(), 2, "the request and the chip, nothing else");
+        assert_eq!(
+            user.parts.len(),
+            2,
+            "the request and the chip, nothing else"
+        );
         let rendered = serde_json::to_string(&turns).expect("turns serialize");
         assert!(
             !rendered.contains("<skill-instruction"),
@@ -953,7 +1224,8 @@ mod tests {
 
         // the reader itself: an envelope with a <user-request> keeps the request under it
         let envelope = "The user explicitly invoked the \"release\" skill. Follow the instructions in <skill-instruction> as binding for this request, while respecting higher-priority instructions.\n\n<skill-instruction name=\"release\" location=\"/home/dev/.agents/skills/release/SKILL.md\">\n# release\nsteps\n</skill-instruction>\n\n<user-request>\nship 2026.10.7\n</user-request>";
-        let invocation = gjc_skill_invocation(envelope).expect("the envelope is a skill invocation");
+        let invocation =
+            gjc_skill_invocation(envelope).expect("the envelope is a skill invocation");
         assert_eq!(invocation.request, "ship 2026.10.7");
         assert_eq!(invocation.skills.len(), 1);
         assert_eq!(invocation.skills[0].name, "release");
@@ -961,12 +1233,16 @@ mod tests {
             invocation.skills[0].path.as_deref(),
             Some("/home/dev/.agents/skills/release/SKILL.md")
         );
-        assert_eq!(invocation.skills[0].evidence, ReferenceSkillEvidence::Instructions);
+        assert_eq!(
+            invocation.skills[0].evidence,
+            ReferenceSkillEvidence::Instructions
+        );
         assert_eq!(invocation.skills[0].status, ReferenceSkillStatus::Loaded);
 
         // the legacy form, and prose that merely mentions a skill
         let legacy = "<skill name=\"tidy\" location=\"tidy.md\">\nbody\n</skill>\n\ndo it";
-        let invocation = gjc_skill_invocation(legacy).expect("the legacy envelope is a skill invocation");
+        let invocation =
+            gjc_skill_invocation(legacy).expect("the legacy envelope is a skill invocation");
         assert_eq!(invocation.skills[0].name, "tidy");
         assert_eq!(invocation.request, "do it");
         assert!(gjc_skill_invocation("please use the frontend skill").is_none());
@@ -1006,7 +1282,14 @@ mod tests {
         let string_answer = r#"{"type":"message","message":{"role":"assistant","content":"done"}}"#;
         let turns = parse(string_answer);
         assert_eq!(turns.len(), 1, "a string answer is a turn");
-        assert_eq!(turns[0].parts, vec![ReferencePart::Text { text: "done".into(), phase: None , id: None}]);
+        assert_eq!(
+            turns[0].parts,
+            vec![ReferencePart::Text {
+                text: "done".into(),
+                phase: None,
+                id: None
+            }]
+        );
     }
 
     // rs-history-other-2
@@ -1025,9 +1308,16 @@ mod tests {
         assert_eq!(turns.len(), 1);
         assert_eq!(
             turns[0].parts[0],
-            ReferencePart::Text { text: "ship 2026.10.7".into(), phase: None , id: None}
+            ReferencePart::Text {
+                text: "ship 2026.10.7".into(),
+                phase: None,
+                id: None
+            }
         );
-        assert!(matches!(turns[0].parts.get(1), Some(ReferencePart::Skill { .. })));
+        assert!(matches!(
+            turns[0].parts.get(1),
+            Some(ReferencePart::Skill { .. })
+        ));
     }
 
     #[test]
@@ -1044,17 +1334,33 @@ mod tests {
         ]
         .join("\n");
         let turns = parse(&text);
-        let ReferencePart::Tool { output, output_ref, output_size, .. } = tool_part(&turns[0], "bash") else {
+        let ReferencePart::Tool {
+            output,
+            output_ref,
+            output_size,
+            ..
+        } = tool_part(&turns[0], "bash")
+        else {
             unreachable!("matched above")
         };
-        assert_eq!(output.chars().count(), REFERENCE_GJC_TOOL_OUTPUT_CHARS + "\n… trimmed".chars().count());
+        assert_eq!(
+            output.chars().count(),
+            REFERENCE_GJC_TOOL_OUTPUT_CHARS + "\n… trimmed".chars().count()
+        );
         assert!(output.ends_with("\n… trimmed"));
         assert_eq!(output_ref.as_deref(), Some("c1"));
         assert_eq!(*output_size, Some(5_000));
-        let ReferencePart::Tool { output, output_ref, .. } = tool_part(&turns[0], "create_goal") else {
+        let ReferencePart::Tool {
+            output, output_ref, ..
+        } = tool_part(&turns[0], "create_goal")
+        else {
             unreachable!("matched above")
         };
-        assert_eq!(output.chars().count(), 5_000, "a goal's answer stays whole under 16000");
+        assert_eq!(
+            output.chars().count(),
+            5_000,
+            "a goal's answer stays whole under 16000"
+        );
         assert_eq!(*output_ref, None);
         // an output exactly at the limit is not cut
         let at_limit = "z".repeat(REFERENCE_GJC_TOOL_OUTPUT_CHARS);
@@ -1064,7 +1370,10 @@ mod tests {
         ]
         .join("\n");
         let exact_turns = parse(&exact);
-        let ReferencePart::Tool { output, output_ref, .. } = tool_part(&exact_turns[0], "read") else {
+        let ReferencePart::Tool {
+            output, output_ref, ..
+        } = tool_part(&exact_turns[0], "read")
+        else {
             unreachable!("matched above")
         };
         assert_eq!(output.chars().count(), REFERENCE_GJC_TOOL_OUTPUT_CHARS);
@@ -1120,18 +1429,41 @@ mod tests {
         let turns = parse(&text);
         assert_eq!(
             turns.iter().map(|turn| turn.role).collect::<Vec<_>>(),
-            vec![ReferenceTurnRole::User, ReferenceTurnRole::Assistant, ReferenceTurnRole::Assistant]
+            vec![
+                ReferenceTurnRole::User,
+                ReferenceTurnRole::Assistant,
+                ReferenceTurnRole::Assistant
+            ]
         );
         // transcript-records.ts:184-190, :296 - a turn closes only after a stop message, so the
         // content of that stop message still belongs to the turn it closes: [Tool, Thinking, Text].
         assert_eq!(turns[1].parts.len(), 3);
-        assert!(matches!(&turns[1].parts[0], ReferencePart::Tool { name, .. } if name.as_str() == "read"));
-        assert_eq!(turns[1].parts[1], ReferencePart::Thinking { text: "done".into() , id: None});
+        assert!(
+            matches!(&turns[1].parts[0], ReferencePart::Tool { name, .. } if name.as_str() == "read")
+        );
+        assert_eq!(
+            turns[1].parts[1],
+            ReferencePart::Thinking {
+                text: "done".into(),
+                id: None
+            }
+        );
         assert_eq!(
             turns[1].parts[2],
-            ReferencePart::Text { text: "The full review.".into(), phase: None , id: None}
+            ReferencePart::Text {
+                text: "The full review.".into(),
+                phase: None,
+                id: None
+            }
         );
-        assert_eq!(turns[2].parts, vec![ReferencePart::Text { text: "Nothing new to do.".into(), phase: None , id: None}]);
+        assert_eq!(
+            turns[2].parts,
+            vec![ReferencePart::Text {
+                text: "Nothing new to do.".into(),
+                phase: None,
+                id: None
+            }]
+        );
     }
 
     #[test]
@@ -1145,10 +1477,21 @@ mod tests {
             .join("\n");
         let turns = parse(&text);
         assert_eq!(turns.len(), count);
-        assert_eq!(turns[0].parts, vec![ReferencePart::Text { text: "m0".into(), phase: None , id: None}]);
+        assert_eq!(
+            turns[0].parts,
+            vec![ReferencePart::Text {
+                text: "m0".into(),
+                phase: None,
+                id: None
+            }]
+        );
         assert_eq!(
             turns[count - 1].parts,
-            vec![ReferencePart::Text { text: format!("m{}", count - 1), phase: None , id: None}]
+            vec![ReferencePart::Text {
+                text: format!("m{}", count - 1),
+                phase: None,
+                id: None
+            }]
         );
     }
 
@@ -1157,10 +1500,18 @@ mod tests {
         // C4: every named record variant is inventoried, with no unexplained skip, and the
         // fixture manifest is the machine-readable copy of the module's own list.
         let manifest: Value = serde_json::from_str(MANIFEST).expect("the manifest parses");
-        let variants = manifest.get("variants").and_then(Value::as_array).expect("variants listed");
+        let variants = manifest
+            .get("variants")
+            .and_then(Value::as_array)
+            .expect("variants listed");
         let names: Vec<&str> = variants
             .iter()
-            .map(|variant| variant.get("name").and_then(Value::as_str).expect("a named variant"))
+            .map(|variant| {
+                variant
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .expect("a named variant")
+            })
             .collect();
         let mut sorted = names.clone();
         sorted.sort_unstable();
@@ -1168,13 +1519,22 @@ mod tests {
         assert_eq!(sorted.len(), names.len(), "no variant is listed twice");
         let mut expected = REFERENCE_GJC_RECORD_VARIANTS.to_vec();
         expected.sort_unstable();
-        assert_eq!(sorted, expected, "the manifest and the module inventory are the same set");
+        assert_eq!(
+            sorted, expected,
+            "the manifest and the module inventory are the same set"
+        );
         for variant in variants {
             assert!(
-                variant.get("effect").and_then(Value::as_str).is_some_and(|effect| !effect.trim().is_empty()),
+                variant
+                    .get("effect")
+                    .and_then(Value::as_str)
+                    .is_some_and(|effect| !effect.trim().is_empty()),
                 "every variant says what it does"
             );
-            assert!(variant.get("handled").and_then(Value::as_bool).is_some(), "every variant is classified");
+            assert!(
+                variant.get("handled").and_then(Value::as_bool).is_some(),
+                "every variant is classified"
+            );
         }
         // no unexplained skip: every inventoried variant is exercised by a named fixture
         let exercised: std::collections::BTreeSet<&str> = manifest
@@ -1193,19 +1553,38 @@ mod tests {
             })
             .collect();
         for name in &names {
-            assert!(exercised.contains(name), "{name} is inventoried but no fixture exercises it");
+            assert!(
+                exercised.contains(name),
+                "{name} is inventoried but no fixture exercises it"
+            );
         }
         for name in &exercised {
-            assert!(names.contains(name), "{name} is exercised by a fixture but not inventoried");
+            assert!(
+                names.contains(name),
+                "{name} is exercised by a fixture but not inventoried"
+            );
         }
         let files: Vec<&str> = manifest
             .get("fixtures")
             .and_then(Value::as_array)
             .expect("fixtures listed")
             .iter()
-            .map(|fixture| fixture.get("file").and_then(Value::as_str).expect("a named fixture"))
+            .map(|fixture| {
+                fixture
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .expect("a named fixture")
+            })
             .collect();
-        assert_eq!(files, vec!["normal.jsonl", "malformed.jsonl", "reset.jsonl", "boundary.jsonl"]);
+        assert_eq!(
+            files,
+            vec![
+                "normal.jsonl",
+                "malformed.jsonl",
+                "reset.jsonl",
+                "boundary.jsonl"
+            ]
+        );
         assert_eq!(
             manifest.get("reader").and_then(Value::as_str),
             Some("gjc-transcript"),
@@ -1223,9 +1602,29 @@ mod tests {
         .join("\n");
         let turns = parse(&text);
         assert!(turns[0].meta.is_none());
-        assert_eq!(turns[1].meta.as_ref().unwrap().usage.as_ref().unwrap().input_tokens, Some(6));
-        let ReferencePart::Tool { status, .. } = turns[1].parts.iter().find(|part| matches!(part, ReferencePart::Tool { .. })).unwrap() else { unreachable!() };
+        assert_eq!(
+            turns[1]
+                .meta
+                .as_ref()
+                .unwrap()
+                .usage
+                .as_ref()
+                .unwrap()
+                .input_tokens,
+            Some(6)
+        );
+        let ReferencePart::Tool { status, .. } = turns[1]
+            .parts
+            .iter()
+            .find(|part| matches!(part, ReferencePart::Tool { .. }))
+            .unwrap()
+        else {
+            unreachable!()
+        };
         assert_eq!(*status, Some(ReferenceToolStatus::Failed));
-        assert!(turns[1].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })));
+        assert!(turns[1]
+            .parts
+            .iter()
+            .any(|part| matches!(part, ReferencePart::Diff { .. })));
     }
 }

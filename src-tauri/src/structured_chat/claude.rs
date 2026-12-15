@@ -60,14 +60,19 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum InboundFrame {
     /// A CLI→host control request (`can_use_tool`, `request_user_dialog`, …).
-    ControlRequest { request_id: String, request: Value },
+    ControlRequest {
+        request_id: String,
+        request: Value,
+    },
     /// The answer to one host→CLI control request.
     ControlResponse {
         request_id: String,
         result: Result<Value, String>,
     },
     /// The CLI withdrew one of its own requests (`control_cancel_request`).
-    ControlCancelled { request_id: String },
+    ControlCancelled {
+        request_id: String,
+    },
     /// A plain stream message: `assistant`, `user`, `system`, `result`, `stream_event`, …
     Message(Value),
     Malformed,
@@ -1155,7 +1160,10 @@ async fn run_reader<T: ClaudeTransport + 'static>(
                     }));
                 }
             }
-            InboundFrame::ControlRequest { request_id, request } => {
+            InboundFrame::ControlRequest {
+                request_id,
+                request,
+            } => {
                 if as_str(&request, "subtype") != Some("can_use_tool") {
                     // A dialog this host cannot render would hang the CLI: refuse it explicitly.
                     let _ = io
@@ -1188,9 +1196,7 @@ async fn run_reader<T: ClaudeTransport + 'static>(
                 let turn_id = {
                     let mut tracker = turns.lock().await;
                     let turn_id = tracker.active.clone();
-                    let main_thread = frame
-                        .get("parent_tool_use_id")
-                        .is_none_or(Value::is_null);
+                    let main_thread = frame.get("parent_tool_use_id").is_none_or(Value::is_null);
                     // An assistant frame's uuid is the rewind cursor a later rollback needs.
                     if main_thread && as_str(&frame, "type") == Some("assistant") {
                         if let Some(uuid) = as_str(&frame, "uuid") {
@@ -1371,7 +1377,9 @@ impl<T: ClaudeTransport + 'static> ClaudeProvider<T> {
         Self {
             plan: Mutex::new(LaunchPlan {
                 cwd,
-                mode: settings.permission_mode.unwrap_or(PermissionMode::FullAccess),
+                mode: settings
+                    .permission_mode
+                    .unwrap_or(PermissionMode::FullAccess),
                 model: settings.model.clone(),
                 effort: settings.effort.clone(),
             }),
@@ -1463,7 +1471,8 @@ impl<T: ClaudeTransport + 'static> StructuredProvider for ClaudeProvider<T> {
     /// fresh one. The id is known before the CLI reports anything, because `system/init` only
     /// follows the first prompt.
     async fn start(&self, resume_thread: Option<String>) -> Result<String, StructuredChatError> {
-        self.open(resume_thread.as_deref().map(|id| (id, None))).await
+        self.open(resume_thread.as_deref().map(|id| (id, None)))
+            .await
     }
 
     /// Sends one user line.
@@ -1489,7 +1498,9 @@ impl<T: ClaudeTransport + 'static> StructuredProvider for ClaudeProvider<T> {
         // reopening the process: anything sent live to the old child would be thrown away with it.
         // A changed model or effort rides the relaunch's argv too, so the live paths below then
         // see nothing to do.
-        let mode = settings.permission_mode.unwrap_or(PermissionMode::FullAccess);
+        let mode = settings
+            .permission_mode
+            .unwrap_or(PermissionMode::FullAccess);
         let mode_changed = {
             let plan = self.plan.lock().await;
             plan.mode != mode
@@ -1735,10 +1746,7 @@ mod tests {
                             "response": {},
                         },
                     });
-                    self.inbound
-                        .lock()
-                        .unwrap()
-                        .push_back(reply.to_string());
+                    self.inbound.lock().unwrap().push_back(reply.to_string());
                     self.wake.notify_one();
                 }
             }
@@ -1827,7 +1835,12 @@ mod tests {
 
         /// Closes the newest child's stdout, which is how a real child exiting appears.
         fn end_child(&self) {
-            let link = self.links.lock().unwrap().pop().expect("a child was spawned");
+            let link = self
+                .links
+                .lock()
+                .unwrap()
+                .pop()
+                .expect("a child was spawned");
             link.child.close();
         }
 
@@ -1953,7 +1966,10 @@ mod tests {
             .any(|arg| arg == "--allow-dangerously-skip-permissions"));
         assert_eq!(after("--effort"), "high");
         assert_eq!(after("--model"), "claude-opus-4-7");
-        assert_eq!(after("--session-id"), "11111111-2222-3333-4444-555555555555");
+        assert_eq!(
+            after("--session-id"),
+            "11111111-2222-3333-4444-555555555555"
+        );
     }
 
     #[test]
@@ -2331,7 +2347,10 @@ mod tests {
             .find(|frame| frame["request"]["subtype"] == "interrupt")
             .expect("interrupt control request");
         assert_eq!(interrupt["type"], "control_request");
-        assert!(interrupt["request_id"].as_str().unwrap().starts_with("ferryx-"));
+        assert!(interrupt["request_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("ferryx-"));
     }
 
     #[tokio::test]
@@ -2409,7 +2428,11 @@ mod tests {
         assert_eq!(argvs.len(), 2, "a mode change reopens the CLI: {argvs:?}");
         let reopened = &argvs[1];
         assert_eq!(
-            reopened[reopened.iter().position(|arg| arg == "--permission-mode").unwrap() + 1],
+            reopened[reopened
+                .iter()
+                .position(|arg| arg == "--permission-mode")
+                .unwrap()
+                + 1],
             "acceptEdits"
         );
         assert!(reopened.iter().any(|arg| arg == "--resume"));
@@ -2472,7 +2495,10 @@ mod tests {
         let harness = Harness::new(heavy);
         let session_id = harness.provider.start(None).await.unwrap();
         let argv = harness.last_argv();
-        assert_eq!(argv[argv.iter().position(|arg| arg == "--effort").unwrap() + 1], "high");
+        assert_eq!(
+            argv[argv.iter().position(|arg| arg == "--effort").unwrap() + 1],
+            "high"
+        );
         harness
             .provider
             .turn("lighter".into(), Vec::new(), &supervised())
@@ -2576,7 +2602,10 @@ mod tests {
         let mut declined = false;
         for _ in 0..3 {
             if let ProviderEvent::Part(PartDraft {
-                payload: PartKind::ToolCall { id, name, status, .. },
+                payload:
+                    PartKind::ToolCall {
+                        id, name, status, ..
+                    },
                 ..
             }) = harness.next_event().await
             {
@@ -2627,10 +2656,7 @@ mod tests {
             .unwrap();
         harness.end_child();
         loop {
-            if matches!(
-                harness.next_event().await,
-                ProviderEvent::Ended { .. }
-            ) {
+            if matches!(harness.next_event().await, ProviderEvent::Ended { .. }) {
                 break;
             }
         }
@@ -2653,7 +2679,11 @@ mod tests {
         assert_ne!(first, second);
         let argvs = harness.argvs();
         assert_eq!(argvs.len(), 2);
-        let named = &argvs[1][argvs[1].iter().position(|arg| arg == "--session-id").unwrap() + 1];
+        let named = &argvs[1][argvs[1]
+            .iter()
+            .position(|arg| arg == "--session-id")
+            .unwrap()
+            + 1];
         assert_eq!(named, &second);
         assert!(!argvs[1].iter().any(|arg| arg == "--resume"));
     }
@@ -2668,7 +2698,10 @@ mod tests {
             .turn("one".into(), Vec::new(), &supervised())
             .await
             .unwrap();
-        harness.script(vec![assistant_frame("m1", "first", "uuid-1"), result_frame("ok")]);
+        harness.script(vec![
+            assistant_frame("m1", "first", "uuid-1"),
+            result_frame("ok"),
+        ]);
         assert_eq!(harness.next_completed().await.0, first.turn_id);
 
         let second = harness
@@ -2676,7 +2709,10 @@ mod tests {
             .turn("two".into(), Vec::new(), &supervised())
             .await
             .unwrap();
-        harness.script(vec![assistant_frame("m2", "second", "uuid-2"), result_frame("ok")]);
+        harness.script(vec![
+            assistant_frame("m2", "second", "uuid-2"),
+            result_frame("ok"),
+        ]);
         assert_eq!(harness.next_completed().await.0, second.turn_id);
 
         let reopened = harness.provider.rollback(&second.turn_id).await.unwrap();
@@ -2687,7 +2723,11 @@ mod tests {
             session_id
         );
         assert_eq!(
-            argv[argv.iter().position(|arg| arg == "--resume-session-at").unwrap() + 1],
+            argv[argv
+                .iter()
+                .position(|arg| arg == "--resume-session-at")
+                .unwrap()
+                + 1],
             "uuid-1"
         );
         assert!(!argv.iter().any(|arg| arg == "--session-id"));
@@ -2703,7 +2743,10 @@ mod tests {
             .turn("one".into(), Vec::new(), &supervised())
             .await
             .unwrap();
-        harness.script(vec![assistant_frame("m1", "first", "uuid-1"), result_frame("ok")]);
+        harness.script(vec![
+            assistant_frame("m1", "first", "uuid-1"),
+            result_frame("ok"),
+        ]);
         harness.next_completed().await;
 
         let reopened = harness.provider.rollback(&first.turn_id).await.unwrap();
@@ -2737,7 +2780,11 @@ mod tests {
         harness.script(vec![result_frame("ok")]);
         harness.next_completed().await;
 
-        let error = harness.provider.rollback(&second.turn_id).await.unwrap_err();
+        let error = harness
+            .provider
+            .rollback(&second.turn_id)
+            .await
+            .unwrap_err();
         assert!(
             matches!(&error, StructuredChatError::Conflict(message)
                 if message.starts_with("ROLLBACK_NO_CURSOR")),
@@ -2777,10 +2824,19 @@ mod tests {
         let capabilities = claude_capabilities();
         assert!(capabilities.steer);
         assert!(capabilities.rollback);
-        assert!(!capabilities.resume, "claude has no native continuation verb");
+        assert!(
+            !capabilities.resume,
+            "claude has no native continuation verb"
+        );
         assert!(!capabilities.revert_files, "rollback rewinds history only");
-        assert_eq!(capabilities.permission_modes, PermissionMode::all().to_vec());
-        assert!(capabilities.models.is_empty(), "discovery fills the catalog");
+        assert_eq!(
+            capabilities.permission_modes,
+            PermissionMode::all().to_vec()
+        );
+        assert!(
+            capabilities.models.is_empty(),
+            "discovery fills the catalog"
+        );
     }
 
     #[test]

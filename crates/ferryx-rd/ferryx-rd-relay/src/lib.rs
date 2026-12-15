@@ -15,11 +15,11 @@ use axum::{
     Json, Router,
 };
 use dashmap::DashMap;
-use futures_util::{stream::SplitSink, SinkExt, StreamExt};
 use ferryx_rd_proto::{
-    decode_relay_frame, relay_host_id_ok, relay_token_matches, RelayControl,
-    RELAY_CHANNEL_UDP, RELAY_FRAME_HEADER_LEN, RELAY_MAX_PAYLOAD_LEN, RELAY_MAX_SESSIONS_PER_HOST,
+    decode_relay_frame, relay_host_id_ok, relay_token_matches, RelayControl, RELAY_CHANNEL_UDP,
+    RELAY_FRAME_HEADER_LEN, RELAY_MAX_PAYLOAD_LEN, RELAY_MAX_SESSIONS_PER_HOST,
 };
+use futures_util::{stream::SplitSink, SinkExt, StreamExt};
 use thiserror::Error;
 use tokio::{
     sync::{mpsc, oneshot},
@@ -622,11 +622,11 @@ mod tests {
     use std::net::SocketAddr;
 
     use axum::extract::connect_info::IntoMakeServiceWithConnectInfo;
-    use futures_util::{SinkExt, StreamExt};
     use ferryx_rd_proto::{
         encode_relay_frame, relay_token, RelayControl, RELAY_CHANNEL_TCP, RELAY_CHANNEL_UDP,
         RELAY_MAX_PAYLOAD_LEN,
     };
+    use futures_util::{SinkExt, StreamExt};
     use tokio::net::TcpListener;
     use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
     use uuid::Uuid;

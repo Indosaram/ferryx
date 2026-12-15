@@ -152,11 +152,13 @@ pub(in crate::supervisor) async fn apply_receipt(
                 .bind(dispatch.id)
                 .execute(&mut *conn)
                 .await?;
-            return Ok(AppliedReceipt::EvidenceOnly(SupervisorError::ReceiptOutOfOrder {
-                request_id: request_id.to_owned(),
-                from: dispatch.state,
-                to,
-            }));
+            return Ok(AppliedReceipt::EvidenceOnly(
+                SupervisorError::ReceiptOutOfOrder {
+                    request_id: request_id.to_owned(),
+                    from: dispatch.state,
+                    to,
+                },
+            ));
         }
         if let Some(bound) = binding.run_id.as_deref() {
             if bound != run_id {

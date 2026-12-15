@@ -168,9 +168,13 @@ fn validate_url(url: &str) -> Result<String, BookmarkError> {
     let trimmed = url.trim();
     let lower = trimmed.to_ascii_lowercase();
     if trimmed.is_empty()
-        || !(lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://"))
+        || !(lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("file://"))
     {
-        return Err(BookmarkError::Invalid(format!("unsupported bookmark url: {trimmed}")));
+        return Err(BookmarkError::Invalid(format!(
+            "unsupported bookmark url: {trimmed}"
+        )));
     }
     Ok(trimmed.to_string())
 }
@@ -221,8 +225,14 @@ impl BookmarkStore {
     pub fn save(&mut self) -> Result<(), BookmarkError> {
         self.tree.version = STORE_VERSION;
         let cutoff = now_ms().saturating_sub(TOMBSTONE_RETENTION_MS);
-        self.tree.tombstones.retain(|tombstone| tombstone.deleted_at >= cutoff);
-        let parent = self.path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+        self.tree
+            .tombstones
+            .retain(|tombstone| tombstone.deleted_at >= cutoff);
+        let parent = self
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
         std::fs::create_dir_all(&parent)?;
         let bytes = serde_json::to_vec_pretty(&self.tree)?;
         let mut temp = tempfile::NamedTempFile::new_in(&parent)?;
@@ -231,17 +241,33 @@ impl BookmarkStore {
         if read_tree(&self.path).is_some() {
             std::fs::copy(&self.path, backup_path(&self.path))?;
         }
-        temp.persist(&self.path).map_err(|error| BookmarkError::Io(error.error))?;
+        temp.persist(&self.path)
+            .map_err(|error| BookmarkError::Io(error.error))?;
         Ok(())
     }
 
     fn parent_exists(&self, parent_id: &str) -> bool {
-        is_root(parent_id) || self.tree.folders.iter().any(|folder| folder.id == parent_id)
+        is_root(parent_id)
+            || self
+                .tree
+                .folders
+                .iter()
+                .any(|folder| folder.id == parent_id)
     }
 
     fn next_position(&self, parent_id: &str) -> u32 {
-        let folders = self.tree.folders.iter().filter(|f| f.parent_id == parent_id).map(|f| f.position);
-        let marks = self.tree.bookmarks.iter().filter(|b| b.parent_id == parent_id).map(|b| b.position);
+        let folders = self
+            .tree
+            .folders
+            .iter()
+            .filter(|f| f.parent_id == parent_id)
+            .map(|f| f.position);
+        let marks = self
+            .tree
+            .bookmarks
+            .iter()
+            .filter(|b| b.parent_id == parent_id)
+            .map(|b| b.position);
         folders.chain(marks).max().map_or(0, |max| max + 1)
     }
 
@@ -263,7 +289,10 @@ impl BookmarkStore {
             .collect();
         // Ties (two devices inserting at one position) break by id, so every device agrees.
         items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        items.into_iter().map(|(_, id, folder)| (id, folder)).collect()
+        items
+            .into_iter()
+            .map(|(_, id, folder)| (id, folder))
+            .collect()
     }
 
     /// Writes `order` as the children of `parent_id`. Only records whose parent or position
@@ -290,7 +319,12 @@ impl BookmarkStore {
         }
     }
 
-    pub fn add_bookmark(&mut self, title: &str, url: &str, parent_id: &str) -> Result<Bookmark, BookmarkError> {
+    pub fn add_bookmark(
+        &mut self,
+        title: &str,
+        url: &str,
+        parent_id: &str,
+    ) -> Result<Bookmark, BookmarkError> {
         let url = validate_url(url)?;
         if !self.parent_exists(parent_id) {
             return Err(BookmarkError::NotFound(parent_id.to_string()));
@@ -299,7 +333,11 @@ impl BookmarkStore {
         let now = now_ms();
         let bookmark = Bookmark {
             id: uuid::Uuid::new_v4().to_string(),
-            title: if title.is_empty() { url.clone() } else { title.to_string() },
+            title: if title.is_empty() {
+                url.clone()
+            } else {
+                title.to_string()
+            },
             url,
             parent_id: parent_id.to_string(),
             position: self.next_position(parent_id),
@@ -311,7 +349,11 @@ impl BookmarkStore {
         Ok(bookmark)
     }
 
-    pub fn create_folder(&mut self, name: &str, parent_id: &str) -> Result<BookmarkFolder, BookmarkError> {
+    pub fn create_folder(
+        &mut self,
+        name: &str,
+        parent_id: &str,
+    ) -> Result<BookmarkFolder, BookmarkError> {
         let name = name.trim();
         if name.is_empty() {
             return Err(BookmarkError::Invalid("folder name is empty".into()));
@@ -334,7 +376,12 @@ impl BookmarkStore {
     }
 
     /// Renames a folder or edits a bookmark's title and/or url.
-    pub fn update(&mut self, id: &str, title: Option<&str>, url: Option<&str>) -> Result<(), BookmarkError> {
+    pub fn update(
+        &mut self,
+        id: &str,
+        title: Option<&str>,
+        url: Option<&str>,
+    ) -> Result<(), BookmarkError> {
         let now = now_ms();
         if let Some(folder) = self.tree.folders.iter_mut().find(|f| f.id == id) {
             if let Some(name) = title.map(str::trim).filter(|name| !name.is_empty()) {
@@ -373,13 +420,23 @@ impl BookmarkStore {
             if id == ancestor {
                 return true;
             }
-            current = self.tree.folders.iter().find(|f| f.id == id).map(|f| f.parent_id.clone());
+            current = self
+                .tree
+                .folders
+                .iter()
+                .find(|f| f.id == id)
+                .map(|f| f.parent_id.clone());
         }
         false
     }
 
     /// Moves a folder or bookmark under `parent_id` at `index` (clamped; None = end).
-    pub fn move_item(&mut self, id: &str, parent_id: &str, index: Option<usize>) -> Result<(), BookmarkError> {
+    pub fn move_item(
+        &mut self,
+        id: &str,
+        parent_id: &str,
+        index: Option<usize>,
+    ) -> Result<(), BookmarkError> {
         let is_folder = self.tree.folders.iter().any(|f| f.id == id);
         if !is_folder && !self.tree.bookmarks.iter().any(|b| b.id == id) {
             return Err(BookmarkError::NotFound(id.to_string()));
@@ -388,7 +445,9 @@ impl BookmarkStore {
             return Err(BookmarkError::NotFound(parent_id.to_string()));
         }
         if is_folder && self.is_descendant_or_self(parent_id, id) {
-            return Err(BookmarkError::Invalid("a folder cannot move into itself".into()));
+            return Err(BookmarkError::Invalid(
+                "a folder cannot move into itself".into(),
+            ));
         }
         let old_parent = self
             .tree
@@ -396,15 +455,29 @@ impl BookmarkStore {
             .iter()
             .find(|f| f.id == id)
             .map(|f| f.parent_id.clone())
-            .or_else(|| self.tree.bookmarks.iter().find(|b| b.id == id).map(|b| b.parent_id.clone()))
+            .or_else(|| {
+                self.tree
+                    .bookmarks
+                    .iter()
+                    .find(|b| b.id == id)
+                    .map(|b| b.parent_id.clone())
+            })
             .unwrap_or_default();
-        let mut order: Vec<String> =
-            self.children(parent_id).into_iter().map(|(child, _)| child).filter(|child| child != id).collect();
+        let mut order: Vec<String> = self
+            .children(parent_id)
+            .into_iter()
+            .map(|(child, _)| child)
+            .filter(|child| child != id)
+            .collect();
         let at = index.unwrap_or(order.len()).min(order.len());
         order.insert(at, id.to_string());
         self.renumber(parent_id, &order);
         if old_parent != parent_id {
-            let rest: Vec<String> = self.children(&old_parent).into_iter().map(|(child, _)| child).collect();
+            let rest: Vec<String> = self
+                .children(&old_parent)
+                .into_iter()
+                .map(|(child, _)| child)
+                .collect();
             self.renumber(&old_parent, &rest);
         }
         Ok(())
@@ -436,7 +509,9 @@ impl BookmarkStore {
             .map(|b| b.id.clone())
             .collect();
         self.tree.folders.retain(|f| !doomed.contains(&f.id));
-        self.tree.bookmarks.retain(|b| !doomed.contains(&b.parent_id));
+        self.tree
+            .bookmarks
+            .retain(|b| !doomed.contains(&b.parent_id));
         for gone in doomed.iter().chain(&doomed_marks) {
             self.bury(gone, now);
         }
@@ -445,7 +520,11 @@ impl BookmarkStore {
 
     fn bury(&mut self, id: &str, now: i64) {
         self.tree.tombstones.retain(|tombstone| tombstone.id != id);
-        self.tree.tombstones.push(BookmarkTombstone { id: id.to_string(), deleted_at: now, device_id: String::new() });
+        self.tree.tombstones.push(BookmarkTombstone {
+            id: id.to_string(),
+            deleted_at: now,
+            device_id: String::new(),
+        });
     }
 
     /// Bookmarks whose title or url contains every whitespace-separated term (case-insensitive).
@@ -469,23 +548,45 @@ impl BookmarkStore {
     /// Bulk insert for importers: folders along each `folder_path` are reused by name under the
     /// same parent, and a url already present in its target folder is skipped. Returns how many
     /// bookmarks were added.
-    pub fn import(&mut self, root: &str, entries: &[ImportedBookmark]) -> Result<usize, BookmarkError> {
+    pub fn import(
+        &mut self,
+        root: &str,
+        entries: &[ImportedBookmark],
+    ) -> Result<usize, BookmarkError> {
         if !is_root(root) {
-            return Err(BookmarkError::Invalid(format!("unknown bookmark root: {root}")));
+            return Err(BookmarkError::Invalid(format!(
+                "unknown bookmark root: {root}"
+            )));
         }
         let mut added = 0;
         for entry in entries {
             let mut parent = root.to_string();
-            for name in entry.folder_path.iter().map(|name| name.trim()).filter(|name| !name.is_empty()) {
-                let existing =
-                    self.tree.folders.iter().find(|f| f.parent_id == parent && f.name == name).map(|f| f.id.clone());
+            for name in entry
+                .folder_path
+                .iter()
+                .map(|name| name.trim())
+                .filter(|name| !name.is_empty())
+            {
+                let existing = self
+                    .tree
+                    .folders
+                    .iter()
+                    .find(|f| f.parent_id == parent && f.name == name)
+                    .map(|f| f.id.clone());
                 parent = match existing {
                     Some(id) => id,
                     None => self.create_folder(name, &parent)?.id,
                 };
             }
-            let Ok(url) = validate_url(&entry.url) else { continue };
-            if self.tree.bookmarks.iter().any(|b| b.parent_id == parent && b.url == url) {
+            let Ok(url) = validate_url(&entry.url) else {
+                continue;
+            };
+            if self
+                .tree
+                .bookmarks
+                .iter()
+                .any(|b| b.parent_id == parent && b.url == url)
+            {
                 continue;
             }
             self.add_bookmark(&entry.title, &url, &parent)?;

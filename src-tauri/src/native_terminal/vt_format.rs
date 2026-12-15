@@ -100,13 +100,27 @@ fn format(
 pub fn reconstruction_bytes(
     handle: NonNull<GhosttyTerminalImpl>,
 ) -> Result<Vec<u8>, NativeTerminalError> {
-    let leading_and_content = format(handle, Extras { leading: true, trailing: false })?;
+    let leading_and_content = format(
+        handle,
+        Extras {
+            leading: true,
+            trailing: false,
+        },
+    )?;
     let content = format(handle, Extras::default())?;
-    let content_and_trailing = format(handle, Extras { leading: false, trailing: true })?;
+    let content_and_trailing = format(
+        handle,
+        Extras {
+            leading: false,
+            trailing: true,
+        },
+    )?;
     let trailing = content_and_trailing
         .strip_prefix(content.as_slice())
         .ok_or_else(|| {
-            NativeTerminalError::InvalidValue("formatter content differs between passes".to_string())
+            NativeTerminalError::InvalidValue(
+                "formatter content differs between passes".to_string(),
+            )
         })?;
 
     // Each emitted CRLF ends one grid row; the last non-blank row has none.

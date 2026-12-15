@@ -119,8 +119,20 @@ fn deep_tab(depth: usize) -> crate::remote::machine_protocol::SharedTab {
 async fn layout_route_rejects_invalid_workspace_ids_on_reads_and_writes() {
     let fixture = fixture().await;
     let client = Fixture::client();
-    let mut ids = vec!["", " ws", "ws ", "../escape", "a..b", "a/b", "a\\b", "a\nb", "a\0b"]
-        .into_iter().map(str::to_owned).collect::<Vec<_>>();
+    let mut ids = vec![
+        "",
+        " ws",
+        "ws ",
+        "../escape",
+        "a..b",
+        "a/b",
+        "a\\b",
+        "a\nb",
+        "a\0b",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
     ids.push("a".repeat(129));
     for workspace_id in ids {
         for after_revision in [None, Some("0")] {
@@ -128,20 +140,38 @@ async fn layout_route_rejects_invalid_workspace_ids_on_reads_and_writes() {
             if let Some(after) = after_revision {
                 query.push(("afterRevision", after));
             }
-            let read = client.get(fixture.url("/api/v1/workspace/layout"))
-                .query(&query).bearer_auth(&fixture.control).send().await.unwrap();
+            let read = client
+                .get(fixture.url("/api/v1/workspace/layout"))
+                .query(&query)
+                .bearer_auth(&fixture.control)
+                .send()
+                .await
+                .unwrap();
             assert_eq!(read.status().as_u16(), 400, "{workspace_id:?}");
             let body: crate::remote::machine_protocol::ErrorEnvelope = read.json().await.unwrap();
             assert_eq!(body.error.code, "INVALID_REQUEST");
         }
-        let write = client.put(fixture.url("/api/v1/workspace/layout"))
+        let write = client
+            .put(fixture.url("/api/v1/workspace/layout"))
             .bearer_auth(&fixture.control)
             .json(&serde_json::json!({"workspaceId": workspace_id, "baseRevision": 0, "tabs": []}))
-            .send().await.unwrap();
+            .send()
+            .await
+            .unwrap();
         assert_eq!(write.status().as_u16(), 400, "{workspace_id:?}");
         let body: crate::remote::machine_protocol::ErrorEnvelope = write.json().await.unwrap();
         assert_eq!(body.error.code, "INVALID_REQUEST");
-        assert_eq!(fixture.state.machine_services.as_ref().unwrap().sessions.layout(&workspace_id).revision, 0);
+        assert_eq!(
+            fixture
+                .state
+                .machine_services
+                .as_ref()
+                .unwrap()
+                .sessions
+                .layout(&workspace_id)
+                .revision,
+            0
+        );
     }
     fixture.close().await;
 }
@@ -151,33 +181,61 @@ async fn layout_route_rejects_oversized_or_invalid_tabs_without_storing() {
     use crate::remote::machine_protocol::{SharedPane, SharedPaneDirection};
     let fixture = fixture().await;
     let client = Fixture::client();
-    let too_many = (0..129).map(|index| tab(&format!("t-{index}"), "s")).collect::<Vec<_>>();
+    let too_many = (0..129)
+        .map(|index| tab(&format!("t-{index}"), "s"))
+        .collect::<Vec<_>>();
     let mut empty_leaf = tab("t", "s");
     empty_leaf.pane_tree = Some(SharedPane::leaf("", "s"));
     let mut duplicate_leaves = tab("t", "s");
     let leaf = duplicate_leaves.pane_tree.clone().unwrap();
     duplicate_leaves.pane_tree = Some(SharedPane::Split {
-        direction: SharedPaneDirection::Horizontal, ratio: 0.5,
-        first: Box::new(leaf.clone()), second: Box::new(leaf),
+        direction: SharedPaneDirection::Horizontal,
+        ratio: 0.5,
+        first: Box::new(leaf.clone()),
+        second: Box::new(leaf),
     });
-    for tabs in [too_many, vec![deep_tab(17)], vec![tab("", "s")],
-        vec![tab("t", "s"), tab("t", "s")], vec![empty_leaf], vec![duplicate_leaves]] {
-        let write = client.put(fixture.url("/api/v1/workspace/layout"))
+    for tabs in [
+        too_many,
+        vec![deep_tab(17)],
+        vec![tab("", "s")],
+        vec![tab("t", "s"), tab("t", "s")],
+        vec![empty_leaf],
+        vec![duplicate_leaves],
+    ] {
+        let write = client
+            .put(fixture.url("/api/v1/workspace/layout"))
             .bearer_auth(&fixture.control)
             .json(&serde_json::json!({"workspaceId": "ws", "baseRevision": 0, "tabs": tabs}))
-            .send().await.unwrap();
+            .send()
+            .await
+            .unwrap();
         assert_eq!(write.status().as_u16(), 400);
         let body: crate::remote::machine_protocol::ErrorEnvelope = write.json().await.unwrap();
         assert_eq!(body.error.code, "INVALID_REQUEST");
-        assert_eq!(fixture.state.machine_services.as_ref().unwrap().sessions.layout("ws").revision, 0);
+        assert_eq!(
+            fixture
+                .state
+                .machine_services
+                .as_ref()
+                .unwrap()
+                .sessions
+                .layout("ws")
+                .revision,
+            0
+        );
     }
     // Exact tab/depth/id limits remain usable without any workspace registration.
-    let mut tabs = (0..127).map(|index| tab(&format!("t-{index}"), "s")).collect::<Vec<_>>();
+    let mut tabs = (0..127)
+        .map(|index| tab(&format!("t-{index}"), "s"))
+        .collect::<Vec<_>>();
     tabs.push(deep_tab(16));
-    let write = client.put(fixture.url("/api/v1/workspace/layout"))
+    let write = client
+        .put(fixture.url("/api/v1/workspace/layout"))
         .bearer_auth(&fixture.control)
         .json(&serde_json::json!({"workspaceId": "a".repeat(128), "baseRevision": 0, "tabs": tabs}))
-        .send().await.unwrap();
+        .send()
+        .await
+        .unwrap();
     assert_eq!(write.status().as_u16(), 200);
     fixture.close().await;
 }
@@ -283,8 +341,7 @@ async fn layout_route_round_trips_a_publish_and_a_stale_base_conflict() {
         .await
         .unwrap();
     assert_eq!(publish.status().as_u16(), 200);
-    let publish: serde_json::Value =
-        serde_json::from_str(&publish.text().await.unwrap()).unwrap();
+    let publish: serde_json::Value = serde_json::from_str(&publish.text().await.unwrap()).unwrap();
     assert_eq!(publish["layout"]["revision"], 1);
     assert_eq!(publish["layout"]["workspaceId"], "ws");
     assert!(publish.get("conflict").is_none());
@@ -399,9 +456,13 @@ async fn layout_route_keeps_worktree_buckets_independent() {
         .await
         .unwrap();
     assert_eq!(conflict.status().as_u16(), 409);
-    let conflict: serde_json::Value = serde_json::from_str(&conflict.text().await.unwrap()).unwrap();
+    let conflict: serde_json::Value =
+        serde_json::from_str(&conflict.text().await.unwrap()).unwrap();
     assert_eq!(conflict["layout"]["tabs"][0]["id"], "feature-1");
-    assert_eq!(stored.layout_for("ws", Some("main")).tabs, vec![tab("main-1", "s1")]);
+    assert_eq!(
+        stored.layout_for("ws", Some("main")).tabs,
+        vec![tab("main-1", "s1")]
+    );
     fixture.close().await;
 }
 
@@ -417,7 +478,15 @@ async fn layout_route_rejects_path_like_worktree_keys_and_file_paths() {
         .sessions
         .clone();
 
-    for key in ["", "/Users/alice/repo", "C:\\repo", "wt:a:b", "wt:../x", "wt:a/b", "ext:zz"] {
+    for key in [
+        "",
+        "/Users/alice/repo",
+        "C:\\repo",
+        "wt:a:b",
+        "wt:../x",
+        "wt:a/b",
+        "ext:zz",
+    ] {
         let read = client
             .get(fixture.url("/api/v1/workspace/layout"))
             .query(&[("workspaceId", "ws"), ("worktreeKey", key)])
@@ -581,13 +650,19 @@ async fn layout_route_round_trips_legacy_json_and_leaf_metadata() {
     );
     let read = client
         .get(fixture.url("/api/v1/workspace/layout"))
-        .query(&[("workspaceId", "ws"), ("worktreeKey", "ext:0123456789abcdef")])
+        .query(&[
+            ("workspaceId", "ws"),
+            ("worktreeKey", "ext:0123456789abcdef"),
+        ])
         .bearer_auth(&fixture.control)
         .send()
         .await
         .unwrap();
     assert_eq!(read.status().as_u16(), 200);
     let read: serde_json::Value = serde_json::from_str(&read.text().await.unwrap()).unwrap();
-    assert_eq!(read["layout"]["tabs"][0]["paneTree"], write["layout"]["tabs"][0]["paneTree"]);
+    assert_eq!(
+        read["layout"]["tabs"][0]["paneTree"],
+        write["layout"]["tabs"][0]["paneTree"]
+    );
     fixture.close().await;
 }

@@ -26,9 +26,9 @@ impl ProgressThrottle {
 
     fn should_emit(&mut self, now: Instant, force: bool) -> bool {
         if force
-            || self
-                .last_emitted
-                .map_or(true, |last| now.saturating_duration_since(last) >= self.interval)
+            || self.last_emitted.map_or(true, |last| {
+                now.saturating_duration_since(last) >= self.interval
+            })
         {
             self.last_emitted = Some(now);
             true
@@ -129,8 +129,8 @@ mod platform {
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FileAttributeTagInfo, GetFileInformationByHandleEx,
+            FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_TAG_INFO,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         };
 
         let file = std::fs::OpenOptions::new()
@@ -458,7 +458,10 @@ mod reparse_point_tests {
     fn progress_throttle_enforces_interval_and_always_allows_final() {
         let mut throttle = ProgressThrottle::new(PROGRESS_EMIT_INTERVAL);
         let t0 = Instant::now();
-        assert!(throttle.should_emit(t0, false), "first progress emits immediately");
+        assert!(
+            throttle.should_emit(t0, false),
+            "first progress emits immediately"
+        );
         assert!(
             !throttle.should_emit(t0 + Duration::from_millis(50), false),
             "progress inside 100ms window is throttled"
@@ -468,11 +471,17 @@ mod reparse_point_tests {
             "progress at 100ms boundary emits"
         );
         assert!(
-            !throttle.should_emit(t0 + PROGRESS_EMIT_INTERVAL + Duration::from_millis(10), false),
+            !throttle.should_emit(
+                t0 + PROGRESS_EMIT_INTERVAL + Duration::from_millis(10),
+                false
+            ),
             "non-final progress shortly after emit is throttled"
         );
         assert!(
-            throttle.should_emit(t0 + PROGRESS_EMIT_INTERVAL + Duration::from_millis(10), true),
+            throttle.should_emit(
+                t0 + PROGRESS_EMIT_INTERVAL + Duration::from_millis(10),
+                true
+            ),
             "final progress is always emitted regardless of interval"
         );
     }

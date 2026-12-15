@@ -30,15 +30,32 @@ pub struct CredentialGrants {
 }
 
 impl CredentialGrants {
-    pub fn issue(&self, handle: &str, item_id: &str, origin: CredentialOrigin, action: VaultAction) -> String {
+    pub fn issue(
+        &self,
+        handle: &str,
+        item_id: &str,
+        origin: CredentialOrigin,
+        action: VaultAction,
+    ) -> String {
         self.issue_at(handle, item_id, origin, action, Instant::now())
     }
 
-    fn issue_at(&self, handle: &str, item_id: &str, origin: CredentialOrigin, action: VaultAction, now: Instant) -> String {
+    fn issue_at(
+        &self,
+        handle: &str,
+        item_id: &str,
+        origin: CredentialOrigin,
+        action: VaultAction,
+        now: Instant,
+    ) -> String {
         let mut grants = self.grants.lock();
         grants.retain(|_, grant| now < grant.expires);
         if grants.len() >= MAX_GRANTS {
-            if let Some(oldest) = grants.iter().min_by_key(|(_, grant)| grant.expires).map(|(id, _)| id.clone()) {
+            if let Some(oldest) = grants
+                .iter()
+                .min_by_key(|(_, grant)| grant.expires)
+                .map(|(id, _)| id.clone())
+            {
                 grants.remove(&oldest);
             }
         }
@@ -46,19 +63,36 @@ impl CredentialGrants {
             let mut bytes = [0u8; 16];
             rand::rngs::OsRng.fill_bytes(&mut bytes);
             let candidate: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-            if !grants.contains_key(&candidate) { break candidate; }
+            if !grants.contains_key(&candidate) {
+                break candidate;
+            }
         };
-        grants.insert(token.clone(), Grant {
-            handle: if handle.is_empty() { token.clone() } else { handle.to_string() },
-            item_id: item_id.to_string(), lease_id: None, origin, action, expires: now + GRANT_TTL,
-        });
+        grants.insert(
+            token.clone(),
+            Grant {
+                handle: if handle.is_empty() {
+                    token.clone()
+                } else {
+                    handle.to_string()
+                },
+                item_id: item_id.to_string(),
+                lease_id: None,
+                origin,
+                action,
+                expires: now + GRANT_TTL,
+            },
+        );
         token
     }
 
     /// Keeps the broker lease id behind the controller's one-shot local grant.
     pub(crate) fn issue_leased(
-        &self, handle: &str, item_id: &str, origin: CredentialOrigin,
-        action: VaultAction, lease_id: String,
+        &self,
+        handle: &str,
+        item_id: &str,
+        origin: CredentialOrigin,
+        action: VaultAction,
+        lease_id: String,
     ) -> String {
         let token = self.issue(handle, item_id, origin, action);
         if let Some(grant) = self.grants.lock().get_mut(&token) {
@@ -68,28 +102,57 @@ impl CredentialGrants {
     }
 
     pub(crate) fn take_leased(
-        &self, token: &str, handle: &str, action: VaultAction, origin: &CredentialOrigin,
+        &self,
+        token: &str,
+        handle: &str,
+        action: VaultAction,
+        origin: &CredentialOrigin,
     ) -> Option<(String, String)> {
         let grant = self.grants.lock().remove(token)?;
-        if grant.handle != handle || grant.action != action || &grant.origin != origin
-            || Instant::now() >= grant.expires {
+        if grant.handle != handle
+            || grant.action != action
+            || &grant.origin != origin
+            || Instant::now() >= grant.expires
+        {
             return None;
         }
         Some((grant.item_id, grant.lease_id?))
     }
 
     /// Removes even an incorrectly presented token: a capability gets one attempt.
-    pub fn consume(&self, token: &str, handle: &str, action: VaultAction, origin: &CredentialOrigin) -> bool {
+    pub fn consume(
+        &self,
+        token: &str,
+        handle: &str,
+        action: VaultAction,
+        origin: &CredentialOrigin,
+    ) -> bool {
         self.take(token, handle, action, origin).is_some()
     }
 
-    pub(crate) fn take(&self, token: &str, handle: &str, action: VaultAction, origin: &CredentialOrigin) -> Option<String> {
+    pub(crate) fn take(
+        &self,
+        token: &str,
+        handle: &str,
+        action: VaultAction,
+        origin: &CredentialOrigin,
+    ) -> Option<String> {
         self.take_at(token, handle, action, origin, Instant::now())
     }
 
-    fn take_at(&self, token: &str, handle: &str, action: VaultAction, origin: &CredentialOrigin, now: Instant) -> Option<String> {
+    fn take_at(
+        &self,
+        token: &str,
+        handle: &str,
+        action: VaultAction,
+        origin: &CredentialOrigin,
+        now: Instant,
+    ) -> Option<String> {
         let grant = self.grants.lock().remove(token)?;
-        (grant.handle == handle && grant.action == action && &grant.origin == origin && now < grant.expires)
+        (grant.handle == handle
+            && grant.action == action
+            && &grant.origin == origin
+            && now < grant.expires)
             .then_some(grant.item_id)
     }
 
@@ -100,7 +163,9 @@ impl CredentialGrants {
     }
 
     /// The value a fill captures before it reads the secret.
-    pub fn generation(&self) -> u64 { *self.generation.lock() }
+    pub fn generation(&self) -> u64 {
+        *self.generation.lock()
+    }
 
     /// Invalidates in-flight fills without touching outstanding grants (reclaim, navigation).
     pub fn bump_generation(&self) {
@@ -109,22 +174,47 @@ impl CredentialGrants {
     }
 
     /// True when nothing invalidated the fill since the value was captured.
-    pub fn still_current(&self, captured: u64) -> bool { self.generation() == captured }
+    pub fn still_current(&self, captured: u64) -> bool {
+        self.generation() == captured
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn origin(host: &str) -> CredentialOrigin { format!("https://{host}").try_into().unwrap() }
+    fn origin(host: &str) -> CredentialOrigin {
+        format!("https://{host}").try_into().unwrap()
+    }
     #[test]
     fn leased_grant_keeps_the_broker_authority_bound_and_one_shot() {
         let grants = CredentialGrants::default();
-        let token = grants.issue_leased("binding", "item", origin("a.test"), VaultAction::Fill, "lease".into());
-        assert_eq!(grants.take_leased(&token, "binding", VaultAction::Fill, &origin("a.test")), Some(("item".into(), "lease".into())));
-        assert!(grants.take_leased(&token, "binding", VaultAction::Fill, &origin("a.test")).is_none());
-        let token = grants.issue_leased("binding", "item", origin("a.test"), VaultAction::Fill, "lease".into());
-        assert!(grants.take_leased(&token, "binding", VaultAction::Fill, &origin("b.test")).is_none());
-        assert!(grants.take_leased(&token, "binding", VaultAction::Fill, &origin("a.test")).is_none());
+        let token = grants.issue_leased(
+            "binding",
+            "item",
+            origin("a.test"),
+            VaultAction::Fill,
+            "lease".into(),
+        );
+        assert_eq!(
+            grants.take_leased(&token, "binding", VaultAction::Fill, &origin("a.test")),
+            Some(("item".into(), "lease".into()))
+        );
+        assert!(grants
+            .take_leased(&token, "binding", VaultAction::Fill, &origin("a.test"))
+            .is_none());
+        let token = grants.issue_leased(
+            "binding",
+            "item",
+            origin("a.test"),
+            VaultAction::Fill,
+            "lease".into(),
+        );
+        assert!(grants
+            .take_leased(&token, "binding", VaultAction::Fill, &origin("b.test"))
+            .is_none());
+        assert!(grants
+            .take_leased(&token, "binding", VaultAction::Fill, &origin("a.test"))
+            .is_none());
     }
 
     // F3/F4: a fill captures the generation before reading the secret and re-checks it right
@@ -146,8 +236,13 @@ mod tests {
         let token = grants.issue_at("h", "item", origin("a.test"), VaultAction::Fill, now);
         let captured = grants.generation();
         grants.revoke_all();
-        assert!(!grants.still_current(captured), "a revoked authority must abort the fill");
-        assert!(grants.take_at(&token, "h", VaultAction::Fill, &origin("a.test"), now).is_none());
+        assert!(
+            !grants.still_current(captured),
+            "a revoked authority must abort the fill"
+        );
+        assert!(grants
+            .take_at(&token, "h", VaultAction::Fill, &origin("a.test"), now)
+            .is_none());
     }
 
     #[test]
@@ -155,7 +250,15 @@ mod tests {
         let grants = CredentialGrants::default();
         let now = Instant::now();
         let token = grants.issue_at("h", "item", origin("a.test"), VaultAction::Fill, now);
-        assert!(grants.take_at(&token, "h", VaultAction::Fill, &origin("a.test"), now + GRANT_TTL).is_none());
+        assert!(grants
+            .take_at(
+                &token,
+                "h",
+                VaultAction::Fill,
+                &origin("a.test"),
+                now + GRANT_TTL
+            )
+            .is_none());
     }
     #[test]
     fn action_is_bound() {
@@ -191,7 +294,13 @@ mod tests {
         let now = Instant::now();
         let first = grants.issue_at("h", "item", origin("a.test"), VaultAction::Fill, now);
         for i in 1..=MAX_GRANTS {
-            grants.issue_at("h", "item", origin("a.test"), VaultAction::Fill, now + Duration::from_millis(i as u64));
+            grants.issue_at(
+                "h",
+                "item",
+                origin("a.test"),
+                VaultAction::Fill,
+                now + Duration::from_millis(i as u64),
+            );
         }
         assert_eq!(grants.grants.lock().len(), MAX_GRANTS);
         assert!(!grants.consume(&first, "h", VaultAction::Fill, &origin("a.test")));

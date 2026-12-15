@@ -949,12 +949,18 @@ impl PoolProbeTransport {
 
 impl OAuthTransport for PoolProbeTransport {
     fn exchange_code(&self, request: &TokenExchangeRequest<'_>) -> super::Result<TokenExchange> {
-        assert!(self.connection_is_free(), "DB connection held across the token exchange");
+        assert!(
+            self.connection_is_free(),
+            "DB connection held across the token exchange"
+        );
         self.inner.exchange_code(request)
     }
 
     fn fetch_userinfo(&self, userinfo_url: &str, access_token: &str) -> super::Result<UserInfo> {
-        assert!(self.connection_is_free(), "DB connection held across the userinfo fetch");
+        assert!(
+            self.connection_is_free(),
+            "DB connection held across the userinfo fetch"
+        );
         self.inner.fetch_userinfo(userinfo_url, access_token)
     }
 }

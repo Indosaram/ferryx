@@ -172,7 +172,9 @@ async fn stale_snapshot_retry_does_not_discard_worktree_commit_event() {
         let pin = auth
             .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
-        let (token, _) = auth.exchange_pairing_code(&pin, "snapshot-worktree-race").unwrap();
+        let (token, _) = auth
+            .exchange_pairing_code(&pin, "snapshot-worktree-race")
+            .unwrap();
         let workspace = owner
             .remote_state()
             .machine_services
@@ -207,7 +209,9 @@ async fn stale_snapshot_retry_does_not_discard_worktree_commit_event() {
     let router = create_remote_router(state.clone());
     let task = tokio::spawn(async move {
         axum::serve(listener, router)
-            .with_graceful_shutdown(async { let _ = stopped.await; })
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
             .await
             .unwrap();
     });
@@ -280,7 +284,10 @@ async fn stale_snapshot_retry_does_not_discard_worktree_commit_event() {
         })
         .await
         .expect("stale snapshot retry must preserve the committed worktree event");
-        assert!(saw_stale, "the mutation must overlap a stale inventory snapshot");
+        assert!(
+            saw_stale,
+            "the mutation must overlap a stale inventory snapshot"
+        );
         socket.close(None).await.unwrap();
     })
     .catch_unwind()
@@ -344,7 +351,10 @@ async fn desktop_focus_change_is_published_to_machine_subscribers_once() {
     let mut seen = Vec::new();
     while let Ok(event) = events.try_recv() {
         assert_eq!(event["type"], "desktopSelectionChanged");
-        assert_eq!(event["payload"], json!({"workspaceId": "ws", "worktreeSlug": null}));
+        assert_eq!(
+            event["payload"],
+            json!({"workspaceId": "ws", "worktreeSlug": null})
+        );
         seen.push(event["sessionId"].as_str().unwrap().to_string());
     }
     assert_eq!(seen, ["s1", "s2"]);

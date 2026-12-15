@@ -14,7 +14,9 @@ use crate::browser::load_error::{
     BROWSER_CHALLENGE_CLOSED_EVENT,
 };
 use crate::browser::manager::BrowserManager;
-use crate::browser::model::{BrowserChallenge, BrowserChallengeAnswer, BrowserChallengeKind, BROWSER_CHALLENGE_EVENT};
+use crate::browser::model::{
+    BrowserChallenge, BrowserChallengeAnswer, BrowserChallengeKind, BROWSER_CHALLENGE_EVENT,
+};
 use crate::browser::security::BrowserError;
 use gtk::gdk;
 use gtk::glib;
@@ -67,9 +69,11 @@ impl WorldInstallApi for GtkWorldApi<'_> {
             .connect_script_message_received(Some(HANDLER_NAME), move |_, message| {
                 // The broker posts JSON.stringify(envelope), so anything else is not ours.
                 match message.js_value() {
-                    Some(value) if value.is_string() => {
-                        sink(&browser_id, value.to_str().as_str(), Attestation::IsolatedWorld)
-                    }
+                    Some(value) if value.is_string() => sink(
+                        &browser_id,
+                        value.to_str().as_str(),
+                        Attestation::IsolatedWorld,
+                    ),
                     _ => tracing::warn!(
                         browser_id = %browser_id,
                         "ignored a trusted bridge message that is not a string"
@@ -139,7 +143,9 @@ pub(crate) fn install<R: tauri::Runtime>(
     }
     let kind = outcome.lock().ok().and_then(|slot| *slot);
     kind.unwrap_or_else(|| {
-        tracing::warn!("trusted bridge install did not run synchronously; treating the tab as Unavailable");
+        tracing::warn!(
+            "trusted bridge install did not run synchronously; treating the tab as Unavailable"
+        );
         TrustedBridgeKind::Unavailable
     })
 }
@@ -192,7 +198,12 @@ pub(crate) async fn eval_in_world<R: tauri::Runtime>(
                     // Same shape as the page-world eval (wry's to_json), so callers such as
                     // picker::unwrap_eval_json read both alike.
                     let outcome = result
-                        .map(|value| value.to_json(0).map(|json| json.to_string()).unwrap_or_default())
+                        .map(|value| {
+                            value
+                                .to_json(0)
+                                .map(|json| json.to_string())
+                                .unwrap_or_default()
+                        })
                         .map_err(|error| error.to_string());
                     let _ = sender.send(outcome);
                 },
@@ -202,7 +213,9 @@ pub(crate) async fn eval_in_world<R: tauri::Runtime>(
     tokio::time::timeout(EVAL_TIMEOUT, receiver)
         .await
         .map_err(|_| BrowserError::AutomationFailed("isolated world evaluation timed out".into()))?
-        .map_err(|_| BrowserError::AutomationFailed("isolated world evaluation was cancelled".into()))?
+        .map_err(|_| {
+            BrowserError::AutomationFailed("isolated world evaluation was cancelled".into())
+        })?
         .map_err(BrowserError::AutomationFailed)
 }
 
@@ -269,12 +282,8 @@ fn base_layout_keyval(event: &gdk::EventKey) -> Option<u32> {
     let display = gdk::Display::default()?;
     let keymap = gdk::Keymap::for_display(&display)?;
     let hardware_keycode = u32::from(event.hardware_keycode());
-    let (base, ..) = keymap
-        .translate_keyboard_state(
-            hardware_keycode,
-            gdk::ModifierType::empty(),
-            0,
-        )?;
+    let (base, ..) =
+        keymap.translate_keyboard_state(hardware_keycode, gdk::ModifierType::empty(), 0)?;
     let shifted = keymap
         .translate_keyboard_state(hardware_keycode, gdk::ModifierType::SHIFT_MASK, 0)
         .map(|(keyval, ..)| keyval);
@@ -287,8 +296,15 @@ fn base_layout_keyval(event: &gdk::EventKey) -> Option<u32> {
 /// A WebKitGTK request held open until the user answers it. GObjects stay on the main thread;
 /// only the challenge id and the answer cross threads.
 enum PendingRequest {
-    Certificate { guest: webkit2gtk::WebView, certificate: webkit2gtk::gio::TlsCertificate, host: String, uri: String },
-    Credentials { request: webkit2gtk::AuthenticationRequest },
+    Certificate {
+        guest: webkit2gtk::WebView,
+        certificate: webkit2gtk::gio::TlsCertificate,
+        host: String,
+        uri: String,
+    },
+    Credentials {
+        request: webkit2gtk::AuthenticationRequest,
+    },
 }
 
 thread_local! {
@@ -306,26 +322,46 @@ fn finish_challenge(id: &str, answer: BrowserChallengeAnswer) {
         return;
     };
     match (pending, answer) {
-        (PendingRequest::Certificate { guest, certificate, host, uri }, BrowserChallengeAnswer::Proceed) => {
+        (
+            PendingRequest::Certificate {
+                guest,
+                certificate,
+                host,
+                uri,
+            },
+            BrowserChallengeAnswer::Proceed,
+        ) => {
             // Allowed for this certificate and host, for the web context's lifetime (memory only).
             match guest.context() {
                 Some(context) => {
                     context.allow_tls_certificate_for_host(&certificate, &host);
                     guest.load_uri(&uri);
                 }
-                None => tracing::warn!(%host, "the guest has no web context; the certificate stays refused"),
+                None => {
+                    tracing::warn!(%host, "the guest has no web context; the certificate stays refused")
+                }
             }
         }
         // The load already failed; the error panel stays.
         (PendingRequest::Certificate { .. }, _) => {}
-        (PendingRequest::Credentials { request }, BrowserChallengeAnswer::Credentials { username, password }) => {
-            let credential =
-                webkit2gtk::Credential::new(&username, &password, webkit2gtk::CredentialPersistence::ForSession);
+        (
+            PendingRequest::Credentials { request },
+            BrowserChallengeAnswer::Credentials { username, password },
+        ) => {
+            let credential = webkit2gtk::Credential::new(
+                &username,
+                &password,
+                webkit2gtk::CredentialPersistence::ForSession,
+            );
             // SAFETY: both pointers are live for the call; WebKit copies the credential.
             unsafe {
                 webkit2gtk::ffi::webkit_authentication_request_authenticate(
-                    ToGlibPtr::<*mut webkit2gtk::ffi::WebKitAuthenticationRequest>::to_glib_none(&request).0,
-                    ToGlibPtr::<*const webkit2gtk::ffi::WebKitCredential>::to_glib_none(&credential).0 as *mut _,
+                    ToGlibPtr::<*mut webkit2gtk::ffi::WebKitAuthenticationRequest>::to_glib_none(
+                        &request,
+                    )
+                    .0,
+                    ToGlibPtr::<*const webkit2gtk::ffi::WebKitCredential>::to_glib_none(&credential)
+                        .0 as *mut _,
                 );
             }
         }
@@ -347,7 +383,10 @@ fn ask_user<R: tauri::Runtime>(
     PENDING_REQUESTS.with_borrow_mut(|requests| requests.insert(id.clone(), pending));
     manager.mark_load_answered(&ask.browser_id);
     let runner = app.clone();
-    let closed = BrowserChallengeClosed { browser_id: ask.browser_id.clone(), challenge_id: id.clone() };
+    let closed = BrowserChallengeClosed {
+        browser_id: ask.browser_id.clone(),
+        challenge_id: id.clone(),
+    };
     manager.wait_for_challenge_answer(&ask, move |answer| {
         let _ = runner.emit(BROWSER_CHALLENGE_CLOSED_EVENT, &closed);
         if let Err(error) = runner.run_on_main_thread(move || finish_challenge(&id, answer)) {
@@ -389,7 +428,11 @@ fn uri_change_loading(idle_clears_loading: bool, engine_loading: bool) -> Option
 /// Moves the guest's own history one step. False when the engine has no entry that way.
 pub(crate) fn history_step(guest: &webkit2gtk::WebView, forward: bool) -> bool {
     use webkit2gtk::WebViewExt;
-    let can_move = if forward { guest.can_go_forward() } else { guest.can_go_back() };
+    let can_move = if forward {
+        guest.can_go_forward()
+    } else {
+        guest.can_go_back()
+    };
     if can_move {
         if forward {
             guest.go_forward();
@@ -428,7 +471,11 @@ fn install_navigation_observers<R: tauri::Runtime>(
         true
     });
 
-    let (manager, browser_id, app_for_tls) = (std::sync::Arc::clone(&ctx.manager), ctx.browser_id.clone(), app.clone());
+    let (manager, browser_id, app_for_tls) = (
+        std::sync::Arc::clone(&ctx.manager),
+        ctx.browser_id.clone(),
+        app.clone(),
+    );
     guest.connect_load_failed_with_tls_errors(move |guest, uri, certificate, _| {
         if let Ok(state) = manager.fail_load(&browser_id, LoadErrorCode::Tls, Some(uri)) {
             manager.notify_state(&state);
@@ -452,12 +499,19 @@ fn install_navigation_observers<R: tauri::Runtime>(
         true
     });
 
-    let (manager, browser_id, app_for_auth) = (std::sync::Arc::clone(&ctx.manager), ctx.browser_id.clone(), app.clone());
+    let (manager, browser_id, app_for_auth) = (
+        std::sync::Arc::clone(&ctx.manager),
+        ctx.browser_id.clone(),
+        app.clone(),
+    );
     guest.connect_authenticate(move |_, request| {
         use webkit2gtk::AuthenticationScheme;
         if !matches!(
             request.scheme(),
-            AuthenticationScheme::HttpBasic | AuthenticationScheme::HttpDigest | AuthenticationScheme::Ntlm | AuthenticationScheme::Default
+            AuthenticationScheme::HttpBasic
+                | AuthenticationScheme::HttpDigest
+                | AuthenticationScheme::Ntlm
+                | AuthenticationScheme::Default
         ) {
             // Client certificates, Negotiate and the rest keep WebKit's default handling.
             return false;
@@ -471,11 +525,24 @@ fn install_navigation_observers<R: tauri::Runtime>(
             browser_id: browser_id.clone(),
             challenge_id: id,
             kind: BrowserChallengeKind::Credentials,
-            host: request.host().map(|host| host.to_string()).unwrap_or_default(),
-            realm: request.realm().map(|realm| realm.to_string()).filter(|realm| !realm.is_empty()),
+            host: request
+                .host()
+                .map(|host| host.to_string())
+                .unwrap_or_default(),
+            realm: request
+                .realm()
+                .map(|realm| realm.to_string())
+                .filter(|realm| !realm.is_empty()),
             detail: None,
         };
-        ask_user(&app_for_auth, &manager, ask, PendingRequest::Credentials { request: request.clone() });
+        ask_user(
+            &app_for_auth,
+            &manager,
+            ask,
+            PendingRequest::Credentials {
+                request: request.clone(),
+            },
+        );
         true
     });
 
@@ -486,7 +553,9 @@ fn install_navigation_observers<R: tauri::Runtime>(
     // which sends no load-changed: it ends the loading a history dispatch set.
     guest.connect_uri_notify(move |guest| report_history_flags(guest, &manager, &browser_id, true));
     let (manager, browser_id) = (std::sync::Arc::clone(&ctx.manager), ctx.browser_id.clone());
-    guest.connect_load_changed(move |guest, _| report_history_flags(guest, &manager, &browser_id, false));
+    guest.connect_load_changed(move |guest, _| {
+        report_history_flags(guest, &manager, &browser_id, false)
+    });
 }
 
 fn install_key_source<R: tauri::Runtime>(
@@ -551,7 +620,8 @@ fn install_key_source<R: tauri::Runtime>(
 pub(crate) fn control_release_action(keyval: u32) -> Option<&'static str> {
     use gdk::keys::constants as k;
     let key = gdk::keys::Key::from(keyval);
-    (key == k::Control_L || key == k::Control_R).then_some(crate::browser::bridge::keys::CONTROL_RELEASED_ACTION)
+    (key == k::Control_L || key == k::Control_R)
+        .then_some(crate::browser::bridge::keys::CONTROL_RELEASED_ACTION)
 }
 
 #[cfg(test)]
@@ -570,8 +640,14 @@ mod tests {
 
     #[test]
     fn only_a_control_release_commits_the_switcher() {
-        assert_eq!(control_release_action(*k::Control_L), Some("control-released"));
-        assert_eq!(control_release_action(*k::Control_R), Some("control-released"));
+        assert_eq!(
+            control_release_action(*k::Control_L),
+            Some("control-released")
+        );
+        assert_eq!(
+            control_release_action(*k::Control_R),
+            Some("control-released")
+        );
         assert_eq!(control_release_action(*k::Tab), None);
         assert_eq!(control_release_action(*k::Shift_L), None);
         assert_eq!(control_release_action(*k::Alt_L), None);
@@ -610,9 +686,15 @@ mod tests {
             assert_eq!(guest_key_action(keyval, M::MOD1_MASK), Some(workspace));
             assert_eq!(guest_key_action(keyval, M::empty()), None);
         }
-        assert_eq!(layout_shortcut_keyval(*k::minus, Some(*k::underscore)), *k::minus);
+        assert_eq!(
+            layout_shortcut_keyval(*k::minus, Some(*k::underscore)),
+            *k::minus
+        );
         assert_eq!(layout_shortcut_keyval(*k::w, Some(*k::W)), *k::w);
-        assert_eq!(layout_shortcut_keyval(*k::less, Some(*k::greater)), *k::less);
+        assert_eq!(
+            layout_shortcut_keyval(*k::less, Some(*k::greater)),
+            *k::less
+        );
         assert_eq!(layout_shortcut_keyval(*k::w, None), *k::w);
     }
 
@@ -621,7 +703,10 @@ mod tests {
         let chord = gdk_chord(*k::w, M::CONTROL_MASK | M::SHIFT_MASK);
         assert!(chord.ctrl && chord.shift && !chord.alt && !chord.meta);
         let chord = gdk_chord(*k::_1, M::MOD1_MASK | M::META_MASK);
-        assert!(chord.alt && !chord.meta, "META_MASK alone must not read as Super");
+        assert!(
+            chord.alt && !chord.meta,
+            "META_MASK alone must not read as Super"
+        );
         assert!(gdk_chord(*k::w, M::SUPER_MASK).meta);
         assert!(gdk_chord(*k::w, M::MOD4_MASK).meta);
         // Lock and mouse-button bits never count as modifiers.
@@ -635,14 +720,29 @@ mod tests {
         let shift = M::SHIFT_MASK;
         assert_eq!(guest_key_action(*k::w, ctrl), Some("tab-close"));
         assert_eq!(guest_key_action(*k::t, ctrl), Some("tab-new-browser"));
-        assert_eq!(guest_key_action(*k::T, ctrl | shift), Some("tab-reopen-closed"));
-        assert_eq!(guest_key_action(*k::l, ctrl | M::LOCK_MASK), Some("focus-address"));
+        assert_eq!(
+            guest_key_action(*k::T, ctrl | shift),
+            Some("tab-reopen-closed")
+        );
+        assert_eq!(
+            guest_key_action(*k::l, ctrl | M::LOCK_MASK),
+            Some("focus-address")
+        );
         assert_eq!(guest_key_action(*k::plus, ctrl | shift), Some("zoom-in"));
-        assert_eq!(guest_key_action(*k::braceleft, ctrl | shift), Some("tab-cycle-previous"));
+        assert_eq!(
+            guest_key_action(*k::braceleft, ctrl | shift),
+            Some("tab-cycle-previous")
+        );
         assert_eq!(guest_key_action(*k::Tab, ctrl), Some("tab-next"));
-        assert_eq!(guest_key_action(*k::ISO_Left_Tab, ctrl | shift), Some("tab-previous"));
+        assert_eq!(
+            guest_key_action(*k::ISO_Left_Tab, ctrl | shift),
+            Some("tab-previous")
+        );
         assert_eq!(guest_key_action(*k::Page_Down, ctrl), Some("tab-next"));
-        assert_eq!(guest_key_action(*k::_3, M::MOD1_MASK), Some("workspace-select-3"));
+        assert_eq!(
+            guest_key_action(*k::_3, M::MOD1_MASK),
+            Some("workspace-select-3")
+        );
         assert_eq!(guest_key_action(*k::_3, ctrl), Some("tab-select-3"));
         // Not chords: plain typing, Super as primary, and the self-scoped reload.
         assert_eq!(guest_key_action(*k::w, M::empty()), None);
@@ -681,14 +781,20 @@ mod tests {
 
     #[test]
     fn install_connects_before_registering_and_injects_last() {
-        let api = FakeApi { register_ok: true, ..FakeApi::default() };
+        let api = FakeApi {
+            register_ok: true,
+            ..FakeApi::default()
+        };
         assert_eq!(install_world(&api), TrustedBridgeKind::Isolated);
         assert_eq!(*api.calls.borrow(), ["connect", "register", "add_script"]);
     }
 
     #[test]
     fn refused_registration_is_unavailable_and_rolls_back() {
-        let api = FakeApi { register_ok: false, ..FakeApi::default() };
+        let api = FakeApi {
+            register_ok: false,
+            ..FakeApi::default()
+        };
         assert_eq!(install_world(&api), TrustedBridgeKind::Unavailable);
         assert_eq!(*api.calls.borrow(), ["connect", "register", "disconnect"]);
     }

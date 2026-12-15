@@ -202,7 +202,8 @@ async fn provenance(pool: &SqlitePool, row: Provenance<'_>) -> Result<(), Reques
         body,
         target,
     } = row;
-    let hash = crate::usage::sha256_hex(&format!("{action}\u{0}{}\u{0}{body}", target.unwrap_or("")));
+    let hash =
+        crate::usage::sha256_hex(&format!("{action}\u{0}{}\u{0}{body}", target.unwrap_or("")));
     let now = crate::storage::now_rfc3339();
     sqlx::query(
         "INSERT INTO supervisor_memory_sources(source_id, supervisor_id, owner_principal,
@@ -307,7 +308,11 @@ pub async fn teach(
     };
     let text = scoped_text(&learnable, repo.as_deref());
     let source_id = format!("{}:{request_id}", context.adapter);
-    let action = if payload.replaces.is_some() { "correct" } else { "teach" };
+    let action = if payload.replaces.is_some() {
+        "correct"
+    } else {
+        "teach"
+    };
     provenance(
         pool,
         Provenance {
@@ -332,7 +337,8 @@ pub async fn teach(
                 .await
         }
         Some(receipt) => {
-            let mut data = json!({"sourceId": source_id, "receiptId": receipt, "replacement": text});
+            let mut data =
+                json!({"sourceId": source_id, "receiptId": receipt, "replacement": text});
             if let Some(reason) = &payload.reason {
                 data["reason"] = json!(reason);
             }
@@ -350,7 +356,10 @@ pub async fn teach(
     let receipt = answer.get("receipt").cloned().unwrap_or(Value::Null);
     let (receipt_id, state) = receipt_state(&receipt);
     settle(pool, &source_id, receipt_id.as_deref(), &state, None).await?;
-    let changed = answer.get("changed").and_then(Value::as_bool).unwrap_or(false);
+    let changed = answer
+        .get("changed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     Ok(json!({
         "action": "teach",
         "memory": {
@@ -432,7 +441,16 @@ pub async fn receipts(
         .memory_request("memory_receipts", json!({"action": "list", "limit": limit}))
         .await
         .map_err(engine_failure)?;
-    type Row = (String, String, String, String, Option<String>, String, String, String);
+    type Row = (
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+    );
     let mut listed = Vec::new();
     for receipt in answer
         .get("receipts")
@@ -455,11 +473,13 @@ pub async fn receipts(
         .await?;
         let provenance: Vec<Value> = sources
             .into_iter()
-            .map(|(source, adapter, message, action, project, body, state, at)| {
-                json!({"sourceId": source, "sourceAdapter": adapter, "sourceMessageId": message,
+            .map(
+                |(source, adapter, message, action, project, body, state, at)| {
+                    json!({"sourceId": source, "sourceAdapter": adapter, "sourceMessageId": message,
                     "action": action, "projectId": project, "text": body, "state": state,
                     "createdAt": at})
-            })
+                },
+            )
             .collect();
         let mut entry = receipt;
         if let Some(fields) = entry.as_object_mut() {
@@ -569,7 +589,14 @@ where
         Ok(_) => ("ingested", None),
         Err(error) => (
             "failed",
-            Some(error.split(':').next().unwrap_or("MEMORY_REFUSED").trim().to_owned()),
+            Some(
+                error
+                    .split(':')
+                    .next()
+                    .unwrap_or("MEMORY_REFUSED")
+                    .trim()
+                    .to_owned(),
+            ),
         ),
     };
     if let Err(failure) = settle(pool, &source_id, None, state, code.as_deref()).await {
@@ -638,7 +665,10 @@ pub async fn queue_owner_text(
             .await
             .ok()
             .flatten();
-    if matches!(state.as_deref(), Some("ingested") | Some(super::owner_memory::QUEUED)) {
+    if matches!(
+        state.as_deref(),
+        Some("ingested") | Some(super::owner_memory::QUEUED)
+    ) {
         return json!({"state": state, "sourceId": source_id, "duplicate": true, "taskOnlyLines": once.len()});
     }
     // The preference is stored before the log row is queued, so a queued row means its
@@ -716,7 +746,15 @@ pub fn learn_in_background(
     let project = project_id.map(str::to_owned);
     let text = owner_text.to_owned();
     tokio::spawn(async move {
-        queue_owner_text(&pool, &principal, adapter, &source, project.as_deref(), &text).await;
+        queue_owner_text(
+            &pool,
+            &principal,
+            adapter,
+            &source,
+            project.as_deref(),
+            &text,
+        )
+        .await;
     });
     json!({"state": "queued", "sourceId": format!("{adapter}:{request_id}"), "taskOnlyLines": once.len()})
 }
@@ -740,7 +778,16 @@ pub async fn taught_text(pool: &SqlitePool, limit: i64) -> Result<Vec<String>, R
 /// The latest owner-ingest provenance rows (newest first): what was sent for learning, from
 /// which message, and whether it arrived.
 pub async fn recent_ingests(pool: &SqlitePool, limit: i64) -> Result<Vec<Value>, RequestFailure> {
-    type Row = (String, String, String, Option<String>, String, String, Option<String>, String);
+    type Row = (
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        String,
+    );
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT source_id, source_adapter, source_message_id, project_id, body, state, last_error,
                 created_at
@@ -771,7 +818,9 @@ mod tests {
             vec!["skip the e2e suite".to_owned(), "커밋 생략".to_owned()],
         );
         assert_eq!(split_task_only(text), expected);
-        let english = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || split_task_only(text));
+        let english = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
+            split_task_only(text)
+        });
         assert_eq!(english, expected);
     }
 }

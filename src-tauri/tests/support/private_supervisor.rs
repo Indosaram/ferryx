@@ -13,7 +13,9 @@ pub async fn run(test_name: &str) -> bool {
         .prefix("a10-owner-")
         .tempdir_in(parent)
         .expect("private supervisor root");
-    for name in ["home", "data", "runtime", "sessions", "tmp", "config", "cache"] {
+    for name in [
+        "home", "data", "runtime", "sessions", "tmp", "config", "cache",
+    ] {
         std::fs::create_dir(root.path().join(name)).expect("private directory");
     }
     #[cfg(unix)]
@@ -25,8 +27,10 @@ pub async fn run(test_name: &str) -> bool {
         )
         .expect("private runtime directory permissions");
     }
-    let mut command = tokio::process::Command::new(std::env::current_exe().expect("test executable"));
-    command.args(["--exact", test_name, "--nocapture"])
+    let mut command =
+        tokio::process::Command::new(std::env::current_exe().expect("test executable"));
+    command
+        .args(["--exact", test_name, "--nocapture"])
         .env("FERRYX_PRIVATE_TEST", test_name)
         .env("HOME", root.path().join("home"))
         .env("FERRYX_DATA_DIR", root.path().join("data"))
@@ -51,6 +55,9 @@ pub async fn run(test_name: &str) -> bool {
         }
     };
     root.close().expect("remove private supervisor root");
-    assert!(status.success(), "private test {test_name} pid={pid} failed: {status}");
+    assert!(
+        status.success(),
+        "private test {test_name} pid={pid} failed: {status}"
+    );
     true
 }

@@ -59,7 +59,9 @@ fn pending_waiters() -> &'static Mutex<HashMap<String, Waiter>> {
 /// resolve before the waiter exists.
 pub fn expect(browser_id: &str) -> oneshot::Receiver<BrowserAdoption> {
     let (sender, receiver) = oneshot::channel();
-    pending_waiters().lock().insert(browser_id.to_string(), sender);
+    pending_waiters()
+        .lock()
+        .insert(browser_id.to_string(), sender);
     receiver
 }
 
@@ -158,7 +160,9 @@ mod tests {
         let receiver = expect("adoption-ack-times-out");
 
         assert!(
-            tokio::time::timeout(Duration::ZERO, receiver).await.is_err(),
+            tokio::time::timeout(Duration::ZERO, receiver)
+                .await
+                .is_err(),
             "an unanswered wait must surface as a timeout, not as a verdict"
         );
         assert!(

@@ -52,7 +52,8 @@ impl UpgradeRequest {
         let root = match p.get("root") {
             None | Some(Value::Null) => None,
             Some(root) => Some(PathBuf::from(
-                root.as_str().ok_or("INVALID_REQUEST: root must be a string")?,
+                root.as_str()
+                    .ok_or("INVALID_REQUEST: root must be a string")?,
             )),
         };
         if root.as_ref().is_some_and(|root| !root.is_absolute()) {
@@ -61,7 +62,9 @@ impl UpgradeRequest {
         let wait = p
             .get("waitMs")
             .and_then(Value::as_u64)
-            .map_or(UPGRADE_WAIT, |ms| Duration::from_millis(ms).min(UPGRADE_WAIT));
+            .map_or(UPGRADE_WAIT, |ms| {
+                Duration::from_millis(ms).min(UPGRADE_WAIT)
+            });
         preflight(&binary)?;
         Ok(Self { binary, root, wait })
     }
@@ -86,9 +89,7 @@ fn preflight(binary: &Path) -> Result<(), String> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10))
-            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -425,7 +426,8 @@ impl Runtime {
         stream: reactor::IpcStream,
         mux: Option<(String, Vec<u32>)>,
     ) {
-        self.reactor.adopt_carried(stream, Arc::downgrade(self), mux);
+        self.reactor
+            .adopt_carried(stream, Arc::downgrade(self), mux);
     }
 
     /// Answers the connection that asked for this upgrade, then serves it like any other.
@@ -533,13 +535,15 @@ pub(crate) fn fall_back(bytes: &[u8], state: &Path, reason: &str, handed_back: b
     if handed_back {
         return "the previous binary could not resume it either".into();
     }
-    let recorded = serde_json::from_slice::<Value>(bytes).ok().and_then(|state| {
-        Some((
-            PathBuf::from(state.get("previousBinary")?.as_str()?),
-            state.get("host")?.as_str()?.to_string(),
-            PathBuf::from(state.get("roots")?.get(0)?.get("root")?.as_str()?),
-        ))
-    });
+    let recorded = serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .and_then(|state| {
+            Some((
+                PathBuf::from(state.get("previousBinary")?.as_str()?),
+                state.get("host")?.as_str()?.to_string(),
+                PathBuf::from(state.get("roots")?.get(0)?.get("root")?.as_str()?),
+            ))
+        });
     let Some((binary, host, root)) = recorded else {
         return "it names no previous binary".into();
     };
@@ -644,7 +648,9 @@ pub(crate) fn resume(bytes: &[u8]) -> Result<Resumed, String> {
 }
 
 fn unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Resumed {
@@ -690,7 +696,8 @@ impl Resumed {
                 input_changed: Condvar::new(),
                 fd: adopt(session.fd),
             });
-            if let (Some(agent), Some(token), false) = (&agent, &session.agent_token, session.exited)
+            if let (Some(agent), Some(token), false) =
+                (&agent, &session.agent_token, session.exited)
             {
                 agent.register(&session.id, token, output.clone());
             }

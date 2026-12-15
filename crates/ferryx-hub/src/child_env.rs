@@ -257,13 +257,20 @@ pub fn build_child_path(
     {
         // Git for Windows exposes git through cmd/, but its POSIX tools live in
         // usr/bin/. Cron scripts and verifiers share this child PATH.
-        let git_tools: Vec<PathBuf> = entries.iter().filter_map(|dir| {
-            if !dir.join("git.exe").is_file() { return None; }
-            let tools = dir.parent()?.join("usr/bin");
-            tools.join("sh.exe").is_file().then_some(tools)
-        }).collect();
+        let git_tools: Vec<PathBuf> = entries
+            .iter()
+            .filter_map(|dir| {
+                if !dir.join("git.exe").is_file() {
+                    return None;
+                }
+                let tools = dir.parent()?.join("usr/bin");
+                tools.join("sh.exe").is_file().then_some(tools)
+            })
+            .collect();
         for dir in git_tools {
-            if !entries.contains(&dir) { entries.push(dir); }
+            if !entries.contains(&dir) {
+                entries.push(dir);
+            }
         }
     }
     std::env::join_paths(entries).unwrap_or_default()
@@ -398,7 +405,10 @@ mod tests {
         assert_eq!(with_cli_dir(bare.clone(), Some(app.path()), None), bare);
         script(app.path(), FERRYX_CLI, "exit 0");
         let joined = with_cli_dir(bare.clone(), Some(app.path()), None);
-        assert_eq!(split(&joined).last(), Some(&app.path().display().to_string()));
+        assert_eq!(
+            split(&joined).last(),
+            Some(&app.path().display().to_string())
+        );
         assert!(which_in(FERRYX_CLI, &joined).is_some());
         // A CLI already on the PATH keeps precedence.
         script(other.path(), FERRYX_CLI, "exit 0");

@@ -156,7 +156,8 @@ fn draft_roundtrip(update: bool) {
         serde_json::from_str::<Value>(&attachments.unwrap()).unwrap(),
         req["attachments"]
     );
-    let (email, _, needs_fetch) = ferryx_mail_core::services::email::get_email_from_db(&conn, id).unwrap();
+    let (email, _, needs_fetch) =
+        ferryx_mail_core::services::email::get_email_from_db(&conn, id).unwrap();
     assert!(!needs_fetch, "local draft must not fetch UID 0 from IMAP");
     let detail = serde_json::to_value(email).unwrap();
     assert_eq!(

@@ -251,6 +251,8 @@ pub fn refuse_unless_rollback(provider: &ProviderAdapter) -> Result<(), Provider
 pub fn refuse_unless_rollback_for(provider: &str) -> Result<(), ProviderRefusal> {
     match provider_adapter(provider) {
         Some(adapter) => refuse_unless_rollback(adapter),
-        None => Err(ProviderRefusal::UnknownProvider(provider.trim().to_string())),
+        None => Err(ProviderRefusal::UnknownProvider(
+            provider.trim().to_string(),
+        )),
     }
 }

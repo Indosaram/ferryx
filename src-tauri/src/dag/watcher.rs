@@ -228,7 +228,9 @@ async fn scan_and_emit(
         state.cache.clear();
     } else {
         let live_ids: HashSet<&str> = state.path_run_ids.values().map(String::as_str).collect();
-        state.cache.retain(|run_id, _| live_ids.contains(run_id.as_str()));
+        state
+            .cache
+            .retain(|run_id, _| live_ids.contains(run_id.as_str()));
     }
 
     for snapshot in snapshots {
@@ -237,7 +239,9 @@ async fn scan_and_emit(
             None => true,
         };
         if is_updated {
-            state.cache.insert(snapshot.run_id.clone(), snapshot.clone());
+            state
+                .cache
+                .insert(snapshot.run_id.clone(), snapshot.clone());
             if sink
                 .send((project_path.to_string(), snapshot))
                 .await
@@ -283,8 +287,7 @@ async fn run_watcher_loop_observed(
 
     hooks.event(if polling_mode { "polling" } else { "armed" });
     // Second pass: anything written while the watch was arming produced no event.
-    let (open, dir_present) =
-        scan_and_emit(&project_path, &root, &mut state, &sink, &hooks).await;
+    let (open, dir_present) = scan_and_emit(&project_path, &root, &mut state, &sink, &hooks).await;
     if !open {
         return;
     }
@@ -413,10 +416,7 @@ async fn run_watcher_loop_observed(
     }
 }
 
-pub fn spawn_dag_watcher(
-    project_path: PathBuf,
-    sink: TaggedSink,
-) -> tokio::task::JoinHandle<()> {
+pub fn spawn_dag_watcher(project_path: PathBuf, sink: TaggedSink) -> tokio::task::JoinHandle<()> {
     let tagged = project_path.to_string_lossy().to_string();
     tokio::spawn(async move {
         run_watcher_loop(tagged, project_path, sink).await;

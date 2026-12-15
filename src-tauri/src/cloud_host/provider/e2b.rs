@@ -219,7 +219,10 @@ impl E2bProvider {
             // `Content-Length: 0` is sent explicitly.
             request = request.header(reqwest::header::CONTENT_LENGTH, "0");
         }
-        let response = request.send().await.map_err(|error| transport_error(&error))?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| transport_error(&error))?;
         let status = response.status().as_u16();
         let next_token = response
             .headers()
@@ -227,8 +230,15 @@ impl E2bProvider {
             .and_then(|value| value.to_str().ok())
             .filter(|value| !value.is_empty())
             .map(str::to_string);
-        let body = response.text().await.map_err(|error| transport_error(&error))?;
-        Ok(ApiResponse { status, body, next_token })
+        let body = response
+            .text()
+            .await
+            .map_err(|error| transport_error(&error))?;
+        Ok(ApiResponse {
+            status,
+            body,
+            next_token,
+        })
     }
 
     /// The control-plane view of one sandbox, which is also where envd's access token comes from.
@@ -249,7 +259,9 @@ impl E2bProvider {
 
     /// Seconds, clamped to the 1-hour Hobby cap.
     fn ttl_seconds(ttl_seconds: Option<u64>) -> u64 {
-        ttl_seconds.unwrap_or(DEFAULT_TTL_SECONDS).clamp(60, MAX_TTL_SECONDS)
+        ttl_seconds
+            .unwrap_or(DEFAULT_TTL_SECONDS)
+            .clamp(60, MAX_TTL_SECONDS)
     }
 
     /// envd's base URL for one sandbox: the shared front door on E2B's own domains, the
@@ -294,7 +306,12 @@ impl SandboxProvider for E2bProvider {
         // dropped response must land on the same sandbox instead of a second billable one.
         let key = idempotency_key(&request.idempotency_key);
         let response = self
-            .call(reqwest::Method::POST, "/v2/sandboxes", Some(body), Some(&key))
+            .call(
+                reqwest::Method::POST,
+                "/v2/sandboxes",
+                Some(body),
+                Some(&key),
+            )
             .await?;
         match response.status {
             200 | 201 => {
@@ -340,14 +357,21 @@ impl SandboxProvider for E2bProvider {
     async fn resume(&self, sandbox_id: &str, ttl_seconds: Option<u64>) -> Result<(), SandboxError> {
         let path = format!("/v2/sandboxes/{sandbox_id}/connect");
         let body = json!({ "timeout": Self::ttl_seconds(ttl_seconds) });
-        let response = self.call(reqwest::Method::POST, &path, Some(body.clone()), None).await?;
+        let response = self
+            .call(reqwest::Method::POST, &path, Some(body.clone()), None)
+            .await?;
         match response.status {
             200 | 201 => Ok(()),
             // A snapshot taken while envd was unresponsive only resumes from disk.
-            409 if response.body.contains("sandbox_snapshot_guest_agent_unresponsive") => {
+            409 if response
+                .body
+                .contains("sandbox_snapshot_guest_agent_unresponsive") =>
+            {
                 let mut from_disk = body;
                 from_disk["memory"] = json!(false);
-                let retry = self.call(reqwest::Method::POST, &path, Some(from_disk), None).await?;
+                let retry = self
+                    .call(reqwest::Method::POST, &path, Some(from_disk), None)
+                    .await?;
                 match retry.status {
                     200 | 201 => Ok(()),
                     _ => Err(status_error(retry.status, &retry.body, "resume")),
@@ -412,9 +436,14 @@ impl SandboxProvider for E2bProvider {
             "stdin": false,
         });
         let payload = serde_json::to_vec(&body).map_err(|error| {
-            fatal("exec_encode_failed", format!("could not encode the exec request: {error}"))
+            fatal(
+                "exec_encode_failed",
+                format!("could not encode the exec request: {error}"),
+            )
         })?;
-        let envd_deadline_ms = bound.saturating_add(ENVD_DEADLINE_GRACE_SECONDS).saturating_mul(1_000);
+        let envd_deadline_ms = bound
+            .saturating_add(ENVD_DEADLINE_GRACE_SECONDS)
+            .saturating_mul(1_000);
         let mut request = self
             .client
             .post(format!("{base}/process.Process/Start"))
@@ -423,7 +452,9 @@ impl SandboxProvider for E2bProvider {
             .header("E2b-Sandbox-Id", sandbox_id)
             .header("E2b-Sandbox-Port", ENVD_PORT.to_string())
             .header("Connect-Timeout-Ms", envd_deadline_ms.to_string())
-            .timeout(Duration::from_secs(bound.saturating_add(EXEC_CLIENT_GRACE_SECONDS)))
+            .timeout(Duration::from_secs(
+                bound.saturating_add(EXEC_CLIENT_GRACE_SECONDS),
+            ))
             .body(encode_envelope(0, &payload));
         if let Some(token) = detail.envd_access_token.as_deref() {
             request = request.header("X-Access-Token", token);
@@ -479,7 +510,10 @@ impl SandboxProvider for E2bProvider {
                         stderr.extend_from_slice(&bytes);
                         check_output_cap(stdout.len() + stderr.len())?;
                     }
-                    Event::End { exit_code: code, error } => {
+                    Event::End {
+                        exit_code: code,
+                        error,
+                    } => {
                         exit_code = code;
                         if let Some(error) = error {
                             stderr.extend_from_slice(error.as_bytes());
@@ -542,7 +576,10 @@ impl SandboxProvider for E2bProvider {
         if let Some(access) = detail.envd_access_token.as_deref() {
             request = request.header("X-Access-Token", access);
         }
-        let response = request.send().await.map_err(|error| transport_error(&error))?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| transport_error(&error))?;
         let status = response.status().as_u16();
         if status != 200 && status != 201 {
             let body = response.text().await.unwrap_or_default();
@@ -551,7 +588,9 @@ impl SandboxProvider for E2bProvider {
         // envd's upload has no mode field, so the mode is applied right after, in one one-shot
         // exec. Only the filename travels there; the content is already on disk. This also fixes
         // up an upload onto a path that already existed, whose old mode envd keeps.
-        let chmod = self.exec(sandbox_id, &chmod_command(path, mode), 60).await?;
+        let chmod = self
+            .exec(sandbox_id, &chmod_command(path, mode), 60)
+            .await?;
         if chmod.exit_code == Some(0) {
             Ok(())
         } else {
@@ -571,9 +610,7 @@ impl SandboxProvider for E2bProvider {
         let mut listed = Vec::new();
         let mut next: Option<String> = None;
         for _ in 0..MAX_LIST_PAGES {
-            let mut path = format!(
-                "/v2/sandboxes?state=running,paused&limit={LIST_PAGE_LIMIT}"
-            );
+            let mut path = format!("/v2/sandboxes?state=running,paused&limit={LIST_PAGE_LIMIT}");
             if let Some(token) = next.as_deref() {
                 path.push_str("&nextToken=");
                 path.push_str(&query_encode(token));
@@ -679,9 +716,12 @@ impl EnvelopeDecoder {
             return None;
         }
         let flags = self.buffer[0];
-        let length =
-            u32::from_be_bytes([self.buffer[1], self.buffer[2], self.buffer[3], self.buffer[4]])
-                as usize;
+        let length = u32::from_be_bytes([
+            self.buffer[1],
+            self.buffer[2],
+            self.buffer[3],
+            self.buffer[4],
+        ]) as usize;
         if self.buffer.len() < 5 + length {
             return None;
         }
@@ -705,7 +745,10 @@ enum Event {
     Start,
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
-    End { exit_code: Option<i32>, error: Option<String> },
+    End {
+        exit_code: Option<i32>,
+        error: Option<String>,
+    },
     KeepAlive,
     Unknown,
 }
@@ -736,7 +779,9 @@ fn parse_event(payload: &[u8]) -> Result<Event, SandboxError> {
         return Ok(Event::KeepAlive);
     }
     if let Some(end) = event.get("end") {
-        let exited = field(end, &["exited"]).and_then(Value::as_bool).unwrap_or(true);
+        let exited = field(end, &["exited"])
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let status = field(end, &["status"]).and_then(Value::as_str);
         // Live envd 0.2.9 omits `exitCode` when the code is 0 and reports it only inside
         // `status` ("exit status 0"); a non-zero code arrives in both fields. Read `exitCode`
@@ -752,7 +797,10 @@ fn parse_event(payload: &[u8]) -> Result<Event, SandboxError> {
             .filter(|text| status_exit_code(text).is_none())
             .map(str::to_string);
         // `exited: false` is a process killed by a signal: it ended without an exit code.
-        return Ok(Event::End { exit_code: if exited { code } else { None }, error });
+        return Ok(Event::End {
+            exit_code: if exited { code } else { None },
+            error,
+        });
     }
     Ok(Event::Unknown)
 }
@@ -764,8 +812,14 @@ fn stream_error(payload: &[u8]) -> Option<SandboxError> {
     if error.is_null() {
         return None;
     }
-    let code = error.get("code").and_then(Value::as_str).unwrap_or("stream_error");
-    let message = error.get("message").and_then(Value::as_str).unwrap_or("stream failed");
+    let code = error
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("stream_error");
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("stream failed");
     Some(SandboxError::new(
         connect_kind(code),
         PROVIDER,
@@ -805,7 +859,12 @@ fn status_exit_code(status: &str) -> Option<i64> {
 }
 
 fn timed_out() -> ExecResult {
-    ExecResult { exit_code: None, stdout: String::new(), stderr: String::new(), timed_out: true }
+    ExecResult {
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        timed_out: true,
+    }
 }
 
 /// A run whose bound expired after it had already produced output: `timeout` killed it, and the
@@ -828,7 +887,9 @@ fn field<'a>(value: &'a Value, names: &[&str]) -> Option<&'a Value> {
 
 fn decode_bytes(encoded: &str) -> Vec<u8> {
     // protojson carries `bytes` as base64; a payload that is not base64 is taken literally.
-    BASE64.decode(encoded).unwrap_or_else(|_| encoded.as_bytes().to_vec())
+    BASE64
+        .decode(encoded)
+        .unwrap_or_else(|_| encoded.as_bytes().to_vec())
 }
 
 fn parse_json<T: for<'de> Deserialize<'de>>(body: &str, call: &str) -> Result<T, SandboxError> {
@@ -844,7 +905,13 @@ fn parse_json<T: for<'de> Deserialize<'de>>(body: &str, call: &str) -> Result<T,
 fn idempotency_key(raw: &str) -> String {
     let mut key: String = raw
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect();
     key.truncate(255);
     if key.is_empty() {
@@ -872,11 +939,14 @@ fn chmod_command(path: &str, mode: u32) -> String {
 /// A path that can be an operand of `chmod` inside single quotes without escaping.
 fn ensure_quotable(path: &str) -> Result<(), SandboxError> {
     if !path.starts_with('/') {
-        return Err(config("path_not_absolute", "write_file needs an absolute path"));
+        return Err(config(
+            "path_not_absolute",
+            "write_file needs an absolute path",
+        ));
     }
-    let safe = path
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | '@' | ':' | ','));
+    let safe = path.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | '@' | ':' | ',')
+    });
     if !safe {
         return Err(config(
             "path_not_quotable",
@@ -938,7 +1008,12 @@ fn envd_status_error(status: u16, body: &str, call: &str) -> SandboxError {
         429 | 502 | 503 | 504 => ErrorKind::Retryable,
         _ => ErrorKind::Fatal,
     };
-    SandboxError::new(kind, PROVIDER, code, format!("{call}: HTTP {status}: {detail}"))
+    SandboxError::new(
+        kind,
+        PROVIDER,
+        code,
+        format!("{call}: HTTP {status}: {detail}"),
+    )
 }
 
 /// Map an HTTP status onto a stable token for the failures E2B sends as `{"code":<number>}`.
@@ -990,13 +1065,19 @@ fn status_error(status: u16, body: &str, call: &str) -> SandboxError {
         (_, "idempotency_request_mismatch") => ErrorKind::Conflict,
         (409, _) => ErrorKind::Conflict,
         // A node refusing a create this time is worth another try; a placement timeout too.
-        (_, "sandbox_capacity_unavailable" | "sandbox_placement_timeout" | "sandbox_create_failed") => {
-            ErrorKind::Retryable
-        }
+        (
+            _,
+            "sandbox_capacity_unavailable" | "sandbox_placement_timeout" | "sandbox_create_failed",
+        ) => ErrorKind::Retryable,
         (429 | 500..=599, _) => ErrorKind::Retryable,
         _ => ErrorKind::Fatal,
     };
-    SandboxError::new(kind, PROVIDER, code, format!("{call}: HTTP {status}: {detail}"))
+    SandboxError::new(
+        kind,
+        PROVIDER,
+        code,
+        format!("{call}: HTTP {status}: {detail}"),
+    )
 }
 
 fn transport_error(error: &reqwest::Error) -> SandboxError {
@@ -1006,7 +1087,12 @@ fn transport_error(error: &reqwest::Error) -> SandboxError {
         ErrorKind::Fatal
     };
     // Never include the request in the message: the header carries the API key.
-    SandboxError::new(kind, PROVIDER, "transport", format!("request failed: {error}"))
+    SandboxError::new(
+        kind,
+        PROVIDER,
+        "transport",
+        format!("request failed: {error}"),
+    )
 }
 
 #[cfg(test)]
@@ -1025,8 +1111,9 @@ mod tests {
         include_str!("../../../tests/fixtures/cloud_host/e2b/error_404.json");
     const ERROR_401_FIXTURE: &str =
         include_str!("../../../tests/fixtures/cloud_host/e2b/error_401.json");
-    const ERROR_IN_PROGRESS_FIXTURE: &str =
-        include_str!("../../../tests/fixtures/cloud_host/e2b/error_409_idempotency_in_progress.json");
+    const ERROR_IN_PROGRESS_FIXTURE: &str = include_str!(
+        "../../../tests/fixtures/cloud_host/e2b/error_409_idempotency_in_progress.json"
+    );
     const EXEC_STREAM_FIXTURE: &str =
         include_str!("../../../tests/fixtures/cloud_host/e2b/exec_stream.b64");
 
@@ -1040,7 +1127,10 @@ mod tests {
     fn running_is_ready_and_paused_is_stopped() {
         let running: SandboxDetail = parse_json(GET_RUNNING_FIXTURE, "get").expect("running");
         assert_eq!(running.state.as_deref(), Some("running"));
-        assert_eq!(running.envd_access_token.as_deref(), Some("envd-token-for-fixture"));
+        assert_eq!(
+            running.envd_access_token.as_deref(),
+            Some("envd-token-for-fixture")
+        );
         assert_eq!(running.domain.as_deref(), Some("e2b.app"));
 
         let paused: SandboxDetail = parse_json(GET_PAUSED_FIXTURE, "get").expect("paused");
@@ -1050,8 +1140,10 @@ mod tests {
     #[test]
     fn list_rows_keep_their_state_name_and_start_time() {
         let page: Vec<ListedSandboxWire> = parse_json(LIST_FIXTURE, "list").expect("list");
-        let listed: Vec<ListedSandbox> =
-            page.into_iter().map(ListedSandboxWire::into_listed).collect();
+        let listed: Vec<ListedSandbox> = page
+            .into_iter()
+            .map(ListedSandboxWire::into_listed)
+            .collect();
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].sandbox_id, "ijbv0q9onfnyqm60c1doo");
         assert_eq!(listed[0].state, SandboxState::Ready);
@@ -1078,9 +1170,17 @@ mod tests {
         // Live 2026-11-22: neither 401 nor 404 carries `error_code`; both are
         // `{"code":<number>,"message":"..."}`. Reading only `error_code` used to leave every
         // real failure at `http_error`, which matches nothing in E2B's docs.
-        assert_eq!(status_error(404, ERROR_404_FIXTURE, "get").provider_code, "not_found");
-        assert_eq!(status_error(401, ERROR_401_FIXTURE, "get").provider_code, "unauthorized");
-        assert!(status_error(404, ERROR_404_FIXTURE, "get").message.contains("doesn't exist"));
+        assert_eq!(
+            status_error(404, ERROR_404_FIXTURE, "get").provider_code,
+            "not_found"
+        );
+        assert_eq!(
+            status_error(401, ERROR_401_FIXTURE, "get").provider_code,
+            "unauthorized"
+        );
+        assert!(status_error(404, ERROR_404_FIXTURE, "get")
+            .message
+            .contains("doesn't exist"));
 
         // A symbolic `error_code`, when the provider does send one, still wins.
         assert_eq!(
@@ -1088,7 +1188,10 @@ mod tests {
             "idempotency_in_progress"
         );
         // An unknown non-JSON body names its status instead of degrading to `http_error`.
-        assert_eq!(status_error(400, "not json", "create").provider_code, "bad_request");
+        assert_eq!(
+            status_error(400, "not json", "create").provider_code,
+            "bad_request"
+        );
         assert_eq!(status_error(503, "", "list").provider_code, "unavailable");
     }
 
@@ -1109,7 +1212,10 @@ mod tests {
 
     impl Recorded {
         fn header(&self, name: &str) -> Option<&str> {
-            self.headers.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
+            self.headers
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
         }
     }
 
@@ -1131,7 +1237,10 @@ mod tests {
                 let headers = headers
                     .iter()
                     .map(|(name, value)| {
-                        (name.as_str().to_string(), value.to_str().unwrap_or("<binary>").to_string())
+                        (
+                            name.as_str().to_string(),
+                            value.to_str().unwrap_or("<binary>").to_string(),
+                        )
                     })
                     .collect();
                 seen.lock().await.push(Recorded {
@@ -1169,12 +1278,17 @@ mod tests {
                 )
                 .with_state(seen.clone());
 
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
             let addr = listener.local_addr().expect("addr");
             tokio::spawn(async move {
                 let _ = axum::serve(listener, app).await;
             });
-            Self { base: format!("http://{addr}"), seen }
+            Self {
+                base: format!("http://{addr}"),
+                seen,
+            }
         }
 
         async fn calls(&self) -> Vec<Recorded> {
@@ -1183,7 +1297,8 @@ mod tests {
     }
 
     fn provider_for(base: &str) -> E2bProvider {
-        let mut provider = E2bProvider::new(Some("account-key".into()), "base".into(), "e2b.app".into());
+        let mut provider =
+            E2bProvider::new(Some("account-key".into()), "base".into(), "e2b.app".into());
         provider.api_base = base.to_string();
         provider.envd_base = Some(base.to_string());
         provider
@@ -1218,7 +1333,10 @@ mod tests {
         let fake = FakeE2b::start(reply, axum::http::StatusCode::OK).await;
         let provider = provider_for(&fake.base);
 
-        let result = provider.exec("fx-sbx-1", "sleep 120", 3).await.expect("exec");
+        let result = provider
+            .exec("fx-sbx-1", "sleep 120", 3)
+            .await
+            .expect("exec");
 
         // 124 is coreutils `timeout`'s own code for an expired bound: a timed-out run, and the
         // output captured before the overrun is kept.
@@ -1227,7 +1345,10 @@ mod tests {
         assert_eq!(result.stdout, "ab");
 
         let calls = fake.calls().await;
-        let start = calls.iter().find(|call| call.uri == "/process.Process/Start").expect("a start call");
+        let start = calls
+            .iter()
+            .find(|call| call.uri == "/process.Process/Start")
+            .expect("a start call");
 
         // The bound is enforced in the sandbox, not by dropping the client future.
         let payload = envelope_payload(&start.body);
@@ -1240,7 +1361,10 @@ mod tests {
         // otherwise a TERM-ignoring command is reported as a signal death, not a timeout.
         assert!(script.contains("[ \"$status\" = 137 ]"), "{script}");
         assert!(script.contains("exit 124"), "{script}");
-        assert!(script.contains("exec /bin/sh -c \"$2\""), "no-coreutils fallback: {script}");
+        assert!(
+            script.contains("exec /bin/sh -c \"$2\""),
+            "no-coreutils fallback: {script}"
+        );
         // The caller's command is an argument, never spliced into the script; `$0` is the wrapper's
         // own name, so `$1` and `$2` are the bound and the command.
         assert_eq!(args[2], "fx-exec");
@@ -1255,7 +1379,10 @@ mod tests {
             .expect("connect-timeout-ms")
             .parse()
             .expect("a number of ms");
-        assert!(deadline >= 18_000, "envd must outlive the SIGKILL by a wide margin: {deadline}");
+        assert!(
+            deadline >= 18_000,
+            "envd must outlive the SIGKILL by a wide margin: {deadline}"
+        );
         assert!(payload["stdin"] == json!(false));
     }
 
@@ -1281,9 +1408,15 @@ mod tests {
             .await
             .expect("a bound that expired is a result, not an error");
 
-        assert!(result.timed_out, "the bound expired; the caller must see it: {result:?}");
+        assert!(
+            result.timed_out,
+            "the bound expired; the caller must see it: {result:?}"
+        );
         assert_eq!(result.exit_code, None);
-        assert_eq!(result.stdout, "partial", "output captured before the overrun is kept");
+        assert_eq!(
+            result.stdout, "partial",
+            "output captured before the overrun is kept"
+        );
     }
 
     #[test]
@@ -1296,11 +1429,15 @@ mod tests {
             DEADLINE_EXCEEDED
         );
         assert_eq!(
-            stream_error(br#"{"error":{"code":"not_found"}}"#).expect("an error").kind,
+            stream_error(br#"{"error":{"code":"not_found"}}"#)
+                .expect("an error")
+                .kind,
             ErrorKind::NotFound
         );
         assert_eq!(
-            stream_error(br#"{"error":{"code":"unavailable"}}"#).expect("an error").kind,
+            stream_error(br#"{"error":{"code":"unavailable"}}"#)
+                .expect("an error")
+                .kind,
             ErrorKind::Retryable
         );
     }
@@ -1311,7 +1448,10 @@ mod tests {
         let fake = FakeE2b::start(reply, axum::http::StatusCode::OK).await;
         let provider = provider_for(&fake.base);
 
-        let result = provider.exec("fx-sbx-1", "echo hi; exit 7", 30).await.expect("exec");
+        let result = provider
+            .exec("fx-sbx-1", "echo hi; exit 7", 30)
+            .await
+            .expect("exec");
         assert!(!result.timed_out);
         assert_eq!(result.exit_code, Some(7));
         assert_eq!(result.stdout, "hi\n");
@@ -1342,7 +1482,11 @@ mod tests {
             .iter()
             .find(|call| call.method == "POST" && call.uri.starts_with("/files"))
             .expect("upload");
-        assert_eq!(upload.header("x-api-key"), None, "the account key must not reach envd");
+        assert_eq!(
+            upload.header("x-api-key"),
+            None,
+            "the account key must not reach envd"
+        );
         assert_eq!(upload.header("x-access-token"), Some("envd-token"));
         assert_eq!(upload.header("e2b-sandbox-id"), Some("fx-sbx-1"));
 
@@ -1367,9 +1511,11 @@ mod tests {
 
     #[test]
     fn a_capacity_refusal_from_a_node_is_retryable() {
-        let body = r#"{"code":500,"error_code":"sandbox_capacity_unavailable","message":"no node"}"#;
+        let body =
+            r#"{"code":500,"error_code":"sandbox_capacity_unavailable","message":"no node"}"#;
         assert_eq!(status_error(500, body, "create").kind, ErrorKind::Retryable);
-        let body = r#"{"code":400,"error_code":"idempotency_request_mismatch","message":"differs"}"#;
+        let body =
+            r#"{"code":400,"error_code":"idempotency_request_mismatch","message":"differs"}"#;
         assert_eq!(status_error(409, body, "create").kind, ErrorKind::Conflict);
     }
 
@@ -1379,7 +1525,9 @@ mod tests {
         assert_eq!(idempotency_key(""), "fx");
         let long = idempotency_key(&"a".repeat(400));
         assert_eq!(long.len(), 255);
-        assert!(long.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
+        assert!(long
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
     }
 
     #[test]
@@ -1405,7 +1553,9 @@ mod tests {
 
     #[test]
     fn the_recorded_exec_stream_parses_into_one_bounded_result() {
-        let raw = BASE64.decode(EXEC_STREAM_FIXTURE.trim()).expect("fixture is base64");
+        let raw = BASE64
+            .decode(EXEC_STREAM_FIXTURE.trim())
+            .expect("fixture is base64");
         let mut decoder = EnvelopeDecoder::default();
         decoder.push(&raw);
         let mut stdout = Vec::new();
@@ -1420,7 +1570,10 @@ mod tests {
             match parse_event(&payload).expect("event") {
                 Event::Stdout(bytes) => stdout.extend_from_slice(&bytes),
                 Event::Stderr(bytes) => stderr.extend_from_slice(&bytes),
-                Event::End { exit_code: code, error } => {
+                Event::End {
+                    exit_code: code,
+                    error,
+                } => {
                     exit_code = code;
                     assert!(error.is_none());
                     ended = true;
@@ -1436,7 +1589,9 @@ mod tests {
 
     #[test]
     fn the_recorded_stream_ends_without_a_stream_error() {
-        let raw = BASE64.decode(EXEC_STREAM_FIXTURE.trim()).expect("fixture is base64");
+        let raw = BASE64
+            .decode(EXEC_STREAM_FIXTURE.trim())
+            .expect("fixture is base64");
         let mut decoder = EnvelopeDecoder::default();
         decoder.push(&raw);
         let mut seen_end = false;
@@ -1447,7 +1602,10 @@ mod tests {
             }
             seen_end |= matches!(parse_event(&payload).expect("event"), Event::End { .. });
         }
-        assert!(seen_end, "a stream without an end event and without a closing envelope is a bug");
+        assert!(
+            seen_end,
+            "a stream without an end event and without a closing envelope is a bug"
+        );
     }
 
     #[test]
@@ -1484,7 +1642,10 @@ mod tests {
         match event {
             Event::End { exit_code, error } => {
                 assert_eq!(exit_code, Some(7));
-                assert_eq!(error, None, "an exit status line is not the program's stderr");
+                assert_eq!(
+                    error, None,
+                    "an exit status line is not the program's stderr"
+                );
             }
             _ => panic!("expected an end event"),
         }
@@ -1525,22 +1686,31 @@ mod tests {
     fn write_file_paths_must_be_absolute_and_quotable() {
         assert!(ensure_quotable("/home/user/.fx-test").is_ok());
         assert_eq!(
-            ensure_quotable("relative/.fx-test").expect_err("relative").provider_code,
+            ensure_quotable("relative/.fx-test")
+                .expect_err("relative")
+                .provider_code,
             "path_not_absolute"
         );
         assert_eq!(
-            ensure_quotable("/home/user/it's").expect_err("quote").provider_code,
+            ensure_quotable("/home/user/it's")
+                .expect_err("quote")
+                .provider_code,
             "path_not_quotable"
         );
         assert_eq!(
-            ensure_quotable("/home/user/a b").expect_err("space").provider_code,
+            ensure_quotable("/home/user/a b")
+                .expect_err("space")
+                .provider_code,
             "path_not_quotable"
         );
     }
 
     #[test]
     fn the_chmod_command_carries_only_the_name() {
-        assert_eq!(chmod_command("/home/user/.fx-test", 0o600), "chmod 0600 -- '/home/user/.fx-test'");
+        assert_eq!(
+            chmod_command("/home/user/.fx-test", 0o600),
+            "chmod 0600 -- '/home/user/.fx-test'"
+        );
         assert_eq!(format_mode(0o600), "0600");
         assert_eq!(format_mode(0o644), "0644");
     }
@@ -1572,7 +1742,10 @@ mod tests {
     #[tokio::test]
     async fn a_call_without_a_key_reports_config() {
         let provider = E2bProvider::without_token();
-        let error = provider.get("ijbv0q9onfnyqm60c1doo").await.expect_err("no key");
+        let error = provider
+            .get("ijbv0q9onfnyqm60c1doo")
+            .await
+            .expect_err("no key");
         assert_eq!(error.kind, ErrorKind::Config);
         assert_eq!(error.provider_code, "missing_token");
     }
@@ -1581,7 +1754,10 @@ mod tests {
     fn envd_uses_the_shared_front_door_on_e2b_domains_and_a_per_sandbox_host_otherwise() {
         let provider = E2bProvider::without_token();
         assert_eq!(provider.envd_base("sbx1", None), "https://sandbox.e2b.app");
-        assert_eq!(provider.envd_base("sbx1", Some("e2b.app")), "https://sandbox.e2b.app");
+        assert_eq!(
+            provider.envd_base("sbx1", Some("e2b.app")),
+            "https://sandbox.e2b.app"
+        );
         assert_eq!(
             provider.envd_base("sbx1", Some("example.internal")),
             "https://49983-sbx1.example.internal"
@@ -1674,7 +1850,10 @@ mod tests {
     async fn live_a_timed_out_exec_leaves_no_process_behind() {
         with_live_sandbox("timeout", |provider, id| async move {
             let started = std::time::Instant::now();
-            let result = provider.exec(&id, "sleep 120; echo LATE", 3).await.expect("exec");
+            let result = provider
+                .exec(&id, "sleep 120; echo LATE", 3)
+                .await
+                .expect("exec");
             let elapsed = started.elapsed();
             println!(
                 "timed_out={} exit={:?} stdout={:?} stderr={:?} in {elapsed:?}",
@@ -1682,7 +1861,10 @@ mod tests {
             );
             assert!(result.timed_out, "the 3 s bound did not expire");
             assert_eq!(result.exit_code, None);
-            assert!(!result.stdout.contains("LATE"), "the command outlived its bound");
+            assert!(
+                !result.stdout.contains("LATE"),
+                "the command outlived its bound"
+            );
 
             // The bound must be enforced inside the sandbox, so nothing is left running. Poll a
             // little: the kill is asynchronous to the end event that ended the stream.
@@ -1720,9 +1902,15 @@ mod tests {
                 "timed_out={} exit={:?} stdout={:?} in {elapsed:?}",
                 result.timed_out, result.exit_code, result.stdout
             );
-            assert!(result.timed_out, "a TERM-ignoring command must still report a timeout");
+            assert!(
+                result.timed_out,
+                "a TERM-ignoring command must still report a timeout"
+            );
             assert_eq!(result.exit_code, None);
-            assert!(result.stdout.contains("START"), "output before the overrun is kept");
+            assert!(
+                result.stdout.contains("START"),
+                "output before the overrun is kept"
+            );
             assert!(
                 elapsed < std::time::Duration::from_secs(30),
                 "the run must stop near its bound, took {elapsed:?}"
@@ -1780,7 +1968,10 @@ mod tests {
     #[ignore = "live: creates a billable E2B sandbox; needs E2B_API_KEY"]
     async fn live_exec_bounds_exit_codes_and_output() {
         with_live_sandbox("codes", |provider, id| async move {
-            let seven = provider.exec(&id, "echo hi; exit 7", 30).await.expect("exit 7");
+            let seven = provider
+                .exec(&id, "echo hi; exit 7", 30)
+                .await
+                .expect("exit 7");
             assert_eq!(seven.exit_code, Some(7));
             assert!(!seven.timed_out);
             assert_eq!(seven.stdout.trim(), "hi");
@@ -1788,7 +1979,10 @@ mod tests {
             // A signal death is not a timeout. Under the wrapper a `kill -KILL $$` reaches the
             // inner `/bin/sh` as rc 137, which is not 124, so it stays an ordinary signal exit and
             // its code is reported untouched: the caller sees the death, not a fabricated timeout.
-            let killed = provider.exec(&id, "kill -KILL $$", 30).await.expect("sigkill");
+            let killed = provider
+                .exec(&id, "kill -KILL $$", 30)
+                .await
+                .expect("sigkill");
             assert!(!killed.timed_out, "a signal death is not a timeout");
             assert_eq!(killed.exit_code, Some(137));
 
@@ -1804,7 +1998,10 @@ mod tests {
             // is EMPTY here was wrong: the helper's own sandbox is running at this moment.
             let rows = provider.list().await.expect("list");
             let ids: Vec<&str> = rows.iter().map(|row| row.sandbox_id.as_str()).collect();
-            assert!(ids.contains(&id.as_str()), "the list did not surface {id}: {ids:?}");
+            assert!(
+                ids.contains(&id.as_str()),
+                "the list did not surface {id}: {ids:?}"
+            );
         })
         .await;
     }

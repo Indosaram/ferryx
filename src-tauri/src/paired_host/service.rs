@@ -263,15 +263,15 @@ mod native_transport_tests {
     }
 }
 
+use super::direct_connect::stop_direct;
+use super::direct_route::GLOBAL_DIRECT_ROUTES;
 use super::inventory::{
     self, ExternalChange, GrantScope, HostView, Inventory, InventoryError, LegacyCredential,
     MigrationReceipt, Pairing,
 };
-use super::direct_connect::stop_direct;
 use super::reachability::{
     now_ms, HostReachability, ReachabilityBook, ReachabilitySink, ReachabilityState,
 };
-use super::direct_route::GLOBAL_DIRECT_ROUTES;
 use crate::scoped_contracts::Epoch;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
@@ -397,7 +397,14 @@ struct Owner {
     loopback_http: bool,
 }
 #[cfg(test)]
-type VerificationGate = Arc<Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>>;
+type VerificationGate = Arc<
+    Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+>;
 
 #[derive(Clone)]
 pub struct PairedHostService {
@@ -450,48 +457,88 @@ impl PairedHostService {
         self.event_sink = Some(sink);
     }
     pub fn set_platform_sink(&self, sink: PlatformSink) {
-        *self.platform_sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sink);
+        *self
+            .platform_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sink);
     }
 
-    pub async fn record_platform(&self, host_id: String, generation: Epoch, platform: Platform) -> bool {
-        self.update_platform(host_id, generation, platform, false).await
+    pub async fn record_platform(
+        &self,
+        host_id: String,
+        generation: Epoch,
+        platform: Platform,
+    ) -> bool {
+        self.update_platform(host_id, generation, platform, false)
+            .await
     }
 
-    pub async fn seed_platform_if_absent(&self, host_id: String, generation: Epoch, platform: Platform) -> bool {
-        self.update_platform(host_id, generation, platform, true).await
+    pub async fn seed_platform_if_absent(
+        &self,
+        host_id: String,
+        generation: Epoch,
+        platform: Platform,
+    ) -> bool {
+        self.update_platform(host_id, generation, platform, true)
+            .await
     }
 
-    async fn update_platform(&self, host_id: String, generation: Epoch, platform: Platform, seed: bool) -> bool {
+    async fn update_platform(
+        &self,
+        host_id: String,
+        generation: Epoch,
+        platform: Platform,
+        seed: bool,
+    ) -> bool {
         let book = Arc::clone(&self.platform);
         let sink = Arc::clone(&self.platform_sink);
         self.run(move |store| {
             store.read_verified(&host_id, generation)?;
             let mut book = book.lock().map_err(|_| InventoryError::Unavailable)?;
             // A repeated observation refreshes the timestamp but does not emit another event.
-            let changed = book.get(&host_id, generation).is_none_or(|entry| entry.platform != platform);
+            let changed = book
+                .get(&host_id, generation)
+                .is_none_or(|entry| entry.platform != platform);
             let updated_at_ms = book
                 .get(&host_id, generation)
                 .map_or_else(now_ms, |current| current.updated_at_ms.max(now_ms()));
-            let entry = HostPlatformView { host_id, generation, platform, updated_at_ms };
-            let inserted = if seed { book.seed_if_absent(entry.clone()) } else { book.record_probe(entry.clone()) };
+            let entry = HostPlatformView {
+                host_id,
+                generation,
+                platform,
+                updated_at_ms,
+            };
+            let inserted = if seed {
+                book.seed_if_absent(entry.clone())
+            } else {
+                book.record_probe(entry.clone())
+            };
             if inserted && changed {
-                let callback = sink.lock().map_err(|_| InventoryError::Unavailable)?.clone();
+                let callback = sink
+                    .lock()
+                    .map_err(|_| InventoryError::Unavailable)?
+                    .clone();
                 if let Some(callback) = callback {
                     callback(entry);
                 }
             }
             Ok(inserted)
-        }).await.unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false)
     }
 
     pub async fn platform_list(&self) -> Result<Vec<HostPlatformView>> {
         let book = Arc::clone(&self.platform);
         self.run(move |store| {
             let book = book.lock().map_err(|_| InventoryError::Unavailable)?;
-            Ok(store.list().into_iter().filter_map(|host| {
-                book.get(&host.host_id, host.generation).cloned()
-            }).collect())
-        }).await
+            Ok(store
+                .list()
+                .into_iter()
+                .filter_map(|host| book.get(&host.host_id, host.generation).cloned())
+                .collect())
+        })
+        .await
     }
     /// Receives one `HostReachability` per state change (never for a repeated state).
     pub fn set_reachability_sink(&mut self, sink: ReachabilitySink) {
@@ -551,7 +598,9 @@ impl PairedHostService {
                 .map(|host| {
                     book.get(&host.host_id, host.generation)
                         .cloned()
-                        .unwrap_or_else(|| HostReachability::checking(host.host_id, host.generation))
+                        .unwrap_or_else(|| {
+                            HostReachability::checking(host.host_id, host.generation)
+                        })
                 })
                 .collect())
         })
@@ -566,7 +615,8 @@ impl PairedHostService {
         self.authority_changes.subscribe()
     }
     fn authority_changed(&self, host: &str) {
-        self.authority_changes.send_modify(|event| *event = (event.0.wrapping_add(1), host.to_owned()));
+        self.authority_changes
+            .send_modify(|event| *event = (event.0.wrapping_add(1), host.to_owned()));
     }
     /// Test/audit hook: whether a production event sink was installed.
     pub fn has_event_sink(&self) -> bool {
@@ -631,7 +681,12 @@ impl PairedHostService {
             .await
     }
     #[cfg(test)]
-    pub(crate) fn test_hold_verification(&self) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+    pub(crate) fn test_hold_verification(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
         let (entered, observed) = tokio::sync::oneshot::channel();
         let (release, held) = tokio::sync::oneshot::channel();
         *self.verification_gate.lock().unwrap() = Some((entered, held));
@@ -751,7 +806,9 @@ impl PairedHostService {
         .ok()
         .flatten()
     }
-    pub(crate) async fn paired_machine_epochs(&self) -> Result<std::collections::BTreeMap<String, String>> {
+    pub(crate) async fn paired_machine_epochs(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
         self.run(|store| Ok(store.paired_machine_epochs())).await
     }
     /// Records the origins `host_id` reported for itself, under the generation that observed them.
@@ -837,7 +894,7 @@ impl PairedHostService {
             platform.remove(&host_id);
             Ok(())
         })
-            .await?;
+        .await?;
         // Synchronously drop the forgotten credential's direct worker and route.
         stop_direct(&GLOBAL_DIRECT_ROUTES, &host_id_clone, expected.0);
         super::relay_mux::evict_host(&host_id_clone);
@@ -999,7 +1056,10 @@ impl PairedHostService {
         origin: &str,
         machine: &str,
         token: &str,
-    ) -> Result<(GrantScope, Vec<crate::paired_host::inventory::PublishedOrigin>)> {
+    ) -> Result<(
+        GrantScope,
+        Vec<crate::paired_host::inventory::PublishedOrigin>,
+    )> {
         if token.is_empty() || token.len() > 8192 || !token.bytes().all(|b| (33..=126).contains(&b))
         {
             return Err(ServiceError::invalid());
@@ -1039,7 +1099,12 @@ impl PairedHostService {
             })??;
         // The authenticate round-trip just reached the host.
         if self
-            .record_reachability(host.host_id.clone(), host.generation, ReachabilityState::Online, None)
+            .record_reachability(
+                host.host_id.clone(),
+                host.generation,
+                ReachabilityState::Online,
+                None,
+            )
             .await
         {
             host.online = true;
@@ -1080,10 +1145,11 @@ impl PairedHostService {
         let snapshot = self.run(|store| store.generation_snapshot()).await?;
         // This client's attach key goes with the PIN so a machine-scope grant can address sealed
         // vault leases to it. A key that cannot be loaded only means no key is offered.
-        let attach_public_key = tokio::task::spawn_blocking(super::secure_http::client_attach_public_key)
-            .await
-            .ok()
-            .and_then(|loaded| loaded.ok());
+        let attach_public_key =
+            tokio::task::spawn_blocking(super::secure_http::client_attach_public_key)
+                .await
+                .ok()
+                .and_then(|loaded| loaded.ok());
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Exchange {
@@ -1138,7 +1204,12 @@ impl PairedHostService {
                 .map_err(|_| ServiceError::migration())?;
         // The authenticate round-trip just reached the host.
         if self
-            .record_reachability(receipt.host_id.clone(), receipt.generation, ReachabilityState::Online, None)
+            .record_reachability(
+                receipt.host_id.clone(),
+                receipt.generation,
+                ReachabilityState::Online,
+                None,
+            )
             .await
         {
             view.online = true;
@@ -1172,7 +1243,12 @@ impl PairedHostService {
             })??;
         // The capabilities round-trip inside the tunnel just reached the host.
         if self
-            .record_reachability(host.host_id.clone(), host.generation, ReachabilityState::Online, None)
+            .record_reachability(
+                host.host_id.clone(),
+                host.generation,
+                ReachabilityState::Online,
+                None,
+            )
             .await
         {
             host.online = true;
@@ -1199,7 +1275,9 @@ impl PairedHostService {
         let host_id = inventory::host_key(&origin, &request.machine_id)?;
         let label = &request.display_label;
         let token_ok = |value: &str| {
-            !value.is_empty() && value.len() <= 8192 && value.bytes().all(|b| (33..=126).contains(&b))
+            !value.is_empty()
+                && value.len() <= 8192
+                && value.bytes().all(|b| (33..=126).contains(&b))
         };
         if label.is_empty()
             || label.len() > 256
@@ -1217,8 +1295,9 @@ impl PairedHostService {
             return Err(ServiceError::invalid());
         }
         let snapshot = self.run(|store| store.generation_snapshot()).await?;
-        let client_error =
-            |error: super::client::ClientError| ServiceError::new(error.code, "paired host grant redemption failed");
+        let client_error = |error: super::client::ClientError| {
+            ServiceError::new(error.code, "paired host grant redemption failed")
+        };
         // Grant redemption creates the host record, so there is no host id to race a direct
         // route with yet: this attach is relay-only by construction.
         let mut session = SecureHttpSession::establish(
@@ -1234,7 +1313,12 @@ impl PairedHostService {
         .await
         .map_err(client_error)?;
         const LIMIT: usize = 64 * 1024;
-        let build = || ("X-Ferryx-Client-Build", super::secure_http::CLIENT_BUILD.to_owned());
+        let build = || {
+            (
+                "X-Ferryx-Client-Build",
+                super::secure_http::CLIENT_BUILD.to_owned(),
+            )
+        };
         let exchange_body = serde_json::to_vec(&serde_json::json!({
             "code": request.pairing_token.0,
             "deviceName": label,
@@ -1262,12 +1346,13 @@ impl PairedHostService {
             machine_id: String,
             device: crate::remote::auth::DeviceInfo,
         }
-        let exchanged: Exchange = serde_json::from_slice(&exchange.body).map_err(|_| ServiceError {
-            code: "MALFORMED_RESPONSE".into(),
-            message: "Failed to parse pairing exchange".into(),
-            details: None,
-            retryable: Some(false),
-        })?;
+        let exchanged: Exchange =
+            serde_json::from_slice(&exchange.body).map_err(|_| ServiceError {
+                code: "MALFORMED_RESPONSE".into(),
+                message: "Failed to parse pairing exchange".into(),
+                details: None,
+                retryable: Some(false),
+            })?;
         if exchanged.machine_id != request.machine_id || !token_ok(&exchanged.token.0) {
             return Err(InventoryError::Unauthorized.into());
         }
@@ -1290,7 +1375,10 @@ impl PairedHostService {
             .request(
                 "GET",
                 "/api/v1/capabilities",
-                &[("Authorization", format!("Bearer {}", exchanged.token.0)), build()],
+                &[
+                    ("Authorization", format!("Bearer {}", exchanged.token.0)),
+                    build(),
+                ],
                 None,
                 LIMIT,
             )
@@ -1377,8 +1465,12 @@ impl PairedHostService {
                 Ok((receipt, view))
             })
             .await?;
-        self.adopt_advertised_origins(receipt.host_id.clone(), receipt.generation, advertised_origins)
-            .await;
+        self.adopt_advertised_origins(
+            receipt.host_id.clone(),
+            receipt.generation,
+            advertised_origins,
+        )
+        .await;
         Ok((receipt, view))
     }
 }
@@ -1607,11 +1699,8 @@ mod inventory_retry_tests {
         );
 
         // Repair it the way an operator would, then read again without restarting anything.
-        std::fs::write(
-            &file,
-            br#"{"version":1,"hosts":{},"generations":{}}"#,
-        )
-        .expect("repair inventory");
+        std::fs::write(&file, br#"{"version":1,"hosts":{},"generations":{}}"#)
+            .expect("repair inventory");
         assert!(
             service.run(|store| Ok(store.list().len())).await.is_ok(),
             "a repaired inventory must load on the next call"
@@ -1637,7 +1726,10 @@ mod inventory_retry_tests {
     async fn an_external_rewrite_is_adopted_and_an_invalid_one_fences_only_until_repaired() {
         let root = tempfile::tempdir().expect("temp dir");
         let file = root.path().join("paired-hosts.v1.json");
-        let a = Inventory::open(root.path()).unwrap().pair(&pairing("a")).unwrap();
+        let a = Inventory::open(root.path())
+            .unwrap()
+            .pair(&pairing("a"))
+            .unwrap();
         let mut service = PairedHostService::open(root.path().to_path_buf());
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
         service.set_event_sink(Arc::new(move |event| {
@@ -1645,24 +1737,40 @@ mod inventory_retry_tests {
         }));
         let mut authority = service.subscribe_authority();
         assert!(service.available().await);
-        assert!(events.try_recv().is_err(), "the first load is not an external change");
+        assert!(
+            events.try_recv().is_err(),
+            "the first load is not an external change"
+        );
 
         let mut other = Inventory::open(root.path()).unwrap();
         other.forget(&a.host_id, a.generation).unwrap();
         let b = other.pair(&pairing("b")).unwrap();
         let valid = std::fs::read(&file).unwrap();
         assert_eq!(service.list().await.unwrap(), vec![b.clone()]);
-        assert!(service.available().await, "an adopted change is not a fence");
+        assert!(
+            service.available().await,
+            "an adopted change is not a fence"
+        );
         assert_eq!(events.try_recv().unwrap().r#type, "reset");
         assert!(events.try_recv().is_err());
         assert!(authority.has_changed().unwrap());
-        assert_eq!(authority.borrow_and_update().1, a.host_id, "the forgotten host loses authority");
+        assert_eq!(
+            authority.borrow_and_update().1,
+            a.host_id,
+            "the forgotten host loses authority"
+        );
 
         std::fs::write(&file, b"{not json").unwrap();
         assert!(!service.available().await);
         assert_eq!(events.try_recv().unwrap().r#type, "reset");
-        assert!(!service.available().await, "still fenced while the file is invalid");
-        assert!(service.list_unfenced().await.is_err(), "a fenced list is refused, not all-unknown");
+        assert!(
+            !service.available().await,
+            "still fenced while the file is invalid"
+        );
+        assert!(
+            service.list_unfenced().await.is_err(),
+            "a fenced list is refused, not all-unknown"
+        );
         assert!(events.try_recv().is_err(), "a fence is announced once");
         assert_eq!(std::fs::read(&file).unwrap(), b"{not json");
 

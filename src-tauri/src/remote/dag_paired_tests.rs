@@ -206,8 +206,10 @@ async fn next_inventory(
             }
         }
     };
-    let bounded: Result<Option<(String, Vec<crate::dag::journal::DagRunSnapshot>)>, tokio::time::error::Elapsed> =
-        tokio::time::timeout(EVENT_WAIT, wait).await;
+    let bounded: Result<
+        Option<(String, Vec<crate::dag::journal::DagRunSnapshot>)>,
+        tokio::time::error::Elapsed,
+    > = tokio::time::timeout(EVENT_WAIT, wait).await;
     bounded.unwrap_or(None)
 }
 
@@ -588,8 +590,10 @@ async fn scans_and_watches_workspace_worktree_runs() {
 
     // Initialize real git repo so worktree operations succeed
     crate::worktree::run_git(&host_root, &["init"]).expect("git init");
-    crate::worktree::run_git(&host_root, &["config", "user.name", "Test User"]).expect("git config name");
-    crate::worktree::run_git(&host_root, &["config", "user.email", "test@example.com"]).expect("git config email");
+    crate::worktree::run_git(&host_root, &["config", "user.name", "Test User"])
+        .expect("git config name");
+    crate::worktree::run_git(&host_root, &["config", "user.email", "test@example.com"])
+        .expect("git config email");
     std::fs::write(host_root.join("README.md"), "initial commit").unwrap();
     crate::worktree::run_git(&host_root, &["add", "README.md"]).expect("git add");
     crate::worktree::run_git(&host_root, &["commit", "-m", "initial commit"]).expect("git commit");

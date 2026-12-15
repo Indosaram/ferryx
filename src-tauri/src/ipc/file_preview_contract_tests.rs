@@ -182,17 +182,26 @@ const SSH_WS: &str = "ssh:0123abcd";
 const PAIRED_WS: &str = "daemon:host-1/ws";
 
 fn session_not_found() -> IpcError {
-    IpcError::new(IpcErrorCode::SessionNotFound, "terminal session 'cli' is not available")
+    IpcError::new(
+        IpcErrorCode::SessionNotFound,
+        "terminal session 'cli' is not available",
+    )
 }
 
 fn ssh_refusal() -> IpcError {
-    IpcError::new(IpcErrorCode::Unsupported, "session belongs to an SSH workspace")
-        .with_details(json!({ "kind": "ssh" }))
+    IpcError::new(
+        IpcErrorCode::Unsupported,
+        "session belongs to an SSH workspace",
+    )
+    .with_details(json!({ "kind": "ssh" }))
 }
 
 fn paired_refusal() -> IpcError {
-    IpcError::new(IpcErrorCode::Unsupported, "session is relayed from a paired host")
-        .with_details(json!({ "kind": "pairedHost" }))
+    IpcError::new(
+        IpcErrorCode::Unsupported,
+        "session is relayed from a paired host",
+    )
+    .with_details(json!({ "kind": "pairedHost" }))
 }
 
 struct RemoteCache {
@@ -221,8 +230,14 @@ fn remote_cache() -> RemoteCache {
 #[test]
 fn local_session_keeps_its_live_cwd() {
     let cwd = PathBuf::from("/work/repo");
-    let admitted =
-        admit_session_cwd("src/a.rs", Ok(Some(cwd.clone())), Some(LOCAL_WS), None, None).unwrap();
+    let admitted = admit_session_cwd(
+        "src/a.rs",
+        Ok(Some(cwd.clone())),
+        Some(LOCAL_WS),
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(admitted, Some(cwd));
 }
 
@@ -243,15 +258,25 @@ fn unknown_session_in_a_local_workspace_does_not_block_an_absolute_path() {
 fn unknown_session_in_a_local_workspace_does_not_block_a_home_rooted_path() {
     // ~ and ~/x resolve against the home directory, so a dead local shell's cwd is irrelevant.
     for path in ["~", "~/shots/run.png"] {
-        let admitted = admit_session_cwd(path, Err(session_not_found()), Some(LOCAL_WS), None, None)
-            .unwrap_or_else(|error| panic!("{path} must open without a live session: {error:?}"));
+        let admitted =
+            admit_session_cwd(path, Err(session_not_found()), Some(LOCAL_WS), None, None)
+                .unwrap_or_else(|error| {
+                    panic!("{path} must open without a live session: {error:?}")
+                });
         assert_eq!(admitted, None, "{path}");
     }
     // Remote workspaces and a missing workspace id still refuse it.
     assert!(admit_session_cwd("~/x", Err(session_not_found()), Some(SSH_WS), None, None).is_err());
     assert!(admit_session_cwd("~/x", Err(session_not_found()), None, None, None).is_err());
     // "~user" is not home-rooted for this process and stays a relative token.
-    assert!(admit_session_cwd("~other/x", Err(session_not_found()), Some(LOCAL_WS), None, None).is_err());
+    assert!(admit_session_cwd(
+        "~other/x",
+        Err(session_not_found()),
+        Some(LOCAL_WS),
+        None,
+        None
+    )
+    .is_err());
 }
 
 #[test]
@@ -267,9 +292,14 @@ fn unknown_session_in_a_local_workspace_relative_token_falls_back_to_caller_cwd_
     .unwrap();
     assert_eq!(admitted, Some(fallback));
 
-    let error =
-        admit_session_cwd("src/a.rs", Err(session_not_found()), Some(LOCAL_WS), None, None)
-            .expect_err("relative token without any cwd must stay an error");
+    let error = admit_session_cwd(
+        "src/a.rs",
+        Err(session_not_found()),
+        Some(LOCAL_WS),
+        None,
+        None,
+    )
+    .expect_err("relative token without any cwd must stay an error");
     assert_eq!(error.code, IpcErrorCode::SessionNotFound);
 }
 
@@ -291,7 +321,10 @@ fn remote_sessions_refuse_absolute_paths_outside_the_cache() {
     let cache = remote_cache();
     let root = crate::ipc::remote_file::remote_files_root(&cache.cache_root);
     let outside = cache.outside.to_string_lossy().into_owned();
-    let escape = format!("{}/../../elsewhere.png", cache.fetched.parent().unwrap().display());
+    let escape = format!(
+        "{}/../../elsewhere.png",
+        cache.fetched.parent().unwrap().display()
+    );
     let root_itself = root.to_string_lossy().into_owned();
 
     for refusal in [ssh_refusal, paired_refusal] {
@@ -418,32 +451,77 @@ fn admission_reports_when_only_the_fetched_cache_admitted_the_path() {
     ] {
         let admitted =
             admit_session_cwd_admission(&fetched, session, workspace, None, Some(&root)).unwrap();
-        assert_eq!(admitted, SessionCwdAdmission::FetchedRemoteFile, "{workspace:?}");
+        assert_eq!(
+            admitted,
+            SessionCwdAdmission::FetchedRemoteFile,
+            "{workspace:?}"
+        );
     }
 
-    let local =
-        admit_session_cwd_admission("/tmp/report.png", Err(session_not_found()), Some(LOCAL_WS), None, Some(&root))
-            .unwrap();
+    let local = admit_session_cwd_admission(
+        "/tmp/report.png",
+        Err(session_not_found()),
+        Some(LOCAL_WS),
+        None,
+        Some(&root),
+    )
+    .unwrap();
     assert_eq!(local, SessionCwdAdmission::Cwd(None));
     let live = PathBuf::from("/work/repo");
-    let local_cwd =
-        admit_session_cwd_admission("src/a.rs", Ok(Some(live.clone())), Some(LOCAL_WS), None, Some(&root))
-            .unwrap();
+    let local_cwd = admit_session_cwd_admission(
+        "src/a.rs",
+        Ok(Some(live.clone())),
+        Some(LOCAL_WS),
+        None,
+        Some(&root),
+    )
+    .unwrap();
     assert_eq!(local_cwd, SessionCwdAdmission::Cwd(Some(live)));
 }
 
 #[test]
 fn interpreter_run_script_types_are_not_passive_documents() {
     for name in [
-        "evil.py", "EVIL.PY", "x.rb", "x.lua", "x.jsx", "x.mjs", "x.cjs", "x.r", "x.ex", "x.exs",
-        "x.hs", "x.scala", "x.kt", "x.swift", "x.xml", "x.bat", "x.command", "x.terminal",
-        "x.exe", "x.png.exe", "x.jar", "x.svg", "noext",
+        "evil.py",
+        "EVIL.PY",
+        "x.rb",
+        "x.lua",
+        "x.jsx",
+        "x.mjs",
+        "x.cjs",
+        "x.r",
+        "x.ex",
+        "x.exs",
+        "x.hs",
+        "x.scala",
+        "x.kt",
+        "x.swift",
+        "x.xml",
+        "x.bat",
+        "x.command",
+        "x.terminal",
+        "x.exe",
+        "x.png.exe",
+        "x.jar",
+        "x.svg",
+        "noext",
         // Active documents render in a sandboxed frame; they are never handed to the OS opener.
-        "x.html", "x.htm", "X.HTML", "x.xhtml",
+        "x.html",
+        "x.htm",
+        "X.HTML",
+        "x.xhtml",
     ] {
-        assert!(!is_passive_document(Path::new(name)), "{name} must not be launchable");
+        assert!(
+            !is_passive_document(Path::new(name)),
+            "{name} must not be launchable"
+        );
     }
-    for name in ["a.png", "A.PNG", "a.pdf", "a.md", "a.txt", "a.log", "a.json", "a.mp4", "a.mp3", "a.csv"] {
-        assert!(is_passive_document(Path::new(name)), "{name} stays launchable");
+    for name in [
+        "a.png", "A.PNG", "a.pdf", "a.md", "a.txt", "a.log", "a.json", "a.mp4", "a.mp3", "a.csv",
+    ] {
+        assert!(
+            is_passive_document(Path::new(name)),
+            "{name} stays launchable"
+        );
     }
 }

@@ -26,9 +26,9 @@ use objc2_web_kit::{
     WKContentWorld, WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKUserScript,
     WKUserScriptInjectionTime, WKWebView,
 };
-use std::panic::AssertUnwindSafe;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 
 /// Name of the isolated world. Also how it shows up in Web Inspector.
@@ -176,15 +176,10 @@ define_class!(
 );
 
 impl FerryxTrustedHandler {
-    fn new(
-        mtm: MainThreadMarker,
-        browser_id: String,
-        sink: BridgeSink,
-    ) -> Retained<Self> {
-        let this = mtm.alloc::<Self>().set_ivars(HandlerIvars {
-            browser_id,
-            sink,
-        });
+    fn new(mtm: MainThreadMarker, browser_id: String, sink: BridgeSink) -> Retained<Self> {
+        let this = mtm
+            .alloc::<Self>()
+            .set_ivars(HandlerIvars { browser_id, sink });
         // SAFETY: freshly allocated, ivars initialised; NSObject's init is always valid.
         unsafe { msg_send![super(this), init] }
     }
@@ -278,11 +273,7 @@ fn install_on_main(
     let controller: &WKUserContentController = unsafe { &*controller_ptr.cast() };
     let installed = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
         let world = WKContentWorld::worldWithName(&NSString::from_str(WORLD_NAME), mtm);
-        let handler = FerryxTrustedHandler::new(
-            mtm,
-            ctx.browser_id.clone(),
-            Arc::clone(&ctx.sink),
-        );
+        let handler = FerryxTrustedHandler::new(mtm, ctx.browser_id.clone(), Arc::clone(&ctx.sink));
         controller.addScriptMessageHandler_contentWorld_name(
             ProtocolObject::from_ref(&*handler),
             &world,
@@ -352,7 +343,9 @@ pub(crate) fn add_page_document_start_script<R: tauri::Runtime>(
                 controller.addUserScript(&user_script);
             }));
             done(added.map_err(|exception| {
-                BrowserError::AutomationFailed(format!("WebKit rejected the document-start script: {exception:?}"))
+                BrowserError::AutomationFailed(format!(
+                    "WebKit rejected the document-start script: {exception:?}"
+                ))
             }));
         })
         .map_err(|error| BrowserError::AutomationFailed(error.to_string()))
@@ -428,17 +421,18 @@ pub(crate) async fn eval_in_world<R: tauri::Runtime>(
             // SAFETY: tauri hands us the live WKWebView on the main thread.
             let native: &WKWebView = unsafe { &*webview_ptr.cast() };
             let completion_send = Arc::clone(&send);
-            let handler = block2::RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
-                let result = if error.is_null() {
-                    result_json(value)
-                } else {
-                    // SAFETY: WebKit passes a live NSError for the duration of the call.
-                    Err(BrowserError::AutomationFailed(unsafe {
-                        (*error).localizedDescription().to_string()
-                    }))
-                };
-                completion_send(result);
-            });
+            let handler =
+                block2::RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
+                    let result = if error.is_null() {
+                        result_json(value)
+                    } else {
+                        // SAFETY: WebKit passes a live NSError for the duration of the call.
+                        Err(BrowserError::AutomationFailed(unsafe {
+                            (*error).localizedDescription().to_string()
+                        }))
+                    };
+                    completion_send(result);
+                });
             let started = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
                 native.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
                     &NSString::from_str(&script),
@@ -466,7 +460,8 @@ pub(crate) async fn eval_in_world<R: tauri::Runtime>(
 /// class once. Every other webview of that class (Ferryx's own UI) keeps WebKit's default.
 mod navigation_hooks {
     use crate::browser::load_error::{
-        challenge_id, challenge_kind, map_nsurl_error, BrowserChallengeClosed, BROWSER_CHALLENGE_CLOSED_EVENT,
+        challenge_id, challenge_kind, map_nsurl_error, BrowserChallengeClosed,
+        BROWSER_CHALLENGE_CLOSED_EVENT,
     };
     use crate::browser::model::{
         BrowserChallenge, BrowserChallengeAnswer, BrowserChallengeKind, BrowserStateChangedPayload,
@@ -478,7 +473,8 @@ mod navigation_hooks {
     use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
     use objc2::{msg_send, sel};
     use objc2_foundation::{
-        NSError, NSString, NSURLAuthenticationChallenge, NSURLCredential, NSURLCredentialPersistence,
+        NSError, NSString, NSURLAuthenticationChallenge, NSURLCredential,
+        NSURLCredentialPersistence,
     };
     use std::cell::RefCell;
     use std::collections::{HashMap, HashSet};
@@ -525,7 +521,10 @@ mod navigation_hooks {
         fn CFRelease(object: *const c_void);
     }
 
-    pub(super) fn set_host<R: tauri::Runtime>(app: &tauri::AppHandle<R>, manager: &Arc<BrowserManager>) {
+    pub(super) fn set_host<R: tauri::Runtime>(
+        app: &tauri::AppHandle<R>,
+        manager: &Arc<BrowserManager>,
+    ) {
         use tauri::Emitter;
         let emitter = app.clone();
         let runner = app.clone();
@@ -542,7 +541,13 @@ mod navigation_hooks {
         });
     }
 
-    type FailImp = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut NSError);
+    type FailImp = unsafe extern "C-unwind" fn(
+        *mut AnyObject,
+        Sel,
+        *mut AnyObject,
+        *mut AnyObject,
+        *mut NSError,
+    );
     type AuthImp = unsafe extern "C-unwind" fn(
         *mut AnyObject,
         Sel,
@@ -559,8 +564,16 @@ mod navigation_hooks {
         // and the type strings spell that signature.
         let methods: [(Sel, Imp, &std::ffi::CStr); 3] = unsafe {
             [
-                (sel!(webView:didFailProvisionalNavigation:withError:), std::mem::transmute::<FailImp, Imp>(fail), c"v@:@@@"),
-                (sel!(webView:didFailNavigation:withError:), std::mem::transmute::<FailImp, Imp>(fail), c"v@:@@@"),
+                (
+                    sel!(webView:didFailProvisionalNavigation:withError:),
+                    std::mem::transmute::<FailImp, Imp>(fail),
+                    c"v@:@@@",
+                ),
+                (
+                    sel!(webView:didFailNavigation:withError:),
+                    std::mem::transmute::<FailImp, Imp>(fail),
+                    c"v@:@@@",
+                ),
                 (
                     sel!(webView:didReceiveAuthenticationChallenge:completionHandler:),
                     std::mem::transmute::<AuthImp, Imp>(auth),
@@ -572,7 +585,10 @@ mod navigation_hooks {
         methods
             .into_iter()
             // SAFETY: `class` is a registered class; class_addMethod refuses an existing selector.
-            .filter(|(name, imp, types)| unsafe { objc2::ffi::class_addMethod(class_ptr, *name, *imp, types.as_ptr()) }.as_bool())
+            .filter(|(name, imp, types)| {
+                unsafe { objc2::ffi::class_addMethod(class_ptr, *name, *imp, types.as_ptr()) }
+                    .as_bool()
+            })
             .count()
     }
 
@@ -593,7 +609,8 @@ mod navigation_hooks {
         // again. The webview holds the delegate weakly; wry keeps its own strong reference.
         // SAFETY: `delegate` is the webview's live delegate, set back unchanged.
         unsafe {
-            let _: () = msg_send![webview, setNavigationDelegate: std::ptr::null_mut::<AnyObject>()];
+            let _: () =
+                msg_send![webview, setNavigationDelegate: std::ptr::null_mut::<AnyObject>()];
             let _: () = msg_send![webview, setNavigationDelegate: delegate];
         }
     }
@@ -611,13 +628,19 @@ mod navigation_hooks {
         _navigation: *mut AnyObject,
         error: *mut NSError,
     ) {
-        let Some((host, browser_id)) = tab_of(webview) else { return };
+        let Some((host, browser_id)) = tab_of(webview) else {
+            return;
+        };
         // The load ended (failed, stopped, or superseded with -999), so a challenge it raised
         // can no longer be answered; its waiter closes it.
         host.manager.cancel_tab_challenges(&browser_id);
         // SAFETY: WebKit passes a live NSError for the duration of the call.
-        let Some(error) = (unsafe { error.as_ref() }) else { return };
-        let Some(code) = map_nsurl_error(&error.domain().to_string(), error.code() as i64) else { return };
+        let Some(error) = (unsafe { error.as_ref() }) else {
+            return;
+        };
+        let Some(code) = map_nsurl_error(&error.domain().to_string(), error.code() as i64) else {
+            return;
+        };
         let failing_url = error
             .userInfo()
             .objectForKey(&NSString::from_str("NSErrorFailingURLStringKey"))
@@ -625,7 +648,10 @@ mod navigation_hooks {
             .map(|value| value.to_string());
         // WebKit reports a page-started load's address only at commit, so a load that fails before
         // it leaves the session on the previous page; Retry needs the address that failed.
-        if let Ok(state) = host.manager.fail_load(&browser_id, code, failing_url.as_deref()) {
+        if let Ok(state) = host
+            .manager
+            .fail_load(&browser_id, code, failing_url.as_deref())
+        {
             if let Ok(payload) = serde_json::to_value(BrowserStateChangedPayload::from(&state)) {
                 (host.emit)(crate::ipc::browser::BROWSER_STATE_CHANGED_EVENT, payload);
             }
@@ -650,9 +676,17 @@ mod navigation_hooks {
         // SAFETY: `trust` is a retained SecTrustRef; credentialForTrust: returns an autoreleased
         // credential the completion handler retains.
         unsafe {
-            let send: unsafe extern "C-unwind" fn(*const AnyClass, Sel, *mut c_void) -> *mut NSURLCredential =
+            let send: unsafe extern "C-unwind" fn(
+                *const AnyClass,
+                Sel,
+                *mut c_void,
+            ) -> *mut NSURLCredential =
                 std::mem::transmute(objc2::ffi::objc_msgSend as unsafe extern "C-unwind" fn());
-            send(objc2::class!(NSURLCredential), sel!(credentialForTrust:), trust as *mut c_void)
+            send(
+                objc2::class!(NSURLCredential),
+                sel!(credentialForTrust:),
+                trust as *mut c_void,
+            )
         }
     }
 
@@ -664,7 +698,9 @@ mod navigation_hooks {
         handler: *mut Completion,
     ) {
         // SAFETY: WebKit passes a live completion block for the duration of the call.
-        let Some(handler) = (unsafe { handler.as_ref() }) else { return };
+        let Some(handler) = (unsafe { handler.as_ref() }) else {
+            return;
+        };
         // SAFETY: and a live challenge.
         let challenge = unsafe { challenge.as_ref() };
         let tab = tab_of(webview);
@@ -678,7 +714,10 @@ mod navigation_hooks {
             return;
         };
         let server = space.host().to_string();
-        let pending = Pending { handler: handler.copy(), trust: None };
+        let pending = Pending {
+            handler: handler.copy(),
+            trust: None,
+        };
         let id = challenge_id(&browser_id);
         let ask = BrowserChallenge {
             browser_id,
@@ -694,10 +733,20 @@ mod navigation_hooks {
             return;
         }
         let Some(trust) = server_trust(challenge) else {
-            pending.handler.call((DEFAULT_HANDLING, std::ptr::null_mut()));
+            pending
+                .handler
+                .call((DEFAULT_HANDLING, std::ptr::null_mut()));
             return;
         };
-        PENDING.with_borrow_mut(|pending_map| pending_map.insert(id.clone(), Pending { trust: Some(trust), ..pending }));
+        PENDING.with_borrow_mut(|pending_map| {
+            pending_map.insert(
+                id.clone(),
+                Pending {
+                    trust: Some(trust),
+                    ..pending
+                },
+            )
+        });
         // The tab's own profile proceeded past this host before (a private tab's exception
         // stays in the private session; see `certificate_overrides`).
         if host.manager.accepts_certificate(&ask.browser_id, &server) {
@@ -712,7 +761,8 @@ mod navigation_hooks {
         ))
         .exec_async(move || {
             // SAFETY: the trust is retained until `finish` releases it on the main thread.
-            let trusted = unsafe { SecTrustEvaluateWithError(trust as *mut c_void, std::ptr::null_mut()) };
+            let trusted =
+                unsafe { SecTrustEvaluateWithError(trust as *mut c_void, std::ptr::null_mut()) };
             run_on_main(Box::new(move || {
                 if trusted {
                     complete_default(&id);
@@ -727,7 +777,10 @@ mod navigation_hooks {
     /// load now waits for the user, so the stall watchdog leaves it alone.
     fn ask_user(host: &'static Host, ask: BrowserChallenge) {
         let id = ask.challenge_id.clone();
-        let closed = BrowserChallengeClosed { browser_id: ask.browser_id.clone(), challenge_id: id.clone() };
+        let closed = BrowserChallengeClosed {
+            browser_id: ask.browser_id.clone(),
+            challenge_id: id.clone(),
+        };
         host.manager.mark_load_answered(&ask.browser_id);
         host.manager.wait_for_challenge_answer(&ask, move |answer| {
             if let Ok(payload) = serde_json::to_value(&closed) {
@@ -753,7 +806,9 @@ mod navigation_hooks {
 
     fn complete_default(id: &str) {
         if let Some(pending) = take(id) {
-            pending.handler.call((DEFAULT_HANDLING, std::ptr::null_mut()));
+            pending
+                .handler
+                .call((DEFAULT_HANDLING, std::ptr::null_mut()));
             release(&pending);
         }
     }
@@ -764,7 +819,9 @@ mod navigation_hooks {
         match (answer, pending.trust) {
             // The manager recorded the exception for the tab's profile before this runs.
             (BrowserChallengeAnswer::Proceed, Some(trust)) => {
-                pending.handler.call((USE_CREDENTIAL, trust_credential(trust)));
+                pending
+                    .handler
+                    .call((USE_CREDENTIAL, trust_credential(trust)));
             }
             (BrowserChallengeAnswer::Credentials { username, password }, None) => {
                 let credential = NSURLCredential::credentialWithUser_password_persistence(
@@ -772,10 +829,14 @@ mod navigation_hooks {
                     &NSString::from_str(&password),
                     NSURLCredentialPersistence::ForSession,
                 );
-                pending.handler.call((USE_CREDENTIAL, Retained::as_ptr(&credential) as *mut _));
+                pending
+                    .handler
+                    .call((USE_CREDENTIAL, Retained::as_ptr(&credential) as *mut _));
             }
             (BrowserChallengeAnswer::Proceed, None) => {
-                pending.handler.call((DEFAULT_HANDLING, std::ptr::null_mut()));
+                pending
+                    .handler
+                    .call((DEFAULT_HANDLING, std::ptr::null_mut()));
             }
             _ => pending.handler.call((CANCEL, std::ptr::null_mut())),
         }
@@ -792,10 +853,14 @@ mod tests {
         use objc2::runtime::ClassBuilder;
         let name = format!("FerryxNavHookProbe{}", std::process::id());
         let name = std::ffi::CString::new(name).unwrap();
-        let class = ClassBuilder::new(&name, objc2::class!(NSObject)).unwrap().register();
+        let class = ClassBuilder::new(&name, objc2::class!(NSObject))
+            .unwrap()
+            .register();
         assert_eq!(navigation_hooks::add_methods(class), 3);
         assert_eq!(navigation_hooks::add_methods(class), 0);
-        assert!(class.instance_method(sel!(webView:didFailNavigation:withError:)).is_some());
+        assert!(class
+            .instance_method(sel!(webView:didFailNavigation:withError:))
+            .is_some());
     }
 
     /// WebKit reads the delegate's methods only when it is set, so installing the hooks must
@@ -817,25 +882,42 @@ mod tests {
 
         let pid = std::process::id();
         let delegate_name = std::ffi::CString::new(format!("FerryxNavDelegateProbe{pid}")).unwrap();
-        let delegate_class = ClassBuilder::new(&delegate_name, objc2::class!(NSObject)).unwrap().register();
+        let delegate_class = ClassBuilder::new(&delegate_name, objc2::class!(NSObject))
+            .unwrap()
+            .register();
         let view_name = std::ffi::CString::new(format!("FerryxNavViewProbe{pid}")).unwrap();
         let mut view_class = ClassBuilder::new(&view_name, objc2::class!(NSObject)).unwrap();
         // SAFETY: the IMPs match the getter and setter signatures.
         unsafe {
-            view_class.add_method(sel!(navigationDelegate), get as unsafe extern "C-unwind" fn(_, _) -> _);
-            view_class.add_method(sel!(setNavigationDelegate:), set as unsafe extern "C-unwind" fn(_, _, _));
+            view_class.add_method(
+                sel!(navigationDelegate),
+                get as unsafe extern "C-unwind" fn(_, _) -> _,
+            );
+            view_class.add_method(
+                sel!(setNavigationDelegate:),
+                set as unsafe extern "C-unwind" fn(_, _, _),
+            );
         }
         let view_class = view_class.register();
         // SAFETY: both are plain NSObject subclasses.
         let delegate: Retained<AnyObject> = unsafe { msg_send![delegate_class, new] };
         let view: Retained<AnyObject> = unsafe { msg_send![view_class, new] };
-        DELEGATE.store(Retained::as_ptr(&delegate) as *mut AnyObject, Ordering::SeqCst);
+        DELEGATE.store(
+            Retained::as_ptr(&delegate) as *mut AnyObject,
+            Ordering::SeqCst,
+        );
 
         navigation_hooks::install(Retained::as_ptr(&view) as *mut AnyObject);
 
         let delegate_ptr = Retained::as_ptr(&delegate) as usize;
-        assert_eq!(*SET.lock().unwrap(), vec![0, delegate_ptr], "cleared, then the hooked delegate set again");
-        assert!(delegate_class.instance_method(sel!(webView:didFailProvisionalNavigation:withError:)).is_some());
+        assert_eq!(
+            *SET.lock().unwrap(),
+            vec![0, delegate_ptr],
+            "cleared, then the hooked delegate set again"
+        );
+        assert!(delegate_class
+            .instance_method(sel!(webView:didFailProvisionalNavigation:withError:))
+            .is_some());
     }
 
     fn all_present() -> WorldApiProbe {
@@ -870,7 +952,10 @@ mod tests {
         for knock_out in missing {
             let mut probe = all_present();
             knock_out(&mut probe);
-            assert!(!world_api_available(probe), "{probe:?} must fall back to Unavailable");
+            assert!(
+                !world_api_available(probe),
+                "{probe:?} must fall back to Unavailable"
+            );
         }
     }
 
@@ -893,30 +978,48 @@ mod tests {
         // The page world and the default client world have no name.
         let mut page_world = facts();
         page_world.message_world_name = None;
-        assert_eq!(judge_script_message(page_world), Err(MessageRejection::ForeignWorld));
+        assert_eq!(
+            judge_script_message(page_world),
+            Err(MessageRejection::ForeignWorld)
+        );
         let mut other = facts();
         other.message_world_name = Some("another-world".into());
-        assert_eq!(judge_script_message(other), Err(MessageRejection::ForeignWorld));
+        assert_eq!(
+            judge_script_message(other),
+            Err(MessageRejection::ForeignWorld)
+        );
         let mut empty = facts();
         empty.message_world_name = Some(String::new());
-        assert_eq!(judge_script_message(empty), Err(MessageRejection::ForeignWorld));
+        assert_eq!(
+            judge_script_message(empty),
+            Err(MessageRejection::ForeignWorld)
+        );
     }
 
     #[test]
     fn rejects_a_subframe_message_even_from_our_world() {
         let mut subframe = facts();
         subframe.is_main_frame = false;
-        assert_eq!(judge_script_message(subframe), Err(MessageRejection::Subframe));
+        assert_eq!(
+            judge_script_message(subframe),
+            Err(MessageRejection::Subframe)
+        );
     }
 
     #[test]
     fn rejects_non_string_bodies_and_other_handlers() {
         let mut object_body = facts();
         object_body.body = None;
-        assert_eq!(judge_script_message(object_body), Err(MessageRejection::BodyNotString));
+        assert_eq!(
+            judge_script_message(object_body),
+            Err(MessageRejection::BodyNotString)
+        );
         let mut other = facts();
         other.handler_name = "ipc".into();
-        assert_eq!(judge_script_message(other), Err(MessageRejection::WrongHandler));
+        assert_eq!(
+            judge_script_message(other),
+            Err(MessageRejection::WrongHandler)
+        );
     }
 
     #[test]

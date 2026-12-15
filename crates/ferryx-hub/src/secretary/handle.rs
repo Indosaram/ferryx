@@ -29,7 +29,9 @@ fn store_error(error: crate::error::HubError) -> WorkToolRejection {
 }
 
 fn local(at: DateTime<Utc>, tz: Tz) -> String {
-    at.with_timezone(&tz).format("%Y-%m-%d %H:%M %Z").to_string()
+    at.with_timezone(&tz)
+        .format("%Y-%m-%d %H:%M %Z")
+        .to_string()
 }
 
 fn job_json(job: &JobRow, tz: Tz) -> Value {
@@ -50,7 +52,15 @@ pub async fn handle_installed(
     actor: &ActorContext,
     call: SecretaryCall,
 ) -> Result<Value, WorkToolRejection> {
-    handle(pool, actor, call, Utc::now(), super::owner_timezone(), &super::installed()).await
+    handle(
+        pool,
+        actor,
+        call,
+        Utc::now(),
+        super::owner_timezone(),
+        &super::installed(),
+    )
+    .await
 }
 
 /// Serves `call` for `actor`, the owner's authenticated turn.
@@ -98,7 +108,9 @@ pub async fn handle(
             proposal_id,
             approve,
         } => decide(pool, actor, &proposal_id, approve, now, tz, deps).await,
-        SecretaryCall::CalendarPropose { ref connection_id, .. } => {
+        SecretaryCall::CalendarPropose {
+            ref connection_id, ..
+        } => {
             let connection = writable_connection(deps, connection_id.as_deref())?;
             let mut job = tools::plan(&call, &actor.source_message_id, now, tz)?
                 .ok_or_else(|| WorkToolRejection::new(INVALID, "nothing to propose"))?;
@@ -151,21 +163,24 @@ pub async fn handle(
 }
 
 fn has_calendar(deps: &Deps) -> bool {
-    deps.calendar
-        .as_ref()
-        .is_some_and(|registry| registry.connections().is_ok_and(|connections| !connections.is_empty()))
+    deps.calendar.as_ref().is_some_and(|registry| {
+        registry
+            .connections()
+            .is_ok_and(|connections| !connections.is_empty())
+    })
 }
 
 /// The connection a proposal writes to: the one named, or the first writable one.
 fn writable_connection(deps: &Deps, named: Option<&str>) -> Result<String, WorkToolRejection> {
     let unavailable = |message: &str| WorkToolRejection::new(CALENDAR_UNAVAILABLE, message);
-    let registry = deps
-        .calendar
-        .as_ref()
-        .ok_or_else(|| unavailable("no calendar is connected (ferryx-cli calendar connect <provider>)"))?;
-    let connections = registry
-        .connections()
-        .map_err(|error| unavailable(&format!("the calendar connections could not be read: {error}")))?;
+    let registry = deps.calendar.as_ref().ok_or_else(|| {
+        unavailable("no calendar is connected (ferryx-cli calendar connect <provider>)")
+    })?;
+    let connections = registry.connections().map_err(|error| {
+        unavailable(&format!(
+            "the calendar connections could not be read: {error}"
+        ))
+    })?;
     let writable = |connection: &&ferryx_calendar::Connection| {
         registry
             .provider(&connection.id)
@@ -198,12 +213,16 @@ async fn calendar_list(
     now: DateTime<Utc>,
     tz: Tz,
 ) -> Result<Value, WorkToolRejection> {
-    let registry = deps.calendar.as_ref().filter(|_| has_calendar(deps)).ok_or_else(|| {
-        WorkToolRejection::new(
-            CALENDAR_UNAVAILABLE,
-            "no calendar is connected (ferryx-cli calendar connect <provider>)",
-        )
-    })?;
+    let registry = deps
+        .calendar
+        .as_ref()
+        .filter(|_| has_calendar(deps))
+        .ok_or_else(|| {
+            WorkToolRejection::new(
+                CALENDAR_UNAVAILABLE,
+                "no calendar is connected (ferryx-cli calendar connect <provider>)",
+            )
+        })?;
     let start = match from {
         Some(text) => tools::parse_when(text, tz).ok_or_else(|| {
             WorkToolRejection::new(INVALID, "from must be RFC 3339, a local time or a date")
@@ -276,7 +295,9 @@ async fn decide(
         .filter(|job| {
             job.kind() == Some(JobKind::CalendarProposal) && job.owner_principal == actor.principal
         })
-        .ok_or_else(|| WorkToolRejection::new("NOT_FOUND", "no such calendar proposal for this owner"))?;
+        .ok_or_else(|| {
+            WorkToolRejection::new("NOT_FOUND", "no such calendar proposal for this owner")
+        })?;
     if job.state != "pending_approval" {
         return Err(WorkToolRejection::new(
             INVALID,
@@ -295,9 +316,16 @@ async fn decide(
         ));
     }
     if !approve {
-        store::finish_owned(pool, &job.job_id, &actor.principal, "declined", Some("declined by the owner"), now)
-            .await
-            .map_err(store_error)?;
+        store::finish_owned(
+            pool,
+            &job.job_id,
+            &actor.principal,
+            "declined",
+            Some("declined by the owner"),
+            now,
+        )
+        .await
+        .map_err(store_error)?;
         super::poke();
         return Ok(json!({ "proposalId": job.job_id, "state": "declined" }));
     }
@@ -340,14 +368,20 @@ pub async fn approve_proposal(
     .await
     .map_err(store_error)?;
     if !claimed {
-        return Err(WorkToolRejection::new(INVALID, "the proposal was decided meanwhile"));
+        return Err(WorkToolRejection::new(
+            INVALID,
+            "the proposal was decided meanwhile",
+        ));
     }
     super::poke();
     let written = match deps.calendar.as_ref() {
         None => Err("no calendar is connected".to_owned()),
         Some(registry) => match registry.provider(&connection_id) {
             Err(error) => Err(error.to_string()),
-            Ok(provider) => provider.create_event(&draft).await.map_err(|error| error.to_string()),
+            Ok(provider) => provider
+                .create_event(&draft)
+                .await
+                .map_err(|error| error.to_string()),
         },
     };
     let approved = store::get(pool, &job.job_id)
@@ -441,30 +475,58 @@ mod tests {
     async fn a_reminder_is_stored_once_listed_and_cancelled() {
         let pool = crate::storage::memory().await.unwrap();
         let deps = Deps::default();
-        let remind = call("supervisor_remind", json!({ "text": "call mom", "inSeconds": 600 }));
+        let remind = call(
+            "supervisor_remind",
+            json!({ "text": "call mom", "inSeconds": 600 }),
+        );
         let asked = actor("app:1", "remind me to call mom in 10 minutes");
-        let first = handle(&pool, &asked, remind.clone(), now(), seoul(), &deps).await.unwrap();
+        let first = handle(&pool, &asked, remind.clone(), now(), seoul(), &deps)
+            .await
+            .unwrap();
         assert_eq!(first["created"], true);
         assert_eq!(first["kind"], "remind");
         assert_eq!(first["nextAt"], "2026-12-10 09:10 KST");
         // The same request replayed names the same job.
-        let again = handle(&pool, &asked, remind, now(), seoul(), &deps).await.unwrap();
-        assert_eq!(again["created"], false);
-        assert_eq!(again["jobId"], first["jobId"]);
-        let listed = handle(&pool, &asked, call("list_jobs", Value::Null), now(), seoul(), &deps)
+        let again = handle(&pool, &asked, remind, now(), seoul(), &deps)
             .await
             .unwrap();
+        assert_eq!(again["created"], false);
+        assert_eq!(again["jobId"], first["jobId"]);
+        let listed = handle(
+            &pool,
+            &asked,
+            call("list_jobs", Value::Null),
+            now(),
+            seoul(),
+            &deps,
+        )
+        .await
+        .unwrap();
         assert_eq!(listed["jobs"].as_array().unwrap().len(), 1);
         let job_id = first["jobId"].as_str().unwrap().to_owned();
         let cancel = call("cancel_job", json!({ "jobId": job_id }));
-        handle(&pool, &asked, cancel.clone(), now(), seoul(), &deps).await.unwrap();
-        let twice = handle(&pool, &asked, cancel, now(), seoul(), &deps).await.unwrap_err();
-        assert_eq!(twice.code, "NOT_FOUND");
-        // Another owner sees none of it.
-        let stranger = ActorContext { principal: "slack:T1:U-other".into(), ..actor("app:2", "x") };
-        let listed = handle(&pool, &stranger, call("list_jobs", Value::Null), now(), seoul(), &deps)
+        handle(&pool, &asked, cancel.clone(), now(), seoul(), &deps)
             .await
             .unwrap();
+        let twice = handle(&pool, &asked, cancel, now(), seoul(), &deps)
+            .await
+            .unwrap_err();
+        assert_eq!(twice.code, "NOT_FOUND");
+        // Another owner sees none of it.
+        let stranger = ActorContext {
+            principal: "slack:T1:U-other".into(),
+            ..actor("app:2", "x")
+        };
+        let listed = handle(
+            &pool,
+            &stranger,
+            call("list_jobs", Value::Null),
+            now(),
+            seoul(),
+            &deps,
+        )
+        .await
+        .unwrap();
         assert!(listed["jobs"].as_array().unwrap().is_empty());
     }
 
@@ -473,15 +535,24 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let deps = Deps::default();
         let asked = actor("app:1", "what's on today");
-        let list = handle(&pool, &asked, call("calendar_list", Value::Null), now(), seoul(), &deps)
-            .await
-            .unwrap_err();
+        let list = handle(
+            &pool,
+            &asked,
+            call("calendar_list", Value::Null),
+            now(),
+            seoul(),
+            &deps,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(list.code, CALENDAR_UNAVAILABLE);
         let watch = call(
             "supervisor_watch",
             json!({ "title": "meetings", "kind": "calendar", "withinMinutes": 10 }),
         );
-        let refused = handle(&pool, &asked, watch, now(), seoul(), &deps).await.unwrap_err();
+        let refused = handle(&pool, &asked, watch, now(), seoul(), &deps)
+            .await
+            .unwrap_err();
         assert_eq!(refused.code, CALENDAR_UNAVAILABLE);
     }
 
@@ -491,11 +562,21 @@ mod tests {
         let (registry, _file) = ics_registry(
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nSUMMARY:Standup\r\nDTSTART:20261210T010000Z\r\nDTEND:20261210T013000Z\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:b\r\nSUMMARY:Review\r\nDTSTART:20261210T012000Z\r\nDTEND:20261210T020000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         );
-        let deps = Deps { calendar: Some(Arc::new(registry)), ..Deps::default() };
+        let deps = Deps {
+            calendar: Some(Arc::new(registry)),
+            ..Deps::default()
+        };
         let asked = actor("app:1", "what's on today");
-        let events = handle(&pool, &asked, call("calendar_list", Value::Null), now(), seoul(), &deps)
-            .await
-            .unwrap();
+        let events = handle(
+            &pool,
+            &asked,
+            call("calendar_list", Value::Null),
+            now(),
+            seoul(),
+            &deps,
+        )
+        .await
+        .unwrap();
         let titles: Vec<&str> = events["events"]
             .as_array()
             .unwrap()
@@ -524,16 +605,30 @@ mod tests {
     async fn a_proposal_needs_a_writable_calendar() {
         let pool = crate::storage::memory().await.unwrap();
         let (registry, _file) = ics_registry("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n");
-        let deps = Deps { calendar: Some(Arc::new(registry)), ..Deps::default() };
+        let deps = Deps {
+            calendar: Some(Arc::new(registry)),
+            ..Deps::default()
+        };
         let propose = call(
             "calendar_propose_event",
             json!({ "title": "Dentist", "start": "2026-12-11 09:00", "end": "2026-12-11 10:00" }),
         );
-        let refused = handle(&pool, &actor("app:1", "book the dentist"), propose, now(), seoul(), &deps)
-            .await
-            .unwrap_err();
+        let refused = handle(
+            &pool,
+            &actor("app:1", "book the dentist"),
+            propose,
+            now(),
+            seoul(),
+            &deps,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(refused.code, CALENDAR_UNAVAILABLE);
-        assert!(refused.message.contains("no connected calendar"), "{}", refused.message);
+        assert!(
+            refused.message.contains("no connected calendar"),
+            "{}",
+            refused.message
+        );
     }
 
     /// Stores a proposal for the ICS test connection directly: the gate under test is the
@@ -543,40 +638,70 @@ mod tests {
             "calendar_propose_event",
             json!({ "title": "Dentist", "start": "2026-12-11 09:00", "end": "2026-12-11 10:00" }),
         );
-        let mut job = tools::plan(&propose, "app:1", now(), seoul()).unwrap().unwrap();
+        let mut job = tools::plan(&propose, "app:1", now(), seoul())
+            .unwrap()
+            .unwrap();
         job.spec["connectionId"] = json!("ics-test");
         let origin = Origin::of_actor(&actor("app:1", "book the dentist tomorrow at 9"));
-        store::insert(pool, &job, &origin, now()).await.unwrap().0.job_id
+        store::insert(pool, &job, &origin, now())
+            .await
+            .unwrap()
+            .0
+            .job_id
     }
 
     #[tokio::test]
     async fn only_a_later_owner_message_naming_the_proposal_decides_it() {
         let pool = crate::storage::memory().await.unwrap();
         let (registry, _file) = ics_registry("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n");
-        let deps = Deps { calendar: Some(Arc::new(registry)), ..Deps::default() };
+        let deps = Deps {
+            calendar: Some(Arc::new(registry)),
+            ..Deps::default()
+        };
         let id = stored_proposal(&pool).await;
         let decide = |decision: &str| {
-            call("calendar_decide", json!({ "proposalId": id, "decision": decision }))
+            call(
+                "calendar_decide",
+                json!({ "proposalId": id, "decision": decision }),
+            )
         };
         // The proposing turn itself cannot approve.
-        let same = handle(&pool, &actor("app:1", &format!("ok {id}")), decide("approve"), now(), seoul(), &deps)
-            .await
-            .unwrap_err();
+        let same = handle(
+            &pool,
+            &actor("app:1", &format!("ok {id}")),
+            decide("approve"),
+            now(),
+            seoul(),
+            &deps,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(same.code, APPROVAL_REQUIRED);
         // A later message that does not name it cannot either.
-        let vague = handle(&pool, &actor("app:2", "sure go ahead"), decide("approve"), now(), seoul(), &deps)
-            .await
-            .unwrap_err();
+        let vague = handle(
+            &pool,
+            &actor("app:2", "sure go ahead"),
+            decide("approve"),
+            now(),
+            seoul(),
+            &deps,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(vague.code, APPROVAL_REQUIRED);
         // Named: the write is attempted once; the read-only feed refuses it and the proposal fails.
         let named = actor("app:3", &format!("approve {}", id.to_uppercase()));
-        let failed = handle(&pool, &named, decide("approve"), now(), seoul(), &deps).await.unwrap_err();
+        let failed = handle(&pool, &named, decide("approve"), now(), seoul(), &deps)
+            .await
+            .unwrap_err();
         assert_eq!(failed.code, CALENDAR_FAILED);
         let row = store::get(&pool, &id).await.unwrap().unwrap();
         assert_eq!(row.state, "failed");
         assert!(row.last_note.unwrap().starts_with("calendar write failed"));
         // A decided proposal is never written again.
-        let again = handle(&pool, &named, decide("approve"), now(), seoul(), &deps).await.unwrap_err();
+        let again = handle(&pool, &named, decide("approve"), now(), seoul(), &deps)
+            .await
+            .unwrap_err();
         assert_eq!(again.code, INVALID);
     }
 
@@ -585,12 +710,25 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let deps = Deps::default();
         let id = stored_proposal(&pool).await;
-        let decline = call("calendar_decide", json!({ "proposalId": id, "decision": "decline" }));
-        let declined = handle(&pool, &actor("app:2", &format!("no, drop {id}")), decline, now(), seoul(), &deps)
-            .await
-            .unwrap();
+        let decline = call(
+            "calendar_decide",
+            json!({ "proposalId": id, "decision": "decline" }),
+        );
+        let declined = handle(
+            &pool,
+            &actor("app:2", &format!("no, drop {id}")),
+            decline,
+            now(),
+            seoul(),
+            &deps,
+        )
+        .await
+        .unwrap();
         assert_eq!(declined["state"], "declined");
-        assert_eq!(store::get(&pool, &id).await.unwrap().unwrap().state, "declined");
+        assert_eq!(
+            store::get(&pool, &id).await.unwrap().unwrap().state,
+            "declined"
+        );
     }
 
     #[test]
@@ -618,7 +756,10 @@ mod tests {
 
     #[test]
     fn a_proposal_is_named_only_as_a_whole_word() {
-        assert!(names_proposal("yes cal-0a1b2c3d4e please", "cal-0a1b2c3d4e"));
+        assert!(names_proposal(
+            "yes cal-0a1b2c3d4e please",
+            "cal-0a1b2c3d4e"
+        ));
         assert!(names_proposal("CAL-0A1B2C3D4E.", "cal-0a1b2c3d4e"));
         assert!(!names_proposal("cal-0a1b2c3d4e5", "cal-0a1b2c3d4e"));
         assert!(!names_proposal("xcal-0a1b2c3d4e", "cal-0a1b2c3d4e"));

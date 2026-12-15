@@ -101,7 +101,10 @@ mod tests {
         assert_eq!(late(), Ok(()), "the first byte is allowed");
         revocations.revoke(["fence-late"]);
         assert_eq!(late(), Ok(()), "once typed, Enter is never withheld");
-        assert_eq!(revocations.check_before_typing("fence-late"), Err(SEND_REVOKED));
+        assert_eq!(
+            revocations.check_before_typing("fence-late"),
+            Err(SEND_REVOKED)
+        );
         revocations.forget("fence-late");
         assert_eq!(revocations.check_before_typing("fence-late"), Ok(()));
     }
@@ -110,7 +113,13 @@ mod tests {
     fn another_fence_never_sees_these_revocations() {
         let first = Revocations::default();
         first.revoke(["sv-goal-r1-d1"]);
-        assert_eq!(first.check_before_typing("sv-goal-r1-d1"), Err(SEND_REVOKED));
-        assert_eq!(Revocations::default().check_before_typing("sv-goal-r1-d1"), Ok(()));
+        assert_eq!(
+            first.check_before_typing("sv-goal-r1-d1"),
+            Err(SEND_REVOKED)
+        );
+        assert_eq!(
+            Revocations::default().check_before_typing("sv-goal-r1-d1"),
+            Ok(())
+        );
     }
 }

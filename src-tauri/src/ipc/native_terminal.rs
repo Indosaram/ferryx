@@ -109,8 +109,13 @@ impl NativeTerminalScrollBehavior {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum NativeTerminalSelectMode {
     All,
-    Word { col: u16, row: u16 },
-    Line { row: u16 },
+    Word {
+        col: u16,
+        row: u16,
+    },
+    Line {
+        row: u16,
+    },
     /// Inclusive cell range in screen (scrollback-inclusive) rows, for keyboard copy mode.
     #[serde(rename_all = "camelCase")]
     Range {
@@ -174,9 +179,15 @@ impl From<MemoryUsage> for NativeTerminalMemoryReceipt {
     fn from(usage: MemoryUsage) -> Self {
         Self {
             compression_supported: usage.compression_supported,
-            resident_bytes: usage.primary_resident_bytes.saturating_add(usage.alternate_resident_bytes),
-            compressed_bytes: usage.primary_compressed_bytes.saturating_add(usage.alternate_compressed_bytes),
-            image_bytes: usage.primary_image_bytes.saturating_add(usage.alternate_image_bytes),
+            resident_bytes: usage
+                .primary_resident_bytes
+                .saturating_add(usage.alternate_resident_bytes),
+            compressed_bytes: usage
+                .primary_compressed_bytes
+                .saturating_add(usage.alternate_compressed_bytes),
+            image_bytes: usage
+                .primary_image_bytes
+                .saturating_add(usage.alternate_image_bytes),
         }
     }
 }
@@ -431,7 +442,9 @@ impl LinuxClipboardBackend {
 /// An empty list still counts as an answer (that is what a working helper reports for an empty
 /// clipboard), so exactly one backend is chosen and every later read must go through it. The probe
 /// is injected so the selection rule is testable without spawning clipboard helpers.
-pub fn select_linux_clipboard_backend<F>(mut probe: F) -> Option<(LinuxClipboardBackend, Vec<String>)>
+pub fn select_linux_clipboard_backend<F>(
+    mut probe: F,
+) -> Option<(LinuxClipboardBackend, Vec<String>)>
 where
     F: FnMut(LinuxClipboardBackend) -> Option<Vec<u8>>,
 {
@@ -955,7 +968,8 @@ async fn dispatch_pty_resizes<F, Fut>(
 
     let mut pending = std::collections::VecDeque::<PtyGeometryRequest>::new();
     let mut applied = std::collections::HashMap::<String, (u16, u16)>::new();
-    let mut retries = std::collections::HashMap::<String, (tokio::time::Instant, std::time::Duration)>::new();
+    let mut retries =
+        std::collections::HashMap::<String, (tokio::time::Instant, std::time::Duration)>::new();
     let mut in_flight = std::collections::HashSet::<String>::new();
     let mut superseded = std::collections::HashSet::<String>::new();
     let mut operations = futures_util::stream::FuturesUnordered::new();
@@ -963,7 +977,9 @@ async fn dispatch_pty_resizes<F, Fut>(
     loop {
         while receiver_open {
             match receiver.try_recv() {
-                Ok(request) => accept_pty_request(&mut pending, &in_flight, &mut superseded, request),
+                Ok(request) => {
+                    accept_pty_request(&mut pending, &in_flight, &mut superseded, request)
+                }
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => receiver_open = false,
             }
@@ -973,13 +989,21 @@ async fn dispatch_pty_resizes<F, Fut>(
         while index < pending.len() {
             let queued = &pending[index];
             if in_flight.contains(&queued.session_id)
-                || retries.get(&queued.session_id).is_some_and(|(at, _)| *at > now)
+                || retries
+                    .get(&queued.session_id)
+                    .is_some_and(|(at, _)| *at > now)
             {
                 index += 1;
                 continue;
             }
             let request = pending.remove(index).expect("index is within pending");
-            let PtyGeometryRequest { session_id, cols, rows, redraw, resize: sets_size } = request;
+            let PtyGeometryRequest {
+                session_id,
+                cols,
+                rows,
+                redraw,
+                resize: sets_size,
+            } = request;
             // Repaint at the size the PTY already has; the grid size is only a fallback.
             // A redraw merged into a failed resize must not discard its unapplied target.
             let (cols, rows) = if !sets_size && !retries.contains_key(&session_id) {
@@ -987,11 +1011,21 @@ async fn dispatch_pty_resizes<F, Fut>(
             } else {
                 (cols, rows)
             };
-            let applying_rows = if redraw { rows.saturating_add(1).min(1000) } else { rows };
+            let applying_rows = if redraw {
+                rows.saturating_add(1).min(1000)
+            } else {
+                rows
+            };
             let applying = resize(session_id.clone(), cols, applying_rows);
             in_flight.insert(session_id.clone());
             operations.push(run_pty_geometry_operation(
-                PtyGeometryRequest { session_id, cols, rows, redraw, resize: sets_size },
+                PtyGeometryRequest {
+                    session_id,
+                    cols,
+                    rows,
+                    redraw,
+                    resize: sets_size,
+                },
                 applying,
             ));
         }
@@ -1074,7 +1108,13 @@ fn install_pty_resize_dispatcher(
     let (sender, receiver) = mpsc::unbounded_channel::<PtyGeometryRequest>();
     let redraw_sender = sender.clone();
     let installed = state.set_pty_resize_sink_if_absent(Arc::new(move |session_id, cols, rows| {
-        let request = PtyGeometryRequest { session_id: session_id.to_string(), cols, rows, redraw: false, resize: true };
+        let request = PtyGeometryRequest {
+            session_id: session_id.to_string(),
+            cols,
+            rows,
+            redraw: false,
+            resize: true,
+        };
         if let Err(error) = sender.send(request) {
             tracing::warn!(
                 session_id,
@@ -1089,7 +1129,13 @@ fn install_pty_resize_dispatcher(
         return;
     }
     state.set_pty_redraw_sink_if_absent(Arc::new(move |session_id, cols, rows| {
-        let request = PtyGeometryRequest { session_id: session_id.to_string(), cols, rows, redraw: true, resize: false };
+        let request = PtyGeometryRequest {
+            session_id: session_id.to_string(),
+            cols,
+            rows,
+            redraw: true,
+            resize: false,
+        };
         if let Err(error) = redraw_sender.send(request) {
             tracing::warn!(session_id, %error, "Failed to queue native terminal PTY redraw");
         }
@@ -1097,9 +1143,7 @@ fn install_pty_resize_dispatcher(
     tauri::async_runtime::spawn(async move {
         dispatch_pty_resizes(receiver, |session_id, cols, rows| {
             let daemon_client = Arc::clone(&daemon_client);
-            async move {
-                daemon_client.resize_terminal(&session_id, cols, rows).await
-            }
+            async move { daemon_client.resize_terminal(&session_id, cols, rows).await }
         })
         .await;
     });
@@ -1136,11 +1180,17 @@ pub async fn cmd_native_terminal_attach<R: Runtime>(
     })?;
     let active = receipt_state.session_attach_tuple(&session_id);
     if active != expected_tuple {
-        return Err(IpcError::from(NativeTerminalError::SessionDetached(session_id)));
+        return Err(IpcError::from(NativeTerminalError::SessionDetached(
+            session_id,
+        )));
     }
     // The attaching window presents (and, when first, owns) the session.
     crate::window_registry::record_viewer(&app, &session_id, window.label());
-    Ok(NativeTerminalAttachReceipt { session_id, attach_tuple: active, presented: false })
+    Ok(NativeTerminalAttachReceipt {
+        session_id,
+        attach_tuple: active,
+        presented: false,
+    })
 }
 
 /// Resolves the shared surface GPU context on the GPU worker, the thread that would otherwise
@@ -1203,7 +1253,14 @@ async fn native_terminal_attach<R: Runtime>(
     state: State<'_, NativeTerminalSurfaceHostState>,
     params: NativeTerminalAttachParams,
 ) -> Result<(), IpcError> {
-    let NativeTerminalAttachParams { session_id, bounds, scale_factor, after_sequence, attach_tuple, deadline } = params;
+    let NativeTerminalAttachParams {
+        session_id,
+        bounds,
+        scale_factor,
+        after_sequence,
+        attach_tuple,
+        deadline,
+    } = params;
     let rollback_app = app.clone();
     install_pty_resize_dispatcher(state.inner(), Arc::clone(daemon_client.inner()));
     let logical_bounds = match (bounds, scale_factor) {
@@ -1217,7 +1274,11 @@ async fn native_terminal_attach<R: Runtime>(
         _ => None,
     };
     if state
-        .reattach_existing_session_with_bounds_and_tuple(&session_id, logical_bounds, attach_tuple.as_ref())
+        .reattach_existing_session_with_bounds_and_tuple(
+            &session_id,
+            logical_bounds,
+            attach_tuple.as_ref(),
+        )
         .map_err(|error| IpcError::internal(error.to_string()))?
     {
         return Ok(());
@@ -1227,29 +1288,52 @@ async fn native_terminal_attach<R: Runtime>(
     // daemon. Reading the cursor first and awaiting afterwards lets the old pump keep applying
     // output across the await, so the response would be a delta against a cursor the grid has
     // already passed — which classifies as an overlap and destroys resident scrollback.
-    if attach_tuple.as_ref().is_some_and(|tuple| tuple.backend_session_id != session_id) {
-        return Err(IpcError::from(NativeTerminalError::SessionDetached(session_id)));
+    if attach_tuple
+        .as_ref()
+        .is_some_and(|tuple| tuple.backend_session_id != session_id)
+    {
+        return Err(IpcError::from(NativeTerminalError::SessionDetached(
+            session_id,
+        )));
     }
-    let is_new_reservation = attach_tuple.is_some() && state.session_attempt_generation(&session_id).is_none();
+    let is_new_reservation =
+        attach_tuple.is_some() && state.session_attempt_generation(&session_id).is_none();
     if is_new_reservation {
         // Reserve a resident VT before awaiting the daemon, so even the first two concurrent
         // attaches have a generation and binding against which their completions are checked.
         let bounds = logical_bounds.unwrap_or(LogicalBounds {
-            x: 0.0, y: 0.0, width: 800.0, height: 480.0, scale_factor: 1.0,
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 480.0,
+            scale_factor: 1.0,
         });
-        state.prepare_session_layout(NativeTerminalBoundsRequest {
-            session_id: session_id.clone(), bounds,
-        }, font_metrics_for_bounds(bounds)).map_err(IpcError::from)?;
+        state
+            .prepare_session_layout(
+                NativeTerminalBoundsRequest {
+                    session_id: session_id.clone(),
+                    bounds,
+                },
+                font_metrics_for_bounds(bounds),
+            )
+            .map_err(IpcError::from)?;
     }
 
     let initial_attach_tuple = attach_tuple.clone();
 
     let attach_body = async {
         let token = state.begin_replay_request_with_tuple(&session_id, attach_tuple.clone());
-        if token.is_none() && (attach_tuple.is_some() || state.session_attach_tuple(&session_id).is_some()) {
-            return Err(IpcError::from(NativeTerminalError::SessionDetached(session_id.clone())));
+        if token.is_none()
+            && (attach_tuple.is_some() || state.session_attach_tuple(&session_id).is_some())
+        {
+            return Err(IpcError::from(NativeTerminalError::SessionDetached(
+                session_id.clone(),
+            )));
         }
-        let after_seq = replay_request_cursor(token.as_ref().map(|token| token.last_sequence), after_sequence);
+        let after_seq = replay_request_cursor(
+            token.as_ref().map(|token| token.last_sequence),
+            after_sequence,
+        );
         let mut attachment = match daemon_client.attach(&session_id, after_seq).await {
             Ok(attachment) => attachment,
             // The fence already aborted the old stream, so a failed request must not leave the pane
@@ -1271,7 +1355,10 @@ async fn native_terminal_attach<R: Runtime>(
         // A handover successor serves a new epoch but keeps the PTY lifetime and its sequence
         // space, so a cursor from the same incarnation still addresses the same bytes.
         if let Some(token) = token.as_ref() {
-            if after_seq.is_some() && attachment.epoch != token.epoch && !token.continues_pty_lifetime() {
+            if after_seq.is_some()
+                && attachment.epoch != token.epoch
+                && !token.continues_pty_lifetime()
+            {
                 attachment.stream_task.abort();
                 attachment = daemon_client.attach(&session_id, None).await?;
             }
@@ -1297,7 +1384,8 @@ async fn native_terminal_attach<R: Runtime>(
             } else {
                 None
             };
-            if !binding_epoch_is_honest(&tuple.daemon_epoch, &served_epoch, paired_epoch.as_deref()) {
+            if !binding_epoch_is_honest(&tuple.daemon_epoch, &served_epoch, paired_epoch.as_deref())
+            {
                 attachment.stream_task.abort();
                 tracing::warn!(
                     session_id,
@@ -1306,7 +1394,9 @@ async fn native_terminal_attach<R: Runtime>(
                     paired_epoch = ?paired_epoch,
                     "native terminal attach rejected: bound epoch matches neither the serving daemon nor the paired target"
                 );
-                return Err(IpcError::from(NativeTerminalError::SessionDetached(session_id.clone())));
+                return Err(IpcError::from(NativeTerminalError::SessionDetached(
+                    session_id.clone(),
+                )));
             }
             if tuple.daemon_epoch != served_epoch {
                 tracing::debug!(
@@ -1331,12 +1421,15 @@ async fn native_terminal_attach<R: Runtime>(
     };
 
     // Keep timeout cancellation inside the reservation owner so rollback still runs.
-    let result = tokio::time::timeout_at(deadline, attach_body).await.unwrap_or_else(|_| {
-        Err(IpcError::new(
-            IpcErrorCode::Timeout,
-            "Terminal attachment timed out. Retry reconnecting this pane.",
-        ).with_details(serde_json::json!({ "sessionId": session_id, "phase": "attach" })))
-    });
+    let result = tokio::time::timeout_at(deadline, attach_body)
+        .await
+        .unwrap_or_else(|_| {
+            Err(IpcError::new(
+                IpcErrorCode::Timeout,
+                "Terminal attachment timed out. Retry reconnecting this pane.",
+            )
+            .with_details(serde_json::json!({ "sessionId": session_id, "phase": "attach" })))
+        });
     if result.is_err() && is_new_reservation {
         let active = state.session_attach_tuple(&session_id);
         if (active == initial_attach_tuple || active.is_none())
@@ -1356,7 +1449,9 @@ fn replay_request_cursor(resident: Option<Option<u64>>, explicit: Option<String>
 }
 
 fn font_metrics_for_bounds(bounds: LogicalBounds) -> CellMetrics {
-    crate::native_terminal::renderer::font_manager::derived_cell_metrics_for_scale(bounds.scale_factor)
+    crate::native_terminal::renderer::font_manager::derived_cell_metrics_for_scale(
+        bounds.scale_factor,
+    )
 }
 
 #[tauri::command]
@@ -1369,7 +1464,9 @@ pub async fn cmd_native_terminal_detach<R: Runtime>(
     // Detaching a pane drops only this window's viewer; other windows presenting the same
     // session keep rendering. The last viewer's detach is today's background detach.
     if !state.detach_viewer_fenced(&session_id, attach_tuple.as_ref(), window.label()) {
-        return Err(IpcError::from(NativeTerminalError::SessionDetached(session_id)));
+        return Err(IpcError::from(NativeTerminalError::SessionDetached(
+            session_id,
+        )));
     }
     crate::window_registry::forget_viewer(window.app_handle(), &session_id, window.label());
     Ok(())
@@ -1406,7 +1503,10 @@ pub async fn cmd_native_terminal_attach_viewer<R: Runtime>(
         attach_tuple: None,
     };
     if !state.session_is_shareable(&session_id)
-        || state.viewer_windows(&session_id).iter().all(|label| label == window.label())
+        || state
+            .viewer_windows(&session_id)
+            .iter()
+            .all(|label| label == window.label())
     {
         return Ok(not_viewer(session_id));
     }
@@ -1427,15 +1527,27 @@ pub async fn cmd_native_terminal_attach_viewer<R: Runtime>(
     // Native child views are created on the UI thread on every platform.
     window
         .run_on_main_thread(move || {
-            let _ = sender.send(state_inner.register_viewer(&surface_window, &session_for_task, logical_bounds));
+            let _ = sender.send(state_inner.register_viewer(
+                &surface_window,
+                &session_for_task,
+                logical_bounds,
+            ));
         })
-        .map_err(|error| IpcError::internal(format!("Could not dispatch viewer registration: {error}")))?;
+        .map_err(|error| {
+            IpcError::internal(format!("Could not dispatch viewer registration: {error}"))
+        })?;
     let registered = receiver
         .await
-        .map_err(|_| IpcError::internal("Main thread stopped before viewer registration completed"))?
+        .map_err(|_| {
+            IpcError::internal("Main thread stopped before viewer registration completed")
+        })?
         .map_err(IpcError::from)?;
     Ok(match registered {
-        Some(attach_tuple) => NativeTerminalViewerReceipt { session_id, viewer: true, attach_tuple },
+        Some(attach_tuple) => NativeTerminalViewerReceipt {
+            session_id,
+            viewer: true,
+            attach_tuple,
+        },
         None => not_viewer(session_id),
     })
 }
@@ -1448,7 +1560,9 @@ pub async fn cmd_native_terminal_close<R: Runtime>(
     attach_tuple: Option<crate::daemon::protocol::PaneAttachTuple>,
 ) -> Result<(), IpcError> {
     if !state.close_session_fenced(&session_id, attach_tuple.as_ref()) {
-        return Err(IpcError::from(NativeTerminalError::SessionDetached(session_id)));
+        return Err(IpcError::from(NativeTerminalError::SessionDetached(
+            session_id,
+        )));
     }
     crate::window_registry::release_owner(&app, &session_id);
     Ok(())
@@ -1511,15 +1625,30 @@ pub async fn cmd_native_terminal_set_bounds<R: Runtime>(
         window
             .run_on_main_thread(move || {
                 if tokio::time::Instant::now() >= presentation_deadline {
-                    let _ = sender.send(Err(IpcError::new(IpcErrorCode::Timeout,
-                        "Native presentation deadline exceeded; retry this pane")));
+                    let _ = sender.send(Err(IpcError::new(
+                        IpcErrorCode::Timeout,
+                        "Native presentation deadline exceeded; retry this pane",
+                    )));
                     return;
                 }
                 let result = match request {
-                    Some(request) => state_inner.render_fenced(&surface_window, request, render_tuple.as_ref()),
-                    None => state_inner.render_current_fenced(&surface_window, &session_id_clone, render_tuple.as_ref()),
+                    Some(request) => {
+                        state_inner.render_fenced(&surface_window, request, render_tuple.as_ref())
+                    }
+                    None => state_inner.render_current_fenced(
+                        &surface_window,
+                        &session_id_clone,
+                        render_tuple.as_ref(),
+                    ),
                 }
-                .map_err(|error| set_bounds_render_error(&state_inner, &session_id_clone, render_tuple.as_ref(), error))
+                .map_err(|error| {
+                    set_bounds_render_error(
+                        &state_inner,
+                        &session_id_clone,
+                        render_tuple.as_ref(),
+                        error,
+                    )
+                })
                 .map(|receipt| into_bound_ipc_receipt(&state_inner, session_id_clone, receipt));
                 let _ = sender.send(result);
             })
@@ -1528,13 +1657,23 @@ pub async fn cmd_native_terminal_set_bounds<R: Runtime>(
                     "Could not dispatch native terminal render: {error}"
                 ))
             })?;
-        let receipt = tokio::time::timeout_at(presentation_deadline, receiver).await
-            .map_err(|_| IpcError::new(IpcErrorCode::Timeout, "Native presentation deadline exceeded; retry this pane"))?
+        let receipt = tokio::time::timeout_at(presentation_deadline, receiver)
+            .await
             .map_err(|_| {
-            IpcError::internal("Main thread stopped before native terminal render completed")
-        })??;
+                IpcError::new(
+                    IpcErrorCode::Timeout,
+                    "Native presentation deadline exceeded; retry this pane",
+                )
+            })?
+            .map_err(|_| {
+                IpcError::internal("Main thread stopped before native terminal render completed")
+            })??;
         if state.session_attach_tuple(&session_id) != expected_tuple {
-            return Err(set_bounds_tuple_moved_error(state.inner(), session_id, expected_tuple.as_ref()));
+            return Err(set_bounds_tuple_moved_error(
+                state.inner(),
+                session_id,
+                expected_tuple.as_ref(),
+            ));
         }
         if !receipt.render_deferred {
             return Ok(receipt);
@@ -1584,7 +1723,9 @@ fn attach_tuple_is_stale(
     session_id: &str,
     expected: Option<&crate::daemon::protocol::PaneAttachTuple>,
 ) -> bool {
-    let Some(expected) = expected else { return false };
+    let Some(expected) = expected else {
+        return false;
+    };
     state
         .session_attach_tuple(session_id)
         .is_some_and(|active| &active != expected)
@@ -1821,11 +1962,7 @@ pub fn select_attached_native_terminal(
                 end_col,
                 end_row,
                 rectangle,
-            } => term.select_range(
-                (*start_col, *start_row),
-                (*end_col, *end_row),
-                *rectangle,
-            ),
+            } => term.select_range((*start_col, *start_row), (*end_col, *end_row), *rectangle),
             NativeTerminalSelectMode::None => term.clear_selection(),
         };
         match selection_res {
@@ -1949,22 +2086,27 @@ pub async fn dispatch_native_terminal_receipt<R: Runtime>(
 ) -> Result<NativeTerminalBoundsReceipt, IpcError> {
     let window = match crate::window_registry::window_for_session(app, session_id) {
         Some(window) => window,
-        None => return Err(IpcError::internal("Ferryx window owning this terminal is unavailable")),
+        None => {
+            return Err(IpcError::internal(
+                "Ferryx window owning this terminal is unavailable",
+            ))
+        }
     };
     let state_inner = state.clone();
     let surface_window = window.clone();
     let (sender, receiver) = oneshot::channel();
     let session_id_clone = session_id.to_string();
-    if let Err(error) = crate::native_terminal::surface_host::dispatch_main_thread_receipt(
-        &window,
-        move || {
+    if let Err(error) =
+        crate::native_terminal::surface_host::dispatch_main_thread_receipt(&window, move || {
             let result = state_inner
                 .get_receipt(&surface_window, &session_id_clone)
-                .map(|receipt| into_bound_ipc_receipt(&state_inner, session_id_clone.clone(), receipt))
+                .map(|receipt| {
+                    into_bound_ipc_receipt(&state_inner, session_id_clone.clone(), receipt)
+                })
                 .map_err(|error| IpcError::internal(error.to_string()));
             let _ = sender.send(result);
-        },
-    ) {
+        })
+    {
         let degraded = state.degraded_receipt(session_id);
         let degraded_receipt = into_bound_ipc_receipt(state, session_id.to_string(), degraded);
         let mut details_map = match serde_json::to_value(&degraded_receipt) {
@@ -1995,10 +2137,10 @@ pub async fn dispatch_native_terminal_receipt<R: Runtime>(
                 "receipt".to_string(),
                 serde_json::to_value(&degraded_receipt).unwrap_or_default(),
             );
-            Err(IpcError::internal(
-                "Main thread stopped before native terminal input completed",
+            Err(
+                IpcError::internal("Main thread stopped before native terminal input completed")
+                    .with_details(serde_json::Value::Object(details_map)),
             )
-            .with_details(serde_json::Value::Object(details_map)))
         }
         Err(_) => {
             let degraded = state.degraded_receipt(session_id);
@@ -2175,14 +2317,8 @@ where
         }
         None => None,
     };
-    let write_result = send_native_terminal_input_with_writer(
-        app,
-        state,
-        session_id,
-        input,
-        write_op,
-    )
-    .await;
+    let write_result =
+        send_native_terminal_input_with_writer(app, state, session_id, input, write_op).await;
     let duration_ms = start_instant.elapsed().as_secs_f64() * 1000.0;
     if switch_debug {
         match &write_result {
@@ -2261,7 +2397,9 @@ pub async fn cmd_native_terminal_send_input<R: Runtime>(
                 return write_control_past_pending_paste(
                     &write_session_id,
                     bytes,
-                    |paste_id| async move { cancel_client.cancel_paste(&cancel_session, &paste_id).await },
+                    |paste_id| async move {
+                        cancel_client.cancel_paste(&cancel_session, &paste_id).await
+                    },
                     |bytes| {
                         let session_id = write_session_id.clone();
                         async move { write_client.write_terminal(&session_id, bytes).await }
@@ -2427,8 +2565,9 @@ pub async fn cmd_native_terminal_scroll<R: Runtime>(
     }
 
     match receiver.await {
-        Ok(receipt_result) => receipt_result
-            .map_err(|error| error.with_details(input_written_details.clone())),
+        Ok(receipt_result) => {
+            receipt_result.map_err(|error| error.with_details(input_written_details.clone()))
+        }
         Err(_) => Err(IpcError::internal(
             "Main thread stopped before native terminal scroll completed",
         )
@@ -2689,7 +2828,9 @@ pub async fn cmd_clipboard_write_text<R: Runtime>(
             let _ = sender.send(write_to_pasteboard(&pasteboard, &text));
         })
         .map_err(|error| {
-            IpcError::internal(format!("Could not dispatch native clipboard write: {error}"))
+            IpcError::internal(format!(
+                "Could not dispatch native clipboard write: {error}"
+            ))
         })?;
         receiver.await.map_err(|_| {
             IpcError::internal("Main thread stopped before native clipboard write completed")
@@ -2728,7 +2869,8 @@ pub async fn cmd_native_terminal_paste<R: Runtime>(
     state.emit_scrollbar_if_changed(Some(&app), &session_id);
     let client = daemon_client.paste_client();
     let probe_client = client.clone();
-    let identified = async move { generation.is_none() && probe_client.supports_paste_cancel().await };
+    let identified =
+        async move { generation.is_none() && probe_client.supports_paste_cancel().await };
     let begin_client = client.clone();
     let begin_session = session_id.clone();
     let chunk_client = client.clone();
@@ -2743,7 +2885,11 @@ pub async fn cmd_native_terminal_paste<R: Runtime>(
         move |paste_id, chunk, final_chunk| {
             let client = chunk_client.clone();
             let session_id = chunk_session.clone();
-            async move { client.write_paste_chunk(&session_id, &paste_id, chunk, final_chunk).await }
+            async move {
+                client
+                    .write_paste_chunk(&session_id, &paste_id, chunk, final_chunk)
+                    .await
+            }
         },
         move |chunk| {
             let client = plain_client.clone();
@@ -2808,7 +2954,8 @@ where
     };
     let total = bytes.len();
     let chunks = total.div_ceil(NATIVE_PASTE_CHUNK_BYTES);
-    let bracketed = bytes.starts_with(BRACKETED_PASTE_START) && bytes.ends_with(BRACKETED_PASTE_END);
+    let bracketed =
+        bytes.starts_with(BRACKETED_PASTE_START) && bytes.ends_with(BRACKETED_PASTE_END);
     let Some(active) = pending.promote(paste_id, total as u64, bracketed) else {
         return Err(paste_stopped_before_start());
     };
@@ -2839,7 +2986,8 @@ where
 }
 
 fn is_paste_unknown(error: &IpcError) -> bool {
-    error.details.as_ref().and_then(|d| d.get("pasteUnknown")) == Some(&serde_json::Value::Bool(true))
+    error.details.as_ref().and_then(|d| d.get("pasteUnknown"))
+        == Some(&serde_json::Value::Bool(true))
 }
 
 /// A control key stopped this paste while it was still being set up: none of it was written.
@@ -2878,8 +3026,9 @@ enum PasteSlot {
     Active(ActivePaste),
 }
 
-static ACTIVE_NATIVE_PASTES: parking_lot::Mutex<Option<std::collections::HashMap<String, PasteSlot>>> =
-    parking_lot::Mutex::new(None);
+static ACTIVE_NATIVE_PASTES: parking_lot::Mutex<
+    Option<std::collections::HashMap<String, PasteSlot>>,
+> = parking_lot::Mutex::new(None);
 
 #[cfg(test)]
 fn active_native_paste(session_id: &str) -> Option<ActivePaste> {
@@ -2914,8 +3063,17 @@ impl PendingPasteGuard {
         ACTIVE_NATIVE_PASTES
             .lock()
             .get_or_insert_with(std::collections::HashMap::new)
-            .insert(session_id.to_string(), PasteSlot::Pending { token, stopped: false });
-        Self { session_id: session_id.to_string(), token }
+            .insert(
+                session_id.to_string(),
+                PasteSlot::Pending {
+                    token,
+                    stopped: false,
+                },
+            );
+        Self {
+            session_id: session_id.to_string(),
+            token,
+        }
     }
 
     /// Whether this paste may start (no control key stopped it). Unregisters either way.
@@ -2936,22 +3094,31 @@ impl PendingPasteGuard {
     fn promote(self, paste_id: String, total: u64, bracketed: bool) -> Option<ActivePasteGuard> {
         let mut map = ACTIVE_NATIVE_PASTES.lock();
         let map = map.get_or_insert_with(std::collections::HashMap::new);
-        if matches!(map.get(&self.session_id), Some(PasteSlot::Pending { token, stopped: true }) if *token == self.token) {
+        if matches!(map.get(&self.session_id), Some(PasteSlot::Pending { token, stopped: true }) if *token == self.token)
+        {
             map.remove(&self.session_id);
             return None;
         }
         map.insert(
             self.session_id.clone(),
-            PasteSlot::Active(ActivePaste { paste_id: paste_id.clone(), total, bracketed }),
+            PasteSlot::Active(ActivePaste {
+                paste_id: paste_id.clone(),
+                total,
+                bracketed,
+            }),
         );
-        Some(ActivePasteGuard { session_id: self.session_id.clone(), paste_id })
+        Some(ActivePasteGuard {
+            session_id: self.session_id.clone(),
+            paste_id,
+        })
     }
 }
 
 impl Drop for PendingPasteGuard {
     fn drop(&mut self) {
         if let Some(map) = ACTIVE_NATIVE_PASTES.lock().as_mut() {
-            if matches!(map.get(&self.session_id), Some(PasteSlot::Pending { token, .. }) if *token == self.token) {
+            if matches!(map.get(&self.session_id), Some(PasteSlot::Pending { token, .. }) if *token == self.token)
+            {
                 map.remove(&self.session_id);
             }
         }
@@ -2976,15 +3143,26 @@ impl ActivePasteGuard {
         ACTIVE_NATIVE_PASTES
             .lock()
             .get_or_insert_with(std::collections::HashMap::new)
-            .insert(session_id.to_string(), PasteSlot::Active(ActivePaste { paste_id: paste_id.clone(), total, bracketed }));
-        Self { session_id: session_id.to_string(), paste_id }
+            .insert(
+                session_id.to_string(),
+                PasteSlot::Active(ActivePaste {
+                    paste_id: paste_id.clone(),
+                    total,
+                    bracketed,
+                }),
+            );
+        Self {
+            session_id: session_id.to_string(),
+            paste_id,
+        }
     }
 }
 
 impl Drop for ActivePasteGuard {
     fn drop(&mut self) {
         if let Some(map) = ACTIVE_NATIVE_PASTES.lock().as_mut() {
-            if matches!(map.get(&self.session_id), Some(PasteSlot::Active(active)) if active.paste_id == self.paste_id) {
+            if matches!(map.get(&self.session_id), Some(PasteSlot::Active(active)) if active.paste_id == self.paste_id)
+            {
                 map.remove(&self.session_id);
             }
         }
@@ -3081,7 +3259,10 @@ fn with_partial_paste_details(mut error: IpcError, bytes_written: usize, exact: 
         obj.insert("inputWritten".to_string(), input_written);
         obj.insert("partial".to_string(), serde_json::Value::Bool(true));
         obj.insert("bytesWritten".to_string(), serde_json::json!(bytes_written));
-        obj.insert("bytesWrittenExact".to_string(), serde_json::Value::Bool(exact));
+        obj.insert(
+            "bytesWrittenExact".to_string(),
+            serde_json::Value::Bool(exact),
+        );
         return error;
     }
     error.with_details(serde_json::json!({
@@ -3108,7 +3289,9 @@ where
     let mut written = 0usize;
     for chunk in bytes.chunks(NATIVE_PASTE_CHUNK_BYTES) {
         if let Err(error) = write(chunk.to_vec()).await {
-            let accepted = error.details.as_ref()
+            let accepted = error
+                .details
+                .as_ref()
                 .and_then(|details| details.get("bytesWritten"))
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|count| usize::try_from(count).ok());
@@ -3116,12 +3299,15 @@ where
                 written += accepted;
             }
             let exact = error.details.as_ref().is_some_and(|details| {
-                (accepted.is_some() && details.get("bytesWrittenExact") != Some(&serde_json::Value::Bool(false)))
+                (accepted.is_some()
+                    && details.get("bytesWrittenExact") != Some(&serde_json::Value::Bool(false)))
                     || details.get("inputWritten") == Some(&serde_json::Value::Bool(false))
             });
             // A cancelled paste is closed by the control path that cancelled it, from the
             // daemon's exact count; appending ESC[201~ here would duplicate or misplace it.
-            if error.details.as_ref().and_then(|d| d.get("pasteCancelled")) == Some(&serde_json::Value::Bool(true)) {
+            if error.details.as_ref().and_then(|d| d.get("pasteCancelled"))
+                == Some(&serde_json::Value::Bool(true))
+            {
                 return Err(with_partial_paste_details(error, written, exact));
             }
             if written == 0 && exact {
@@ -3182,7 +3368,11 @@ mod paste_chunk_tests {
             "daemon-session:paired-pane",
             bytes.clone(),
             async { true },
-            || async { Err(IpcError::from(crate::terminal::PtyError::SessionNotFound("daemon-session:paired-pane".into()))) },
+            || async {
+                Err(IpcError::from(crate::terminal::PtyError::SessionNotFound(
+                    "daemon-session:paired-pane".into(),
+                )))
+            },
             |_, _, _| {
                 identified.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 async { Ok(()) }
@@ -3193,10 +3383,20 @@ mod paste_chunk_tests {
             },
         )
         .await;
-        assert!(result.is_ok(), "a refused identity must not fail the paste: {result:?}");
+        assert!(
+            result.is_ok(),
+            "a refused identity must not fail the paste: {result:?}"
+        );
         assert_eq!(identified.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(*plain.lock().unwrap(), bytes, "every byte must reach the plain writer, in order");
-        assert!(active_native_paste("daemon-session:paired-pane").is_none(), "no active paste may be registered");
+        assert_eq!(
+            *plain.lock().unwrap(),
+            bytes,
+            "every byte must reach the plain writer, in order"
+        );
+        assert!(
+            active_native_paste("daemon-session:paired-pane").is_none(),
+            "no active paste may be registered"
+        );
     }
 
     /// A paste the daemon no longer holds (evicted, expired, or registered with a predecessor
@@ -3233,8 +3433,15 @@ mod paste_chunk_tests {
         )
         .await;
         let error = result.expect_err("the paste did not finish");
-        assert_eq!(error.code.to_string(), crate::daemon::protocol::PASTE_UNKNOWN_CODE);
-        assert_eq!(*identified.lock().unwrap(), 2, "no identified write after the paste is unknown");
+        assert_eq!(
+            error.code.to_string(),
+            crate::daemon::protocol::PASTE_UNKNOWN_CODE
+        );
+        assert_eq!(
+            *identified.lock().unwrap(),
+            2,
+            "no identified write after the paste is unknown"
+        );
         assert_eq!(
             *plain.lock().unwrap(),
             vec![BRACKETED_PASTE_END.to_vec()],
@@ -3291,12 +3498,22 @@ mod paste_chunk_tests {
         };
         let (paste, (control, control_frame)) = tokio::join!(paste, control);
         assert!(control.is_ok());
-        assert_eq!(control_frame, Some(vec![0x03]), "the control byte goes out unchanged");
+        assert_eq!(
+            control_frame,
+            Some(vec![0x03]),
+            "the control byte goes out unchanged"
+        );
         let error = paste.expect_err("a stopped paste must not run");
         assert_eq!(error.details.as_ref().unwrap()["bytesWritten"], 0);
-        assert!(written.lock().unwrap().is_empty(), "no byte of a stopped paste may be written");
+        assert!(
+            written.lock().unwrap().is_empty(),
+            "no byte of a stopped paste may be written"
+        );
         assert!(active_native_paste(SESSION).is_none());
-        assert!(control_target(SESSION).is_none(), "nothing is left registered for the session");
+        assert!(
+            control_target(SESSION).is_none(),
+            "nothing is left registered for the session"
+        );
     }
 
     /// A local paste whose identity is granted is written only through identified chunks, and is
@@ -3313,7 +3530,11 @@ mod paste_chunk_tests {
             || async { Ok("paste-1".to_string()) },
             |paste_id, chunk, final_chunk| {
                 let active = active_native_paste("local-identified").map(|a| a.paste_id);
-                seen.lock().unwrap().push((paste_id, final_chunk, u8::from(active.as_deref() == Some("paste-1"))));
+                seen.lock().unwrap().push((
+                    paste_id,
+                    final_chunk,
+                    u8::from(active.as_deref() == Some("paste-1")),
+                ));
                 delivered.lock().unwrap().extend_from_slice(&chunk);
                 async { Ok(()) }
             },
@@ -3324,14 +3545,22 @@ mod paste_chunk_tests {
         assert_eq!(*delivered.lock().unwrap(), bytes);
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), bytes.len().div_ceil(NATIVE_PASTE_CHUNK_BYTES));
-        assert!(seen.iter().all(|(id, _, active)| id == "paste-1" && *active == 1));
+        assert!(seen
+            .iter()
+            .all(|(id, _, active)| id == "paste-1" && *active == 1));
         assert_eq!(seen.iter().filter(|(_, last, _)| *last).count(), 1);
         assert!(seen.last().unwrap().1, "only the last chunk is final");
-        assert!(active_native_paste("local-identified").is_none(), "the guard unregisters when done");
+        assert!(
+            active_native_paste("local-identified").is_none(),
+            "the guard unregisters when done"
+        );
     }
 
     fn count(haystack: &[u8], needle: &[u8]) -> usize {
-        haystack.windows(needle.len()).filter(|w| *w == needle).count()
+        haystack
+            .windows(needle.len())
+            .filter(|w| *w == needle)
+            .count()
     }
 
     #[test]
@@ -3339,7 +3568,10 @@ mod paste_chunk_tests {
         let bytes = bracketed(300 * 1024);
         let (result, attempts) = run(bytes.clone(), None);
         assert!(result.is_ok());
-        assert_eq!(attempts.len(), bytes.len().div_ceil(NATIVE_PASTE_CHUNK_BYTES));
+        assert_eq!(
+            attempts.len(),
+            bytes.len().div_ceil(NATIVE_PASTE_CHUNK_BYTES)
+        );
         assert!(attempts.iter().all(|c| c.len() <= NATIVE_PASTE_CHUNK_BYTES));
         let joined = attempts.concat();
         assert_eq!(joined, bytes);
@@ -3351,11 +3583,17 @@ mod paste_chunk_tests {
     fn failure_after_partial_delivery_closes_bracket_and_reports_partial() {
         let (result, attempts) = run(bracketed(300 * 1024), Some(2));
         let error = result.expect_err("third chunk fails");
-        assert_eq!(attempts.last().map(Vec::as_slice), Some(BRACKETED_PASTE_END));
+        assert_eq!(
+            attempts.last().map(Vec::as_slice),
+            Some(BRACKETED_PASTE_END)
+        );
         let details = error.details.expect("partial details");
         assert_eq!(details["inputWritten"], serde_json::json!(true));
         assert_eq!(details["partial"], serde_json::json!(true));
-        assert_eq!(details["bytesWritten"], serde_json::json!(2 * NATIVE_PASTE_CHUNK_BYTES));
+        assert_eq!(
+            details["bytesWritten"],
+            serde_json::json!(2 * NATIVE_PASTE_CHUNK_BYTES)
+        );
     }
 
     #[test]
@@ -3363,7 +3601,10 @@ mod paste_chunk_tests {
         let (result, attempts) = run(bracketed(300 * 1024), Some(0));
         let error = result.expect_err("first chunk fails");
         assert_eq!(attempts.len(), 2);
-        assert_eq!(attempts.last().map(Vec::as_slice), Some(BRACKETED_PASTE_END));
+        assert_eq!(
+            attempts.last().map(Vec::as_slice),
+            Some(BRACKETED_PASTE_END)
+        );
         let details = error.details.unwrap();
         assert_eq!(details["partial"], true);
         assert!(details["inputWritten"].is_null());
@@ -3388,15 +3629,25 @@ mod paste_chunk_tests {
                 attempts.push(chunk);
                 std::future::ready(if fail {
                     Err(IpcError::from(crate::terminal::PtyError::InputError {
-                        bytes_written: 12, message: "stalled".into(),
+                        bytes_written: 12,
+                        message: "stalled".into(),
                     }))
-                } else { Ok(()) })
-            }).await;
+                } else {
+                    Ok(())
+                })
+            })
+            .await;
             let error = result.unwrap_err();
             let details = error.details.unwrap();
-            assert_eq!(details["bytesWritten"], completed * NATIVE_PASTE_CHUNK_BYTES + 12);
+            assert_eq!(
+                details["bytesWritten"],
+                completed * NATIVE_PASTE_CHUNK_BYTES + 12
+            );
             assert_eq!(details["bytesWrittenExact"], true);
-            assert_eq!(attempts.last().map(Vec::as_slice), Some(BRACKETED_PASTE_END));
+            assert_eq!(
+                attempts.last().map(Vec::as_slice),
+                Some(BRACKETED_PASTE_END)
+            );
             assert_eq!(attempts.len(), completed + 2);
         }
     }
@@ -3407,9 +3658,11 @@ mod paste_chunk_tests {
         let result = write_native_paste_chunked(bracketed(100), |_| {
             attempts += 1;
             std::future::ready(Err(IpcError::from(crate::terminal::PtyError::InputError {
-                bytes_written: 0, message: "closed".into(),
+                bytes_written: 0,
+                message: "closed".into(),
             })))
-        }).await;
+        })
+        .await;
         let details = result.unwrap_err().details.unwrap();
         assert_eq!(details["bytesWritten"], 0);
         assert_eq!(details["inputWritten"], false);
@@ -3417,7 +3670,11 @@ mod paste_chunk_tests {
     }
 
     fn active(total: usize, bracketed: bool) -> ActivePaste {
-        ActivePaste { paste_id: "p".into(), total: total as u64, bracketed }
+        ActivePaste {
+            paste_id: "p".into(),
+            total: total as u64,
+            bracketed,
+        }
     }
 
     #[test]
@@ -3435,17 +3692,32 @@ mod paste_chunk_tests {
     fn bracket_completion_closes_exactly_from_the_accepted_count() {
         let total = BRACKETED_PASTE_START.len() + 100 + BRACKETED_PASTE_END.len();
         let paste = active(total, true);
-        assert!(bracket_completion(&paste, 0).is_empty(), "nothing delivered: nothing to close");
+        assert!(
+            bracket_completion(&paste, 0).is_empty(),
+            "nothing delivered: nothing to close"
+        );
         let mut torn_start = BRACKETED_PASTE_START[2..].to_vec();
         torn_start.extend_from_slice(BRACKETED_PASTE_END);
         assert_eq!(bracket_completion(&paste, 2), torn_start);
-        assert_eq!(bracket_completion(&paste, BRACKETED_PASTE_START.len() as u64), BRACKETED_PASTE_END);
+        assert_eq!(
+            bracket_completion(&paste, BRACKETED_PASTE_START.len() as u64),
+            BRACKETED_PASTE_END
+        );
         assert_eq!(bracket_completion(&paste, 50), BRACKETED_PASTE_END);
         let end_from = (total - BRACKETED_PASTE_END.len()) as u64;
         assert_eq!(bracket_completion(&paste, end_from), BRACKETED_PASTE_END);
-        assert_eq!(bracket_completion(&paste, end_from + 2), &BRACKETED_PASTE_END[2..]);
-        assert!(bracket_completion(&paste, total as u64).is_empty(), "complete paste is already closed");
-        assert!(bracket_completion(&active(100, false), 50).is_empty(), "unbracketed paste needs no close");
+        assert_eq!(
+            bracket_completion(&paste, end_from + 2),
+            &BRACKETED_PASTE_END[2..]
+        );
+        assert!(
+            bracket_completion(&paste, total as u64).is_empty(),
+            "complete paste is already closed"
+        );
+        assert!(
+            bracket_completion(&active(100, false), 50).is_empty(),
+            "unbracketed paste needs no close"
+        );
     }
 
     #[tokio::test]
@@ -3458,16 +3730,26 @@ mod paste_chunk_tests {
         let result = write_control_past_pending_paste(
             "ctl-session",
             vec![0x03],
-            |id| { cancelled = Some(id); std::future::ready(Ok((true, 70_000, true))) },
-            |frame| { written = Some(frame); std::future::ready(Ok(())) },
-        ).await;
+            |id| {
+                cancelled = Some(id);
+                std::future::ready(Ok((true, 70_000, true)))
+            },
+            |frame| {
+                written = Some(frame);
+                std::future::ready(Ok(()))
+            },
+        )
+        .await;
         drop(guard);
         assert!(result.is_ok());
         assert_eq!(cancelled.as_deref(), Some(expected_id.as_str()));
         let mut expected = BRACKETED_PASTE_END.to_vec();
         expected.push(0x03);
         assert_eq!(written, Some(expected));
-        assert!(active_native_paste("ctl-session").is_none(), "guard unregisters the paste");
+        assert!(
+            active_native_paste("ctl-session").is_none(),
+            "guard unregisters the paste"
+        );
     }
 
     #[tokio::test]
@@ -3476,15 +3758,22 @@ mod paste_chunk_tests {
         let result = write_control_past_pending_paste(
             "idle-session",
             vec![0x03],
-            |_| -> std::future::Ready<Result<(bool, u64, bool), IpcError>> { panic!("no paste to cancel") },
-            |frame| { written = Some(frame); std::future::ready(Ok(())) },
-        ).await;
+            |_| -> std::future::Ready<Result<(bool, u64, bool), IpcError>> {
+                panic!("no paste to cancel")
+            },
+            |frame| {
+                written = Some(frame);
+                std::future::ready(Ok(()))
+            },
+        )
+        .await;
         assert!(result.is_ok());
         assert_eq!(written, Some(vec![0x03]));
     }
 
     #[tokio::test]
-    async fn control_after_unsettled_cancel_adds_no_guessed_close_and_reports_full_queue_honestly() {
+    async fn control_after_unsettled_cancel_adds_no_guessed_close_and_reports_full_queue_honestly()
+    {
         let guard = ActivePasteGuard::register("full-session", 400_000, true);
         let mut written = None;
         let result = write_control_past_pending_paste(
@@ -3494,12 +3783,18 @@ mod paste_chunk_tests {
             |frame| {
                 written = Some(frame);
                 std::future::ready(Err(IpcError::from(crate::terminal::PtyError::InputError {
-                    bytes_written: 0, message: "PTY_INPUT_TIMEOUT".into(),
+                    bytes_written: 0,
+                    message: "PTY_INPUT_TIMEOUT".into(),
                 })))
             },
-        ).await;
+        )
+        .await;
         drop(guard);
-        assert_eq!(written, Some(vec![0x03]), "lower-bound count must not drive a bracket close");
+        assert_eq!(
+            written,
+            Some(vec![0x03]),
+            "lower-bound count must not drive a bracket close"
+        );
         let details = result.unwrap_err().details.unwrap();
         assert_eq!(details["bytesWritten"], 0);
         assert_eq!(details["inputWritten"], false);
@@ -3515,10 +3810,19 @@ mod paste_chunk_tests {
             let cancel = attempts.len() == 1;
             attempts.push(chunk);
             std::future::ready(if cancel {
-                Err(IpcError::from(crate::terminal::PasteChunkError::Cancelled { bytes_written: 500 }))
-            } else { Ok(()) })
-        }).await;
-        assert_eq!(attempts.len(), 2, "no chunk after cancellation and no ESC[201~ append");
+                Err(IpcError::from(
+                    crate::terminal::PasteChunkError::Cancelled { bytes_written: 500 },
+                ))
+            } else {
+                Ok(())
+            })
+        })
+        .await;
+        assert_eq!(
+            attempts.len(),
+            2,
+            "no chunk after cancellation and no ESC[201~ append"
+        );
         let details = result.unwrap_err().details.unwrap();
         assert_eq!(details["pasteCancelled"], true);
         assert_eq!(details["bytesWritten"], NATIVE_PASTE_CHUNK_BYTES + 500);
@@ -3559,7 +3863,8 @@ mod paste_chunk_tests {
         cmd.arg(release.as_os_str());
         let (id, mut output) = manager.spawn(cmd, 80, 24).unwrap();
         let session = manager.get_session(&id).unwrap();
-        let ready = await_output_marker(&mut output, "READY", std::time::Duration::from_secs(10)).await;
+        let ready =
+            await_output_marker(&mut output, "READY", std::time::Duration::from_secs(10)).await;
         if ready.is_none() {
             manager.close_session(&id).await.unwrap();
             panic!("fixture did not configure raw input");
@@ -3568,22 +3873,41 @@ mod paste_chunk_tests {
         let released = tokio::task::spawn_blocking(move || {
             use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(release)?.write_all(b"x")
-        }).await.unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(release)?
+                .write_all(b"x")
+        })
+        .await
+        .unwrap();
         let captured = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let mut bytes = Vec::new();
-            while let Some(chunk) = output.recv().await { bytes.extend_from_slice(&chunk); }
+            while let Some(chunk) = output.recv().await {
+                bytes.extend_from_slice(&chunk);
+            }
             bytes
-        }).await;
-        if manager.has_session(&id) { manager.close_session(&id).await.unwrap(); }
+        })
+        .await;
+        if manager.has_session(&id) {
+            manager.close_session(&id).await.unwrap();
+        }
         released.unwrap();
         let text = String::from_utf8(captured.expect("fixture exits after release")).unwrap();
-        let count: usize = text.lines().find_map(|line| line.trim().strip_prefix("COUNT=")).unwrap().parse().unwrap();
+        let count: usize = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("COUNT="))
+            .unwrap()
+            .parse()
+            .unwrap();
         let error = result.expect_err("non-reading PTY must backpressure a 64 KiB frame");
         let crate::terminal::PtyError::InputError { bytes_written, .. } = error else {
             panic!("missing partial input receipt: {error:?}");
         };
-        assert!(count > 0 && count < 65536, "fixture must receive only part of the frame");
+        assert!(
+            count > 0 && count < 65536,
+            "fixture must receive only part of the frame"
+        );
         assert_eq!(bytes_written, count);
         eprintln!("PARTIAL_PTY_ACCEPTED={bytes_written} RECEIVED={count}");
     }
@@ -3614,20 +3938,28 @@ mod paste_chunk_tests {
              print('READY', flush=True)\n\
              signal.pause()\n",
         );
-        let (session_id, mut rx) = manager.spawn(cmd, 80, 24).expect("spawn foreground program");
-        let session = manager.get_session(&session_id).expect("session registered");
+        let (session_id, mut rx) = manager
+            .spawn(cmd, 80, 24)
+            .expect("spawn foreground program");
+        let session = manager
+            .get_session(&session_id)
+            .expect("session registered");
 
         // Event before action: termios is configured and the INT trap is armed.
         let ready = await_output_marker(&mut rx, "READY", BOUND).await.is_some();
         if !ready {
-            manager.close_session(&session_id).await.expect("close unready fixture");
+            manager
+                .close_session(&session_id)
+                .await
+                .expect("close unready fixture");
             panic!("foreground program never announced READY");
         }
 
         let bytes = bracketed(300 * 1024);
         let total = bytes.len();
         let registered = service.begin_paste(&session_id).unwrap();
-        let active = ActivePasteGuard::register_id(&session_id, registered.clone(), total as u64, true);
+        let active =
+            ActivePasteGuard::register_id(&session_id, registered.clone(), total as u64, true);
         let paste_service = service.clone();
         let paste_session_id = session_id.clone();
         let mut chunk_index = 0;
@@ -3670,7 +4002,10 @@ mod paste_chunk_tests {
             // The paste future may have completed; it must not be polled again.
             drop(paste);
             drop(active);
-            manager.close_session(&session_id).await.expect("close unsaturated fixture");
+            manager
+                .close_session(&session_id)
+                .await
+                .expect("close unsaturated fixture");
             panic!(
                 "paste must be parked on the full PTY input queue at Ctrl+C: {:?}",
                 saturated.map(|r| r.map_err(|e| e.err()))
@@ -3690,7 +4025,12 @@ mod paste_chunk_tests {
             },
             |bytes| {
                 let session = session.clone();
-                async move { session.write_input_cancellable(&bytes).await.map_err(IpcError::from) }
+                async move {
+                    session
+                        .write_input_cancellable(&bytes)
+                        .await
+                        .map_err(IpcError::from)
+                }
             },
         );
         let (signal, _) = tokio::join!(tokio::time::timeout(BOUND, control), paste.as_mut());
@@ -3702,10 +4042,12 @@ mod paste_chunk_tests {
         drop(paste);
         drop(active);
         // Cleanup before asserting so a failure cannot leak the looping program.
-        manager.close_session(&session_id).await.expect("close paste fixture");
+        manager
+            .close_session(&session_id)
+            .await
+            .expect("close paste fixture");
 
-        let signal = signal
-            .expect("Ctrl+C delivery must not wait behind the pending paste");
+        let signal = signal.expect("Ctrl+C delivery must not wait behind the pending paste");
         assert!(signal.is_ok(), "Ctrl+C delivery failed: {signal:?}");
         assert!(
             interrupted.is_some(),
@@ -3911,7 +4253,9 @@ pub async fn cmd_native_terminal_mouse<R: Runtime>(
                                     bounds,
                                 },
                             )
-                            .map(|receipt| into_bound_ipc_receipt(&state_inner, session_id_clone, receipt))
+                            .map(|receipt| {
+                                into_bound_ipc_receipt(&state_inner, session_id_clone, receipt)
+                            })
                             .ok()
                     });
                 let _ = sender.send(res);
@@ -4125,16 +4469,32 @@ mod tests {
     fn binding_epoch_is_honest_accepts_either_domain_and_refuses_a_foreign_one() {
         // A local session: the binding must hold the serving daemon's epoch, and there is no
         // paired domain to fall back on.
-        assert!(binding_epoch_is_honest("1794525374973", "1794525374973", None));
+        assert!(binding_epoch_is_honest(
+            "1794525374973",
+            "1794525374973",
+            None
+        ));
         assert!(!binding_epoch_is_honest("4", "1794525374973", None));
 
         // A paired session: the binding holds the paired machine's daemon epoch, which can never
         // equal the local served epoch. This is the case that rejected every paired pane.
-        assert!(binding_epoch_is_honest("1794525374973", "1794525370001", Some("1794525374973")));
+        assert!(binding_epoch_is_honest(
+            "1794525374973",
+            "1794525370001",
+            Some("1794525374973")
+        ));
         // The fence stays a fence: the host's credential generation is not a daemon epoch.
-        assert!(!binding_epoch_is_honest("4", "1794525370001", Some("1794525374973")));
+        assert!(!binding_epoch_is_honest(
+            "4",
+            "1794525370001",
+            Some("1794525374973")
+        ));
         // A truly local attach into a paired session is still honoured by its served epoch.
-        assert!(binding_epoch_is_honest("1794525370001", "1794525370001", Some("1794525374973")));
+        assert!(binding_epoch_is_honest(
+            "1794525370001",
+            "1794525370001",
+            Some("1794525374973")
+        ));
     }
 
     #[tokio::test]
@@ -4143,7 +4503,9 @@ mod tests {
         let _no_gpu = crate::native_terminal::renderer::gpu_context::GpuContext::force_adapter_unavailable_for_test();
         let root = tempfile::tempdir().unwrap();
         let app = tauri::test::mock_builder()
-            .manage(Arc::new(DaemonClient::new_with_socket(root.path().join("no-gpu-daemon"))))
+            .manage(Arc::new(DaemonClient::new_with_socket(
+                root.path().join("no-gpu-daemon"),
+            )))
             .manage(NativeTerminalSurfaceHostState::default())
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
@@ -4154,7 +4516,12 @@ mod tests {
             .unwrap();
         let error = cmd_native_terminal_attach(
             window.as_ref().window(),
-            "no-gpu-session".into(), None, None, None, None, None,
+            "no-gpu-session".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         .await
         .expect_err("attach must not succeed into a surface that can never present");
@@ -4176,7 +4543,10 @@ mod tests {
             NativeTerminalError::GpuAdapterUnavailable("none".into()),
             NativeTerminalError::GpuDeviceUnavailable("none".into()),
         ] {
-            assert_eq!(IpcError::from(error).code, IpcErrorCode::NativeRendererUnavailable);
+            assert_eq!(
+                IpcError::from(error).code,
+                IpcErrorCode::NativeRendererUnavailable
+            );
         }
         assert_eq!(
             IpcError::from(NativeTerminalError::GpuPipelineError("x".into())).code,
@@ -4201,7 +4571,9 @@ mod tests {
         );
 
         // Then the frame error itself is the typed fallback code, not an internal error.
-        assert!(error.to_string().contains("Surface does not support standard 8-bit RGBA/BGRA formats"));
+        assert!(error
+            .to_string()
+            .contains("Surface does not support standard 8-bit RGBA/BGRA formats"));
         let ipc = IpcError::from(error);
         assert_eq!(ipc.code, IpcErrorCode::NativeRendererUnavailable);
         assert_eq!(
@@ -4224,7 +4596,9 @@ mod tests {
         );
         let root = tempfile::tempdir().unwrap();
         let app = tauri::test::mock_builder()
-            .manage(Arc::new(DaemonClient::new_with_socket(root.path().join("no-surface-daemon"))))
+            .manage(Arc::new(DaemonClient::new_with_socket(
+                root.path().join("no-surface-daemon"),
+            )))
             .manage(NativeTerminalSurfaceHostState::default())
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
@@ -4235,7 +4609,12 @@ mod tests {
             .unwrap();
         let error = cmd_native_terminal_attach(
             window.as_ref().window(),
-            "no-surface-session".into(), None, None, None, None, None,
+            "no-surface-session".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         .await
         .expect_err("attach must not succeed into a surface that can never present");
@@ -4250,7 +4629,9 @@ mod tests {
     #[test]
     fn select_range_mode_returns_the_selected_text() {
         let state = NativeTerminalSurfaceHostState::default();
-        state.attach_test_session_for_liveness("range", 1, None).unwrap();
+        state
+            .attach_test_session_for_liveness("range", 1, None)
+            .unwrap();
         state
             .with_session_terminal("range", |term| {
                 for i in 0..40 {
@@ -4290,33 +4671,54 @@ mod tests {
     fn history_reads_wake_the_pump_to_rearm_idle_compression() {
         use futures_util::FutureExt as _;
         let state = NativeTerminalSurfaceHostState::default();
-        state.attach_test_session_for_liveness("history", 1, None).unwrap();
+        state
+            .attach_test_session_for_liveness("history", 1, None)
+            .unwrap();
         let slot = state.session_snapshot_slot("history").unwrap();
         state
             .with_session_terminal("history", |term| term.feed(b"history line\r\n"))
             .unwrap();
-        assert!(slot.history_read().now_or_never().is_none(), "plain access is not a history read");
+        assert!(
+            slot.history_read().now_or_never().is_none(),
+            "plain access is not a history read"
+        );
 
         search_attached_native_terminal(&state, "history", "history", false).unwrap();
-        assert!(slot.history_read().now_or_never().is_some(), "search must wake the pump");
+        assert!(
+            slot.history_read().now_or_never().is_some(),
+            "search must wake the pump"
+        );
         select_attached_native_terminal(&state, "history", &NativeTerminalSelectMode::All).unwrap();
-        assert!(slot.history_read().now_or_never().is_some(), "select-all must wake the pump");
+        assert!(
+            slot.history_read().now_or_never().is_some(),
+            "select-all must wake the pump"
+        );
         copy_attached_native_selection(&state, "history").unwrap();
-        assert!(slot.history_read().now_or_never().is_some(), "copy must wake the pump");
+        assert!(
+            slot.history_read().now_or_never().is_some(),
+            "copy must wake the pump"
+        );
         state.teardown();
     }
 
     #[test]
     fn scrolling_after_a_completed_pass_rearms_idle_compression() {
-        use crate::native_terminal::compression::{COMPRESSION_IDLE_DELAY, COMPRESSION_STEP_INTERVAL};
+        use crate::native_terminal::compression::{
+            COMPRESSION_IDLE_DELAY, COMPRESSION_STEP_INTERVAL,
+        };
         use crate::native_terminal::{CompressionScheduler, CompressionStep};
         use futures_util::FutureExt as _;
         let state = NativeTerminalSurfaceHostState::default();
-        state.attach_test_session_for_liveness("scroll", 1, None).unwrap();
+        state
+            .attach_test_session_for_liveness("scroll", 1, None)
+            .unwrap();
         let slot = state.session_snapshot_slot("scroll").unwrap();
-        let history: Vec<u8> =
-            (0..20_000).flat_map(|i| format!("line {i}\r\n").into_bytes()).collect();
-        state.with_session_terminal("scroll", |term| term.feed(&history)).unwrap();
+        let history: Vec<u8> = (0..20_000)
+            .flat_map(|i| format!("line {i}\r\n").into_bytes())
+            .collect();
+        state
+            .with_session_terminal("scroll", |term| term.feed(&history))
+            .unwrap();
 
         // Run one full idle pass, as the pump does, until it completes and disarms.
         let mut scheduler = CompressionScheduler::default();
@@ -4352,7 +4754,9 @@ mod tests {
     fn memory_for_attached_native_terminal_reports_resident_bytes() {
         // Given an attached session holding 1,000 lines.
         let state = NativeTerminalSurfaceHostState::default();
-        state.attach_test_session_for_liveness("memory", 1, None).unwrap();
+        state
+            .attach_test_session_for_liveness("memory", 1, None)
+            .unwrap();
         state
             .with_session_terminal("memory", |term| {
                 for i in 0..1_000 {
@@ -4408,17 +4812,27 @@ mod tests {
     fn stale_tuple_set_bounds_reports_reason_so_the_pane_resends() {
         // Given a surface that rotated to attempt generation 4 while a set-bounds for 3 was in flight.
         let tuple = |generation| crate::daemon::protocol::PaneAttachTuple {
-            backend_session_id: "backend".into(), incarnation: Some("incarnation".into()),
-            daemon_epoch: "8".into(), frontend_session_id: "frontend".into(),
-            pane_identity: "pane".into(), binding_key: "binding".into(), attempt_generation: generation,
+            backend_session_id: "backend".into(),
+            incarnation: Some("incarnation".into()),
+            daemon_epoch: "8".into(),
+            frontend_session_id: "frontend".into(),
+            pane_identity: "pane".into(),
+            binding_key: "binding".into(),
+            attempt_generation: generation,
         };
         let state = NativeTerminalSurfaceHostState::default();
-        state.attach_test_session_for_liveness("backend", 8, None).unwrap();
-        state.begin_replay_request_with_tuple("backend", Some(tuple(4))).unwrap();
+        state
+            .attach_test_session_for_liveness("backend", 8, None)
+            .unwrap();
+        state
+            .begin_replay_request_with_tuple("backend", Some(tuple(4)))
+            .unwrap();
 
         // When the fenced render refuses the old tuple.
         let error = set_bounds_render_error(
-            &state, "backend", Some(&tuple(3)),
+            &state,
+            "backend",
+            Some(&tuple(3)),
             NativeTerminalError::SessionDetached("backend".into()),
         );
         let moved = set_bounds_tuple_moved_error(&state, "backend".into(), Some(&tuple(3)));
@@ -4426,11 +4840,16 @@ mod tests {
         // Then both paths keep the benign code and name the stale tuple.
         for error in [error, moved] {
             assert_eq!(error.code, IpcErrorCode::SessionNotFound);
-            assert_eq!(error.details.as_ref().and_then(|d| d.get("reason")), Some(&serde_json::json!("stale_tuple")));
+            assert_eq!(
+                error.details.as_ref().and_then(|d| d.get("reason")),
+                Some(&serde_json::json!("stale_tuple"))
+            );
         }
         // A request carrying the current tuple, or a released surface, stays a plain detach.
         let current = set_bounds_render_error(
-            &state, "backend", Some(&tuple(4)),
+            &state,
+            "backend",
+            Some(&tuple(4)),
             NativeTerminalError::SessionDetached("backend".into()),
         );
         assert_eq!(current.details, None);
@@ -4443,19 +4862,29 @@ mod tests {
     #[test]
     fn pane_liveness_native_binding_response_serializes_authoritative_tuple_without_presentation() {
         let tuple = crate::daemon::protocol::PaneAttachTuple {
-            backend_session_id: "backend".into(), incarnation: Some("incarnation".into()),
-            daemon_epoch: "8".into(), frontend_session_id: "frontend".into(),
-            pane_identity: "pane".into(), binding_key: "binding".into(), attempt_generation: 3,
+            backend_session_id: "backend".into(),
+            incarnation: Some("incarnation".into()),
+            daemon_epoch: "8".into(),
+            frontend_session_id: "frontend".into(),
+            pane_identity: "pane".into(),
+            binding_key: "binding".into(),
+            attempt_generation: 3,
         };
         let response = NativeTerminalAttachReceipt {
-            session_id: "backend".into(), attach_tuple: Some(tuple.clone()), presented: false,
+            session_id: "backend".into(),
+            attach_tuple: Some(tuple.clone()),
+            presented: false,
         };
         let json = serde_json::to_value(response).unwrap();
         assert_eq!(json["attachTuple"], serde_json::to_value(&tuple).unwrap());
         assert_eq!(json["presented"], false);
         let state = NativeTerminalSurfaceHostState::default();
-        state.attach_test_session_for_liveness("backend", 8, None).unwrap();
-        state.begin_replay_request_with_tuple("backend", Some(tuple.clone())).unwrap();
+        state
+            .attach_test_session_for_liveness("backend", 8, None)
+            .unwrap();
+        state
+            .begin_replay_request_with_tuple("backend", Some(tuple.clone()))
+            .unwrap();
         let mut unknown = state.degraded_receipt("backend");
         unknown.presented = true;
         let bounds = into_bound_ipc_receipt(&state, "backend".into(), unknown);
@@ -4481,7 +4910,11 @@ mod tests {
             // The daemon publishes daemon.token beside its port, and a client bound to this
             // endpoint presents the token found beside it (read_transport_token_for). This fake
             // daemon does not check it, but without one the client refuses the pair as stale.
-            std::fs::write(path.with_file_name("daemon.token"), "fixture-transport-token").unwrap();
+            std::fs::write(
+                path.with_file_name("daemon.token"),
+                "fixture-transport-token",
+            )
+            .unwrap();
             listener
         };
         let app = tauri::test::mock_builder()
@@ -4518,16 +4951,30 @@ mod tests {
                 std::time::Duration::from_secs(120),
                 cmd_native_terminal_attach(
                     attach_window.as_ref().window(),
-                    "qa-existing-session".into(), None, None, None, Some(tuple), None,
+                    "qa-existing-session".into(),
+                    None,
+                    None,
+                    None,
+                    Some(tuple),
+                    None,
                 ),
-            ).await;
+            )
+            .await;
             // Then the command settles before the test's safety deadline.
-            assert!(result.is_ok(), "native reconnect attach exceeded its bounded-error contract");
+            assert!(
+                result.is_ok(),
+                "native reconnect attach exceeded its bounded-error contract"
+            );
             let error = result.unwrap().expect_err("attachment must fail");
             assert_eq!(error.code, IpcErrorCode::Timeout);
             let state = app.state::<NativeTerminalSurfaceHostState>();
-            assert!(!state.has_session("qa-existing-session"), "timeout must roll back the new native reservation");
-            assert!(state.session_attempt_generation("qa-existing-session").is_none());
+            assert!(
+                !state.has_session("qa-existing-session"),
+                "timeout must roll back the new native reservation"
+            );
+            assert!(state
+                .session_attempt_generation("qa-existing-session")
+                .is_none());
             state.teardown();
         };
         let clock = async {
@@ -4556,7 +5003,11 @@ mod tests {
             // The daemon publishes daemon.token beside its port, and a client bound to this
             // endpoint presents the token found beside it (read_transport_token_for). This fake
             // daemon does not check it, but without one the client refuses the pair as stale.
-            std::fs::write(path.with_file_name("daemon.token"), "fixture-transport-token").unwrap();
+            std::fs::write(
+                path.with_file_name("daemon.token"),
+                "fixture-transport-token",
+            )
+            .unwrap();
             listener
         };
         let app = tauri::test::mock_builder()
@@ -4571,10 +5022,12 @@ mod tests {
         let session_id = "test-fail-rollback-session";
         let state = app.state::<NativeTerminalSurfaceHostState>();
         // Reservation layout also emits a resize; keep that separate RPC out of this peer.
-        assert!(state.set_pty_resize_sink_if_absent(Arc::new(move |id, cols, rows| {
-            assert_eq!(id, session_id);
-            assert!(cols > 0 && rows > 0);
-        })));
+        assert!(
+            state.set_pty_resize_sink_if_absent(Arc::new(move |id, cols, rows| {
+                assert_eq!(id, session_id);
+                assert!(cols > 0 && rows > 0);
+            }))
+        );
         let tuple = crate::daemon::protocol::PaneAttachTuple {
             backend_session_id: session_id.into(),
             incarnation: Some("inc-1".into()),
@@ -4602,7 +5055,9 @@ mod tests {
                 daemon_version: None,
                 capabilities: Vec::new(),
                 admission_time_unix_ms: None,
-            }).unwrap() + "\n";
+            })
+            .unwrap()
+                + "\n";
             write_half.write_all(hs_resp.as_bytes()).await.unwrap();
             write_half.flush().await.unwrap();
             line.clear();
@@ -4618,7 +5073,9 @@ mod tests {
                 code: Some("SESSION_NOT_FOUND".into()),
                 message: "Session not found".into(),
                 details: None,
-            }).unwrap() + "\n";
+            })
+            .unwrap()
+                + "\n";
             write_half.write_all(err_resp.as_bytes()).await.unwrap();
             write_half.flush().await.unwrap();
         };
@@ -4632,11 +5089,18 @@ mod tests {
                 None,
                 Some(tuple),
                 Some(1000),
-            ).await;
+            )
+            .await;
             assert!(res.is_err(), "attach must fail when daemon returns error");
             assert_eq!(res.unwrap_err().code, IpcErrorCode::SessionNotFound);
-            assert!(state.session_attempt_generation(session_id).is_none(), "session reservation must be rolled back on attach failure");
-            assert!(!state.has_session(session_id), "session must not be leaked in sessions map");
+            assert!(
+                state.session_attempt_generation(session_id).is_none(),
+                "session reservation must be rolled back on attach failure"
+            );
+            assert!(
+                !state.has_session(session_id),
+                "session must not be leaked in sessions map"
+            );
         };
 
         tokio::join!(peer, action);
@@ -4713,16 +5177,19 @@ mod tests {
 
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let input = NativeTerminalInput::Text { text: "test input".into() };
+        let input = NativeTerminalInput::Text {
+            text: "test input".into(),
+        };
 
         let recorded_entries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink_entries = std::sync::Arc::clone(&recorded_entries);
 
-        let _sink_guard = crate::ipc::debug::set_scoped_sink_for_operation("req-barrier-1", move |entry| {
-            if entry.event.starts_with("terminal.surface.input.stage.") {
-                sink_entries.lock().unwrap().push(entry.clone());
-            }
-        });
+        let _sink_guard =
+            crate::ipc::debug::set_scoped_sink_for_operation("req-barrier-1", move |entry| {
+                if entry.event.starts_with("terminal.surface.input.stage.") {
+                    sink_entries.lock().unwrap().push(entry.clone());
+                }
+            });
 
         let write_fut = send_native_terminal_input_with_stage_logging(
             app.handle(),
@@ -4755,23 +5222,54 @@ mod tests {
         }
 
         let result = write_fut.await;
-        assert!(result.is_ok(), "production write pipeline settled successfully");
+        assert!(
+            result.is_ok(),
+            "production write pipeline settled successfully"
+        );
 
         let entries = recorded_entries.lock().unwrap();
-        assert_eq!(entries.len(), 2, "both backend_write_start and backend_write must be emitted");
-        assert_eq!(entries[1].event, "terminal.surface.input.stage.backend_write");
-        assert_eq!(entries[1].details.get("operationId").and_then(|v| v.as_str()), Some("req-barrier-1"));
-        assert_eq!(entries[1].details.get("success").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            entries.len(),
+            2,
+            "both backend_write_start and backend_write must be emitted"
+        );
+        assert_eq!(
+            entries[1].event,
+            "terminal.surface.input.stage.backend_write"
+        );
+        assert_eq!(
+            entries[1]
+                .details
+                .get("operationId")
+                .and_then(|v| v.as_str()),
+            Some("req-barrier-1")
+        );
+        assert_eq!(
+            entries[1].details.get("success").and_then(|v| v.as_bool()),
+            Some(true)
+        );
 
         state.teardown();
     }
 
     fn resize_req(session: &str, cols: u16, rows: u16) -> PtyGeometryRequest {
-        PtyGeometryRequest { session_id: session.into(), cols, rows, redraw: false, resize: true }
+        PtyGeometryRequest {
+            session_id: session.into(),
+            cols,
+            rows,
+            redraw: false,
+            resize: true,
+        }
     }
 
     fn redraw_req(session: &str, cols: u16, rows: u16) -> PtyGeometryRequest {
-        PtyGeometryRequest { session_id: session.into(), cols, rows, redraw: true, resize: false }
+        PtyGeometryRequest {
+            session_id: session.into(),
+            cols,
+            rows,
+            redraw: true,
+            resize: false,
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -4784,15 +5282,29 @@ mod tests {
         let started = tokio::time::Instant::now();
 
         dispatch_pty_resizes(receiver, move |session, cols, rows| {
-            observed.lock().push((session, cols, rows, started.elapsed()));
+            observed
+                .lock()
+                .push((session, cols, rows, started.elapsed()));
             std::future::ready(Ok(()))
         })
         .await;
 
         let applied = applied.lock();
-        assert_eq!(applied.len(), 2, "redraw must issue a nudge and a restore: {applied:?}");
-        assert_eq!((applied[0].1, applied[0].2), (120, 41), "nudge grows by one row");
-        assert_eq!((applied[1].1, applied[1].2), (120, 40), "restore returns to the real size");
+        assert_eq!(
+            applied.len(),
+            2,
+            "redraw must issue a nudge and a restore: {applied:?}"
+        );
+        assert_eq!(
+            (applied[0].1, applied[0].2),
+            (120, 41),
+            "nudge grows by one row"
+        );
+        assert_eq!(
+            (applied[1].1, applied[1].2),
+            (120, 40),
+            "restore returns to the real size"
+        );
         assert!(
             applied[1].3 - applied[0].3 >= PTY_REDRAW_NUDGE_SETTLE,
             "the restore must wait out the settle window so Ink sees two distinct sizes"
@@ -4807,15 +5319,20 @@ mod tests {
         let mut applied_tx = Some(applied_tx);
         let applied = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let observed = Arc::clone(&applied);
-        let worker = tokio::spawn(dispatch_pty_resizes(receiver, move |session, cols, rows| {
-            observed.lock().push((session, cols, rows));
-            if let Some(tx) = applied_tx.take() {
-                tx.send(()).unwrap();
-            }
-            std::future::ready(Ok(()))
-        }));
+        let worker = tokio::spawn(dispatch_pty_resizes(
+            receiver,
+            move |session, cols, rows| {
+                observed.lock().push((session, cols, rows));
+                if let Some(tx) = applied_tx.take() {
+                    tx.send(()).unwrap();
+                }
+                std::future::ready(Ok(()))
+            },
+        ));
         tokio::time::timeout(std::time::Duration::from_secs(5), applied_rx)
-            .await.unwrap().unwrap();
+            .await
+            .unwrap()
+            .unwrap();
         sender.send(redraw_req("pane", 80, 24)).unwrap();
         drop(sender);
         worker.await.unwrap();
@@ -4838,13 +5355,16 @@ mod tests {
         let observed = Arc::clone(&applied);
         let (nudged_tx, nudged_rx) = oneshot::channel();
         let mut nudged_tx = Some(nudged_tx);
-        let worker = tokio::spawn(dispatch_pty_resizes(receiver, move |session, cols, rows| {
-            observed.lock().push((session, cols, rows));
-            if let Some(tx) = nudged_tx.take() {
-                let _ = tx.send(());
-            }
-            std::future::ready(Ok(()))
-        }));
+        let worker = tokio::spawn(dispatch_pty_resizes(
+            receiver,
+            move |session, cols, rows| {
+                observed.lock().push((session, cols, rows));
+                if let Some(tx) = nudged_tx.take() {
+                    let _ = tx.send(());
+                }
+                std::future::ready(Ok(()))
+            },
+        ));
         nudged_rx.await.unwrap();
         sender.send(resize_req("pane", 132, 50)).unwrap();
         drop(sender);
@@ -4863,9 +5383,13 @@ mod tests {
         merge_pty_request(&mut pending, resize_req("pane", 100, 30));
         merge_pty_request(&mut pending, redraw_req("pane", 80, 24));
         merge_pty_request(&mut pending, resize_req("pane", 120, 40));
-        assert_eq!(pending.into_iter().collect::<Vec<_>>(), vec![PtyGeometryRequest {
-            redraw: true, ..resize_req("pane", 120, 40)
-        }]);
+        assert_eq!(
+            pending.into_iter().collect::<Vec<_>>(),
+            vec![PtyGeometryRequest {
+                redraw: true,
+                ..resize_req("pane", 120, 40)
+            }]
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -4882,15 +5406,18 @@ mod tests {
                 sender.send(redraw_req("pane", 80, 24)).unwrap();
             }
             std::future::ready(Ok(()))
-        }).await;
+        })
+        .await;
 
-        assert_eq!(applied, vec![
-            ("pane".into(), 80, 24),
-            ("pane".into(), 120, 41),
-            ("pane".into(), 120, 40),
-        ]);
+        assert_eq!(
+            applied,
+            vec![
+                ("pane".into(), 80, 24),
+                ("pane".into(), 120, 41),
+                ("pane".into(), 120, 40),
+            ]
+        );
     }
-
 
     #[tokio::test]
     async fn pty_resize_queue_keeps_latest_size_for_each_pane() {
@@ -4956,12 +5483,16 @@ mod tests {
                 Ok(())
             };
             std::future::ready(result)
-        }).await;
-        assert_eq!(attempts, vec![
-            ("left".into(), 120, 40),
-            ("right".into(), 100, 30),
-            ("left".into(), 120, 40),
-        ]);
+        })
+        .await;
+        assert_eq!(
+            attempts,
+            vec![
+                ("left".into(), 120, 40),
+                ("right".into(), 100, 30),
+                ("left".into(), 120, 40),
+            ]
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -4974,11 +5505,19 @@ mod tests {
             attempts.push((session, cols, rows));
             std::future::ready(if attempts.len() == 2 {
                 Err(IpcError::internal("restore failed"))
-            } else { Ok(()) })
-        }).await;
-        assert_eq!(attempts, vec![
-            ("pane".into(), 80, 25), ("pane".into(), 80, 24), ("pane".into(), 80, 24),
-        ]);
+            } else {
+                Ok(())
+            })
+        })
+        .await;
+        assert_eq!(
+            attempts,
+            vec![
+                ("pane".into(), 80, 25),
+                ("pane".into(), 80, 24),
+                ("pane".into(), 80, 24),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -5049,32 +5588,41 @@ mod tests {
         let mut left_released = Some(left_released);
         let left_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let left_finished_in_resize = Arc::clone(&left_finished);
-        let worker = tokio::spawn(dispatch_pty_resizes(receiver, move |session, cols, rows| {
-            let left = session == "left";
-            let started = if left { left_started_tx.take() } else { None };
-            let released = if left { left_released.take() } else { None };
-            let done = if left { None } else { right_done_tx.take() };
-            let left_finished = Arc::clone(&left_finished_in_resize);
-            async move {
-                if let Some(started) = started {
-                    started.send(()).unwrap();
+        let worker = tokio::spawn(dispatch_pty_resizes(
+            receiver,
+            move |session, cols, rows| {
+                let left = session == "left";
+                let started = if left { left_started_tx.take() } else { None };
+                let released = if left { left_released.take() } else { None };
+                let done = if left { None } else { right_done_tx.take() };
+                let left_finished = Arc::clone(&left_finished_in_resize);
+                async move {
+                    if let Some(started) = started {
+                        started.send(()).unwrap();
+                    }
+                    if let Some(released) = released {
+                        released.await.unwrap();
+                        left_finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if let Some(done) = done {
+                        done.send((session, cols, rows)).unwrap();
+                    }
+                    Ok(())
                 }
-                if let Some(released) = released {
-                    released.await.unwrap();
-                    left_finished.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                if let Some(done) = done {
-                    done.send((session, cols, rows)).unwrap();
-                }
-                Ok(())
-            }
-        }));
+            },
+        ));
         let bound = std::time::Duration::from_secs(5);
 
         sender.send(resize_req("left", 120, 40)).unwrap();
-        tokio::time::timeout(bound, left_started).await.unwrap().unwrap();
+        tokio::time::timeout(bound, left_started)
+            .await
+            .unwrap()
+            .unwrap();
         sender.send(resize_req("right", 100, 30)).unwrap();
-        let right = tokio::time::timeout(bound, right_done).await.unwrap().unwrap();
+        let right = tokio::time::timeout(bound, right_done)
+            .await
+            .unwrap()
+            .unwrap();
 
         assert_eq!(right, ("right".into(), 100, 30));
         assert!(
@@ -5359,25 +5907,45 @@ mod tests {
     fn test_classify_clipboard_content_treats_a_lone_url_beside_image_data_as_the_image() {
         let url = Some("https://cdn.example.com/a.png".to_string());
         assert_eq!(
-            classify_clipboard_content(url.clone(), &["public.png".to_string(), "public.utf8-plain-text".to_string()]),
+            classify_clipboard_content(
+                url.clone(),
+                &[
+                    "public.png".to_string(),
+                    "public.utf8-plain-text".to_string()
+                ]
+            ),
             NativeTerminalClipboardContent::Image
         );
         // Without image data the URL is just text.
         assert_eq!(
             classify_clipboard_content(url, &["public.utf8-plain-text".to_string()]),
-            NativeTerminalClipboardContent::Text { text: "https://cdn.example.com/a.png".to_string() }
+            NativeTerminalClipboardContent::Text {
+                text: "https://cdn.example.com/a.png".to_string()
+            }
         );
         // Real prose beside an image is still the user's text.
         assert_eq!(
-            classify_clipboard_content(Some("see https://x.dev".to_string()), &["public.png".to_string()]),
-            NativeTerminalClipboardContent::Text { text: "see https://x.dev".to_string() }
+            classify_clipboard_content(
+                Some("see https://x.dev".to_string()),
+                &["public.png".to_string()]
+            ),
+            NativeTerminalClipboardContent::Text {
+                text: "see https://x.dev".to_string()
+            }
         );
         assert_eq!(
-            classify_windows_clipboard(Some("https://x.dev/i.jpg".to_string()), &[CF_UNICODETEXT_ID, CF_DIB_ID], &[]),
+            classify_windows_clipboard(
+                Some("https://x.dev/i.jpg".to_string()),
+                &[CF_UNICODETEXT_ID, CF_DIB_ID],
+                &[]
+            ),
             NativeTerminalClipboardContent::Image
         );
         assert_eq!(
-            classify_linux_clipboard(Some("https://x.dev/i.jpg".to_string()), &["text/plain".to_string(), "image/jpeg".to_string()]),
+            classify_linux_clipboard(
+                Some("https://x.dev/i.jpg".to_string()),
+                &["text/plain".to_string(), "image/jpeg".to_string()]
+            ),
             NativeTerminalClipboardContent::Image
         );
     }
@@ -5464,12 +6032,18 @@ mod tests {
             }),
             "empty text must return false"
         );
-        assert!(invoked.is_empty(), "runner must not be invoked for empty text");
+        assert!(
+            invoked.is_empty(),
+            "runner must not be invoked for empty text"
+        );
 
         // 2. Wayland success short-circuits without attempting X11 helpers
         invoked.clear();
         let success = write_linux_clipboard_with_runner("selection", |cmd, args, stdin| {
-            invoked.push((cmd.to_string(), args.iter().map(|a| a.to_string()).collect::<Vec<String>>()));
+            invoked.push((
+                cmd.to_string(),
+                args.iter().map(|a| a.to_string()).collect::<Vec<String>>(),
+            ));
             assert_eq!(stdin, b"selection");
             cmd == "wl-copy"
         });
@@ -5479,7 +6053,10 @@ mod tests {
         // 3. Wayland failure falls back to xclip with proper flags
         invoked.clear();
         let success = write_linux_clipboard_with_runner("selection", |cmd, args, stdin| {
-            invoked.push((cmd.to_string(), args.iter().map(|a| a.to_string()).collect::<Vec<String>>()));
+            invoked.push((
+                cmd.to_string(),
+                args.iter().map(|a| a.to_string()).collect::<Vec<String>>(),
+            ));
             assert_eq!(stdin, b"selection");
             cmd == "xclip"
         });
@@ -5490,7 +6067,11 @@ mod tests {
                 ("wl-copy".to_string(), vec![]),
                 (
                     "xclip".to_string(),
-                    vec!["-selection".to_string(), "clipboard".to_string(), "-i".to_string()]
+                    vec![
+                        "-selection".to_string(),
+                        "clipboard".to_string(),
+                        "-i".to_string()
+                    ]
                 ),
             ]
         );
@@ -5498,7 +6079,10 @@ mod tests {
         // 4. Wayland and xclip failure falls back to xsel
         invoked.clear();
         let success = write_linux_clipboard_with_runner("selection", |cmd, args, stdin| {
-            invoked.push((cmd.to_string(), args.iter().map(|a| a.to_string()).collect::<Vec<String>>()));
+            invoked.push((
+                cmd.to_string(),
+                args.iter().map(|a| a.to_string()).collect::<Vec<String>>(),
+            ));
             assert_eq!(stdin, b"selection");
             cmd == "xsel"
         });
@@ -5509,7 +6093,11 @@ mod tests {
                 ("wl-copy".to_string(), vec![]),
                 (
                     "xclip".to_string(),
-                    vec!["-selection".to_string(), "clipboard".to_string(), "-i".to_string()]
+                    vec![
+                        "-selection".to_string(),
+                        "clipboard".to_string(),
+                        "-i".to_string()
+                    ]
                 ),
                 (
                     "xsel".to_string(),
@@ -5521,7 +6109,10 @@ mod tests {
         // 5. All helpers fail returns false
         invoked.clear();
         let success = write_linux_clipboard_with_runner("selection", |cmd, args, _stdin| {
-            invoked.push((cmd.to_string(), args.iter().map(|a| a.to_string()).collect::<Vec<String>>()));
+            invoked.push((
+                cmd.to_string(),
+                args.iter().map(|a| a.to_string()).collect::<Vec<String>>(),
+            ));
             false
         });
         assert!(!success);
@@ -5624,10 +6215,14 @@ mod tests {
             "text/plain;charset=utf-8".to_string(),
             "text/html".to_string()
         ]));
-        assert!(linux_clipboard_advertises_text(&["UTF8_STRING".to_string()]));
+        assert!(linux_clipboard_advertises_text(
+            &["UTF8_STRING".to_string()]
+        ));
         assert!(linux_clipboard_advertises_text(&["STRING".to_string()]));
         assert!(linux_clipboard_advertises_text(&["TEXT".to_string()]));
-        assert!(linux_clipboard_advertises_text(&[" text/uri-list ".to_string()]));
+        assert!(linux_clipboard_advertises_text(&[
+            " text/uri-list ".to_string()
+        ]));
         assert!(!linux_clipboard_advertises_text(&["image/png".to_string()]));
         assert!(!linux_clipboard_advertises_text(&[
             "image/png".to_string(),
@@ -5640,14 +6235,23 @@ mod tests {
     #[test]
     fn test_linux_clipboard_backend_probe_arguments_match_each_family() {
         assert_eq!(LinuxClipboardBackend::Wayland.program(), "wl-paste");
-        assert_eq!(LinuxClipboardBackend::Wayland.type_list_args(), &["--list-types"]);
-        assert_eq!(LinuxClipboardBackend::Wayland.text_args(), &["--no-newline"]);
+        assert_eq!(
+            LinuxClipboardBackend::Wayland.type_list_args(),
+            &["--list-types"]
+        );
+        assert_eq!(
+            LinuxClipboardBackend::Wayland.text_args(),
+            &["--no-newline"]
+        );
         assert_eq!(LinuxClipboardBackend::X11.program(), "xclip");
         assert_eq!(
             LinuxClipboardBackend::X11.type_list_args(),
             &["-selection", "clipboard", "-t", "TARGETS", "-o"]
         );
-        assert_eq!(LinuxClipboardBackend::X11.text_args(), &["-selection", "clipboard", "-o"]);
+        assert_eq!(
+            LinuxClipboardBackend::X11.text_args(),
+            &["-selection", "clipboard", "-o"]
+        );
     }
 
     #[test]
@@ -6005,7 +6609,9 @@ mod tests {
                 )
                 .unwrap();
 
-            let input = NativeTerminalInput::Text { text: "qa probe".into() };
+            let input = NativeTerminalInput::Text {
+                text: "qa probe".into(),
+            };
             let write_fut = send_native_terminal_input_with_stage_logging(
                 &app.handle(),
                 &state,
@@ -6028,7 +6634,10 @@ mod tests {
             assert_eq!(held["producer"], serde_json::json!(PRODUCER_ID));
             assert!(held["producerPid"].as_u64().is_some());
             assert_eq!(held["sessionId"], serde_json::json!("session-qa-writer"));
-            assert_eq!(held["classifierVerdict"], serde_json::json!("BlockedInIpcWrite"));
+            assert_eq!(
+                held["classifierVerdict"],
+                serde_json::json!("BlockedInIpcWrite")
+            );
             assert!(
                 held["writePendingMs"].as_u64().unwrap() > 250,
                 "held verdict must rest on measured pending age past the classifier threshold"
@@ -6040,7 +6649,10 @@ mod tests {
                 receipt = QaBarrierChannel::await_receipt_event(&mut receipt_rx, WRITE_BARRIER, 1) => receipt,
                 _ = &mut write_fut => panic!("write settled before held receipt"),
             };
-            assert_eq!(held_receipt["classifierVerdict"], serde_json::json!("BlockedInIpcWrite"));
+            assert_eq!(
+                held_receipt["classifierVerdict"],
+                serde_json::json!("BlockedInIpcWrite")
+            );
             assert_eq!(held_receipt["operationId"], serde_json::json!(OPERATION_ID));
             assert!(held_receipt["snapshot"]["writePendingMs"].as_u64().unwrap() > 250);
 
@@ -6055,7 +6667,8 @@ mod tests {
             // Await prearmed exact receipt event (line 2: settled)
             // Recovery receipt: fresh truthful classification plus actual
             // stage-progress evidence; Idle is never forced.
-            let settled = QaBarrierChannel::await_receipt_event(&mut receipt_rx, WRITE_BARRIER, 2).await;
+            let settled =
+                QaBarrierChannel::await_receipt_event(&mut receipt_rx, WRITE_BARRIER, 2).await;
             assert_eq!(settled["stage"], serde_json::json!("backend_write_settled"));
             assert_eq!(
                 settled["stageProgress"]["backendWriteCompleted"],
@@ -6071,12 +6684,10 @@ mod tests {
                 "Idle" => assert_eq!(settled["evidenceMissing"], serde_json::json!(false)),
                 "Unknown" => {
                     assert_eq!(settled["evidenceMissing"], serde_json::json!(true));
-                    assert!(
-                        !settled["evidenceMissingFields"]
-                            .as_array()
-                            .unwrap()
-                            .is_empty()
-                    );
+                    assert!(!settled["evidenceMissingFields"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty());
                 }
                 other => panic!("unexpected recovery verdict {other}"),
             }
@@ -6123,7 +6734,9 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            let input = NativeTerminalInput::Text { text: "qa probe".into() };
+            let input = NativeTerminalInput::Text {
+                text: "qa probe".into(),
+            };
             // A request id that is NOT the runner's operation nonce must not
             // hold the barrier or fabricate any emission.
             tokio::time::timeout(
@@ -6181,7 +6794,9 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            let input = NativeTerminalInput::Text { text: "qa probe".into() };
+            let input = NativeTerminalInput::Text {
+                text: "qa probe".into(),
+            };
             send_native_terminal_input_with_stage_logging(
                 &app.handle(),
                 &state,

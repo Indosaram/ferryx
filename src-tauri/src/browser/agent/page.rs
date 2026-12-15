@@ -57,7 +57,8 @@ fn register_staged(
     // Evict oldest first until both budgets hold. A single oversized entry is kept: it was
     // already accepted by `MAX_UPLOAD_BYTES`, and dropping it would break the upload in flight.
     while staged.len() > MAX_STAGED_PER_TAB
-        || (staged.len() > 1 && staged.iter().map(|(_, len)| len).sum::<u64>() > MAX_STAGED_BYTES_PER_TAB)
+        || (staged.len() > 1
+            && staged.iter().map(|(_, len)| len).sum::<u64>() > MAX_STAGED_BYTES_PER_TAB)
     {
         let (evicted, _) = staged.remove(0);
         let _ = std::fs::remove_file(evicted);
@@ -95,7 +96,10 @@ struct StagedUpload {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn guess_mime(path: &Path) -> &'static str {
@@ -132,7 +136,9 @@ pub(crate) fn staged_count_for_test(browser_id: &str) -> usize {
 fn stage_upload_blocking(browser_id: &str, raw_path: &str) -> Result<StagedUpload, BrowserError> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
-        return Err(BrowserError::AutomationFailed("upload path cannot be empty".into()));
+        return Err(BrowserError::AutomationFailed(
+            "upload path cannot be empty".into(),
+        ));
     }
     let canonical = std::fs::canonicalize(trimmed).map_err(|error| {
         BrowserError::AutomationFailed(format!("cannot open upload file `{trimmed}`: {error}"))
@@ -176,7 +182,8 @@ fn stage_upload_blocking(browser_id: &str, raw_path: &str) -> Result<StagedUploa
         .to_string();
     let mime = guess_mime(&canonical).to_string();
 
-    let stage_dir = std::env::temp_dir().join(format!("ferryx-upload-stage-{}", std::process::id()));
+    let stage_dir =
+        std::env::temp_dir().join(format!("ferryx-upload-stage-{}", std::process::id()));
     std::fs::create_dir_all(&stage_dir).map_err(|error| {
         BrowserError::AutomationFailed(format!("cannot create upload staging dir: {error}"))
     })?;
@@ -187,7 +194,13 @@ fn stage_upload_blocking(browser_id: &str, raw_path: &str) -> Result<StagedUploa
     }
     let safe_name: String = file_name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let staged_path = stage_dir.join(format!("{}-{safe_name}", uuid::Uuid::new_v4()));
     {
@@ -247,7 +260,9 @@ pub async fn eval<R: tauri::Runtime>(
         return super::cef_backend::eval(browser_id, &script).await;
     }
     let label = manager.get_webview_label(browser_id)?;
-    let webview = app.get_webview(&label).ok_or(BrowserError::WebviewNotFound(label))?;
+    let webview = app
+        .get_webview(&label)
+        .ok_or(BrowserError::WebviewNotFound(label))?;
     crate::ipc::browser::eval_webview(webview, script).await
 }
 
@@ -285,7 +300,11 @@ pub async fn complete_frames(
     text_chars: Option<u32>,
 ) -> Vec<crate::browser::model::BrowserAutomationFrame> {
     use super::limits::AutomationLimit;
-    let page_frames: Vec<_> = observation.frames.drain(..).map(super::observe::PageFrame::into_frame).collect();
+    let page_frames: Vec<_> = observation
+        .frames
+        .drain(..)
+        .map(super::observe::PageFrame::into_frame)
+        .collect();
     if !is_engine_tab(browser_id) {
         return page_frames;
     }
@@ -303,8 +322,10 @@ pub async fn complete_frames(
                 })
                 .collect();
         }
-        let max = super::observe::MAX_OBSERVED_ELEMENTS.saturating_sub(observation.elements.len() as u32);
-        let chars = text_chars.map(|chars| chars.saturating_sub(observation.text.len() as u32).max(1));
+        let max =
+            super::observe::MAX_OBSERVED_ELEMENTS.saturating_sub(observation.elements.len() as u32);
+        let chars =
+            text_chars.map(|chars| chars.saturating_sub(observation.text.len() as u32).max(1));
         match super::cdp_automation::observe_frames(browser_id, max, chars).await {
             Ok(entered) => {
                 observation.elements.extend(entered.elements);
@@ -351,9 +372,21 @@ pub async fn act_element<R: tauri::Runtime>(
     // A system webview tab clicks and types with the platform's trusted input where its act
     // uses it, as an engine tab does over CDP; otherwise (or for a covered element) the
     // page-side action runs.
-    let page = WebviewPage { app, manager, browser_id };
+    let page = WebviewPage {
+        app,
+        manager,
+        browser_id,
+    };
     let recheck = || super::service::recheck_act(browser_id);
-    if super::trusted_input::act_element(&page, action, expect, &recheck, &super::trusted_input::act_uses_trusted).await? {
+    if super::trusted_input::act_element(
+        &page,
+        action,
+        expect,
+        &recheck,
+        &super::trusted_input::act_uses_trusted,
+    )
+    .await?
+    {
         return Ok(());
     }
     let script = super::observe::act_script(action, expect, false)
@@ -387,14 +420,19 @@ pub async fn dispatch_trusted<R: tauri::Runtime>(
     step: super::trusted_input::Step,
 ) -> Result<(), BrowserError> {
     let label = manager.get_webview_label(browser_id)?;
-    let webview = app.get_webview(&label).ok_or(BrowserError::WebviewNotFound(label))?;
+    let webview = app
+        .get_webview(&label)
+        .ok_or(BrowserError::WebviewNotFound(label))?;
     super::service::recheck_act(browser_id)?;
     super::trusted_input::dispatch(&webview, step).await
 }
 
 /// Runs the trusted-input form of an action that addresses no element, in an engine tab.
 /// `Ok(false)` means the caller runs its DOM script instead (always for webview tabs).
-pub async fn trusted_act(browser_id: &str, action: &BrowserAutomationAction) -> Result<bool, BrowserError> {
+pub async fn trusted_act(
+    browser_id: &str,
+    action: &BrowserAutomationAction,
+) -> Result<bool, BrowserError> {
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if is_engine_tab(browser_id) {
         return super::cef_backend::act(browser_id, action).await;
@@ -439,7 +477,9 @@ pub async fn upload_file<R: tauri::Runtime>(
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if is_engine_tab(browser_id) {
         let staged_str = staged.staged_path.to_string_lossy().to_string();
-        if let Err(error) = super::cef_backend::upload_file(browser_id, reference, expect, &staged_str).await {
+        if let Err(error) =
+            super::cef_backend::upload_file(browser_id, reference, expect, &staged_str).await
+        {
             let _ = std::fs::remove_file(&staged.staged_path);
             return Err(error);
         }
@@ -476,23 +516,37 @@ pub async fn native_input<R: tauri::Runtime>(
         super::cef_backend::native_input(browser_id, action).await?;
         return Ok("trusted");
     }
-    if !cfg!(any(target_os = "windows", target_os = "macos", target_os = "linux")) {
+    if !cfg!(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux"
+    )) {
         return Err(BrowserError::PlatformUnsupported(format!(
             "{}; use request_help to hand off to the user",
             super::trusted_input::UNSUPPORTED_REASON
         )));
     }
     let step = match action {
-        BrowserNativeInputAction::Key { key } => Step::Key(crate::ipc::browser::parse_keypress(key)?),
+        BrowserNativeInputAction::Key { key } => {
+            Step::Key(crate::ipc::browser::parse_keypress(key)?)
+        }
         BrowserNativeInputAction::Type { text } => {
             // Typing goes wherever the focus is: never into a password field.
             super::service::recheck_act(browser_id)?;
             super::observe::parse_act(
-                &eval(app, manager, browser_id, super::observe::focused_credential_check_script().to_string()).await?,
+                &eval(
+                    app,
+                    manager,
+                    browser_id,
+                    super::observe::focused_credential_check_script().to_string(),
+                )
+                .await?,
             )?;
             Step::InsertText(text.clone())
         }
-        BrowserNativeInputAction::Click { x, y, click_count } => click_step(x.as_f64(), y.as_f64(), *click_count)?,
+        BrowserNativeInputAction::Click { x, y, click_count } => {
+            click_step(x.as_f64(), y.as_f64(), *click_count)?
+        }
     };
     dispatch_trusted(app, manager, browser_id, step).await?;
     Ok("trusted")
@@ -536,9 +590,14 @@ pub async fn network_list(
 ) -> Result<serde_json::Value, BrowserError> {
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if is_engine_tab(browser_id) {
-        let listing =
-            super::cdp_automation::network_list(browser_id, limit.map(|limit| limit as usize), clear).await?;
-        return serde_json::to_value(listing).map_err(|error| BrowserError::Internal(error.to_string()));
+        let listing = super::cdp_automation::network_list(
+            browser_id,
+            limit.map(|limit| limit as usize),
+            clear,
+        )
+        .await?;
+        return serde_json::to_value(listing)
+            .map_err(|error| BrowserError::Internal(error.to_string()));
     }
     let _ = (browser_id, limit, clear);
     Err(system_webview_refusal())
@@ -553,9 +612,14 @@ pub async fn network_body(
 ) -> Result<serde_json::Value, BrowserError> {
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if is_engine_tab(browser_id) {
-        let body =
-            super::cdp_automation::network_body(browser_id, request_id, max_bytes.map(|max| max as usize)).await?;
-        return serde_json::to_value(body).map_err(|error| BrowserError::Internal(error.to_string()));
+        let body = super::cdp_automation::network_body(
+            browser_id,
+            request_id,
+            max_bytes.map(|max| max as usize),
+        )
+        .await?;
+        return serde_json::to_value(body)
+            .map_err(|error| BrowserError::Internal(error.to_string()));
     }
     let _ = (browser_id, request_id, max_bytes);
     Err(system_webview_refusal())
@@ -575,7 +639,10 @@ pub struct ViewportOverride {
 
 /// Emulates a device in a Chromium engine tab. A system webview cannot override its layout
 /// viewport or pixel ratio without resizing the pane, so it is refused.
-pub async fn viewport_set(browser_id: &str, viewport: &ViewportOverride) -> Result<(), BrowserError> {
+pub async fn viewport_set(
+    browser_id: &str,
+    viewport: &ViewportOverride,
+) -> Result<(), BrowserError> {
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if is_engine_tab(browser_id) {
         return super::cdp_automation::viewport_set(browser_id, viewport).await;
@@ -609,15 +676,22 @@ mod staging_tests {
             }
         }
         let mut endless = Endless(0);
-        assert!(matches!(read_bounded(&mut endless, 1024), Err(BoundedReadError::TooLarge)));
+        assert!(matches!(
+            read_bounded(&mut endless, 1024),
+            Err(BoundedReadError::TooLarge)
+        ));
         assert!(endless.0 <= 1024 + 1 + 8 * 1024, "read {} bytes", endless.0);
         assert_eq!(read_bounded(&mut &b"abc"[..], 3).unwrap(), b"abc");
-        assert!(matches!(read_bounded(&mut &b"abcd"[..], 3), Err(BoundedReadError::TooLarge)));
+        assert!(matches!(
+            read_bounded(&mut &b"abcd"[..], 3),
+            Err(BoundedReadError::TooLarge)
+        ));
     }
 
     #[test]
     fn staging_is_capped_per_tab_and_evicts_the_oldest_file() {
-        let dir = std::env::temp_dir().join(format!("ferryx-staging-cap-test-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("ferryx-staging-cap-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut map = HashMap::new();
         let paths: Vec<PathBuf> = (0..MAX_STAGED_PER_TAB + 2)
@@ -629,15 +703,22 @@ mod staging_tests {
             })
             .collect();
         assert_eq!(map["tab"].len(), MAX_STAGED_PER_TAB);
-        assert!(!paths[0].exists() && !paths[1].exists(), "evicted files are removed");
-        assert!(paths[2..].iter().all(|path| path.exists()), "recent files stay for lazy reads");
+        assert!(
+            !paths[0].exists() && !paths[1].exists(),
+            "evicted files are removed"
+        );
+        assert!(
+            paths[2..].iter().all(|path| path.exists()),
+            "recent files stay for lazy reads"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_multi_input_form_survives_because_the_cap_is_not_a_form_limit() {
         // Five file inputs on one page are five uploads before one submit: none may be evicted.
-        let dir = std::env::temp_dir().join(format!("ferryx-staging-form-test-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("ferryx-staging-form-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut map = HashMap::new();
         let paths: Vec<PathBuf> = (0..5)
@@ -649,13 +730,19 @@ mod staging_tests {
             })
             .collect();
         assert_eq!(map["tab"].len(), 5);
-        assert!(paths.iter().all(|path| path.exists()), "every input of the form is still staged");
+        assert!(
+            paths.iter().all(|path| path.exists()),
+            "every input of the form is still staged"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn staging_evicts_the_oldest_file_when_the_byte_budget_is_exceeded() {
-        let dir = std::env::temp_dir().join(format!("ferryx-staging-bytes-test-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!(
+            "ferryx-staging-bytes-test-{}",
+            uuid::Uuid::new_v4()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let mut map = HashMap::new();
         let budget = MAX_STAGED_BYTES_PER_TAB;
@@ -665,7 +752,10 @@ mod staging_tests {
         let second = dir.join("kept");
         std::fs::write(&second, b"x").unwrap();
         register_staged(&mut map, "tab", second.clone(), budget / 2 + 1);
-        assert!(!first.exists(), "the oldest entry is evicted to hold the byte budget");
+        assert!(
+            !first.exists(),
+            "the oldest entry is evicted to hold the byte budget"
+        );
         assert!(second.exists());
         assert_eq!(map["tab"].len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
@@ -680,13 +770,18 @@ mod staging_tests {
     }
 }
 
-#[cfg(all(test, any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    test,
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
 mod tests {
     use serde_json::{json, Value};
 
     use super::super::fake_cdp::{evaluated, op_of, world, FakeCdp, Reply};
     use super::*;
-    use crate::browser::model::{BrowserAutomationRequest, BrowserWaitCondition, CreateBrowserRequest};
+    use crate::browser::model::{
+        BrowserAutomationRequest, BrowserWaitCondition, CreateBrowserRequest,
+    };
     use crate::ipc::browser::{browser_automation_act, browser_automation_snapshot};
     use crate::ipc::error::IpcErrorCode;
 
@@ -749,11 +844,26 @@ mod tests {
         assert!(!is_engine_tab(&webview_tab.browser_id));
         assert!(!agent_world_isolated(&webview_tab.browser_id));
 
-        assert_eq!(eval(app.handle(), &manager, &cdp.tab, "1 + 1".into()).await.unwrap(), "2");
-        assert_eq!(eval_agent(app.handle(), &manager, &cdp.tab, "x".into()).await.unwrap(), r#"{"ok":true}"#);
+        assert_eq!(
+            eval(app.handle(), &manager, &cdp.tab, "1 + 1".into())
+                .await
+                .unwrap(),
+            "2"
+        );
+        assert_eq!(
+            eval_agent(app.handle(), &manager, &cdp.tab, "x".into())
+                .await
+                .unwrap(),
+            r#"{"ok":true}"#
+        );
         assert_eq!(
             cdp.methods(),
-            ["Runtime.evaluate", "Page.getFrameTree", "Page.createIsolatedWorld", "Runtime.evaluate"]
+            [
+                "Runtime.evaluate",
+                "Page.getFrameTree",
+                "Page.createIsolatedWorld",
+                "Runtime.evaluate"
+            ]
         );
         assert!(cdp.calls()[0].1.get("contextId").is_none());
         assert_eq!(cdp.calls()[3].1["contextId"], 11);
@@ -763,16 +873,34 @@ mod tests {
         for result in [
             eval(app.handle(), &manager, &webview_tab.browser_id, "1".into()).await,
             eval_agent(app.handle(), &manager, &webview_tab.browser_id, "1".into()).await,
-            act_element(app.handle(), &manager, &webview_tab.browser_id, &BrowserAutomationAction::Click { reference: "d1.1".into() }, SAVE)
-                .await
-                .map(|()| String::new()),
+            act_element(
+                app.handle(),
+                &manager,
+                &webview_tab.browser_id,
+                &BrowserAutomationAction::Click {
+                    reference: "d1.1".into(),
+                },
+                SAVE,
+            )
+            .await
+            .map(|()| String::new()),
         ] {
             assert_eq!(result, Err(BrowserError::WebviewNotFound(label.clone())));
         }
-        let keypress = BrowserAutomationAction::Keypress { key: "Enter".into() };
-        assert!(!trusted_act(&webview_tab.browser_id, &keypress).await.unwrap());
+        let keypress = BrowserAutomationAction::Keypress {
+            key: "Enter".into(),
+        };
+        assert!(!trusted_act(&webview_tab.browser_id, &keypress)
+            .await
+            .unwrap());
         assert!(trusted_act(&cdp.tab, &keypress).await.unwrap());
-        assert_eq!(cdp.methods().iter().filter(|method| *method == "Input.dispatchKeyEvent").count(), 2);
+        assert_eq!(
+            cdp.methods()
+                .iter()
+                .filter(|method| *method == "Input.dispatchKeyEvent")
+                .count(),
+            2
+        );
         assert_eq!(cdp.expressions().len(), 2);
 
         // A tab neither engine knows.
@@ -791,15 +919,27 @@ mod tests {
         png.extend_from_slice(&320u32.to_be_bytes());
         png.extend_from_slice(&200u32.to_be_bytes());
         let data = base64::engine::general_purpose::STANDARD.encode(&png);
-        let cdp = FakeCdp::start("page-capture", move |_, _| Reply::Ok(json!({ "data": data })));
+        let cdp = FakeCdp::start("page-capture", move |_, _| {
+            Reply::Ok(json!({ "data": data }))
+        });
         session(&manager, &cdp.tab);
-        let snapshot = capture(app.handle(), &manager, &cdp.tab, SnapshotOptions::png()).await.unwrap();
-        assert_eq!((snapshot.width, snapshot.height, snapshot.bytes), (320, 200, png));
+        let snapshot = capture(app.handle(), &manager, &cdp.tab, SnapshotOptions::png())
+            .await
+            .unwrap();
+        assert_eq!(
+            (snapshot.width, snapshot.height, snapshot.bytes),
+            (320, 200, png)
+        );
         assert_eq!(cdp.methods(), ["Page.captureScreenshot"]);
 
-        let missing = capture(app.handle(), &manager, "page-capture-missing", SnapshotOptions::png())
-            .await
-            .expect_err("unknown tab");
+        let missing = capture(
+            app.handle(),
+            &manager,
+            "page-capture-missing",
+            SnapshotOptions::png(),
+        )
+        .await
+        .expect_err("unknown tab");
         assert_eq!(missing.code, IpcErrorCode::BrowserNotFound);
     }
 
@@ -812,7 +952,9 @@ mod tests {
         let cdp = FakeCdp::start("page-flow", move |method, params| {
             world(method, 21).unwrap_or_else(|| match (method, op_of(params)) {
                 ("Runtime.evaluate", "observe") => evaluated(observation()),
-                ("Runtime.evaluate", "point") => evaluated(json!({ "ok": true, "point": { "x": 10.0, "y": 20.0 } })),
+                ("Runtime.evaluate", "point") => {
+                    evaluated(json!({ "ok": true, "point": { "x": 10.0, "y": 20.0 } }))
+                }
                 // The postcondition is not met before the click and met after it.
                 ("Runtime.evaluate", "check") => {
                     let seen = sampled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -824,15 +966,28 @@ mod tests {
         });
         let state = session(&manager, &cdp.tab);
 
-        let snapshot = browser_automation_snapshot(app.handle().clone(), &manager, cdp.tab.clone()).await.unwrap();
+        let snapshot = browser_automation_snapshot(app.handle().clone(), &manager, cdp.tab.clone())
+            .await
+            .unwrap();
         assert!(snapshot.isolated);
         assert_eq!(snapshot.generation, state.generation);
         assert_eq!(snapshot.elements.len(), 2);
-        assert_eq!((snapshot.elements[0].reference.as_str(), snapshot.elements[0].name.as_str()), ("d1.1", "Save"));
+        assert_eq!(
+            (
+                snapshot.elements[0].reference.as_str(),
+                snapshot.elements[0].name.as_str()
+            ),
+            ("d1.1", "Save")
+        );
         assert!(!snapshot.url.contains("abc123secret"), "{}", snapshot.url);
         assert!(!snapshot.title.contains("ghp_"), "{}", snapshot.title);
         assert!(cdp.expressions()[0].contains(r#""isolated":true"#));
-        assert_eq!(manager.observed_ref(&cdp.tab, state.generation, "d1.1").unwrap(), SAVE);
+        assert_eq!(
+            manager
+                .observed_ref(&cdp.tab, state.generation, "d1.1")
+                .unwrap(),
+            SAVE
+        );
 
         let outcome = browser_automation_act(
             app.handle().clone(),
@@ -840,8 +995,12 @@ mod tests {
             BrowserAutomationRequest {
                 browser_id: cdp.tab.clone(),
                 generation: snapshot.generation,
-                action: BrowserAutomationAction::Click { reference: "d1.1".into() },
-                postcondition: Some(BrowserWaitCondition::Text { text: "Saved".into() }),
+                action: BrowserAutomationAction::Click {
+                    reference: "d1.1".into(),
+                },
+                postcondition: Some(BrowserWaitCondition::Text {
+                    text: "Saved".into(),
+                }),
             },
         )
         .await
@@ -860,7 +1019,13 @@ mod tests {
             .iter()
             .filter(|(method, _)| method == "Runtime.evaluate")
             .all(|(_, params)| params["contextId"] == 21));
-        assert_eq!(cdp.methods().iter().filter(|method| *method == "Input.dispatchMouseEvent").count(), 3);
+        assert_eq!(
+            cdp.methods()
+                .iter()
+                .filter(|method| *method == "Input.dispatchMouseEvent")
+                .count(),
+            3
+        );
         assert!(cdp.expressions()[2].contains(&serde_json::to_string(SAVE).unwrap()));
     }
 
@@ -876,21 +1041,31 @@ mod tests {
             })
         });
         session(&manager, &cdp.tab);
-        let snapshot = browser_automation_snapshot(app.handle().clone(), &manager, cdp.tab.clone()).await.unwrap();
+        let snapshot = browser_automation_snapshot(app.handle().clone(), &manager, cdp.tab.clone())
+            .await
+            .unwrap();
         let outcome = browser_automation_act(
             app.handle().clone(),
             &manager,
             BrowserAutomationRequest {
                 browser_id: cdp.tab.clone(),
                 generation: snapshot.generation,
-                action: BrowserAutomationAction::Fill { reference: "d1.2".into(), value: "a@b.test".into() },
-                postcondition: Some(BrowserWaitCondition::UrlContains { fragment: "/form".into() }),
+                action: BrowserAutomationAction::Fill {
+                    reference: "d1.2".into(),
+                    value: "a@b.test".into(),
+                },
+                postcondition: Some(BrowserWaitCondition::UrlContains {
+                    fragment: "/form".into(),
+                }),
             },
         )
         .await
         .unwrap();
         assert!(outcome.dispatched);
-        assert_eq!(outcome.applied, None, "a state the page already showed proves nothing");
+        assert_eq!(
+            outcome.applied, None,
+            "a state the page already showed proves nothing"
+        );
         let ops: Vec<&str> = cdp
             .calls()
             .iter()
@@ -912,24 +1087,41 @@ mod tests {
             })
         });
         session(&manager, &cdp.tab);
-        let snapshot = browser_automation_snapshot(app.handle().clone(), &manager, cdp.tab.clone()).await.unwrap();
-        let request = |generation: u64, reference: &str, postcondition: Option<BrowserWaitCondition>| BrowserAutomationRequest {
-            browser_id: cdp.tab.clone(),
-            generation,
-            action: BrowserAutomationAction::Click { reference: reference.into() },
-            postcondition,
-        };
+        let snapshot = browser_automation_snapshot(app.handle().clone(), &manager, cdp.tab.clone())
+            .await
+            .unwrap();
+        let request =
+            |generation: u64, reference: &str, postcondition: Option<BrowserWaitCondition>| {
+                BrowserAutomationRequest {
+                    browser_id: cdp.tab.clone(),
+                    generation,
+                    action: BrowserAutomationAction::Click {
+                        reference: reference.into(),
+                    },
+                    postcondition,
+                }
+            };
 
         // A ref the observe never issued.
-        let unknown = browser_automation_act(app.handle().clone(), &manager, request(snapshot.generation, "d1.99", None))
-            .await
-            .expect_err("unknown ref");
+        let unknown = browser_automation_act(
+            app.handle().clone(),
+            &manager,
+            request(snapshot.generation, "d1.99", None),
+        )
+        .await
+        .expect_err("unknown ref");
         assert_eq!(unknown.code, IpcErrorCode::BrowserInvalidReference);
         // A postcondition that would run a script is refused before anything else.
         let scripted = browser_automation_act(
             app.handle().clone(),
             &manager,
-            request(snapshot.generation, "d1.1", Some(BrowserWaitCondition::Function { script: "true".into() })),
+            request(
+                snapshot.generation,
+                "d1.1",
+                Some(BrowserWaitCondition::Function {
+                    script: "true".into(),
+                }),
+            ),
         )
         .await
         .expect_err("script postcondition");
@@ -937,18 +1129,29 @@ mod tests {
 
         // The tab reloaded after the snapshot: its refs are stale.
         manager.begin_reload(&cdp.tab).unwrap();
-        let stale = browser_automation_act(app.handle().clone(), &manager, request(snapshot.generation, "d1.1", None))
-            .await
-            .expect_err("stale snapshot");
+        let stale = browser_automation_act(
+            app.handle().clone(),
+            &manager,
+            request(snapshot.generation, "d1.1", None),
+        )
+        .await
+        .expect_err("stale snapshot");
         assert_eq!(stale.code, IpcErrorCode::BrowserStaleRef);
         let current = manager.get_state(&cdp.tab).unwrap().generation;
-        let unobserved = browser_automation_act(app.handle().clone(), &manager, request(current, "d1.1", None))
-            .await
-            .expect_err("nothing observed in the new document");
+        let unobserved = browser_automation_act(
+            app.handle().clone(),
+            &manager,
+            request(current, "d1.1", None),
+        )
+        .await
+        .expect_err("nothing observed in the new document");
         assert_eq!(unobserved.code, IpcErrorCode::BrowserInvalidReference);
 
         assert_eq!(cdp.expressions().len(), 1, "only the observe ran");
-        assert!(!cdp.methods().iter().any(|method| method.starts_with("Input.")));
+        assert!(!cdp
+            .methods()
+            .iter()
+            .any(|method| method.starts_with("Input.")));
     }
 
     #[tokio::test]
@@ -962,21 +1165,28 @@ mod tests {
             })
         });
         session(&manager, &cdp.tab);
-        let snapshot = browser_automation_snapshot(app.handle().clone(), &manager, cdp.tab.clone()).await.unwrap();
+        let snapshot = browser_automation_snapshot(app.handle().clone(), &manager, cdp.tab.clone())
+            .await
+            .unwrap();
         let error = browser_automation_act(
             app.handle().clone(),
             &manager,
             BrowserAutomationRequest {
                 browser_id: cdp.tab.clone(),
                 generation: snapshot.generation,
-                action: BrowserAutomationAction::Click { reference: "d1.1".into() },
+                action: BrowserAutomationAction::Click {
+                    reference: "d1.1".into(),
+                },
                 postcondition: None,
             },
         )
         .await
         .expect_err("changed node");
         assert_eq!(error.code, IpcErrorCode::BrowserStaleRef);
-        assert!(!cdp.methods().iter().any(|method| method.starts_with("Input.")));
+        assert!(!cdp
+            .methods()
+            .iter()
+            .any(|method| method.starts_with("Input.")));
     }
 
     #[tokio::test]
@@ -984,7 +1194,9 @@ mod tests {
         let app = mock_app();
         let manager = Arc::new(BrowserManager::new());
         let cdp = FakeCdp::start("page-keys", |_, params| match op_of(params) {
-            "page" if params.get("expression").is_some() => Reply::Ok(json!({ "result": { "type": "string", "value": "ok" } })),
+            "page" if params.get("expression").is_some() => {
+                Reply::Ok(json!({ "result": { "type": "string", "value": "ok" } }))
+            }
             _ => Reply::Ok(json!({})),
         });
         let state = session(&manager, &cdp.tab);
@@ -994,22 +1206,47 @@ mod tests {
             action,
             postcondition: None,
         };
-        let enter = || BrowserAutomationAction::Keypress { key: "Enter".into() };
-        let outcome = browser_automation_act(app.handle().clone(), &manager, request(enter(), state.generation))
-            .await
-            .unwrap();
+        let enter = || BrowserAutomationAction::Keypress {
+            key: "Enter".into(),
+        };
+        let outcome = browser_automation_act(
+            app.handle().clone(),
+            &manager,
+            request(enter(), state.generation),
+        )
+        .await
+        .unwrap();
         assert!(outcome.dispatched && outcome.applied.is_none());
-        let scroll = BrowserAutomationAction::Scroll { reference: None, x: None, y: Some(300) };
-        browser_automation_act(app.handle().clone(), &manager, request(scroll, state.generation))
-            .await
-            .unwrap();
-        assert_eq!(cdp.methods(), ["Input.dispatchKeyEvent", "Input.dispatchKeyEvent", "Runtime.evaluate"]);
+        let scroll = BrowserAutomationAction::Scroll {
+            reference: None,
+            x: None,
+            y: Some(300),
+        };
+        browser_automation_act(
+            app.handle().clone(),
+            &manager,
+            request(scroll, state.generation),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cdp.methods(),
+            [
+                "Input.dispatchKeyEvent",
+                "Input.dispatchKeyEvent",
+                "Runtime.evaluate"
+            ]
+        );
         // The scroll script is a page script, not an agent one.
         assert!(cdp.calls()[2].1.get("contextId").is_none());
 
-        let stale = browser_automation_act(app.handle().clone(), &manager, request(enter(), state.generation + 1))
-            .await
-            .expect_err("wrong generation");
+        let stale = browser_automation_act(
+            app.handle().clone(),
+            &manager,
+            request(enter(), state.generation + 1),
+        )
+        .await
+        .expect_err("wrong generation");
         assert_eq!(stale.code, IpcErrorCode::BrowserStaleRef);
         assert_eq!(cdp.calls().len(), 3);
     }
@@ -1030,7 +1267,10 @@ mod tests {
         assert!(staged.staged_path.exists());
 
         cleanup_upload_staging("tab-stage-test");
-        assert!(!staged.staged_path.exists(), "owned staging file must be deleted on cleanup");
+        assert!(
+            !staged.staged_path.exists(),
+            "owned staging file must be deleted on cleanup"
+        );
 
         let dir_err = stage_upload_blocking("tab-stage-test", dir.path().to_str().unwrap())
             .expect_err("directory must be refused");
@@ -1040,8 +1280,9 @@ mod tests {
     #[tokio::test]
     async fn agent_inspection_ops_on_an_engine_tab_reach_the_engine_not_a_webview() {
         use crate::ipc::browser::{
-            browser_get_dialogs, browser_set_dialog_policy, console_browser_session, cookies_browser_session,
-            storage_browser_session_extended, BrowserCookieParams, BrowserStorageParams,
+            browser_get_dialogs, browser_set_dialog_policy, console_browser_session,
+            cookies_browser_session, storage_browser_session_extended, BrowserCookieParams,
+            BrowserStorageParams,
         };
         let app = mock_app();
         let manager = Arc::new(BrowserManager::new());
@@ -1066,41 +1307,73 @@ mod tests {
         });
         session(&manager, &cdp.tab);
 
-        let console = console_browser_session(app.handle(), &manager, &cdp.tab, false, false).await.unwrap();
+        let console = console_browser_session(app.handle(), &manager, &cdp.tab, false, false)
+            .await
+            .unwrap();
         assert_eq!((console.len(), console[0].text.as_str()), (1, "boom"));
         let cookies = cookies_browser_session(
             app.handle(),
             &manager,
             &cdp.tab,
-            BrowserCookieParams { action: "list", name: None, value: None, domain: None, path: None },
+            BrowserCookieParams {
+                action: "list",
+                name: None,
+                value: None,
+                domain: None,
+                path: None,
+            },
         )
         .await
         .unwrap();
-        assert_eq!((cookies[0].name.as_str(), cookies[0].value.as_str()), ("sid", "httponly"));
+        assert_eq!(
+            (cookies[0].name.as_str(), cookies[0].value.as_str()),
+            ("sid", "httponly")
+        );
         let stored = storage_browser_session_extended(
             app.handle(),
             &manager,
             &cdp.tab,
-            BrowserStorageParams { kind: "local", action: "get", key: Some("k"), value: None, clear_all: false, url: None, domain: None },
+            BrowserStorageParams {
+                kind: "local",
+                action: "get",
+                key: Some("k"),
+                value: None,
+                clear_all: false,
+                url: None,
+                domain: None,
+            },
         )
         .await
         .unwrap();
         assert!(stored.is_some());
-        browser_set_dialog_policy(app.handle(), &manager, &cdp.tab, "auto-accept").await.unwrap();
-        assert!(browser_get_dialogs(app.handle(), &manager, &cdp.tab).await.unwrap().is_empty());
+        browser_set_dialog_policy(app.handle(), &manager, &cdp.tab, "auto-accept")
+            .await
+            .unwrap();
+        assert!(browser_get_dialogs(app.handle(), &manager, &cdp.tab)
+            .await
+            .unwrap()
+            .is_empty());
         // A bad cookie write is refused before the engine is asked anything.
         let before = cdp.calls().len();
         let refused = cookies_browser_session(
             app.handle(),
             &manager,
             &cdp.tab,
-            BrowserCookieParams { action: "set", name: Some("a;b"), value: None, domain: None, path: None },
+            BrowserCookieParams {
+                action: "set",
+                name: Some("a;b"),
+                value: None,
+                domain: None,
+                path: None,
+            },
         )
         .await
         .expect_err("a forbidden character");
         assert_eq!(refused.code, IpcErrorCode::InvalidArgument);
         assert_eq!(cdp.calls().len(), before);
-        assert!(cdp.methods().contains(&"Page.addScriptToEvaluateOnNewDocument".to_string()));
+        assert!(cdp
+            .methods()
+            .contains(&"Page.addScriptToEvaluateOnNewDocument".to_string()));
     }
 
     #[tokio::test]
@@ -1108,23 +1381,46 @@ mod tests {
         let app = mock_app();
         let manager = Arc::new(BrowserManager::new());
         // An unknown tab is refused before anything is dispatched.
-        let err = native_input(app.handle(), &manager, "no-such-tab", &BrowserNativeInputAction::Key { key: "Tab".into() })
-            .await
-            .expect_err("an unknown tab");
+        let err = native_input(
+            app.handle(),
+            &manager,
+            "no-such-tab",
+            &BrowserNativeInputAction::Key { key: "Tab".into() },
+        )
+        .await
+        .expect_err("an unknown tab");
         assert!(matches!(err, BrowserError::NotFound(_)), "{err:?}");
         // A bad click or key is refused before the webview is looked up.
         session(&manager, "webview-tab");
-        let bad_click = BrowserNativeInputAction::Click { x: serde_json::Number::from(-1), y: serde_json::Number::from(1), click_count: None };
-        let err = native_input(app.handle(), &manager, "webview-tab", &bad_click).await.expect_err("negative x");
-        assert!(matches!(err, BrowserError::AutomationFailed(_)), "{err:?}");
-        let err = native_input(app.handle(), &manager, "webview-tab", &BrowserNativeInputAction::Key { key: "Ctrl+".into() })
+        let bad_click = BrowserNativeInputAction::Click {
+            x: serde_json::Number::from(-1),
+            y: serde_json::Number::from(1),
+            click_count: None,
+        };
+        let err = native_input(app.handle(), &manager, "webview-tab", &bad_click)
             .await
-            .expect_err("no base key");
+            .expect_err("negative x");
+        assert!(matches!(err, BrowserError::AutomationFailed(_)), "{err:?}");
+        let err = native_input(
+            app.handle(),
+            &manager,
+            "webview-tab",
+            &BrowserNativeInputAction::Key {
+                key: "Ctrl+".into(),
+            },
+        )
+        .await
+        .expect_err("no base key");
         assert!(matches!(err, BrowserError::AutomationFailed(_)), "{err:?}");
         // A valid step reaches the webview lookup (the mock app has no native webview).
-        let err = native_input(app.handle(), &manager, "webview-tab", &BrowserNativeInputAction::Key { key: "Tab".into() })
-            .await
-            .expect_err("the mock app has no webview");
+        let err = native_input(
+            app.handle(),
+            &manager,
+            "webview-tab",
+            &BrowserNativeInputAction::Key { key: "Tab".into() },
+        )
+        .await
+        .expect_err("the mock app has no webview");
         assert!(matches!(err, BrowserError::WebviewNotFound(_)), "{err:?}");
     }
 }

@@ -180,7 +180,16 @@ pub async fn report_from_worker(
         let created = chrono::DateTime::parse_from_rfc3339(&created_at)
             .map(|at| at.with_timezone(&chrono::Utc))
             .unwrap_or(now);
-        hand_to_supervisor(pool, rt, id, Some(&lane_key), false, created, &now.to_rfc3339()).await?;
+        hand_to_supervisor(
+            pool,
+            rt,
+            id,
+            Some(&lane_key),
+            false,
+            created,
+            &now.to_rfc3339(),
+        )
+        .await?;
     }
     Ok(WorkerReport {
         goal_id,
@@ -413,7 +422,10 @@ where
             .collect::<Vec<_>>();
         let mut collapsed =
             std::collections::BTreeMap::<(Option<String>, String), (QueuedEvent, Vec<i64>)>::new();
-        for event in events.into_iter().filter(|event| event.wake_policy == "wake") {
+        for event in events
+            .into_iter()
+            .filter(|event| event.wake_policy == "wake")
+        {
             let entry = collapsed
                 .entry((event.lane_key.clone(), event.kind.clone()))
                 .or_insert_with(|| (event.clone(), Vec::new()));
@@ -477,7 +489,11 @@ where
         let lines = if quiet_block.is_empty() {
             lines.join("\n")
         } else {
-            format!("{}\n[QUIET_EVENTS]\n{}", lines.join("\n"), quiet_block.join("\n"))
+            format!(
+                "{}\n[QUIET_EVENTS]\n{}",
+                lines.join("\n"),
+                quiet_block.join("\n")
+            )
         };
         if !admit(session, format!("[LANE_EVENT]\n{lines}")).await {
             continue;
@@ -712,10 +728,15 @@ mod tests {
         }
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
         let record = seen.clone();
-        let admitted = dispatch_tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), chrono::Utc::now(), move |key, text| {
-            record.lock().unwrap().push((key.storage_key(), text));
-            async { true }
-        })
+        let admitted = dispatch_tick(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            chrono::Utc::now(),
+            move |key, text| {
+                record.lock().unwrap().push((key.storage_key(), text));
+                async { true }
+            },
+        )
         .await
         .unwrap();
         // No home channel is configured in tests, so routine events stay on the DM lead too;
@@ -750,9 +771,14 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let admitted = dispatch_tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), chrono::Utc::now(), |_, _| async { false })
-            .await
-            .unwrap();
+        let admitted = dispatch_tick(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            chrono::Utc::now(),
+            |_, _| async { false },
+        )
+        .await
+        .unwrap();
         assert_eq!(admitted, 0);
         let open: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL")
@@ -798,17 +824,27 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let admitted = dispatch_tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), now, |_, _| async { true })
-            .await
-            .unwrap();
+        let admitted = dispatch_tick(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            now,
+            |_, _| async { true },
+        )
+        .await
+        .unwrap();
         assert_eq!(admitted, 0, "younger than 30s, so the group waits");
         let later = now + chrono::Duration::seconds(31);
         let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let record = seen.clone();
-        let admitted = dispatch_tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), later, move |_, text| {
-            *record.lock().unwrap() = text;
-            async { true }
-        })
+        let admitted = dispatch_tick(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            later,
+            move |_, text| {
+                *record.lock().unwrap() = text;
+                async { true }
+            },
+        )
         .await
         .unwrap();
         assert_eq!(admitted, 1);
@@ -831,9 +867,14 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let admitted = dispatch_tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), later + chrono::Duration::seconds(31), |_, _| async { true })
-            .await
-            .unwrap();
+        let admitted = dispatch_tick(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            later + chrono::Duration::seconds(31),
+            |_, _| async { true },
+        )
+        .await
+        .unwrap();
         assert_eq!(admitted, 0, "a quiet event never starts a turn");
         let skip: String =
             sqlx::query_scalar("SELECT delivery_reason FROM lane_events WHERE lane_key = 'lane-b'")
@@ -859,10 +900,15 @@ mod tests {
             .unwrap();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let record = seen.clone();
-        let admitted = dispatch_tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), chrono::Utc::now(), move |_, text| {
-            *record.lock().unwrap() = text;
-            async { true }
-        })
+        let admitted = dispatch_tick(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            chrono::Utc::now(),
+            move |_, text| {
+                *record.lock().unwrap() = text;
+                async { true }
+            },
+        )
         .await
         .unwrap();
         assert_eq!(admitted, 1);
@@ -891,10 +937,15 @@ mod tests {
         // A wake judgment of 0.0 would skip any non-critical event.
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
         let record = seen.clone();
-        let admitted = dispatch_tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), now, move |key, text| {
-            record.lock().unwrap().push((key.storage_key(), text));
-            async { true }
-        })
+        let admitted = dispatch_tick(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            now,
+            move |key, text| {
+                record.lock().unwrap().push((key.storage_key(), text));
+                async { true }
+            },
+        )
         .await
         .unwrap();
         assert_eq!(admitted, 1);
@@ -936,9 +987,14 @@ mod tests {
         let alert = "Tumblbug new login SMS at 03:35";
 
         insert(alert, start - chrono::Duration::minutes(1)).await;
-        let first = dispatch_tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), start, |_, _| async { true })
-            .await
-            .unwrap();
+        let first = dispatch_tick(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            start,
+            |_, _| async { true },
+        )
+        .await
+        .unwrap();
         assert_eq!(first, 1);
 
         let again = start + chrono::Duration::minutes(52);
@@ -947,10 +1003,18 @@ mod tests {
             again - chrono::Duration::minutes(1),
         )
         .await;
-        let repeat = dispatch_tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), again, |_, _| async { true })
-            .await
-            .unwrap();
-        assert_eq!(repeat, 1, "events without subject identity are not deduplicated");
+        let repeat = dispatch_tick(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            again,
+            |_, _| async { true },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            repeat, 1,
+            "events without subject identity are not deduplicated"
+        );
         let reason: String =
             sqlx::query_scalar("SELECT delivery_reason FROM lane_events ORDER BY id DESC LIMIT 1")
                 .fetch_one(&pool)
@@ -966,15 +1030,19 @@ mod tests {
         .await;
         let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let record = seen.clone();
-        let different = dispatch_tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), other, move |_, text| {
-            *record.lock().unwrap() = text;
-            async { true }
-        })
+        let different = dispatch_tick(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            other,
+            move |_, text| {
+                *record.lock().unwrap() = text;
+                async { true }
+            },
+        )
         .await
         .unwrap();
         assert_eq!(different, 1, "a different event is still admitted");
         assert!(seen.lock().unwrap().contains("KAIT"));
-
     }
 
     #[tokio::test]
@@ -1024,8 +1092,14 @@ mod tests {
             operations: OperationClass::BASELINE.to_vec(),
             turn_limit: None,
         };
-        let SubmitOutcome::Admitted(admitted) = submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, &work).await.unwrap()
-        else {
+        let SubmitOutcome::Admitted(admitted) = submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor,
+            &work,
+        )
+        .await
+        .unwrap() else {
             panic!("expected an admitted goal");
         };
         let goal_id = admitted.receipt.goal_id.clone();
@@ -1046,10 +1120,15 @@ mod tests {
         .unwrap();
         let turns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = turns.clone();
-        let admitted_turns = dispatch_tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), chrono::Utc::now(), move |_, _| {
-            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            async { true }
-        })
+        let admitted_turns = dispatch_tick(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            chrono::Utc::now(),
+            move |_, _| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { true }
+            },
+        )
         .await
         .unwrap();
         assert_eq!(
@@ -1079,9 +1158,14 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        dispatch_tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), chrono::Utc::now(), |_, _| async { true })
-            .await
-            .unwrap();
+        dispatch_tick(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            chrono::Utc::now(),
+            |_, _| async { true },
+        )
+        .await
+        .unwrap();
         assert_eq!(pending_wakes(&pool, due, 10).await.unwrap().len(), 1);
 
         // An owner-urgent kind wakes the goal and still reaches the owner DM.
@@ -1098,10 +1182,15 @@ mod tests {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
         let record = seen.clone();
         let later = chrono::Utc::now() + chrono::Duration::minutes(2);
-        let lead_turns = dispatch_tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), later, move |key, text| {
-            record.lock().unwrap().push((key.storage_key(), text));
-            async { true }
-        })
+        let lead_turns = dispatch_tick(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            later,
+            move |key, text| {
+                record.lock().unwrap().push((key.storage_key(), text));
+                async { true }
+            },
+        )
         .await
         .unwrap();
         assert_eq!(lead_turns, 1, "the owner still hears that the worker died");
@@ -1152,20 +1241,29 @@ mod tests {
         let urgent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let heard = urgent.clone();
         let much_later = chrono::Utc::now() + chrono::Duration::minutes(10);
-        let lead_turns = dispatch_tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), much_later, move |_, text| {
-            heard.lock().unwrap().push(text);
-            async { true }
-        })
+        let lead_turns = dispatch_tick(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            much_later,
+            move |_, text| {
+                heard.lock().unwrap().push(text);
+                async { true }
+            },
+        )
         .await
         .unwrap();
         assert_eq!(lead_turns, 1, "the owner hears the failed launch");
         let heard = urgent.lock().unwrap().clone();
         assert!(
-            heard.iter().any(|text| text.contains("worker could not start")),
+            heard
+                .iter()
+                .any(|text| text.contains("worker could not start")),
             "{heard:?}"
         );
         assert!(
-            !heard.iter().any(|text| text.contains("still missing tests")),
+            !heard
+                .iter()
+                .any(|text| text.contains("still missing tests")),
             "{heard:?}"
         );
         let delivered: Vec<(i64, Option<String>)> = sqlx::query_as(
@@ -1199,9 +1297,14 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let owner = "slack:T1:U-owner";
         let identity = ensure_identity(&pool, owner).await.unwrap();
-        let project = create_project(&pool, &identity.supervisor_id, "ferryx", "github.com/x/ferryx")
-            .await
-            .unwrap();
+        let project = create_project(
+            &pool,
+            &identity.supervisor_id,
+            "ferryx",
+            "github.com/x/ferryx",
+        )
+        .await
+        .unwrap();
         bind_project_host(&pool, &project.project_id, "host-a", "/home/o/ferryx/.git")
             .await
             .unwrap();
@@ -1232,9 +1335,14 @@ mod tests {
                     operations: OperationClass::BASELINE.to_vec(),
                     turn_limit: None,
                 };
-                let SubmitOutcome::Admitted(admitted) =
-                    submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, &work).await.unwrap()
-                else {
+                let SubmitOutcome::Admitted(admitted) = submit_work(
+                    &pool,
+                    &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                    &actor,
+                    &work,
+                )
+                .await
+                .unwrap() else {
                     panic!("expected an admitted goal");
                 };
                 admitted.receipt
@@ -1242,9 +1350,17 @@ mod tests {
         };
         let mine = admit("D1/1.1").await;
         let other = admit("D1/2.2").await;
-        attach_session(&pool, &mine.goal_id, 1, "pane-mine").await.unwrap();
-        attach_session(&pool, &other.goal_id, 1, "pane-other").await.unwrap();
-        let revision = goal_of(&pool, &mine.goal_id).await.unwrap().unwrap().revision;
+        attach_session(&pool, &mine.goal_id, 1, "pane-mine")
+            .await
+            .unwrap();
+        attach_session(&pool, &other.goal_id, 1, "pane-other")
+            .await
+            .unwrap();
+        let revision = goal_of(&pool, &mine.goal_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
         let due = chrono::Utc::now() + chrono::Duration::hours(1);
         let wakes_of = |goal: String| {
             let pool = pool.clone();
@@ -1260,9 +1376,16 @@ mod tests {
 
         let mut first = Vec::new();
         for id in ["r-0", "r-1", "r-2", "r-3"] {
-            let report = report_from_worker(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "host-a", "pane-mine", id, "progress")
-                .await
-                .unwrap();
+            let report = report_from_worker(
+                &pool,
+                &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                "host-a",
+                "pane-mine",
+                id,
+                "progress",
+            )
+            .await
+            .unwrap();
             assert_eq!(report.goal_id, mine.goal_id);
             assert_eq!(report.lane_key, mine.lane_key);
             assert!(!report.duplicate, "{id}");
@@ -1270,11 +1393,20 @@ mod tests {
         }
         // A retry of the newest and an out-of-order replay of the oldest.
         for id in ["r-3", "r-0"] {
-            let again = report_from_worker(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "host-a", "pane-mine", id, "progress")
-                .await
-                .unwrap();
+            let again = report_from_worker(
+                &pool,
+                &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                "host-a",
+                "pane-mine",
+                id,
+                "progress",
+            )
+            .await
+            .unwrap();
             assert!(again.duplicate, "{id}");
-            let original = first.iter().find(|report| report.wake_event_id == again.wake_event_id);
+            let original = first
+                .iter()
+                .find(|report| report.wake_event_id == again.wake_event_id);
             assert!(original.is_some(), "{id} is the same lane event");
         }
         let wakes = wakes_of(mine.goal_id.clone()).await;
@@ -1282,7 +1414,10 @@ mod tests {
         assert!(wakes.iter().all(|wake| wake.cause == WakeCause::Report));
         let mut ids: Vec<String> = wakes.iter().map(|wake| wake.event_id.clone()).collect();
         ids.sort();
-        let mut expected: Vec<String> = first.iter().map(|report| report.wake_event_id.clone()).collect();
+        let mut expected: Vec<String> = first
+            .iter()
+            .map(|report| report.wake_event_id.clone())
+            .collect();
         expected.sort();
         assert_eq!(ids, expected);
         let events: Vec<(String, Option<String>)> = sqlx::query_as(
@@ -1295,15 +1430,23 @@ mod tests {
         assert_eq!(events.len(), 4, "one lane event per report id");
         assert!(events
             .iter()
-            .all(|(kind, reason)| kind == WORKER_REPORT && reason.as_deref() == Some(SUPERVISOR_WAKE)));
+            .all(|(kind, reason)| kind == WORKER_REPORT
+                && reason.as_deref() == Some(SUPERVISOR_WAKE)));
         // Status only: the goal did not move.
         let after = goal_of(&pool, &mine.goal_id).await.unwrap().unwrap();
         assert_eq!(after.revision, revision);
 
         // Another goal's worker reports only to its own goal.
-        let theirs = report_from_worker(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "host-a", "pane-other", "r-0", "elsewhere")
-            .await
-            .unwrap();
+        let theirs = report_from_worker(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            "host-a",
+            "pane-other",
+            "r-0",
+            "elsewhere",
+        )
+        .await
+        .unwrap();
         assert_eq!(theirs.goal_id, other.goal_id);
         assert!(!theirs.duplicate, "report ids are per lane");
         assert_eq!(wakes_of(mine.goal_id.clone()).await.len(), 4);
@@ -1320,18 +1463,39 @@ mod tests {
             }
         };
         let before = count().await;
-        let unbound = report_from_worker(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "host-a", "pane-stranger", "r-9", "x")
-            .await
-            .unwrap_err();
+        let unbound = report_from_worker(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            "host-a",
+            "pane-stranger",
+            "r-9",
+            "x",
+        )
+        .await
+        .unwrap_err();
         assert_eq!(unbound.code(), "NOT_FOUND");
-        let wrong_host = report_from_worker(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "host-b", "pane-mine", "r-9", "x")
-            .await
-            .unwrap_err();
+        let wrong_host = report_from_worker(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            "host-b",
+            "pane-mine",
+            "r-9",
+            "x",
+        )
+        .await
+        .unwrap_err();
         assert_eq!(wrong_host.code(), "NOT_FOUND");
         for (id, body) in [("", "x"), (" r-9", "x"), ("r-9", "  ")] {
-            let bad = report_from_worker(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "host-a", "pane-mine", id, body)
-                .await
-                .unwrap_err();
+            let bad = report_from_worker(
+                &pool,
+                &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                "host-a",
+                "pane-mine",
+                id,
+                body,
+            )
+            .await
+            .unwrap_err();
             assert_eq!(bad.code(), "INVALID_REQUEST", "{id:?} {body:?}");
         }
         assert_eq!(count().await, before);
@@ -1351,9 +1515,16 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let ended = report_from_worker(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "host-a", "pane-other", "r-1", "late")
-            .await
-            .unwrap_err();
+        let ended = report_from_worker(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            "host-a",
+            "pane-other",
+            "r-1",
+            "late",
+        )
+        .await
+        .unwrap_err();
         assert_eq!(ended.code(), "NOT_FOUND");
         assert_eq!(count().await, before);
     }
@@ -1375,19 +1546,25 @@ mod tests {
         .unwrap();
         let now = chrono::Utc::now() + chrono::Duration::seconds(60);
         let mut admitted_bodies = Vec::new();
-        let count = dispatch_tick(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), now, |_, body| {
-            admitted_bodies.push(body);
-            async { true }
-        })
+        let count = dispatch_tick(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            now,
+            |_, body| {
+                admitted_bodies.push(body);
+                async { true }
+            },
+        )
         .await
         .unwrap();
         assert_eq!(count, 1);
         assert_eq!(admitted_bodies.len(), 1);
-        let reason: Option<String> =
-            sqlx::query_scalar("SELECT delivery_reason FROM lane_events WHERE lane_key = 'cron-fix-demo-1234'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let reason: Option<String> = sqlx::query_scalar(
+            "SELECT delivery_reason FROM lane_events WHERE lane_key = 'cron-fix-demo-1234'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(reason.as_deref(), Some("lead_turn"));
     }
 }

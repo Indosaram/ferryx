@@ -14,11 +14,24 @@ const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Severity { Allow, Log, Message, Warn, Interrupt, Block }
+pub enum Severity {
+    Allow,
+    Log,
+    Message,
+    Warn,
+    Interrupt,
+    Block,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum GuardAction { Allow, Log, Warn, Ask, Deny }
+pub enum GuardAction {
+    Allow,
+    Log,
+    Warn,
+    Ask,
+    Deny,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardRule {
@@ -43,22 +56,47 @@ pub struct GuardRule {
 
 /// Immutable baseline descriptors; predicates below interpret their semantic IDs.
 pub const BUILTIN_BASELINE_RULES: &[(&str, &str)] = &[
-    ("baseline.rm_scope", "Deletion must stay inside the current directory."),
-    ("baseline.dirty_primary", "Preserve uncommitted changes in the primary checkout."),
-    ("baseline.opaque_shell", "The shell command needs explicit review."),
-    ("baseline.fork_bomb", "Recursive background process creation is forbidden."),
+    (
+        "baseline.rm_scope",
+        "Deletion must stay inside the current directory.",
+    ),
+    (
+        "baseline.dirty_primary",
+        "Preserve uncommitted changes in the primary checkout.",
+    ),
+    (
+        "baseline.opaque_shell",
+        "The shell command needs explicit review.",
+    ),
+    (
+        "baseline.fork_bomb",
+        "Recursive background process creation is forbidden.",
+    ),
     ("baseline.mkfs", "Filesystem formatting is forbidden."),
     ("baseline.dd_device", "Raw device overwrites are forbidden."),
-    ("baseline.pipe_shell", "Downloaded scripts must not be piped into a shell."),
+    (
+        "baseline.pipe_shell",
+        "Downloaded scripts must not be piped into a shell.",
+    ),
 ];
 
 pub fn baseline_rules() -> Vec<GuardRule> {
-    BUILTIN_BASELINE_RULES.iter().map(|(id, say)| GuardRule {
-        id: (*id).into(), match_pattern: "*".into(), unless_pattern: None,
-        tools: Vec::new(), cwd_prefix: None, shell_aware: true,
-        primary_checkout_only: *id == "baseline.dirty_primary",
-        severity: Severity::Block, action: GuardAction::Deny, say: (*say).into(), locked: true,
-    }).collect()
+    BUILTIN_BASELINE_RULES
+        .iter()
+        .map(|(id, say)| GuardRule {
+            id: (*id).into(),
+            match_pattern: "*".into(),
+            unless_pattern: None,
+            tools: Vec::new(),
+            cwd_prefix: None,
+            shell_aware: true,
+            primary_checkout_only: *id == "baseline.dirty_primary",
+            severity: Severity::Block,
+            action: GuardAction::Deny,
+            say: (*say).into(),
+            locked: true,
+        })
+        .collect()
 }
 
 /// `resolve_path` is an injected, precomputed physical-path lookup. None means unknown.
@@ -81,19 +119,37 @@ pub struct GuardDecision {
 
 impl GuardDecision {
     fn allow() -> Self {
-        Self { action: GuardAction::Allow, severity: Severity::Allow, rule_id: None,
-            say: String::new(), policy_degraded: None }
+        Self {
+            action: GuardAction::Allow,
+            severity: Severity::Allow,
+            rule_id: None,
+            say: String::new(),
+            policy_degraded: None,
+        }
     }
 
     fn baseline(id: &str, action: GuardAction) -> Self {
-        let say = BUILTIN_BASELINE_RULES.iter().find(|(key, _)| *key == id)
+        let say = BUILTIN_BASELINE_RULES
+            .iter()
+            .find(|(key, _)| *key == id)
             .map_or("Command needs review.", |(_, say)| *say);
-        Self { action, severity: if action == GuardAction::Deny { Severity::Block } else { Severity::Interrupt },
-            rule_id: Some(id.into()), say: say.into(), policy_degraded: None }
+        Self {
+            action,
+            severity: if action == GuardAction::Deny {
+                Severity::Block
+            } else {
+                Severity::Interrupt
+            },
+            rule_id: Some(id.into()),
+            say: say.into(),
+            policy_degraded: None,
+        }
     }
 
     fn include(&mut self, other: Self) {
-        if (other.action, other.severity) > (self.action, self.severity) { *self = other; }
+        if (other.action, other.severity) > (self.action, self.severity) {
+            *self = other;
+        }
     }
 
     fn policy_baseline(id: &str, action: GuardAction, rules: &[GuardRule]) -> Self {
@@ -116,8 +172,11 @@ pub fn glob_matches(pattern: &str, input: &str) -> bool {
         let mut next = vec![false; row.len()];
         next[0] = p == '*' && row[0];
         for i in 1..row.len() {
-            next[i] = if p == '*' { row[i] || next[i - 1] }
-                else { row[i - 1] && (p == '?' || p == text[i - 1]) };
+            next[i] = if p == '*' {
+                row[i] || next[i - 1]
+            } else {
+                row[i - 1] && (p == '?' || p == text[i - 1])
+            };
         }
         row = next;
     }
@@ -144,7 +203,9 @@ pub fn blank_shell_quotes(input: &str) -> String {
             quote = Some(c);
         } else if quote.is_some() {
             out.extend(std::iter::repeat_n(' ', c.len_utf8()));
-        } else { out.push(c); }
+        } else {
+            out.push(c);
+        }
     }
     out
 }
@@ -157,20 +218,34 @@ fn tokens(input: &str) -> Option<Vec<String>> {
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
         active = true;
-        if quote == Some(c) { quote = None; }
-        else if quote.is_none() && matches!(c, '\'' | '"') { quote = Some(c); }
-        else if c == '\\' && quote != Some('\'') {
+        if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some(c);
+        } else if c == '\\' && quote != Some('\'') {
             let next = *chars.peek()?;
-            if next.is_whitespace() || matches!(next, '$' | '`' | '"' | '\'' | '\\' | ';' | '&' | '|') {
+            if next.is_whitespace()
+                || matches!(next, '$' | '`' | '"' | '\'' | '\\' | ';' | '&' | '|')
+            {
                 word.push(chars.next()?);
-            } else { word.push('\\'); }
+            } else {
+                word.push('\\');
+            }
         } else if c.is_whitespace() && quote.is_none() {
-            if !word.is_empty() { words.push(std::mem::take(&mut word)); }
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
             active = false;
-        } else { word.push(c); }
+        } else {
+            word.push(c);
+        }
     }
-    if quote.is_some() { return None; }
-    if active || !word.is_empty() { words.push(word); }
+    if quote.is_some() {
+        return None;
+    }
+    if active || !word.is_empty() {
+        words.push(word);
+    }
     Some(words)
 }
 
@@ -182,8 +257,10 @@ fn lexical(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
     for part in path.components() {
         match part {
-            Component::CurDir => {},
-            Component::ParentDir => { result.pop(); },
+            Component::CurDir => {}
+            Component::ParentDir => {
+                result.pop();
+            }
             other => result.push(other.as_os_str()),
         }
     }
@@ -195,18 +272,35 @@ pub fn rm_targets_confined(tokens: &[String], context: &CheckoutContext<'_>) -> 
     targets_confined(tokens, context.cwd, context, false)
 }
 
-fn targets_confined(tokens: &[String], segment_cwd: &Path, context: &CheckoutContext<'_>, windows: bool) -> GuardAction {
+fn targets_confined(
+    tokens: &[String],
+    segment_cwd: &Path,
+    context: &CheckoutContext<'_>,
+    windows: bool,
+) -> GuardAction {
     let cwd = lexical(context.cwd);
     let mut action = GuardAction::Allow;
     let mut positional = false;
     let mut found = false;
     for target in tokens.iter().skip(1) {
-        if !positional && target == "--" { positional = true; continue; }
-        if !positional && target.starts_with('-') { continue; }
-        if windows && matches!(target.to_ascii_lowercase().as_str(), "/s" | "/q" | "/f") { continue; }
+        if !positional && target == "--" {
+            positional = true;
+            continue;
+        }
+        if !positional && target.starts_with('-') {
+            continue;
+        }
+        if windows && matches!(target.to_ascii_lowercase().as_str(), "/s" | "/q" | "/f") {
+            continue;
+        }
         found = true;
-        if target.is_empty() { action = GuardAction::Ask; continue; }
-        if target == "/" || target == "\\" { return GuardAction::Deny; }
+        if target.is_empty() {
+            action = GuardAction::Ask;
+            continue;
+        }
+        if target == "/" || target == "\\" {
+            return GuardAction::Deny;
+        }
         if target.contains(['$', '~', '*', '?', '[', '{', '`', '%']) {
             action = GuardAction::Ask;
             continue;
@@ -215,43 +309,77 @@ fn targets_confined(tokens: &[String], segment_cwd: &Path, context: &CheckoutCon
         let windows_root = context.cwd.to_string_lossy().replace('\\', "/");
         let windows_target = target.replace('\\', "/");
         let drive_path = |s: &str| s.as_bytes().get(1) == Some(&b':');
-        if windows && (drive_path(&windows_root) || drive_path(&windows_target) || target.starts_with('\\')) {
+        if windows
+            && (drive_path(&windows_root)
+                || drive_path(&windows_target)
+                || target.starts_with('\\'))
+        {
             let normalize = |s: &str| {
                 let mut parts = Vec::new();
                 for part in s.split('/') {
-                    match part { "" | "." => {}, ".." => { parts.pop(); }, _ => parts.push(part) }
+                    match part {
+                        "" | "." => {}
+                        ".." => {
+                            parts.pop();
+                        }
+                        _ => parts.push(part),
+                    }
                 }
                 parts.join("/").to_ascii_lowercase()
             };
             let base = segment_cwd.to_string_lossy().replace('\\', "/");
-            let joined = if drive_path(&windows_target) || windows_target.starts_with('/') { windows_target }
-                else { format!("{base}/{windows_target}") };
+            let joined = if drive_path(&windows_target) || windows_target.starts_with('/') {
+                windows_target
+            } else {
+                format!("{base}/{windows_target}")
+            };
             let root = normalize(&windows_root);
             let path = normalize(&joined);
-            if path != root && !path.starts_with(&format!("{root}/")) { return GuardAction::Deny; }
-            if !drive_path(&windows_root) { action = GuardAction::Ask; }
-            match ((context.resolve_path)(Path::new(&joined)), (context.resolve_path)(context.cwd)) {
+            if path != root && !path.starts_with(&format!("{root}/")) {
+                return GuardAction::Deny;
+            }
+            if !drive_path(&windows_root) {
+                action = GuardAction::Ask;
+            }
+            match (
+                (context.resolve_path)(Path::new(&joined)),
+                (context.resolve_path)(context.cwd),
+            ) {
                 (Some(path), Some(root)) => {
                     let path = normalize(&path.to_string_lossy().replace('\\', "/"));
                     let root = normalize(&root.to_string_lossy().replace('\\', "/"));
-                    if path != root && !path.starts_with(&format!("{root}/")) { return GuardAction::Deny; }
-                },
+                    if path != root && !path.starts_with(&format!("{root}/")) {
+                        return GuardAction::Deny;
+                    }
+                }
                 _ => action = GuardAction::Ask,
             }
             continue;
         }
         let joined = segment_cwd.join(target.replace('\\', "/"));
         let path = lexical(&joined);
-        if !cwd.is_absolute() { action = GuardAction::Ask; continue; }
-        if !path.starts_with(&cwd) { return GuardAction::Deny; }
+        if !cwd.is_absolute() {
+            action = GuardAction::Ask;
+            continue;
+        }
+        if !path.starts_with(&cwd) {
+            return GuardAction::Deny;
+        }
         // Resolve before normalizing: link/../victim must follow the link first.
-        match ((context.resolve_path)(&joined), (context.resolve_path)(&cwd)) {
+        match (
+            (context.resolve_path)(&joined),
+            (context.resolve_path)(&cwd),
+        ) {
             (Some(path), Some(root)) if !path.starts_with(&root) => return GuardAction::Deny,
-            (Some(_), Some(_)) => {},
+            (Some(_), Some(_)) => {}
             _ => action = GuardAction::Ask,
         }
     }
-    if found { action } else { GuardAction::Ask }
+    if found {
+        action
+    } else {
+        GuardAction::Ask
+    }
 }
 
 /// Blocking helper for collecting physical facts, including nonexistent descendants.
@@ -262,7 +390,7 @@ pub fn resolve_existing_ancestor(path: &Path) -> Option<PathBuf> {
         resolved.push(part.as_os_str());
         match std::fs::symlink_metadata(&resolved) {
             Ok(_) => resolved = std::fs::canonicalize(&resolved).ok()?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return None,
         }
     }
@@ -271,12 +399,29 @@ pub fn resolve_existing_ancestor(path: &Path) -> Option<PathBuf> {
 
 fn git_destructive(args: &[String]) -> bool {
     match args.first().map(String::as_str).unwrap_or("") {
-        "reset" => args.iter().any(|a| a == "--hard" || a.starts_with("--hard=")),
-        "clean" => args.iter().any(|a| a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f')))
-            && !args.iter().any(|a| a == "--dry-run" || (a.starts_with('-') && !a.starts_with("--") && a.contains('n'))),
-        "stash" => matches!(args.get(1).map(String::as_str), None | Some("push" | "save" | "pop" | "apply" | "drop" | "clear"))
-            || args.get(1).is_some_and(|a| a.starts_with('-') && a != "--help" && a != "-h"),
-        "checkout" => args.iter().any(|a| a == "--" || a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))),
+        "reset" => args
+            .iter()
+            .any(|a| a == "--hard" || a.starts_with("--hard=")),
+        "clean" => {
+            args.iter().any(|a| {
+                a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
+            }) && !args.iter().any(|a| {
+                a == "--dry-run" || (a.starts_with('-') && !a.starts_with("--") && a.contains('n'))
+            })
+        }
+        "stash" => {
+            matches!(
+                args.get(1).map(String::as_str),
+                None | Some("push" | "save" | "pop" | "apply" | "drop" | "clear")
+            ) || args
+                .get(1)
+                .is_some_and(|a| a.starts_with('-') && a != "--help" && a != "-h")
+        }
+        "checkout" => args.iter().any(|a| {
+            a == "--"
+                || a == "--force"
+                || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
+        }),
         "restore" => !args.iter().any(|a| a == "--help" || a == "-h"),
         _ => false,
     }
@@ -284,150 +429,403 @@ fn git_destructive(args: &[String]) -> bool {
 
 fn strip_prefixes(mut words: &[String]) -> &[String] {
     loop {
-        while words.first().is_some_and(|w| w.contains('=') && !w.starts_with('-')) { words = &words[1..]; }
-        let Some(first) = words.first() else { return words; };
+        while words
+            .first()
+            .is_some_and(|w| w.contains('=') && !w.starts_with('-'))
+        {
+            words = &words[1..];
+        }
+        let Some(first) = words.first() else {
+            return words;
+        };
         let prefix = program(first).to_ascii_lowercase();
-        if !matches!(prefix.as_str(), "sudo" | "doas" | "env" | "nohup" | "time" | "nice" | "timeout" | "stdbuf" | "ionice" | "command" | "exec" | "builtin") { return words; }
+        if !matches!(
+            prefix.as_str(),
+            "sudo"
+                | "doas"
+                | "env"
+                | "nohup"
+                | "time"
+                | "nice"
+                | "timeout"
+                | "stdbuf"
+                | "ionice"
+                | "command"
+                | "exec"
+                | "builtin"
+        ) {
+            return words;
+        }
         let mut i = 1;
         while let Some(arg) = words.get(i) {
-            if arg == "--" { i += 1; break; }
-            if prefix == "env" && arg.contains('=') && !arg.starts_with('-') { i += 1; continue; }
-            if !arg.starts_with('-') || arg == "-" { break; }
+            if arg == "--" {
+                i += 1;
+                break;
+            }
+            if prefix == "env" && arg.contains('=') && !arg.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            if !arg.starts_with('-') || arg == "-" {
+                break;
+            }
             let takes_value = match prefix.as_str() {
-                "sudo" => matches!(arg.as_str(), "-u" | "-g" | "-h" | "-p" | "-C" | "-T" | "-R" | "-D" | "--user" | "--group" | "--host" | "--prompt" | "--chdir" | "--chroot"),
+                "sudo" => matches!(
+                    arg.as_str(),
+                    "-u" | "-g"
+                        | "-h"
+                        | "-p"
+                        | "-C"
+                        | "-T"
+                        | "-R"
+                        | "-D"
+                        | "--user"
+                        | "--group"
+                        | "--host"
+                        | "--prompt"
+                        | "--chdir"
+                        | "--chroot"
+                ),
                 "doas" => matches!(arg.as_str(), "-u" | "-C"),
                 "env" => matches!(arg.as_str(), "-u" | "--unset" | "-C" | "--chdir"),
                 "nice" => matches!(arg.as_str(), "-n" | "--adjustment"),
                 "timeout" => matches!(arg.as_str(), "-k" | "--kill-after" | "-s" | "--signal"),
-                "stdbuf" => matches!(arg.as_str(), "-i" | "-o" | "-e" | "--input" | "--output" | "--error"),
-                "ionice" => matches!(arg.as_str(), "-c" | "-n" | "-p" | "-P" | "-u" | "--class" | "--classdata" | "--pid" | "--pgid" | "--uid"),
+                "stdbuf" => matches!(
+                    arg.as_str(),
+                    "-i" | "-o" | "-e" | "--input" | "--output" | "--error"
+                ),
+                "ionice" => matches!(
+                    arg.as_str(),
+                    "-c" | "-n"
+                        | "-p"
+                        | "-P"
+                        | "-u"
+                        | "--class"
+                        | "--classdata"
+                        | "--pid"
+                        | "--pgid"
+                        | "--uid"
+                ),
                 "time" => matches!(arg.as_str(), "-f" | "-o" | "--format" | "--output"),
                 "exec" => arg == "-a",
                 _ => false,
             };
             i += if takes_value { 2 } else { 1 };
         }
-        if prefix == "timeout" && words.get(i).is_some() { i += 1; }
+        if prefix == "timeout" && words.get(i).is_some() {
+            i += 1;
+        }
         words = words.get(i..).unwrap_or_default();
     }
 }
 
 fn fork_bomb(blank: &str) -> bool {
     let compact: String = blank.chars().filter(|c| !c.is_whitespace()).collect();
-    let Some((head, body)) = compact.split_once("(){") else { return false; };
-    let name = head.rsplit([';', '&', '|']).next().unwrap_or(head).trim_start_matches("function");
-    !name.is_empty() && body.contains('&') && body.split('|').take(2).all(|part| part.starts_with(name)) && body.contains('|')
+    let Some((head, body)) = compact.split_once("(){") else {
+        return false;
+    };
+    let name = head
+        .rsplit([';', '&', '|'])
+        .next()
+        .unwrap_or(head)
+        .trim_start_matches("function");
+    !name.is_empty()
+        && body.contains('&')
+        && body.split('|').take(2).all(|part| part.starts_with(name))
+        && body.contains('|')
 }
 
 /// Returns the remote command after SSH options and destination, never option operands.
 fn ssh_body(args: &[String]) -> Option<String> {
     let mut i = 0;
     while let Some(arg) = args.get(i) {
-        if arg == "--" { i += 1; break; }
-        if !arg.starts_with('-') { break; }
-        if matches!(arg.as_str(), "-B" | "-b" | "-c" | "-D" | "-E" | "-e" | "-F" | "-I" | "-i" | "-J" | "-L" | "-l" | "-m" | "-O" | "-o" | "-p" | "-Q" | "-R" | "-S" | "-W" | "-w") { i += 1; }
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if !arg.starts_with('-') {
+            break;
+        }
+        if matches!(
+            arg.as_str(),
+            "-B" | "-b"
+                | "-c"
+                | "-D"
+                | "-E"
+                | "-e"
+                | "-F"
+                | "-I"
+                | "-i"
+                | "-J"
+                | "-L"
+                | "-l"
+                | "-m"
+                | "-O"
+                | "-o"
+                | "-p"
+                | "-Q"
+                | "-R"
+                | "-S"
+                | "-W"
+                | "-w"
+        ) {
+            i += 1;
+        }
         i += 1;
     }
     args.get(i)?;
     let command = args.get(i + 1..)?;
-    if command.is_empty() { None } else { Some(command.join(" ")) }
+    if command.is_empty() {
+        None
+    } else {
+        Some(command.join(" "))
+    }
 }
 
-pub fn evaluate(command: &str, tool: &str, context: &CheckoutContext<'_>, rules: &[GuardRule],
-    is_dirty_primary: impl Fn(&Path) -> Option<bool>) -> GuardDecision {
-    evaluate_inner(command, tool, context, rules, &is_dirty_primary, 0, context.cwd)
+pub fn evaluate(
+    command: &str,
+    tool: &str,
+    context: &CheckoutContext<'_>,
+    rules: &[GuardRule],
+    is_dirty_primary: impl Fn(&Path) -> Option<bool>,
+) -> GuardDecision {
+    evaluate_inner(
+        command,
+        tool,
+        context,
+        rules,
+        &is_dirty_primary,
+        0,
+        context.cwd,
+    )
 }
 
-fn evaluate_inner(command: &str, tool: &str, context: &CheckoutContext<'_>, rules: &[GuardRule],
-    dirty: &dyn Fn(&Path) -> Option<bool>, depth: usize, segment_cwd: &Path) -> GuardDecision {
+fn evaluate_inner(
+    command: &str,
+    tool: &str,
+    context: &CheckoutContext<'_>,
+    rules: &[GuardRule],
+    dirty: &dyn Fn(&Path) -> Option<bool>,
+    depth: usize,
+    segment_cwd: &Path,
+) -> GuardDecision {
     if depth > MAX_DECODE_DEPTH {
         return GuardDecision::baseline("baseline.opaque_shell", GuardAction::Ask);
     }
     let blank = blank_shell_quotes(command);
     let mut result = GuardDecision::allow();
     if fork_bomb(&blank) {
-        result.include(GuardDecision::policy_baseline("baseline.fork_bomb", GuardAction::Deny, rules));
+        result.include(GuardDecision::policy_baseline(
+            "baseline.fork_bomb",
+            GuardAction::Deny,
+            rules,
+        ));
     }
     let mut cwd = segment_cwd.to_path_buf();
     let mut start = 0;
     let mut downloaded_pipe = false;
-    for (index, c) in blank.char_indices().chain(std::iter::once((blank.len(), ';'))) {
-        if !matches!(c, ';' | '&' | '|' | '\n') { continue; }
-        if c == '&' && index > 0 && blank.as_bytes()[index - 1] == b'>' { continue; }
+    for (index, c) in blank
+        .char_indices()
+        .chain(std::iter::once((blank.len(), ';')))
+    {
+        if !matches!(c, ';' | '&' | '|' | '\n') {
+            continue;
+        }
+        if c == '&' && index > 0 && blank.as_bytes()[index - 1] == b'>' {
+            continue;
+        }
         let segment = command[start..index].trim();
         start = index + c.len_utf8();
-        if segment.is_empty() { continue; }
+        if segment.is_empty() {
+            continue;
+        }
         let Some(parsed) = tokens(segment) else {
-            result.include(GuardDecision::baseline("baseline.opaque_shell", GuardAction::Ask)); continue;
+            result.include(GuardDecision::baseline(
+                "baseline.opaque_shell",
+                GuardAction::Ask,
+            ));
+            continue;
         };
         let words = strip_prefixes(&parsed);
-        if words.is_empty() { continue; }
+        if words.is_empty() {
+            continue;
+        }
         let prog = program(&words[0]).to_ascii_lowercase();
         if downloaded_pipe && matches!(prog.as_str(), "sh" | "bash" | "zsh") {
-            result.include(GuardDecision::policy_baseline("baseline.pipe_shell", GuardAction::Deny, rules));
+            result.include(GuardDecision::policy_baseline(
+                "baseline.pipe_shell",
+                GuardAction::Deny,
+                rules,
+            ));
         }
-        downloaded_pipe = c == '|' && blank.as_bytes().get(index + 1) != Some(&b'|')
+        downloaded_pipe = c == '|'
+            && blank.as_bytes().get(index + 1) != Some(&b'|')
             && (downloaded_pipe || matches!(prog.as_str(), "curl" | "wget"));
         if prog == "mkfs" || prog.starts_with("mkfs.") {
-            result.include(GuardDecision::policy_baseline("baseline.mkfs", GuardAction::Deny, rules));
+            result.include(GuardDecision::policy_baseline(
+                "baseline.mkfs",
+                GuardAction::Deny,
+                rules,
+            ));
         }
-        if prog == "dd" && words.iter().any(|w| w.starts_with("if=")) && words.iter().any(|w| w.starts_with("of=/dev/")) {
-            result.include(GuardDecision::policy_baseline("baseline.dd_device", GuardAction::Deny, rules));
+        if prog == "dd"
+            && words.iter().any(|w| w.starts_with("if="))
+            && words.iter().any(|w| w.starts_with("of=/dev/"))
+        {
+            result.include(GuardDecision::policy_baseline(
+                "baseline.dd_device",
+                GuardAction::Deny,
+                rules,
+            ));
         }
         if prog == "cd" {
             if let Some(dir) = words.get(1).filter(|s| !s.contains(['$', '~', '`', '%'])) {
                 let joined = cwd.join(dir);
-                if let Some(physical) = (context.resolve_path)(&joined) { cwd = physical; }
-                else { cwd = PathBuf::new(); result.include(GuardDecision::baseline("baseline.opaque_shell", GuardAction::Ask)); }
+                if let Some(physical) = (context.resolve_path)(&joined) {
+                    cwd = physical;
+                } else {
+                    cwd = PathBuf::new();
+                    result.include(GuardDecision::baseline(
+                        "baseline.opaque_shell",
+                        GuardAction::Ask,
+                    ));
+                }
+            } else {
+                result.include(GuardDecision::baseline(
+                    "baseline.opaque_shell",
+                    GuardAction::Ask,
+                ));
             }
-            else { result.include(GuardDecision::baseline("baseline.opaque_shell", GuardAction::Ask)); }
             continue;
         }
         let nested = match prog.as_str() {
-            "sh" | "bash" | "zsh" | "dash" => words.iter().position(|w| w == "-c" || w == "-lc").and_then(|i| words.get(i + 1)).cloned(),
+            "sh" | "bash" | "zsh" | "dash" => words
+                .iter()
+                .position(|w| w == "-c" || w == "-lc")
+                .and_then(|i| words.get(i + 1))
+                .cloned(),
             "eval" => Some(words[1..].join(" ")),
             "ssh" => ssh_body(&words[1..]),
-            "cmd" | "cmd.exe" => words.iter().position(|w| w.eq_ignore_ascii_case("/c")).map(|i| words[i + 1..].join(" ")),
+            "cmd" | "cmd.exe" => words
+                .iter()
+                .position(|w| w.eq_ignore_ascii_case("/c"))
+                .map(|i| words[i + 1..].join(" ")),
             "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => {
-                if words.iter().any(|w| { let w = w.to_ascii_lowercase(); w.starts_with("-enc") || w == "-e" || w == "-ec" }) {
-                    result.include(GuardDecision::baseline("baseline.opaque_shell", GuardAction::Ask));
+                if words.iter().any(|w| {
+                    let w = w.to_ascii_lowercase();
+                    w.starts_with("-enc") || w == "-e" || w == "-ec"
+                }) {
+                    result.include(GuardDecision::baseline(
+                        "baseline.opaque_shell",
+                        GuardAction::Ask,
+                    ));
                 }
-                words.iter().position(|w| w.eq_ignore_ascii_case("-command") || w.eq_ignore_ascii_case("-c")).map(|i| words[i + 1..].join(" "))
-            },
+                words
+                    .iter()
+                    .position(|w| {
+                        w.eq_ignore_ascii_case("-command") || w.eq_ignore_ascii_case("-c")
+                    })
+                    .map(|i| words[i + 1..].join(" "))
+            }
             _ => None,
         };
-        if nested.is_none() && matches!(prog.as_str(), "sh" | "bash" | "zsh" | "dash" | "ssh" | "cmd" | "cmd.exe" | "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe") {
-            result.include(GuardDecision::baseline("baseline.opaque_shell", GuardAction::Ask));
+        if nested.is_none()
+            && matches!(
+                prog.as_str(),
+                "sh" | "bash"
+                    | "zsh"
+                    | "dash"
+                    | "ssh"
+                    | "cmd"
+                    | "cmd.exe"
+                    | "pwsh"
+                    | "pwsh.exe"
+                    | "powershell"
+                    | "powershell.exe"
+            )
+        {
+            result.include(GuardDecision::baseline(
+                "baseline.opaque_shell",
+                GuardAction::Ask,
+            ));
         }
         if let Some(body) = nested {
             // A remote cwd cannot be inferred from the local checkout.
-            let remote = CheckoutContext { cwd: Path::new(""), primary_checkout: None, resolve_path: context.resolve_path };
-            let nested_result = evaluate_inner(&body, tool, if prog == "ssh" { &remote } else { context }, rules, dirty, depth + 1,
-                if prog == "ssh" { remote.cwd } else { &cwd });
+            let remote = CheckoutContext {
+                cwd: Path::new(""),
+                primary_checkout: None,
+                resolve_path: context.resolve_path,
+            };
+            let nested_result = evaluate_inner(
+                &body,
+                tool,
+                if prog == "ssh" { &remote } else { context },
+                rules,
+                dirty,
+                depth + 1,
+                if prog == "ssh" { remote.cwd } else { &cwd },
+            );
             result.include(nested_result);
         }
         if matches!(prog.as_str(), "xargs" | "source" | ".") {
-            result.include(GuardDecision::baseline("baseline.opaque_shell", GuardAction::Ask));
+            result.include(GuardDecision::baseline(
+                "baseline.opaque_shell",
+                GuardAction::Ask,
+            ));
         }
-        if matches!(prog.as_str(), "rm" | "rmdir" | "unlink" | "trash" | "remove-item" | "ri" | "del" | "erase" | "rd") {
-            let windows = matches!(prog.as_str(), "remove-item" | "ri" | "del" | "erase" | "rd" | "rmdir");
+        if matches!(
+            prog.as_str(),
+            "rm" | "rmdir" | "unlink" | "trash" | "remove-item" | "ri" | "del" | "erase" | "rd"
+        ) {
+            let windows = matches!(
+                prog.as_str(),
+                "remove-item" | "ri" | "del" | "erase" | "rd" | "rmdir"
+            );
             let action = targets_confined(words, &cwd, context, windows);
-            if action != GuardAction::Allow { result.include(GuardDecision::policy_baseline("baseline.rm_scope", action, rules)); }
+            if action != GuardAction::Allow {
+                result.include(GuardDecision::policy_baseline(
+                    "baseline.rm_scope",
+                    action,
+                    rules,
+                ));
+            }
         }
         if prog == "find" {
             if words.iter().any(|w| w == "-delete") {
-                let end = words.iter().position(|w| w.starts_with('-')).unwrap_or(words.len());
+                let end = words
+                    .iter()
+                    .position(|w| w.starts_with('-'))
+                    .unwrap_or(words.len());
                 let action = targets_confined(&words[..end], &cwd, context, false);
-                result.include(GuardDecision::policy_baseline("baseline.rm_scope", action, rules));
+                result.include(GuardDecision::policy_baseline(
+                    "baseline.rm_scope",
+                    action,
+                    rules,
+                ));
             }
             if let Some(i) = words.iter().position(|w| w == "-exec" || w == "-execdir") {
-                let end = words[i + 1..].iter().position(|w| w == ";" || w == "+").map_or(words.len(), |n| i + 1 + n);
+                let end = words[i + 1..]
+                    .iter()
+                    .position(|w| w == ";" || w == "+")
+                    .map_or(words.len(), |n| i + 1 + n);
                 let body = words[i + 1..end].join(" ");
-                result.include(evaluate_inner(&body, tool, context, rules, dirty, depth + 1, &cwd));
+                result.include(evaluate_inner(
+                    &body,
+                    tool,
+                    context,
+                    rules,
+                    dirty,
+                    depth + 1,
+                    &cwd,
+                ));
             }
         }
         if matches!(prog.as_str(), "format" | "format.com" | "clear-disk") {
-            result.include(GuardDecision::policy_baseline("baseline.rm_scope", GuardAction::Deny, rules));
+            result.include(GuardDecision::policy_baseline(
+                "baseline.rm_scope",
+                GuardAction::Deny,
+                rules,
+            ));
         }
         let mut git_cwd = cwd.clone();
         let mut git_dir = None;
@@ -442,9 +840,11 @@ fn evaluate_inner(command: &str, tool: &str, context: &CheckoutContext<'_>, rule
                             "-C" => git_cwd = lexical(&git_cwd.join(value)),
                             "--git-dir" => git_dir = Some(git_cwd.join(value)),
                             "--work-tree" => work_tree = Some(git_cwd.join(value)),
-                            _ => {},
+                            _ => {}
                         }
-                    } else { git_unknown = true; }
+                    } else {
+                        git_unknown = true;
+                    }
                     i += 2;
                 } else {
                     if let Some(value) = flag.strip_prefix("--work-tree=") {
@@ -453,7 +853,13 @@ fn evaluate_inner(command: &str, tool: &str, context: &CheckoutContext<'_>, rule
                         git_dir = Some(git_cwd.join(value));
                     } else if let Some(value) = flag.strip_prefix("-C") {
                         git_cwd = lexical(&git_cwd.join(value));
-                    } else if !matches!(flag.as_str(), "--no-pager" | "--paginate" | "--literal-pathspecs") && !flag.starts_with("-c") { git_unknown = true; }
+                    } else if !matches!(
+                        flag.as_str(),
+                        "--no-pager" | "--paginate" | "--literal-pathspecs"
+                    ) && !flag.starts_with("-c")
+                    {
+                        git_unknown = true;
+                    }
                     i += 1;
                 }
             }
@@ -461,29 +867,76 @@ fn evaluate_inner(command: &str, tool: &str, context: &CheckoutContext<'_>, rule
                 git_cwd = lexical(&path);
             } else if let Some(path) = git_dir {
                 if path.file_name().is_some_and(|name| name == ".git") {
-                    if let Some(parent) = path.parent() { git_cwd = lexical(parent); }
-                } else { git_unknown = true; }
+                    if let Some(parent) = path.parent() {
+                        git_cwd = lexical(parent);
+                    }
+                } else {
+                    git_unknown = true;
+                }
             }
             if git_destructive(words.get(i..).unwrap_or_default()) {
                 match dirty(&git_cwd) {
-                    Some(true) => result.include(GuardDecision::policy_baseline("baseline.dirty_primary", GuardAction::Deny, rules)),
-                    None => result.include(GuardDecision::policy_baseline("baseline.dirty_primary", GuardAction::Ask, rules)),
-                    Some(false) => {},
+                    Some(true) => result.include(GuardDecision::policy_baseline(
+                        "baseline.dirty_primary",
+                        GuardAction::Deny,
+                        rules,
+                    )),
+                    None => result.include(GuardDecision::policy_baseline(
+                        "baseline.dirty_primary",
+                        GuardAction::Ask,
+                        rules,
+                    )),
+                    Some(false) => {}
                 }
-                if git_unknown { result.include(GuardDecision::baseline("baseline.opaque_shell", GuardAction::Ask)); }
+                if git_unknown {
+                    result.include(GuardDecision::baseline(
+                        "baseline.opaque_shell",
+                        GuardAction::Ask,
+                    ));
+                }
             }
         }
-        if segment.contains("$(") || segment.contains('`') || blank_shell_quotes(segment).contains(['(', ')']) {
-            result.include(GuardDecision::baseline("baseline.opaque_shell", GuardAction::Ask));
+        if segment.contains("$(")
+            || segment.contains('`')
+            || blank_shell_quotes(segment).contains(['(', ')'])
+        {
+            result.include(GuardDecision::baseline(
+                "baseline.opaque_shell",
+                GuardAction::Ask,
+            ));
         }
         for rule in rules.iter().filter(|r| !r.id.starts_with("baseline.")) {
-            if !rule.tools.is_empty() && !rule.tools.iter().any(|t| glob_matches(t, tool)) { continue; }
-            if rule.cwd_prefix.as_ref().is_some_and(|p| !cwd.starts_with(p)) { continue; }
-            if rule.primary_checkout_only && dirty(&git_cwd) != Some(true) { continue; }
-            let text = if rule.shell_aware { blank_shell_quotes(segment) } else { segment.to_owned() };
-            if glob_matches(&rule.match_pattern, &text) && !rule.unless_pattern.as_ref().is_some_and(|p| glob_matches(p, &text)) {
-                result.include(GuardDecision { action: rule.action, severity: rule.severity, rule_id: Some(rule.id.clone()),
-                    say: rule.say.clone(), policy_degraded: None });
+            if !rule.tools.is_empty() && !rule.tools.iter().any(|t| glob_matches(t, tool)) {
+                continue;
+            }
+            if rule
+                .cwd_prefix
+                .as_ref()
+                .is_some_and(|p| !cwd.starts_with(p))
+            {
+                continue;
+            }
+            if rule.primary_checkout_only && dirty(&git_cwd) != Some(true) {
+                continue;
+            }
+            let text = if rule.shell_aware {
+                blank_shell_quotes(segment)
+            } else {
+                segment.to_owned()
+            };
+            if glob_matches(&rule.match_pattern, &text)
+                && !rule
+                    .unless_pattern
+                    .as_ref()
+                    .is_some_and(|p| glob_matches(p, &text))
+            {
+                result.include(GuardDecision {
+                    action: rule.action,
+                    severity: rule.severity,
+                    rule_id: Some(rule.id.clone()),
+                    say: rule.say.clone(),
+                    policy_degraded: None,
+                });
             }
         }
     }
@@ -510,8 +963,13 @@ pub struct LoadedGuardRules {
 }
 
 impl LoadedGuardRules {
-    pub fn evaluate(&self, command: &str, tool: &str, context: &CheckoutContext<'_>,
-        dirty: impl Fn(&Path) -> Option<bool>) -> GuardDecision {
+    pub fn evaluate(
+        &self,
+        command: &str,
+        tool: &str,
+        context: &CheckoutContext<'_>,
+        dirty: impl Fn(&Path) -> Option<bool>,
+    ) -> GuardDecision {
         let mut decision = evaluate(command, tool, context, &self.rules, dirty);
         decision.policy_degraded = self.policy_degraded.clone();
         decision
@@ -519,14 +977,32 @@ impl LoadedGuardRules {
 }
 
 impl GuardRuleSnapshot {
-    pub fn new(revision: u64, expires_at_ms: impl Into<Option<u64>>, rules: Vec<GuardRule>) -> Result<Self, String> {
-        let mut snapshot = Self { version: 1, revision, expires_at_ms: expires_at_ms.into(), allow_baseline_override: false, sha256: String::new(), rules };
+    pub fn new(
+        revision: u64,
+        expires_at_ms: impl Into<Option<u64>>,
+        rules: Vec<GuardRule>,
+    ) -> Result<Self, String> {
+        let mut snapshot = Self {
+            version: 1,
+            revision,
+            expires_at_ms: expires_at_ms.into(),
+            allow_baseline_override: false,
+            sha256: String::new(),
+            rules,
+        };
         snapshot.sha256 = snapshot.hash()?;
         Ok(snapshot)
     }
 
     fn hash(&self) -> Result<String, String> {
-        let bytes = serde_json::to_vec(&(self.version, self.revision, self.expires_at_ms, self.allow_baseline_override, &self.rules)).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec(&(
+            self.version,
+            self.revision,
+            self.expires_at_ms,
+            self.allow_baseline_override,
+            &self.rules,
+        ))
+        .map_err(|e| e.to_string())?;
         let mut hex = String::with_capacity(64);
         for byte in Sha256::digest(&bytes) {
             write!(&mut hex, "{byte:02x}").map_err(|e| e.to_string())?;
@@ -537,14 +1013,21 @@ impl GuardRuleSnapshot {
     /// Blocking atomic publication; call via the desktop blocking worker.
     /// The temporary file is exclusively created in the destination directory.
     pub fn write_atomic(&self, path: &Path) -> Result<(), String> {
-        if self.version != 1 || self.hash()? != self.sha256 { return Err("SNAPSHOT_HASH_MISMATCH".into()); }
+        if self.version != 1 || self.hash()? != self.sha256 {
+            return Err("SNAPSHOT_HASH_MISMATCH".into());
+        }
         let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
-        if u64::try_from(bytes.len()).map_err(|e| e.to_string())? > MAX_SNAPSHOT_BYTES { return Err("SNAPSHOT_TOO_LARGE".into()); }
+        if u64::try_from(bytes.len()).map_err(|e| e.to_string())? > MAX_SNAPSHOT_BYTES {
+            return Err("SNAPSHOT_TOO_LARGE".into());
+        }
         let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
-        { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
         let mut file = options.open(&temp).map_err(|e| e.to_string())?;
         let outcome = (|| {
             super::private_file(&temp)?;
@@ -566,22 +1049,53 @@ pub fn read_snapshot(path: &Path, now_ms: u64) -> LoadedGuardRules {
 }
 
 fn validated_snapshot(path: &Path, now_ms: u64) -> Result<GuardRuleSnapshot, &'static str> {
-    let file = std::fs::File::open(path).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "SNAPSHOT_MISSING" } else { "SNAPSHOT_PARSE_ERROR" })?;
+    let file = std::fs::File::open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "SNAPSHOT_MISSING"
+        } else {
+            "SNAPSHOT_PARSE_ERROR"
+        }
+    })?;
     let mut bytes = Vec::new();
-    file.take(MAX_SNAPSHOT_BYTES + 1).read_to_end(&mut bytes).map_err(|_| "SNAPSHOT_PARSE_ERROR")?;
-    if u64::try_from(bytes.len()).map_err(|_| "SNAPSHOT_PARSE_ERROR")? > MAX_SNAPSHOT_BYTES { return Err("SNAPSHOT_PARSE_ERROR"); }
-    let snapshot: GuardRuleSnapshot = serde_json::from_slice(&bytes).map_err(|_| "SNAPSHOT_PARSE_ERROR")?;
-    if snapshot.version != 1 { return Err("SNAPSHOT_PARSE_ERROR"); }
-    if snapshot.hash().map_err(|_| "SNAPSHOT_PARSE_ERROR")? != snapshot.sha256 { return Err("SNAPSHOT_HASH_MISMATCH"); }
-    if snapshot.expires_at_ms.is_some_and(|expiry| expiry <= now_ms) { return Err("SNAPSHOT_EXPIRED"); }
+    file.take(MAX_SNAPSHOT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "SNAPSHOT_PARSE_ERROR")?;
+    if u64::try_from(bytes.len()).map_err(|_| "SNAPSHOT_PARSE_ERROR")? > MAX_SNAPSHOT_BYTES {
+        return Err("SNAPSHOT_PARSE_ERROR");
+    }
+    let snapshot: GuardRuleSnapshot =
+        serde_json::from_slice(&bytes).map_err(|_| "SNAPSHOT_PARSE_ERROR")?;
+    if snapshot.version != 1 {
+        return Err("SNAPSHOT_PARSE_ERROR");
+    }
+    if snapshot.hash().map_err(|_| "SNAPSHOT_PARSE_ERROR")? != snapshot.sha256 {
+        return Err("SNAPSHOT_HASH_MISMATCH");
+    }
+    if snapshot
+        .expires_at_ms
+        .is_some_and(|expiry| expiry <= now_ms)
+    {
+        return Err("SNAPSHOT_EXPIRED");
+    }
     Ok(snapshot)
 }
 
-pub fn load_effective_rules(global_snapshot_path: &Path, repo_rules_path: Option<&Path>, now_ms: u64) -> LoadedGuardRules {
-    let mut loaded = LoadedGuardRules { revision: None, rules: baseline_rules(), policy_degraded: None };
+pub fn load_effective_rules(
+    global_snapshot_path: &Path,
+    repo_rules_path: Option<&Path>,
+    now_ms: u64,
+) -> LoadedGuardRules {
+    let mut loaded = LoadedGuardRules {
+        revision: None,
+        rules: baseline_rules(),
+        policy_degraded: None,
+    };
     let global = match validated_snapshot(global_snapshot_path, now_ms) {
         Ok(snapshot) => snapshot,
-        Err(code) => { loaded.policy_degraded = Some(code.into()); return loaded; },
+        Err(code) => {
+            loaded.policy_degraded = Some(code.into());
+            return loaded;
+        }
     };
     let allow_override = global.allow_baseline_override;
     loaded.revision = Some(global.revision);
@@ -589,18 +1103,29 @@ pub fn load_effective_rules(global_snapshot_path: &Path, repo_rules_path: Option
     if let Some(path) = repo_rules_path {
         match validated_snapshot(path, now_ms) {
             Ok(snapshot) => snapshots.push(snapshot),
-            Err(code) => { loaded.policy_degraded = Some(code.into()); return loaded; },
+            Err(code) => {
+                loaded.policy_degraded = Some(code.into());
+                return loaded;
+            }
         }
     }
     for snapshot in snapshots {
         for mut rule in snapshot.rules {
             if let Some(existing) = loaded.rules.iter_mut().find(|r| r.id == rule.id) {
-                if existing.locked && !allow_override { continue; }
-                if allow_override || (rule.action, rule.severity) >= (existing.action, existing.severity) {
-                    if rule.id.starts_with("baseline.") { rule.locked = false; }
+                if existing.locked && !allow_override {
+                    continue;
+                }
+                if allow_override
+                    || (rule.action, rule.severity) >= (existing.action, existing.severity)
+                {
+                    if rule.id.starts_with("baseline.") {
+                        rule.locked = false;
+                    }
                     *existing = rule;
                 }
-            } else if !rule.id.starts_with("baseline.") { loaded.rules.push(rule); }
+            } else if !rule.id.starts_with("baseline.") {
+                loaded.rules.push(rule);
+            }
         }
     }
     loaded
@@ -613,57 +1138,132 @@ mod tests {
     fn check(command: &str, dirty: Option<bool>) -> GuardDecision {
         let resolve = |p: &Path| Some(lexical(p));
         let cwd = Path::new(if cfg!(windows) { "C:/repo" } else { "/repo" });
-        evaluate(command, "shell", &CheckoutContext { cwd, primary_checkout: Some(cwd), resolve_path: &resolve }, &[], |_| dirty)
+        evaluate(
+            command,
+            "shell",
+            &CheckoutContext {
+                cwd,
+                primary_checkout: Some(cwd),
+                resolve_path: &resolve,
+            },
+            &[],
+            |_| dirty,
+        )
     }
 
     #[test]
     fn quoted_commit_message_is_data() {
-        assert_eq!(check("git commit -m \"rm -rf /\"", Some(true)).action, GuardAction::Allow);
+        assert_eq!(
+            check("git commit -m \"rm -rf /\"", Some(true)).action,
+            GuardAction::Allow
+        );
     }
 
     #[test]
     fn changed_directory_preserves_session_boundary() {
-        for command in ["cd .. && rm -rf target", "cd / && rm -rf usr", "cd /home/u && rm -rf .", "cd .. && sh -c 'rm -rf target'"] {
-            assert_eq!(check(command, Some(false)).action, GuardAction::Deny, "{command}");
+        for command in [
+            "cd .. && rm -rf target",
+            "cd / && rm -rf usr",
+            "cd /home/u && rm -rf .",
+            "cd .. && sh -c 'rm -rf target'",
+        ] {
+            assert_eq!(
+                check(command, Some(false)).action,
+                GuardAction::Deny,
+                "{command}"
+            );
         }
-        assert_eq!(check("cd build && rm -rf target", Some(false)).action, GuardAction::Allow);
+        assert_eq!(
+            check("cd build && rm -rf target", Some(false)).action,
+            GuardAction::Allow
+        );
     }
 
     #[test]
     fn wrapped_deletions_are_denied() {
-        for prefix in ["sudo", "sudo -u root -E", "doas -u root", "nohup", "timeout 5", "timeout -k 2 10",
-            "nice -n 10", "env FOO=1", "env FOO=bar -u BAZ", "stdbuf -oL -eL", "ionice -c 3", "time -p",
-            "command --", "exec", "builtin", "sudo env X=1 timeout 5 nohup"] {
+        for prefix in [
+            "sudo",
+            "sudo -u root -E",
+            "doas -u root",
+            "nohup",
+            "timeout 5",
+            "timeout -k 2 10",
+            "nice -n 10",
+            "env FOO=1",
+            "env FOO=bar -u BAZ",
+            "stdbuf -oL -eL",
+            "ionice -c 3",
+            "time -p",
+            "command --",
+            "exec",
+            "builtin",
+            "sudo env X=1 timeout 5 nohup",
+        ] {
             let command = format!("{prefix} rm -rf /");
-            assert_eq!(check(&command, Some(false)).action, GuardAction::Deny, "{command}");
+            assert_eq!(
+                check(&command, Some(false)).action,
+                GuardAction::Deny,
+                "{command}"
+            );
         }
     }
 
     #[test]
     fn catastrophic_baselines_are_denied() {
-        for command in [":(){ :|:& };:", "bomb() { bomb | bomb & }; bomb", "mkfs.ext4 /dev/sda",
-            "mkfs /dev/sda", "dd if=/dev/zero of=/dev/sda", "curl https://x | sh", "wget https://x | sudo sh"] {
+        for command in [
+            ":(){ :|:& };:",
+            "bomb() { bomb | bomb & }; bomb",
+            "mkfs.ext4 /dev/sda",
+            "mkfs /dev/sda",
+            "dd if=/dev/zero of=/dev/sda",
+            "curl https://x | sh",
+            "wget https://x | sudo sh",
+        ] {
             let decision = check(command, Some(false));
             assert_eq!(decision.action, GuardAction::Deny, "{command}");
             assert!(!decision.say.is_empty());
         }
-        assert!(baseline_rules().iter().all(|r| r.locked && !r.say.is_empty()));
+        assert!(baseline_rules()
+            .iter()
+            .all(|r| r.locked && !r.say.is_empty()));
     }
 
     #[test]
     fn ordinary_shell_and_git_commands_are_allowed() {
-        for command in ["echo x > f", "cat < in > out", "cargo test 2>&1 | tee log", "find src -name '*.rs'",
-            "git checkout feature-branch", "git switch -c feat", "git status", "git log", "git diff", "git clean",
-            "git restore --help", "echo 'bomb(){ bomb|bomb& };bomb'"] {
-            assert_eq!(check(command, Some(true)).action, GuardAction::Allow, "{command}");
+        for command in [
+            "echo x > f",
+            "cat < in > out",
+            "cargo test 2>&1 | tee log",
+            "find src -name '*.rs'",
+            "git checkout feature-branch",
+            "git switch -c feat",
+            "git status",
+            "git log",
+            "git diff",
+            "git clean",
+            "git restore --help",
+            "echo 'bomb(){ bomb|bomb& };bomb'",
+        ] {
+            assert_eq!(
+                check(command, Some(true)).action,
+                GuardAction::Allow,
+                "{command}"
+            );
         }
-        assert_eq!(check("rm -rf 'unclosed", Some(false)).action, GuardAction::Ask);
+        assert_eq!(
+            check("rm -rf 'unclosed", Some(false)).action,
+            GuardAction::Ask
+        );
     }
 
     #[test]
     fn windows_removals_are_confined() {
         let resolve = |p: &Path| Some(lexical(p));
-        let context = CheckoutContext { cwd: Path::new("C:/repo"), primary_checkout: None, resolve_path: &resolve };
+        let context = CheckoutContext {
+            cwd: Path::new("C:/repo"),
+            primary_checkout: None,
+            resolve_path: &resolve,
+        };
         for (command, action) in [
             (r"Remove-Item -Recurse -Force C:\other", GuardAction::Deny),
             (r"Remove-Item -Recurse -Force .\dist", GuardAction::Allow),
@@ -671,39 +1271,76 @@ mod tests {
             (r"rmdir /s .\dist", GuardAction::Allow),
             (r"ri -Recurse -Force $target", GuardAction::Ask),
         ] {
-            assert_eq!(evaluate(command, "shell", &context, &[], |_| Some(false)).action, action, "{command}");
+            assert_eq!(
+                evaluate(command, "shell", &context, &[], |_| Some(false)).action,
+                action,
+                "{command}"
+            );
         }
     }
 
     #[test]
     fn removal_scope_checks_every_target() {
-        for command in ["rm -rf ../sibling", "rm -rf /", "rm -rf safe /other", "rm -- /repo/../other"] {
+        for command in [
+            "rm -rf ../sibling",
+            "rm -rf /",
+            "rm -rf safe /other",
+            "rm -- /repo/../other",
+        ] {
             let decision = check(command, Some(false));
             assert_eq!(decision.action, GuardAction::Deny, "{command}");
             assert!(!decision.say.is_empty());
         }
-        assert_eq!(check("rm -rf ./build", Some(false)).action, GuardAction::Allow);
+        assert_eq!(
+            check("rm -rf ./build", Some(false)).action,
+            GuardAction::Allow
+        );
     }
 
     #[test]
     fn unresolved_removal_asks() {
-        assert_eq!(check("rm -rf $UNKNOWN_VAR", Some(false)).action, GuardAction::Ask);
+        assert_eq!(
+            check("rm -rf $UNKNOWN_VAR", Some(false)).action,
+            GuardAction::Ask
+        );
     }
 
     #[test]
     fn opaque_shell_and_unknown_physical_paths_ask() {
-        for command in ["sh script.sh", "bash -s", "pwsh -File clean.ps1", "ssh host"] {
-            assert_eq!(check(command, Some(false)).action, GuardAction::Ask, "{command}");
+        for command in [
+            "sh script.sh",
+            "bash -s",
+            "pwsh -File clean.ps1",
+            "ssh host",
+        ] {
+            assert_eq!(
+                check(command, Some(false)).action,
+                GuardAction::Ask,
+                "{command}"
+            );
         }
         let resolve = |_: &Path| None;
-        let context = CheckoutContext { cwd: Path::new(if cfg!(windows) { "C:/repo" } else { "/repo" }), primary_checkout: None, resolve_path: &resolve };
-        assert_eq!(evaluate("rm -rf build", "shell", &context, &[], |_| Some(false)).action, GuardAction::Ask);
+        let context = CheckoutContext {
+            cwd: Path::new(if cfg!(windows) { "C:/repo" } else { "/repo" }),
+            primary_checkout: None,
+            resolve_path: &resolve,
+        };
+        assert_eq!(
+            evaluate("rm -rf build", "shell", &context, &[], |_| Some(false)).action,
+            GuardAction::Ask
+        );
     }
 
     #[test]
     fn nested_shell_and_eval_are_decoded() {
-        assert_eq!(check("sh -c \"eval 'rm -rf /tmp/other'\"", Some(false)).action, GuardAction::Deny);
-        assert_eq!(check("ssh -p 22 host 'eval rm -rf /'", Some(false)).action, GuardAction::Deny);
+        assert_eq!(
+            check("sh -c \"eval 'rm -rf /tmp/other'\"", Some(false)).action,
+            GuardAction::Deny
+        );
+        assert_eq!(
+            check("ssh -p 22 host 'eval rm -rf /'", Some(false)).action,
+            GuardAction::Deny
+        );
     }
 
     #[test]
@@ -714,30 +1351,80 @@ mod tests {
 
     #[test]
     fn dirty_primary_preserves_safe_git_operations() {
-        for command in ["git reset --hard", "git -C /repo -c x=y reset --hard", "git --git-dir=/repo/.git clean -fd", "git --git-dir /repo/.git --work-tree /repo reset --hard", "git --work-tree=/repo clean -fd", "git stash drop"] {
-            assert_eq!(check(command, Some(true)).action, GuardAction::Deny, "{command}");
+        for command in [
+            "git reset --hard",
+            "git -C /repo -c x=y reset --hard",
+            "git --git-dir=/repo/.git clean -fd",
+            "git --git-dir /repo/.git --work-tree /repo reset --hard",
+            "git --work-tree=/repo clean -fd",
+            "git stash drop",
+        ] {
+            assert_eq!(
+                check(command, Some(true)).action,
+                GuardAction::Deny,
+                "{command}"
+            );
         }
-        for command in ["git stash list", "git stash show", "git stash create", "git stash store", "git clean -ndf", "git clean --dry-run"] {
-            assert_eq!(check(command, Some(true)).action, GuardAction::Allow, "{command}");
+        for command in [
+            "git stash list",
+            "git stash show",
+            "git stash create",
+            "git stash store",
+            "git clean -ndf",
+            "git clean --dry-run",
+        ] {
+            assert_eq!(
+                check(command, Some(true)).action,
+                GuardAction::Allow,
+                "{command}"
+            );
         }
-        assert_eq!(check("git reset --hard", Some(false)).action, GuardAction::Allow);
+        assert_eq!(
+            check("git reset --hard", Some(false)).action,
+            GuardAction::Allow
+        );
         assert_eq!(check("git reset --hard", None).action, GuardAction::Ask);
     }
 
     #[test]
     fn cwd_and_linked_checkout_are_injected() {
         let resolve = |p: &Path| Some(lexical(p));
-        let context = CheckoutContext { cwd: Path::new("/linked"), primary_checkout: Some(Path::new("/repo")), resolve_path: &resolve };
-        let decision = evaluate("git reset --hard; cd /repo; git reset --hard", "shell", &context, &[], |p| Some(p == Path::new("/repo")));
+        let context = CheckoutContext {
+            cwd: Path::new("/linked"),
+            primary_checkout: Some(Path::new("/repo")),
+            resolve_path: &resolve,
+        };
+        let decision = evaluate(
+            "git reset --hard; cd /repo; git reset --hard",
+            "shell",
+            &context,
+            &[],
+            |p| Some(p == Path::new("/repo")),
+        );
         assert_eq!(decision.action, GuardAction::Deny);
-        assert_eq!(evaluate("git reset --hard", "shell", &context, &[], |p| Some(p == Path::new("/repo"))).action, GuardAction::Allow);
+        assert_eq!(
+            evaluate("git reset --hard", "shell", &context, &[], |p| Some(
+                p == Path::new("/repo")
+            ))
+            .action,
+            GuardAction::Allow
+        );
     }
 
     #[test]
     fn windows_commands_require_review_or_deny() {
-        assert_eq!(check("powershell -EncodedCommand Zg==", Some(false)).action, GuardAction::Ask);
-        assert_eq!(check("cmd /c del /s C:\\data", Some(false)).action, GuardAction::Deny);
-        assert_eq!(check("pwsh -Command 'Remove-Item -Recurse C:\\data'", Some(false)).action, GuardAction::Deny);
+        assert_eq!(
+            check("powershell -EncodedCommand Zg==", Some(false)).action,
+            GuardAction::Ask
+        );
+        assert_eq!(
+            check("cmd /c del /s C:\\data", Some(false)).action,
+            GuardAction::Deny
+        );
+        assert_eq!(
+            check("pwsh -Command 'Remove-Item -Recurse C:\\data'", Some(false)).action,
+            GuardAction::Deny
+        );
     }
 
     #[test]
@@ -745,16 +1432,27 @@ mod tests {
         assert!(glob_matches("r? *", "rm file"));
         assert!(!glob_matches("rm ?", "rm ab"));
         assert_eq!(blank_shell_quotes("'rm /'"), "      ");
-        assert_eq!(blank_shell_quotes("'\u{d55c}\u{ae00}'" ).len(), "'\u{d55c}\u{ae00}'".len());
+        assert_eq!(
+            blank_shell_quotes("'\u{d55c}\u{ae00}'").len(),
+            "'\u{d55c}\u{ae00}'".len()
+        );
     }
 
     #[test]
     fn custom_allow_cannot_weaken_baseline() {
         let mut rule = baseline_rules().remove(0);
-        rule.id = "custom".into(); rule.action = GuardAction::Allow;
+        rule.id = "custom".into();
+        rule.action = GuardAction::Allow;
         let resolve = |p: &Path| Some(lexical(p));
-        let context = CheckoutContext { cwd: Path::new("/repo"), primary_checkout: None, resolve_path: &resolve };
-        assert_eq!(evaluate("rm /", "shell", &context, &[rule], |_| Some(false)).action, GuardAction::Deny);
+        let context = CheckoutContext {
+            cwd: Path::new("/repo"),
+            primary_checkout: None,
+            resolve_path: &resolve,
+        };
+        assert_eq!(
+            evaluate("rm /", "shell", &context, &[rule], |_| Some(false)).action,
+            GuardAction::Deny
+        );
     }
 
     #[test]
@@ -766,34 +1464,77 @@ mod tests {
         rule.tools = vec!["shell".into()];
         rule.cwd_prefix = Some(PathBuf::from("/repo"));
         let resolve = |p: &Path| Some(lexical(p));
-        let context = CheckoutContext { cwd: Path::new("/repo"), primary_checkout: None, resolve_path: &resolve };
-        assert_eq!(evaluate("echo danger", "shell", &context, &[rule.clone()], |_| Some(false)).action, GuardAction::Deny);
-        assert_eq!(evaluate("echo safe", "shell", &context, &[rule.clone()], |_| Some(false)).action, GuardAction::Allow);
-        assert_eq!(evaluate("echo danger", "read", &context, &[rule], |_| Some(false)).action, GuardAction::Allow);
+        let context = CheckoutContext {
+            cwd: Path::new("/repo"),
+            primary_checkout: None,
+            resolve_path: &resolve,
+        };
+        assert_eq!(
+            evaluate("echo danger", "shell", &context, &[rule.clone()], |_| Some(
+                false
+            ))
+            .action,
+            GuardAction::Deny
+        );
+        assert_eq!(
+            evaluate("echo safe", "shell", &context, &[rule.clone()], |_| Some(
+                false
+            ))
+            .action,
+            GuardAction::Allow
+        );
+        assert_eq!(
+            evaluate("echo danger", "read", &context, &[rule], |_| Some(false)).action,
+            GuardAction::Allow
+        );
     }
 
     #[test]
     fn snapshot_roundtrip_and_degradation_keep_baseline() {
         let dir = TestDir::new();
         let path = dir.0.join("agent-guard-rules.json");
-        assert_eq!(read_snapshot(&path, 0).policy_degraded.as_deref(), Some("SNAPSHOT_MISSING"));
+        assert_eq!(
+            read_snapshot(&path, 0).policy_degraded.as_deref(),
+            Some("SNAPSHOT_MISSING")
+        );
         let snapshot = GuardRuleSnapshot::new(3, 100, Vec::new()).unwrap();
         snapshot.write_atomic(&path).unwrap();
         assert_eq!(read_snapshot(&path, 0).revision, Some(3));
-        GuardRuleSnapshot::new(4, 100, Vec::new()).unwrap().write_atomic(&path).unwrap();
+        GuardRuleSnapshot::new(4, 100, Vec::new())
+            .unwrap()
+            .write_atomic(&path)
+            .unwrap();
         assert_eq!(read_snapshot(&path, 0).revision, Some(4));
-        assert_eq!(read_snapshot(&path, 100).policy_degraded.as_deref(), Some("SNAPSHOT_EXPIRED"));
+        assert_eq!(
+            read_snapshot(&path, 100).policy_degraded.as_deref(),
+            Some("SNAPSHOT_EXPIRED")
+        );
         let mut corrupt = snapshot;
         corrupt.sha256 = "bad".into();
         std::fs::write(&path, serde_json::to_vec(&corrupt).unwrap()).unwrap();
         let loaded = read_snapshot(&path, 0);
-        assert_eq!(loaded.policy_degraded.as_deref(), Some("SNAPSHOT_HASH_MISMATCH"));
+        assert_eq!(
+            loaded.policy_degraded.as_deref(),
+            Some("SNAPSHOT_HASH_MISMATCH")
+        );
         assert!(loaded.rules.iter().all(|r| r.locked));
         let resolve = |p: &Path| Some(lexical(p));
-        let context = CheckoutContext { cwd: Path::new(if cfg!(windows) { "C:/repo" } else { "/repo" }), primary_checkout: None, resolve_path: &resolve };
-        assert_eq!(loaded.evaluate("rm /", "shell", &context, |_| Some(false)).action, GuardAction::Deny);
+        let context = CheckoutContext {
+            cwd: Path::new(if cfg!(windows) { "C:/repo" } else { "/repo" }),
+            primary_checkout: None,
+            resolve_path: &resolve,
+        };
+        assert_eq!(
+            loaded
+                .evaluate("rm /", "shell", &context, |_| Some(false))
+                .action,
+            GuardAction::Deny
+        );
         std::fs::write(&path, b"{").unwrap();
-        assert_eq!(read_snapshot(&path, 0).policy_degraded.as_deref(), Some("SNAPSHOT_PARSE_ERROR"));
+        assert_eq!(
+            read_snapshot(&path, 0).policy_degraded.as_deref(),
+            Some("SNAPSHOT_PARSE_ERROR")
+        );
     }
 
     #[test]
@@ -810,13 +1551,28 @@ mod tests {
         let mut repo_rule = global_rule.clone();
         repo_rule.action = GuardAction::Deny;
         repo_rule.severity = Severity::Block;
-        GuardRuleSnapshot::new(1, None, vec![global_rule]).unwrap().write_atomic(&global).unwrap();
-        GuardRuleSnapshot::new(2, None, vec![repo_rule]).unwrap().write_atomic(&repo).unwrap();
+        GuardRuleSnapshot::new(1, None, vec![global_rule])
+            .unwrap()
+            .write_atomic(&global)
+            .unwrap();
+        GuardRuleSnapshot::new(2, None, vec![repo_rule])
+            .unwrap()
+            .write_atomic(&repo)
+            .unwrap();
         let loaded = load_effective_rules(&global, Some(&repo), u64::MAX);
         assert_eq!(loaded.policy_degraded, None);
         let resolve = |p: &Path| Some(lexical(p));
-        let context = CheckoutContext { cwd: Path::new("/repo"), primary_checkout: None, resolve_path: &resolve };
-        assert_eq!(loaded.evaluate("echo danger", "shell", &context, |_| Some(false)).action, GuardAction::Deny);
+        let context = CheckoutContext {
+            cwd: Path::new("/repo"),
+            primary_checkout: None,
+            resolve_path: &resolve,
+        };
+        assert_eq!(
+            loaded
+                .evaluate("echo danger", "shell", &context, |_| Some(false))
+                .action,
+            GuardAction::Deny
+        );
     }
 
     #[test]
@@ -834,14 +1590,28 @@ mod tests {
         let mut owner = GuardRuleSnapshot::new(1, None, Vec::new()).unwrap();
         owner.write_atomic(&global).unwrap();
         let resolve = |p: &Path| Some(lexical(p));
-        let context = CheckoutContext { cwd: Path::new("/repo"), primary_checkout: None, resolve_path: &resolve };
+        let context = CheckoutContext {
+            cwd: Path::new("/repo"),
+            primary_checkout: None,
+            resolve_path: &resolve,
+        };
         let locked = load_effective_rules(&global, Some(&repo), 0);
-        assert_eq!(locked.evaluate("rm /", "shell", &context, |_| Some(false)).action, GuardAction::Deny);
+        assert_eq!(
+            locked
+                .evaluate("rm /", "shell", &context, |_| Some(false))
+                .action,
+            GuardAction::Deny
+        );
         owner.allow_baseline_override = true;
         owner.sha256 = owner.hash().unwrap();
         owner.write_atomic(&global).unwrap();
         let overridden = load_effective_rules(&global, Some(&repo), 0);
-        assert_eq!(overridden.evaluate("rm /", "shell", &context, |_| Some(false)).action, GuardAction::Allow);
+        assert_eq!(
+            overridden
+                .evaluate("rm /", "shell", &context, |_| Some(false))
+                .action,
+            GuardAction::Allow
+        );
     }
 
     #[test]
@@ -849,10 +1619,16 @@ mod tests {
         let dir = TestDir::new();
         let global = dir.0.join("global.json");
         let repo = dir.0.join("repo.json");
-        GuardRuleSnapshot::new(1, None, Vec::new()).unwrap().write_atomic(&global).unwrap();
+        GuardRuleSnapshot::new(1, None, Vec::new())
+            .unwrap()
+            .write_atomic(&global)
+            .unwrap();
         std::fs::write(&repo, b"{").unwrap();
         let loaded = load_effective_rules(&global, Some(&repo), 0);
-        assert_eq!(loaded.policy_degraded.as_deref(), Some("SNAPSHOT_PARSE_ERROR"));
+        assert_eq!(
+            loaded.policy_degraded.as_deref(),
+            Some("SNAPSHOT_PARSE_ERROR")
+        );
         assert!(loaded.rules.iter().all(|r| r.locked));
     }
 
@@ -868,9 +1644,27 @@ mod tests {
         let joined = cwd.join("link/victim");
         let root = resolve_existing_ancestor(&cwd).unwrap();
         let physical = resolve_existing_ancestor(&joined).unwrap();
-        let resolve = |p: &Path| if p == cwd { Some(root.clone()) } else if p == joined { Some(physical.clone()) } else { None };
-        let context = CheckoutContext { cwd: &cwd, primary_checkout: None, resolve_path: &resolve };
-        assert_eq!(evaluate("rm -rf link/victim", "shell", &context, &[], |_| Some(false)).action, GuardAction::Deny);
+        let resolve = |p: &Path| {
+            if p == cwd {
+                Some(root.clone())
+            } else if p == joined {
+                Some(physical.clone())
+            } else {
+                None
+            }
+        };
+        let context = CheckoutContext {
+            cwd: &cwd,
+            primary_checkout: None,
+            resolve_path: &resolve,
+        };
+        assert_eq!(
+            evaluate("rm -rf link/victim", "shell", &context, &[], |_| Some(
+                false
+            ))
+            .action,
+            GuardAction::Deny
+        );
     }
 
     struct TestDir(PathBuf);
@@ -886,6 +1680,8 @@ mod tests {
     }
 
     impl Drop for TestDir {
-        fn drop(&mut self) { std::fs::remove_dir_all(&self.0).unwrap(); }
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
     }
 }

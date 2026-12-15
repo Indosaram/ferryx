@@ -8,7 +8,12 @@ pub(super) fn takeover_wait() -> std::time::Duration {
 /// Spawns `future` once the previous holder's lease deadline (+5s) has passed on this
 /// machine's monotonic clock, so the Slack socket and backfill and the Discord gateway of a new
 /// holder never overlap the old holder's. The wait is read from the lease now, at spawn.
-#[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-telegram", test))]
+#[cfg(any(
+    feature = "hub-slack",
+    feature = "hub-discord",
+    feature = "hub-telegram",
+    test
+))]
 pub(super) fn spawn_after_takeover<F>(future: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: std::future::Future + Send + 'static,
@@ -87,7 +92,10 @@ pub(super) fn telegram_owner_now(
     process
         .as_deref()
         .and_then(ferryx_hub::config::telegram_owner_from)
-        .or_else(|| file.get(TELEGRAM_OWNER_KEY).and_then(|id| ferryx_hub::config::telegram_owner_from(id)))
+        .or_else(|| {
+            file.get(TELEGRAM_OWNER_KEY)
+                .and_then(|id| ferryx_hub::config::telegram_owner_from(id))
+        })
         .or_else(|| config.and_then(ferryx_hub::config::telegram_owner_from))
 }
 
@@ -95,7 +103,10 @@ pub(super) fn telegram_owner_now(
 /// nothing is built and nothing is logged; a token without an owner is warned about once per
 /// generation (and reported by `hub status`).
 #[cfg(feature = "hub-telegram")]
-pub(super) fn telegram_connector(launch: &HubLaunch, setup: &TelegramSetup) -> Option<ferryx_hub::chat::telegram::Telegram> {
+pub(super) fn telegram_connector(
+    launch: &HubLaunch,
+    setup: &TelegramSetup,
+) -> Option<ferryx_hub::chat::telegram::Telegram> {
     let Some(owner) = telegram_owner_to_serve(setup.token, setup.owner.as_deref()) else {
         if setup.token {
             tracing::warn!(
@@ -147,17 +158,15 @@ impl Generation {
                 slot_set(&FENCE_GATE, None);
             }
         }
-        if slot_get(&SUPERVISOR_RUNTIME).is_some_and(|current| current.id() == self.supervisor.id()) {
+        if slot_get(&SUPERVISOR_RUNTIME).is_some_and(|current| current.id() == self.supervisor.id())
+        {
             slot_set(&SUPERVISOR_RUNTIME, None);
         }
         ferryx_hub::supervisor::SupervisorRuntime::clear_current(self.supervisor.id());
         if let Some(mhc) = self.mhc_supervisor {
-            if tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                mhc.stop_engine(),
-            )
-            .await
-            .is_err()
+            if tokio::time::timeout(std::time::Duration::from_secs(2), mhc.stop_engine())
+                .await
+                .is_err()
             {
                 tracing::warn!(
                     "mhc supervisor engine did not finish stopping within 2s during generation teardown"
@@ -238,7 +247,8 @@ pub(super) fn spawn_supervisor_wakes(
         pool.clone(),
         driver,
     ));
-    let scheduler = ferryx_hub::supervisor::wakes::WakeScheduler::new(pool, Arc::clone(supervisor), handler);
+    let scheduler =
+        ferryx_hub::supervisor::wakes::WakeScheduler::new(pool, Arc::clone(supervisor), handler);
     tokio::spawn(scheduler.run(supervisor.wake_signal()))
 }
 
@@ -265,18 +275,25 @@ pub(super) fn spawn_claim_due_driver(
 /// notifier for its own adapter, so an owner whose answer was cut off by a restart is told the
 /// hub is still on it instead of being silently dropped. Runs as this generation's task, so a
 /// stand-down ends the timers with the generation.
-pub(super) fn spawn_supervisor_obligation_recovery(launch: &HubLaunch) -> tokio::task::JoinHandle<()> {
+pub(super) fn spawn_supervisor_obligation_recovery(
+    launch: &HubLaunch,
+) -> tokio::task::JoinHandle<()> {
     let pool = launch.hub.pool.clone();
     tokio::spawn(async move {
         match rearm_owner_obligations(&pool).await {
             Ok(mut timers) => {
                 if !timers.is_empty() {
-                    tracing::info!(rearmed = timers.len(), "pending owner answer obligations were re-armed");
+                    tracing::info!(
+                        rearmed = timers.len(),
+                        "pending owner answer obligations were re-armed"
+                    );
                 }
                 // Own the timers until they finish: ending this task drops the set and aborts them.
                 while timers.join_next().await.is_some() {}
             }
-            Err(error) => tracing::warn!(%error, "pending owner answer obligations were not re-armed"),
+            Err(error) => {
+                tracing::warn!(%error, "pending owner answer obligations were not re-armed")
+            }
         }
     })
 }
@@ -289,7 +306,9 @@ pub(super) async fn rearm_owner_obligations(
     // Every surface's holding and progress lines go back where the request came from: a Slack
     // thread, a Discord channel, a Telegram chat, or the shared app transcript.
     let notifier: std::sync::Arc<dyn ferryx_hub::supervisor::obligations::ObligationNotifier> =
-        std::sync::Arc::new(ferryx_hub::supervisor::obligations::OwnerChatNotifier(pool.clone()));
+        std::sync::Arc::new(ferryx_hub::supervisor::obligations::OwnerChatNotifier(
+            pool.clone(),
+        ));
     ferryx_hub::supervisor::obligations::reconstruct_pending_obligations(pool, notifier).await
 }
 
@@ -341,7 +360,9 @@ pub(super) fn spawn_supervisor_change_forwarder(
                 Err(RecvError::Lagged(_)) => json!({ "lagged": true }),
                 Err(RecvError::Closed) => break,
             };
-            crate::remote::server::agent_control_service::publish_supervisor_changed(&state, payload);
+            crate::remote::server::agent_control_service::publish_supervisor_changed(
+                &state, payload,
+            );
         }
     })
 }
@@ -354,7 +375,11 @@ pub(super) async fn spawn_generation(
     supervisor: Arc<ferryx_hub::supervisor::SupervisorRuntime>,
 ) -> Generation {
     let launch = &HubLaunch {
-        bridge: Arc::new(launch.bridge.for_generation(&supervisor, launch.hub.pool.clone())),
+        bridge: Arc::new(
+            launch
+                .bridge
+                .for_generation(&supervisor, launch.hub.pool.clone()),
+        ),
         ..launch.clone()
     };
     slot_set(&SUPERVISOR_RUNTIME, Some(Arc::clone(&supervisor)));
@@ -385,7 +410,9 @@ pub(super) async fn spawn_generation(
     // The omo session poller reports omo panes (by omo session id, on every host), so the pane
     // observer leaves them to it instead of sending a second notice under the pane id.
     let omo_polled = ferryx_hub::sessions::omo_poll::enabled();
-    tasks.push(tokio::spawn(ferryx_hub::sessions::omo_poll::run(Arc::clone(&launch.hub))));
+    tasks.push(tokio::spawn(ferryx_hub::sessions::omo_poll::run(
+        Arc::clone(&launch.hub),
+    )));
     // The generation's one-shot conversion from the legacy intake. `converted` turns true once it
     // finished; the dispatcher waits for it, and the observer stops clearing legacy turns then.
     let (conversion_done, converted) = tokio::sync::watch::channel(false);
@@ -398,9 +425,21 @@ pub(super) async fn spawn_generation(
         // legacy turn while no hub generation was listening (a hub stop and start under a
         // running daemon) still settles it, and a pane already working is remembered. A reading
         // published after the subscription is also seen by the loop; a second settle is a no-op.
-        sweep_latest(&watch_hub.pool, &mut worked, &watch_converted, watch_bus.snapshot(), |latest| {
-            settle_pty_run(&watch_hub.pool, &watch_supervisor, &watch_idle, &instance, latest);
-        })
+        sweep_latest(
+            &watch_hub.pool,
+            &mut worked,
+            &watch_converted,
+            watch_bus.snapshot(),
+            |latest| {
+                settle_pty_run(
+                    &watch_hub.pool,
+                    &watch_supervisor,
+                    &watch_idle,
+                    &instance,
+                    latest,
+                );
+            },
+        )
         .await;
         loop {
             match events.recv().await {
@@ -408,23 +447,54 @@ pub(super) async fn spawn_generation(
                     let settles = settles_of(&mut worked, &observation);
                     if settles.pty_run {
                         // The idle reading after a supervisor run's start reading settles it.
-                        settle_pty_run(&watch_hub.pool, &watch_supervisor, &watch_idle, &instance, &observation);
+                        settle_pty_run(
+                            &watch_hub.pool,
+                            &watch_supervisor,
+                            &watch_idle,
+                            &instance,
+                            &observation,
+                        );
                     }
                     if settles.legacy_turn {
-                        settle_legacy_turn(&watch_hub.pool, &watch_converted, observation.session_id.clone());
+                        settle_legacy_turn(
+                            &watch_hub.pool,
+                            &watch_converted,
+                            observation.session_id.clone(),
+                        );
                     }
                     panel_autonomy::observed(watch_server.remote_state(), &observation);
                     let run = state_run(&mut runs, &observation);
-                    if let Err(error) = on_agent_event(&watch_hub, watch_bridge.as_ref(), &mut agents, omo_polled, run, observation).await {
+                    if let Err(error) = on_agent_event(
+                        &watch_hub,
+                        watch_bridge.as_ref(),
+                        &mut agents,
+                        omo_polled,
+                        run,
+                        observation,
+                    )
+                    .await
+                    {
                         tracing::debug!(%error, "hub observer event was not applied");
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     // Readings were dropped, maybe an idle one that ends a run or a legacy turn:
                     // settle against the latest reading of every pane instead.
-                    sweep_latest(&watch_hub.pool, &mut worked, &watch_converted, watch_bus.snapshot(), |latest| {
-                        settle_pty_run(&watch_hub.pool, &watch_supervisor, &watch_idle, &instance, latest);
-                    })
+                    sweep_latest(
+                        &watch_hub.pool,
+                        &mut worked,
+                        &watch_converted,
+                        watch_bus.snapshot(),
+                        |latest| {
+                            settle_pty_run(
+                                &watch_hub.pool,
+                                &watch_supervisor,
+                                &watch_idle,
+                                &instance,
+                                latest,
+                            );
+                        },
+                    )
                     .await;
                     continue;
                 }
@@ -445,19 +515,37 @@ pub(super) async fn spawn_generation(
         }
         conversion_done.send_replace(true);
     }));
-    tasks.push(spawn_supervisor_dispatcher(launch, &supervisor, idle, converted));
+    tasks.push(spawn_supervisor_dispatcher(
+        launch,
+        &supervisor,
+        idle,
+        converted,
+    ));
     let installed = Installed {
         paired: ferryx_hub::paired_lane::installed_host(),
         fence_gate: slot_get(&FENCE_GATE),
     };
     tasks.push(spawn_supervisor_change_forwarder(launch, &supervisor));
-    tasks.push(launch.server.remote_state().spawn_goal_report_push(&supervisor));
-    tasks.push(spawn_supervisor_wakes(launch, &supervisor, launch.hub.pool.clone()));
+    tasks.push(
+        launch
+            .server
+            .remote_state()
+            .spawn_goal_report_push(&supervisor),
+    );
+    tasks.push(spawn_supervisor_wakes(
+        launch,
+        &supervisor,
+        launch.hub.pool.clone(),
+    ));
     tasks.push(spawn_claim_due_driver(launch, &supervisor));
     tasks.push(spawn_supervisor_recovery(launch));
     tasks.push(spawn_lane_oversight(launch, &supervisor));
     tasks.push(spawn_supervisor_obligation_recovery(launch));
-    let addr = launch.config.tracker_addr.clone().unwrap_or_else(|| "127.0.0.1:9119".into());
+    let addr = launch
+        .config
+        .tracker_addr
+        .clone()
+        .unwrap_or_else(|| "127.0.0.1:9119".into());
     let router = ferryx_hub::http::router(launch.hub.pool.clone(), ferryx_hub::http::web_root());
     tasks.push(tokio::spawn(async move {
         // A draining predecessor may still hold the port; keep trying until it lets go.
@@ -473,7 +561,10 @@ pub(super) async fn spawn_generation(
     #[cfg(feature = "hub-slack")]
     if !launch.config.supervisor_pane
         && !matches!(
-            ferryx_hub::hub_env::var("FERRYX_HUB_SLACK_TURNS").ok().as_deref().map(str::trim),
+            ferryx_hub::hub_env::var("FERRYX_HUB_SLACK_TURNS")
+                .ok()
+                .as_deref()
+                .map(str::trim),
             Some("0" | "off" | "false" | "no")
         )
     {
@@ -482,7 +573,8 @@ pub(super) async fn spawn_generation(
         // root: off the async runtime threads.
         let armed = tokio::task::spawn_blocking(move || {
             let binary = ferryx_hub::meta::supervisor::mhc_bin();
-            let config = ferryx_hub::chat::slack_turn::SlackTurnConfig::from_env(&binary, owner.as_deref());
+            let config =
+                ferryx_hub::chat::slack_turn::SlackTurnConfig::from_env(&binary, owner.as_deref());
             (binary, config)
         })
         .await;
@@ -497,7 +589,9 @@ pub(super) async fn spawn_generation(
                 );
                 ferryx_hub::chat::slack_turn::install(config);
             }
-            Err(error) => tracing::warn!(%error, "the slack turn config was not read; slack turns stay off"),
+            Err(error) => {
+                tracing::warn!(%error, "the slack turn config was not read; slack turns stay off")
+            }
         }
         // omo's startup sweep: claims a restart left pending are never re-run.
         match ferryx_hub::chat::report_claims::recover_stale(&launch.hub.pool).await {
@@ -510,10 +604,9 @@ pub(super) async fn spawn_generation(
         if let Some(config) = ferryx_hub::chat::slack_turn::installed() {
             if ferryx_hub::chat::slack::app_token().is_some() {
                 // After a takeover the backfill waits out the old holder's lease like the socket.
-                tasks.push(spawn_after_takeover(ferryx_hub::chat::slack_backfill::run_forever(
-                    config,
-                    launch.hub.pool.clone(),
-                )));
+                tasks.push(spawn_after_takeover(
+                    ferryx_hub::chat::slack_backfill::run_forever(config, launch.hub.pool.clone()),
+                ));
             }
         }
     }
@@ -525,9 +618,15 @@ pub(super) async fn spawn_generation(
     // and kills it after a short grace; the next generation's supervise call re-enables it.
     // Upgrade path: an installation that resolves no mhc installs the pinned runtime once in
     // the background.
-    tasks.push(tokio::spawn(setup::ensure_runtime_on_start(launch.hub.pool.clone())));
+    tasks.push(tokio::spawn(setup::ensure_runtime_on_start(
+        launch.hub.pool.clone(),
+    )));
     // from_env reads the hub env file: off the async runtime threads.
-    let mhc_config = match tokio::task::spawn_blocking(ferryx_hub::meta::mhc_profile::MhcProfileConfig::from_env).await {
+    let mhc_config = match tokio::task::spawn_blocking(
+        ferryx_hub::meta::mhc_profile::MhcProfileConfig::from_env,
+    )
+    .await
+    {
         Ok(config) => config,
         Err(error) => {
             tracing::warn!(%error, "the mhc supervisor engine config was not read");
@@ -555,10 +654,14 @@ pub(super) async fn spawn_generation(
         // for the authenticated Slack turn in flight). A scope with no handler is refused.
         use ferryx_hub::meta::mhc_supervisor::{WorkScopeKind, WorkToolRouter};
         let sessions = panel_autonomy::session_tools();
-        let mut work_tools =
-            ferryx_hub::supervisor::app_work::AppWorkTools::new(launch.hub.pool.clone(), Arc::clone(&supervisor));
-        let mut system_tools =
-            ferryx_hub::supervisor::system_work::SystemWorkTools::new(launch.hub.pool.clone(), Arc::clone(&supervisor));
+        let mut work_tools = ferryx_hub::supervisor::app_work::AppWorkTools::new(
+            launch.hub.pool.clone(),
+            Arc::clone(&supervisor),
+        );
+        let mut system_tools = ferryx_hub::supervisor::system_work::SystemWorkTools::new(
+            launch.hub.pool.clone(),
+            Arc::clone(&supervisor),
+        );
         if let Some(sessions) = &sessions {
             work_tools = work_tools.with_sessions(sessions.clone());
             system_tools = system_tools.with_sessions(sessions.clone());
@@ -568,8 +671,10 @@ pub(super) async fn spawn_generation(
         router.register(WorkScopeKind::System, std::sync::Arc::new(system_tools));
         #[cfg(any(feature = "hub-telegram", feature = "hub-discord"))]
         {
-            let mut chats =
-                ferryx_hub::chat::telegram::TelegramWorkTools::new(launch.hub.pool.clone(), Arc::clone(&supervisor));
+            let mut chats = ferryx_hub::chat::telegram::TelegramWorkTools::new(
+                launch.hub.pool.clone(),
+                Arc::clone(&supervisor),
+            );
             if let Some(sessions) = &sessions {
                 chats = chats.with_sessions(sessions.clone());
             }
@@ -581,8 +686,10 @@ pub(super) async fn spawn_generation(
         }
         #[cfg(feature = "hub-slack")]
         {
-            let mut slack =
-                ferryx_hub::chat::slack_supervisor::SlackWorkTools::new(launch.hub.pool.clone(), Arc::clone(&supervisor));
+            let mut slack = ferryx_hub::chat::slack_supervisor::SlackWorkTools::new(
+                launch.hub.pool.clone(),
+                Arc::clone(&supervisor),
+            );
             if let Some(sessions) = sessions {
                 slack = slack.with_sessions(sessions);
             }
@@ -591,7 +698,9 @@ pub(super) async fn spawn_generation(
         runtime.set_work_handler(std::sync::Arc::new(router), Arc::clone(&supervisor));
         // Bound with no await since the engine was configured, and before any connector of
         // this generation starts: a turn always takes this generation's runtime.
-        runtime.set_usage_sink(launch.hub.pool.clone(), Arc::clone(&supervisor)).await;
+        runtime
+            .set_usage_sink(launch.hub.pool.clone(), Arc::clone(&supervisor))
+            .await;
         // What keeps the lead awake: an open lane, an open owner question, a waking message
         // nobody consumed. With nothing outstanding the lead sleeps after five idle minutes and
         // the next message relaunches it into the same sessions.
@@ -623,11 +732,13 @@ pub(super) async fn spawn_generation(
         let home = home_dir();
         for path in ferryx_hub::schedule::native_socket_paths(&home) {
             let pool = launch.hub.pool.clone();
-            tasks.push(tokio::spawn(ferryx_hub::lifecycle::serve_native_socket_with_retry(
-                path,
-                pool,
-                Default::default(),
-            )));
+            tasks.push(tokio::spawn(
+                ferryx_hub::lifecycle::serve_native_socket_with_retry(
+                    path,
+                    pool,
+                    Default::default(),
+                ),
+            ));
         }
     }
     let cron_pool = launch.hub.pool.clone();
@@ -677,7 +788,19 @@ pub(super) async fn spawn_generation(
                 let owner = owner_for_frames.clone();
                 let pool = slack_pool.clone();
                 async move {
-                    if let Err(error) = ferryx_hub::chat::slack::apply_frame_with(&text, &owner, &meta, &profiles, bridge.as_ref(), Some(&pool), ferryx_hub::hub_env::var("SLACK_BOT_USER_ID").ok().as_deref()).await {
+                    if let Err(error) = ferryx_hub::chat::slack::apply_frame_with(
+                        &text,
+                        &owner,
+                        &meta,
+                        &profiles,
+                        bridge.as_ref(),
+                        Some(&pool),
+                        ferryx_hub::hub_env::var("SLACK_BOT_USER_ID")
+                            .ok()
+                            .as_deref(),
+                    )
+                    .await
+                    {
                         tracing::warn!(%error, "slack frame was not applied");
                     }
                 }
@@ -694,11 +817,7 @@ pub(super) async fn spawn_generation(
     }
     #[cfg(feature = "hub-discord")]
     if ferryx_hub::chat::discord::active_bot_token().is_some() {
-        let discord_owner = launch
-            .config
-            .owner_discord_id
-            .clone()
-            .unwrap_or_default();
+        let discord_owner = launch.config.owner_discord_id.clone().unwrap_or_default();
         let discord_bridge = launch.bridge.clone();
         let discord_profiles = launch.profiles.clone();
         let discord_meta = launch.meta_session_id.clone();
@@ -732,9 +851,10 @@ pub(super) async fn spawn_generation(
         }));
     }
     #[cfg(feature = "hub-telegram")]
-    if let Some(telegram) =
-        telegram_connector(launch, &telegram_setup(launch.config.owner_telegram_id.clone()).await)
-    {
+    if let Some(telegram) = telegram_connector(
+        launch,
+        &telegram_setup(launch.config.owner_telegram_id.clone()).await,
+    ) {
         tasks.push(spawn_telegram_poller(telegram.serve()));
     }
     if ferryx_hub::inbox_watch::inbox_enabled() {
@@ -797,10 +917,11 @@ pub(super) async fn spawn_generation(
                 tracing::warn!(%error, %lead, "kibitzer lead was not registered");
             }
             // With the mhc supervisor configured it is the only model; there is no fallback.
-            let model: std::sync::Arc<dyn ferryx_hub::lanes::kibitzer::ModelTurn> = match kibitzer_mhc {
-                Some(runtime) => std::sync::Arc::new(runtime.model()),
-                None => std::sync::Arc::new(ferryx_hub::meta::backend::RpcModel::new(binary)),
-            };
+            let model: std::sync::Arc<dyn ferryx_hub::lanes::kibitzer::ModelTurn> =
+                match kibitzer_mhc {
+                    Some(runtime) => std::sync::Arc::new(runtime.model()),
+                    None => std::sync::Arc::new(ferryx_hub::meta::backend::RpcModel::new(binary)),
+                };
             loop {
                 match ferryx_hub::lanes::kibitzer::evaluate(&pool, &lead, model.as_ref()).await {
                     Ok(true) => tracing::info!(%lead, "kibitzer filed a digest topic"),
@@ -823,8 +944,17 @@ pub(super) async fn spawn_generation(
         tasks.push(tokio::spawn(async move {
             let lead = ferryx_hub::lanes::lead::resolve(&pool, &owner, &fallback).await;
             match engine {
-                Some(engine) => ferryx_hub::supervisor::system_work::serve(pool, engine, lead).await,
-                None => ferryx_hub::supervisor::system_work::serve_without_engine(pool, relay_supervisor, lead).await,
+                Some(engine) => {
+                    ferryx_hub::supervisor::system_work::serve(pool, engine, lead).await
+                }
+                None => {
+                    ferryx_hub::supervisor::system_work::serve_without_engine(
+                        pool,
+                        relay_supervisor,
+                        lead,
+                    )
+                    .await
+                }
             }
         }));
     }
@@ -854,8 +984,9 @@ pub(super) async fn spawn_generation(
         let secretary_supervisor = Arc::clone(&supervisor);
         let home = launch.hub.owner_session().storage_key();
         let phraser = mhc_supervisor.as_ref().map(|runtime| {
-            Arc::new(ferryx_hub::secretary::brief::ModelPhraser(Arc::new(runtime.model())))
-                as Arc<dyn ferryx_hub::secretary::brief::BriefPhraser>
+            Arc::new(ferryx_hub::secretary::brief::ModelPhraser(Arc::new(
+                runtime.model(),
+            ))) as Arc<dyn ferryx_hub::secretary::brief::BriefPhraser>
         });
         tasks.push(tokio::spawn(async move {
             match crate::ipc::run_blocking(|| Ok(crate::cli::calendar::open_registry())).await {
@@ -876,19 +1007,23 @@ pub(super) async fn spawn_generation(
             ferryx_hub::secretary::runner::serve(pool, secretary_supervisor, Some(home)).await;
         }));
     }
-    tasks.push(tokio::spawn(ferryx_hub::retention::serve(launch.hub.pool.clone())));
+    tasks.push(tokio::spawn(ferryx_hub::retention::serve(
+        launch.hub.pool.clone(),
+    )));
     // T7: hourly supervisor measurement rollup (see docs/supervisor/measurements.md).
     tasks.push(tokio::spawn(ferryx_hub::supervisor::measurements::serve(
         launch.hub.pool.clone(),
     )));
-    tasks.push(tokio::spawn(ferryx_hub::inbox_cards::approval::run_age_sweep(
-        launch.hub.pool.clone(),
-    )));
+    tasks.push(tokio::spawn(
+        ferryx_hub::inbox_cards::approval::run_age_sweep(launch.hub.pool.clone()),
+    ));
     // `/api/agent/sessions` lists and drives panes through the hub's control; the paired hosts
     // it shows are the daemon's fleet watcher's.
     ferryx_hub::sessions::live::install(
         launch.bridge.clone(),
-        Arc::new(panel_autonomy::PairedFleet { state: Arc::clone(launch.server.remote_state()) }),
+        Arc::new(panel_autonomy::PairedFleet {
+            state: Arc::clone(launch.server.remote_state()),
+        }),
     );
     // The pull-request lane: refreshed every minute with the owner's gh sign-in, published as
     // `panel.prs` and served by `GET supervisor/prs`. Only the lease holder's generation runs it.
@@ -914,7 +1049,9 @@ pub(super) async fn spawn_generation(
     // The judge records its calls and breakers in the hub store; breakers never message the owner.
     ferryx_hub::judge::install_pool(launch.hub.pool.clone());
     // Caps plain bot posts per owner conversation and posts the collapse line of held ones.
-    tasks.push(tokio::spawn(ferryx_hub::outbound_rate::serve(launch.hub.pool.clone())));
+    tasks.push(tokio::spawn(ferryx_hub::outbound_rate::serve(
+        launch.hub.pool.clone(),
+    )));
     // omo's Full Disk Access owner DM, once per hub binary.
     {
         let pool = launch.hub.pool.clone();
@@ -969,7 +1106,9 @@ pub(super) async fn post_cron_delivery(item: &ferryx_hub::schedule::DueDelivery)
     let mut errors = Vec::new();
     for target in &item.targets {
         let posted = match target.platform.as_str() {
-            "slack" => post_slack_delivery(&target.chat_id, target.thread_id.as_deref(), &item.text).await,
+            "slack" => {
+                post_slack_delivery(&target.chat_id, target.thread_id.as_deref(), &item.text).await
+            }
             "discord" => post_discord_delivery(&target.chat_id, &item.text).await,
             other => Err(ferryx_hub::HubError::message(format!(
                 "unconfigured delivery transport: {other}"
@@ -996,7 +1135,11 @@ pub(super) async fn post_cron_delivery(item: &ferryx_hub::schedule::DueDelivery)
     }
 }
 
-pub(super) async fn post_slack_delivery(channel: &str, thread: Option<&str>, text: &str) -> ferryx_hub::Result<bool> {
+pub(super) async fn post_slack_delivery(
+    channel: &str,
+    thread: Option<&str>,
+    text: &str,
+) -> ferryx_hub::Result<bool> {
     #[cfg(feature = "hub-slack")]
     {
         return ferryx_hub::chat::slack::deliver(channel, thread, text).await;

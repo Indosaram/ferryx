@@ -100,7 +100,14 @@ pub const HOOK_AGENTS: [(&str, &[&str]); 7] = [
     // blocked edge either (local-3.md); that stays with screen inference.
     (
         "cline",
-        &["TaskStart", "TaskResume", "PreToolUse", "PostToolUse", "TaskComplete", "TaskError"],
+        &[
+            "TaskStart",
+            "TaskResume",
+            "PreToolUse",
+            "PostToolUse",
+            "TaskComplete",
+            "TaskError",
+        ],
     ),
     // Only these three were observed firing in the live agy probe (local-2.md). `PostInvocation`
     // is a real event name but never fired, and the tool events need a tool run, so neither is
@@ -174,7 +181,10 @@ pub fn state_for(agent: &str, event: &str) -> Option<HookState> {
         ("cursor", "sessionStart" | "stop") => Some(HookState::Idle),
         (
             "cursor",
-            "beforeSubmitPrompt" | "preToolUse" | "beforeShellExecution" | "afterShellExecution"
+            "beforeSubmitPrompt"
+            | "preToolUse"
+            | "beforeShellExecution"
+            | "afterShellExecution"
             | "postToolUse",
         ) => Some(HookState::Working),
         _ => None,
@@ -183,11 +193,17 @@ pub fn state_for(agent: &str, event: &str) -> Option<HookState> {
 
 /// Grok and agy spell the same field two ways, so every lookup accepts both spellings.
 fn field<'a>(payload: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
-    payload.get(camel).or_else(|| payload.get(snake)).filter(|value| !value.is_null())
+    payload
+        .get(camel)
+        .or_else(|| payload.get(snake))
+        .filter(|value| !value.is_null())
 }
 
 fn text<'a>(payload: &'a Value, camel: &str, snake: &str) -> Option<&'a str> {
-    field(payload, camel, snake).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty())
+    field(payload, camel, snake)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
 }
 
 /// Whether an event whose candidate state is [`state_for`] actually reports for this payload.
@@ -484,9 +500,17 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
 pub fn run_with(
     args: impl IntoIterator<Item = OsString>,
     context: impl FnOnce(&str, &str, &Value) -> Option<String>,
-    decide: impl FnOnce(&str, &str, &Value, &dyn Fn(&str) -> Option<String>) -> Option<GuardDecisionOutput>,
+    decide: impl FnOnce(
+        &str,
+        &str,
+        &Value,
+        &dyn Fn(&str) -> Option<String>,
+    ) -> Option<GuardDecisionOutput>,
 ) -> i32 {
-    let args: Vec<String> = args.into_iter().filter_map(|arg| arg.into_string().ok()).collect();
+    let args: Vec<String> = args
+        .into_iter()
+        .filter_map(|arg| arg.into_string().ok())
+        .collect();
     let [agent, event] = args.as_slice() else {
         return 0;
     };
@@ -506,7 +530,13 @@ pub fn run_with(
         .lock()
         .take(MAX_PAYLOAD_BYTES)
         .read_to_end(&mut stdin);
-    let invocation = HookInvocation { agent, event, stdin: &stdin, env: &env, now_ms: now_ms() };
+    let invocation = HookInvocation {
+        agent,
+        event,
+        stdin: &stdin,
+        env: &env,
+        now_ms: now_ms(),
+    };
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
     run_hook(&invocation, context, decide, send, &mut stdout, &mut stderr)
@@ -532,12 +562,23 @@ pub struct HookInvocation<'a> {
 pub fn run_hook(
     invocation: &HookInvocation<'_>,
     context: impl FnOnce(&str, &str, &Value) -> Option<String>,
-    decide: impl FnOnce(&str, &str, &Value, &dyn Fn(&str) -> Option<String>) -> Option<GuardDecisionOutput>,
+    decide: impl FnOnce(
+        &str,
+        &str,
+        &Value,
+        &dyn Fn(&str) -> Option<String>,
+    ) -> Option<GuardDecisionOutput>,
     send_report: impl FnOnce(&Endpoint, &str) -> std::io::Result<()>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    let HookInvocation { agent, event, stdin, env, now_ms } = *invocation;
+    let HookInvocation {
+        agent,
+        event,
+        stdin,
+        env,
+        now_ms,
+    } = *invocation;
     let nested = runs_under_another_agent(agent, &env);
     let payload = serde_json::from_slice::<Value>(stdin).unwrap_or(Value::Null);
     let guard = if deny_protocol(agent, event).is_some() && !nested {
@@ -555,15 +596,21 @@ pub fn run_hook(
         if let Some(reason) = &guard.degraded_policy_reason {
             write_line(
                 stderr,
-                &format!("ferryx guard: policy degraded ({reason}); the built-in baseline rules apply"),
+                &format!(
+                    "ferryx guard: policy degraded ({reason}); the built-in baseline rules apply"
+                ),
             );
         }
     }
-    if let Some((endpoint, line)) = prepare_report(agent, event, stdin, &env, guard.as_ref(), now_ms) {
+    if let Some((endpoint, line)) =
+        prepare_report(agent, event, stdin, &env, guard.as_ref(), now_ms)
+    {
         let _ = send_report(&endpoint, &line);
     }
     if takes_session_context(agent, event) && !nested {
-        if let Some(output) = context(agent, event, &payload).and_then(|text| context_output(agent, event, &text)) {
+        if let Some(output) =
+            context(agent, event, &payload).and_then(|text| context_output(agent, event, &text))
+        {
             write_line(stdout, &output);
         }
     }
@@ -580,7 +627,9 @@ fn write_line(out: &mut dyn Write, line: &str) {
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 fn cap_chars(text: &str, max: usize) -> String {
@@ -683,7 +732,10 @@ impl GuardDecisionOutput {
     fn event_json(&self, session_id: &str, now_ms: u64) -> Option<Value> {
         let action = self.verdict()?;
         let mut event = Map::new();
-        event.insert("eventId".into(), Value::from(self.event_id(session_id, now_ms)));
+        event.insert(
+            "eventId".into(),
+            Value::from(self.event_id(session_id, now_ms)),
+        );
         event.insert("sessionId".into(), Value::from(session_id));
         event.insert("action".into(), Value::from(action));
         if let Some(rule_id) = &self.rule_id {
@@ -706,7 +758,12 @@ impl GuardDecisionOutput {
     fn event_id(&self, session_id: &str, now_ms: u64) -> String {
         let now = now_ms.to_string();
         let mut hasher = Sha256::new();
-        for part in [session_id, &now, self.rule_id.as_deref().unwrap_or(""), &self.summary] {
+        for part in [
+            session_id,
+            &now,
+            self.rule_id.as_deref().unwrap_or(""),
+            &self.summary,
+        ] {
             hasher.update(part.as_bytes());
             hasher.update([0u8]);
         }
@@ -726,7 +783,10 @@ fn guard_target(agent: &str, event: &str, payload: &Value) -> Option<(String, St
     if tool.is_some_and(is_edit_tool) {
         return None;
     }
-    if agent == "cursor" && event == "preToolUse" && tool.is_some_and(|tool| tool.eq_ignore_ascii_case("shell")) {
+    if agent == "cursor"
+        && event == "preToolUse"
+        && tool.is_some_and(|tool| tool.eq_ignore_ascii_case("shell"))
+    {
         return None;
     }
     let command = shell_command(payload, input).filter(|command| !command.trim().is_empty())?;
@@ -743,7 +803,14 @@ fn dirty_probe_candidate(command: &str, rules: &[GuardRule]) -> bool {
         .map(str::to_ascii_lowercase)
         .collect();
     let git = words.iter().any(|word| word == "git" || word == "git.exe");
-    if git && words.iter().any(|word| matches!(word.as_str(), "reset" | "clean" | "stash" | "checkout" | "restore")) {
+    if git
+        && words.iter().any(|word| {
+            matches!(
+                word.as_str(),
+                "reset" | "clean" | "stash" | "checkout" | "restore"
+            )
+        })
+    {
         return true;
     }
     let custom: Vec<&GuardRule> = rules
@@ -755,21 +822,35 @@ fn dirty_probe_candidate(command: &str, rules: &[GuardRule]) -> bool {
     }
     let unquoted: String = command
         .chars()
-        .map(|c| if matches!(c, '\'' | '"' | '`' | '(' | ')') { ' ' } else { c })
-        .collect();
-    [unquoted, agent_guard_core::blank_shell_quotes(command)].iter().any(|text| {
-        text.split([';', '&', '|', '\n']).any(|segment| {
-            std::iter::once(0)
-                .chain(segment.match_indices(char::is_whitespace).map(|(at, space)| at + space.len()))
-                .any(|start| {
-                    let suffix = &segment[start..];
-                    [suffix, suffix.trim()].iter().any(|candidate| {
-                        !candidate.is_empty()
-                            && custom.iter().any(|rule| agent_guard_core::glob_matches(&rule.match_pattern, candidate))
-                    })
-                })
+        .map(|c| {
+            if matches!(c, '\'' | '"' | '`' | '(' | ')') {
+                ' '
+            } else {
+                c
+            }
         })
-    })
+        .collect();
+    [unquoted, agent_guard_core::blank_shell_quotes(command)]
+        .iter()
+        .any(|text| {
+            text.split([';', '&', '|', '\n']).any(|segment| {
+                std::iter::once(0)
+                    .chain(
+                        segment
+                            .match_indices(char::is_whitespace)
+                            .map(|(at, space)| at + space.len()),
+                    )
+                    .any(|start| {
+                        let suffix = &segment[start..];
+                        [suffix, suffix.trim()].iter().any(|candidate| {
+                            !candidate.is_empty()
+                                && custom.iter().any(|rule| {
+                                    agent_guard_core::glob_matches(&rule.match_pattern, candidate)
+                                })
+                        })
+                    })
+            })
+        })
 }
 
 /// Evaluates one pre-exec payload against the built-in baseline, merged with the owner's snapshot
@@ -819,7 +900,9 @@ pub fn load_and_evaluate(
         found
     };
     let decision = loaded.evaluate(&command, &tool, &context, dirty);
-    let degraded = decision.policy_degraded.map(|reason| cap_chars(&reason, MAX_DETAIL_CHARS));
+    let degraded = decision
+        .policy_degraded
+        .map(|reason| cap_chars(&reason, MAX_DETAIL_CHARS));
     if matches!(decision.action, GuardAction::Allow | GuardAction::Log) && degraded.is_none() {
         return None;
     }
@@ -884,9 +967,10 @@ pub fn guard_decision(
     let output = load_and_evaluate(agent, event, payload, env, now, &|dir: &Path| {
         probe_dirty_primary(&git, dir)
     })?;
-    if let (Some(reason), Some(snapshot)) =
-        (output.degraded_policy_reason.as_deref(), env("FERRYX_GUARD_SNAPSHOT"))
-    {
+    if let (Some(reason), Some(snapshot)) = (
+        output.degraded_policy_reason.as_deref(),
+        env("FERRYX_GUARD_SNAPSHOT"),
+    ) {
         let mut line = serde_json::json!({
             "atMs": now,
             "agent": agent,
@@ -910,7 +994,10 @@ fn append_degraded_breadcrumb(snapshot: &Path, line: &str) {
     };
     let path = dir.join("agent-guard-degraded.jsonl");
     let existing = std::fs::symlink_metadata(&path);
-    if existing.as_ref().is_ok_and(|meta| meta.file_type().is_symlink()) {
+    if existing
+        .as_ref()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
         return;
     }
     let mut options = std::fs::OpenOptions::new();
@@ -960,8 +1047,10 @@ fn tool_parts(payload: &Value) -> (Option<&str>, Option<&Value>) {
     let nested = ["tool_call", "tool_result"]
         .iter()
         .find_map(|key| payload.get(*key).filter(|value| value.is_object()));
-    let tool = text(payload, "toolName", "tool_name").or_else(|| nested.and_then(|call| text(call, "name", "name")));
-    let input = field(payload, "toolInput", "tool_input").or_else(|| nested.and_then(|call| call.get("input")));
+    let tool = text(payload, "toolName", "tool_name")
+        .or_else(|| nested.and_then(|call| text(call, "name", "name")));
+    let input = field(payload, "toolInput", "tool_input")
+        .or_else(|| nested.and_then(|call| call.get("input")));
     (tool, input)
 }
 
@@ -969,16 +1058,25 @@ fn tool_parts(payload: &Value) -> (Option<&str>, Option<&Value>) {
 /// line), else cursor's top-level `command`.
 fn shell_command(payload: &Value, input: Option<&Value>) -> Option<String> {
     let from_input = input.and_then(|input| {
-        text(input, "command", "command").map(str::to_owned).or_else(|| {
-            let commands: Vec<&str> = input.get("commands")?.as_array()?.iter().filter_map(Value::as_str).collect();
-            (!commands.is_empty()).then(|| commands.join("\n"))
-        })
+        text(input, "command", "command")
+            .map(str::to_owned)
+            .or_else(|| {
+                let commands: Vec<&str> = input
+                    .get("commands")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                (!commands.is_empty()).then(|| commands.join("\n"))
+            })
     });
     from_input.or_else(|| text(payload, "command", "command").map(str::to_owned))
 }
 
 fn basename(path: &str) -> &str {
-    path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(path)
+    path.rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(path)
 }
 
 /// A reported path: `/`-separated, relative to `cwd` when inside it, without a leading `./`.
@@ -1035,9 +1133,14 @@ pub fn edited_files(payload: &Value) -> Vec<String> {
         ];
         for body in bodies.into_iter().flatten() {
             raw.extend(body.lines().filter_map(|line| {
-                ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "]
-                    .iter()
-                    .find_map(|header| line.strip_prefix(*header))
+                [
+                    "*** Add File: ",
+                    "*** Update File: ",
+                    "*** Delete File: ",
+                    "*** Move to: ",
+                ]
+                .iter()
+                .find_map(|header| line.strip_prefix(*header))
             }));
         }
     }
@@ -1061,7 +1164,9 @@ fn plain_word(word: &str) -> bool {
     !word.is_empty()
         && word.len() <= 32
         && !word.starts_with('-')
-        && word.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// The program and, when it is a plain word, its first argument (`cargo test`), after any leading
@@ -1070,7 +1175,11 @@ fn command_head(command: &str) -> String {
     let mut words = command
         .split_whitespace()
         .skip_while(|word| word.contains('=') && !word.starts_with('-'));
-    let Some(program) = words.next().map(basename).filter(|program| plain_word(program)) else {
+    let Some(program) = words
+        .next()
+        .map(basename)
+        .filter(|program| plain_word(program))
+    else {
         return "a command".to_owned();
     };
     match words.next().filter(|word| plain_word(word)) {
@@ -1087,7 +1196,10 @@ pub fn last_action(payload: &Value) -> Option<String> {
     let lower = tool.map(str::to_ascii_lowercase).unwrap_or_default();
     let files = edited_files(payload);
     let action = if let Some(first) = files.first() {
-        let verb = if matches!(lower.as_str(), "write" | "write_file" | "write_to_file" | "create_file") {
+        let verb = if matches!(
+            lower.as_str(),
+            "write" | "write_file" | "write_to_file" | "create_file"
+        ) {
             "Wrote"
         } else {
             "Edited"
@@ -1105,7 +1217,10 @@ pub fn last_action(payload: &Value) -> Option<String> {
                 .find_map(|key| input.get(*key).and_then(Value::as_str))
         })?;
         format!("Read {}", basename(path))
-    } else if matches!(lower.as_str(), "grep" | "glob" | "search" | "search_files" | "list_files" | "ls") {
+    } else if matches!(
+        lower.as_str(),
+        "grep" | "glob" | "search" | "search_files" | "list_files" | "ls"
+    ) {
         "Searched files".to_owned()
     } else {
         format!("Used {}", tool?)
@@ -1121,7 +1236,10 @@ fn secret_name(name: &str) -> bool {
     let name = name
         .trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .to_ascii_uppercase();
-    !name.is_empty() && SECRET_NAME_MARKERS.iter().any(|marker| name.contains(marker))
+    !name.is_empty()
+        && SECRET_NAME_MARKERS
+            .iter()
+            .any(|marker| name.contains(marker))
 }
 
 fn redact_credential_url(word: &str) -> Option<String> {
@@ -1173,11 +1291,15 @@ pub fn redact_secrets(text: &str) -> String {
 pub mod fixtures {
     pub fn fixture(name: &str) -> &'static str {
         match name {
-            "claude-SessionStart" => include_str!("../../cli/fixtures/agent_hook/claude-SessionStart.json"),
+            "claude-SessionStart" => {
+                include_str!("../../cli/fixtures/agent_hook/claude-SessionStart.json")
+            }
             "claude-UserPromptSubmit" => {
                 include_str!("../../cli/fixtures/agent_hook/claude-UserPromptSubmit.json")
             }
-            "claude-PreToolUse" => include_str!("../../cli/fixtures/agent_hook/claude-PreToolUse.json"),
+            "claude-PreToolUse" => {
+                include_str!("../../cli/fixtures/agent_hook/claude-PreToolUse.json")
+            }
             // Synthetic, not measured: the measured claude-PreToolUse/PostToolUse payloads with a
             // destructive command and an `Edit` tool call. Kept out of EXPECTED for that reason.
             "claude-PreToolUse-deny" => {
@@ -1186,39 +1308,69 @@ pub mod fixtures {
             "claude-PostToolUse-edit" => {
                 include_str!("../../cli/fixtures/agent_hook/claude-PostToolUse-edit.json")
             }
-            "claude-PostToolUse" => include_str!("../../cli/fixtures/agent_hook/claude-PostToolUse.json"),
+            "claude-PostToolUse" => {
+                include_str!("../../cli/fixtures/agent_hook/claude-PostToolUse.json")
+            }
             "claude-PermissionRequest" => {
                 include_str!("../../cli/fixtures/agent_hook/claude-PermissionRequest.json")
             }
-            "claude-Notification" => include_str!("../../cli/fixtures/agent_hook/claude-Notification.json"),
+            "claude-Notification" => {
+                include_str!("../../cli/fixtures/agent_hook/claude-Notification.json")
+            }
             "claude-Stop" => include_str!("../../cli/fixtures/agent_hook/claude-Stop.json"),
-            "claude-SessionEnd" => include_str!("../../cli/fixtures/agent_hook/claude-SessionEnd.json"),
-            "claude-SubagentStop" => include_str!("../../cli/fixtures/agent_hook/claude-SubagentStop.json"),
-            "codex-SessionStart" => include_str!("../../cli/fixtures/agent_hook/codex-SessionStart.json"),
+            "claude-SessionEnd" => {
+                include_str!("../../cli/fixtures/agent_hook/claude-SessionEnd.json")
+            }
+            "claude-SubagentStop" => {
+                include_str!("../../cli/fixtures/agent_hook/claude-SubagentStop.json")
+            }
+            "codex-SessionStart" => {
+                include_str!("../../cli/fixtures/agent_hook/codex-SessionStart.json")
+            }
             "codex-UserPromptSubmit" => {
                 include_str!("../../cli/fixtures/agent_hook/codex-UserPromptSubmit.json")
             }
-            "codex-PreToolUse" => include_str!("../../cli/fixtures/agent_hook/codex-PreToolUse.json"),
-            "codex-PostToolUse" => include_str!("../../cli/fixtures/agent_hook/codex-PostToolUse.json"),
+            "codex-PreToolUse" => {
+                include_str!("../../cli/fixtures/agent_hook/codex-PreToolUse.json")
+            }
+            "codex-PostToolUse" => {
+                include_str!("../../cli/fixtures/agent_hook/codex-PostToolUse.json")
+            }
             "codex-PermissionRequest" => {
                 include_str!("../../cli/fixtures/agent_hook/codex-PermissionRequest.json")
             }
             "codex-Stop" => include_str!("../../cli/fixtures/agent_hook/codex-Stop.json"),
-            "grok-SessionStart" => include_str!("../../cli/fixtures/agent_hook/grok-SessionStart.json"),
+            "grok-SessionStart" => {
+                include_str!("../../cli/fixtures/agent_hook/grok-SessionStart.json")
+            }
             "grok-UserPromptSubmit" => {
                 include_str!("../../cli/fixtures/agent_hook/grok-UserPromptSubmit.json")
             }
             "grok-PreToolUse" => include_str!("../../cli/fixtures/agent_hook/grok-PreToolUse.json"),
-            "grok-PostToolUse" => include_str!("../../cli/fixtures/agent_hook/grok-PostToolUse.json"),
-            "grok-Notification" => include_str!("../../cli/fixtures/agent_hook/grok-Notification.json"),
+            "grok-PostToolUse" => {
+                include_str!("../../cli/fixtures/agent_hook/grok-PostToolUse.json")
+            }
+            "grok-Notification" => {
+                include_str!("../../cli/fixtures/agent_hook/grok-Notification.json")
+            }
             "grok-Stop" => include_str!("../../cli/fixtures/agent_hook/grok-Stop.json"),
-            "grok-StopCancelled" => include_str!("../../cli/fixtures/agent_hook/grok-StopCancelled.json"),
+            "grok-StopCancelled" => {
+                include_str!("../../cli/fixtures/agent_hook/grok-StopCancelled.json")
+            }
             "grok-SessionEnd" => include_str!("../../cli/fixtures/agent_hook/grok-SessionEnd.json"),
             "cline-TaskStart" => include_str!("../../cli/fixtures/agent_hook/cline-TaskStart.json"),
-            "cline-TaskResume" => include_str!("../../cli/fixtures/agent_hook/cline-TaskResume.json"),
-            "cline-PreToolUse" => include_str!("../../cli/fixtures/agent_hook/cline-PreToolUse.json"),
-            "cline-PostToolUse" => include_str!("../../cli/fixtures/agent_hook/cline-PostToolUse.json"),
-            "cline-TaskComplete" => include_str!("../../cli/fixtures/agent_hook/cline-TaskComplete.json"),
+            "cline-TaskResume" => {
+                include_str!("../../cli/fixtures/agent_hook/cline-TaskResume.json")
+            }
+            "cline-PreToolUse" => {
+                include_str!("../../cli/fixtures/agent_hook/cline-PreToolUse.json")
+            }
+            "cline-PostToolUse" => {
+                include_str!("../../cli/fixtures/agent_hook/cline-PostToolUse.json")
+            }
+            "cline-TaskComplete" => {
+                include_str!("../../cli/fixtures/agent_hook/cline-TaskComplete.json")
+            }
             "cline-TaskError" => include_str!("../../cli/fixtures/agent_hook/cline-TaskError.json"),
             "antigravity-SessionStart" => {
                 include_str!("../../cli/fixtures/agent_hook/antigravity-SessionStart.json")
@@ -1226,23 +1378,33 @@ pub mod fixtures {
             "antigravity-PreInvocation" => {
                 include_str!("../../cli/fixtures/agent_hook/antigravity-PreInvocation.json")
             }
-            "antigravity-Stop" => include_str!("../../cli/fixtures/agent_hook/antigravity-Stop.json"),
-            "crush-PreToolUse" => include_str!("../../cli/fixtures/agent_hook/crush-PreToolUse.json"),
-            "cursor-sessionStart" => include_str!("../../cli/fixtures/agent_hook/cursor-sessionStart.json"),
+            "antigravity-Stop" => {
+                include_str!("../../cli/fixtures/agent_hook/antigravity-Stop.json")
+            }
+            "crush-PreToolUse" => {
+                include_str!("../../cli/fixtures/agent_hook/crush-PreToolUse.json")
+            }
+            "cursor-sessionStart" => {
+                include_str!("../../cli/fixtures/agent_hook/cursor-sessionStart.json")
+            }
             "cursor-beforeSubmitPrompt" => {
                 include_str!("../../cli/fixtures/agent_hook/cursor-beforeSubmitPrompt.json")
             }
             "cursor-afterAgentThought" => {
                 include_str!("../../cli/fixtures/agent_hook/cursor-afterAgentThought.json")
             }
-            "cursor-preToolUse" => include_str!("../../cli/fixtures/agent_hook/cursor-preToolUse.json"),
+            "cursor-preToolUse" => {
+                include_str!("../../cli/fixtures/agent_hook/cursor-preToolUse.json")
+            }
             "cursor-beforeShellExecution" => {
                 include_str!("../../cli/fixtures/agent_hook/cursor-beforeShellExecution.json")
             }
             "cursor-afterShellExecution" => {
                 include_str!("../../cli/fixtures/agent_hook/cursor-afterShellExecution.json")
             }
-            "cursor-postToolUse" => include_str!("../../cli/fixtures/agent_hook/cursor-postToolUse.json"),
+            "cursor-postToolUse" => {
+                include_str!("../../cli/fixtures/agent_hook/cursor-postToolUse.json")
+            }
             "cursor-stop" => include_str!("../../cli/fixtures/agent_hook/cursor-stop.json"),
             other => panic!("no fixture {other}"),
         }
@@ -1251,23 +1413,58 @@ pub mod fixtures {
     /// Every measured fixture, with the state its event must report. One table for both reporters:
     /// the desktop's tests (`cli/agent_hook.rs`) and the remote helper's read it from here.
     pub const EXPECTED: [(&str, &str, &str, Option<&str>); 41] = [
-        ("claude", "SessionStart", "claude-SessionStart", Some("idle")),
-        ("claude", "UserPromptSubmit", "claude-UserPromptSubmit", Some("working")),
+        (
+            "claude",
+            "SessionStart",
+            "claude-SessionStart",
+            Some("idle"),
+        ),
+        (
+            "claude",
+            "UserPromptSubmit",
+            "claude-UserPromptSubmit",
+            Some("working"),
+        ),
         ("claude", "PreToolUse", "claude-PreToolUse", Some("working")),
-        ("claude", "PostToolUse", "claude-PostToolUse", Some("working")),
-        ("claude", "PermissionRequest", "claude-PermissionRequest", Some("blocked")),
+        (
+            "claude",
+            "PostToolUse",
+            "claude-PostToolUse",
+            Some("working"),
+        ),
+        (
+            "claude",
+            "PermissionRequest",
+            "claude-PermissionRequest",
+            Some("blocked"),
+        ),
         ("claude", "Notification", "claude-Notification", None),
         ("claude", "Stop", "claude-Stop", Some("idle")),
         ("claude", "SessionEnd", "claude-SessionEnd", Some("idle")),
         ("claude", "SubagentStop", "claude-SubagentStop", None),
         ("codex", "SessionStart", "codex-SessionStart", Some("idle")),
-        ("codex", "UserPromptSubmit", "codex-UserPromptSubmit", Some("working")),
+        (
+            "codex",
+            "UserPromptSubmit",
+            "codex-UserPromptSubmit",
+            Some("working"),
+        ),
         ("codex", "PreToolUse", "codex-PreToolUse", Some("working")),
         ("codex", "PostToolUse", "codex-PostToolUse", Some("working")),
-        ("codex", "PermissionRequest", "codex-PermissionRequest", Some("blocked")),
+        (
+            "codex",
+            "PermissionRequest",
+            "codex-PermissionRequest",
+            Some("blocked"),
+        ),
         ("codex", "Stop", "codex-Stop", Some("idle")),
         ("grok", "SessionStart", "grok-SessionStart", Some("idle")),
-        ("grok", "UserPromptSubmit", "grok-UserPromptSubmit", Some("working")),
+        (
+            "grok",
+            "UserPromptSubmit",
+            "grok-UserPromptSubmit",
+            Some("working"),
+        ),
         ("grok", "PreToolUse", "grok-PreToolUse", Some("working")),
         ("grok", "PostToolUse", "grok-PostToolUse", Some("working")),
         ("grok", "Notification", "grok-Notification", Some("blocked")),
@@ -1280,17 +1477,57 @@ pub mod fixtures {
         ("cline", "PostToolUse", "cline-PostToolUse", Some("working")),
         ("cline", "TaskComplete", "cline-TaskComplete", Some("idle")),
         ("cline", "TaskError", "cline-TaskError", Some("idle")),
-        ("antigravity", "SessionStart", "antigravity-SessionStart", Some("idle")),
-        ("antigravity", "PreInvocation", "antigravity-PreInvocation", Some("working")),
+        (
+            "antigravity",
+            "SessionStart",
+            "antigravity-SessionStart",
+            Some("idle"),
+        ),
+        (
+            "antigravity",
+            "PreInvocation",
+            "antigravity-PreInvocation",
+            Some("working"),
+        ),
         ("antigravity", "Stop", "antigravity-Stop", Some("idle")),
         ("crush", "PreToolUse", "crush-PreToolUse", Some("working")),
-        ("cursor", "sessionStart", "cursor-sessionStart", Some("idle")),
-        ("cursor", "beforeSubmitPrompt", "cursor-beforeSubmitPrompt", Some("working")),
-        ("cursor", "afterAgentThought", "cursor-afterAgentThought", None),
+        (
+            "cursor",
+            "sessionStart",
+            "cursor-sessionStart",
+            Some("idle"),
+        ),
+        (
+            "cursor",
+            "beforeSubmitPrompt",
+            "cursor-beforeSubmitPrompt",
+            Some("working"),
+        ),
+        (
+            "cursor",
+            "afterAgentThought",
+            "cursor-afterAgentThought",
+            None,
+        ),
         ("cursor", "preToolUse", "cursor-preToolUse", Some("working")),
-        ("cursor", "beforeShellExecution", "cursor-beforeShellExecution", Some("working")),
-        ("cursor", "afterShellExecution", "cursor-afterShellExecution", Some("working")),
-        ("cursor", "postToolUse", "cursor-postToolUse", Some("working")),
+        (
+            "cursor",
+            "beforeShellExecution",
+            "cursor-beforeShellExecution",
+            Some("working"),
+        ),
+        (
+            "cursor",
+            "afterShellExecution",
+            "cursor-afterShellExecution",
+            Some("working"),
+        ),
+        (
+            "cursor",
+            "postToolUse",
+            "cursor-postToolUse",
+            Some("working"),
+        ),
         ("cursor", "stop", "cursor-stop", Some("idle")),
     ];
 }
@@ -1325,7 +1562,9 @@ mod shared_tests {
     fn every_measured_fixture_reports_the_same_line_on_both_remote_endpoints() {
         for (agent, _) in HOOK_AGENTS {
             assert!(
-                EXPECTED.iter().any(|(name, _, _, state)| *name == agent && state.is_some()),
+                EXPECTED
+                    .iter()
+                    .any(|(name, _, _, state)| *name == agent && state.is_some()),
                 "{agent} lost its reporting fixtures"
             );
         }
@@ -1333,11 +1572,17 @@ mod shared_tests {
             let direct = prepare(agent, event, fixture(name).as_bytes(), &socket_env);
             let helper = prepare(agent, event, fixture(name).as_bytes(), &helper_env);
             let Some(state) = expected else {
-                assert!(direct.is_none() && helper.is_none(), "{name} must not report");
+                assert!(
+                    direct.is_none() && helper.is_none(),
+                    "{name} must not report"
+                );
                 continue;
             };
             let (endpoint, line) = direct.unwrap_or_else(|| panic!("{name} must report"));
-            assert_eq!(endpoint, Endpoint::Socket("/tmp/ferryx-agent-pane-1.sock".into()));
+            assert_eq!(
+                endpoint,
+                Endpoint::Socket("/tmp/ferryx-agent-pane-1.sock".into())
+            );
             let report: Value = serde_json::from_str(line.trim_end()).unwrap();
             assert_eq!(report["state"], state, "{name}");
             assert_eq!(report["agent"], agent, "{name}");
@@ -1345,7 +1590,13 @@ mod shared_tests {
             // A helper-spawned pane reaches the helper's TCP ingress (`agent_state.rs`), which
             // requires the token; otherwise the line is the same report.
             let (endpoint, line) = helper.unwrap_or_else(|| panic!("{name} must report over TCP"));
-            assert_eq!(endpoint, Endpoint::Tcp { port: 41234, token: "helper-token".into() });
+            assert_eq!(
+                endpoint,
+                Endpoint::Tcp {
+                    port: 41234,
+                    token: "helper-token".into()
+                }
+            );
             let mut over_tcp: Value = serde_json::from_str(line.trim_end()).unwrap();
             assert_eq!(over_tcp["token"], "helper-token");
             over_tcp.as_object_mut().unwrap().remove("token");
@@ -1368,4 +1619,3 @@ mod shared_tests {
         }
     }
 }
-

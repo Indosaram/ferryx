@@ -96,9 +96,11 @@ fn effective_uid(
     adopted_uids: &HashMap<(String, String), u32>,
 ) -> Option<u32> {
     item.stored_uid.or_else(|| {
-        item.message_id
-            .as_deref()
-            .and_then(|mid| adopted_uids.get(&(folder.to_string(), mid.to_string())).copied())
+        item.message_id.as_deref().and_then(|mid| {
+            adopted_uids
+                .get(&(folder.to_string(), mid.to_string()))
+                .copied()
+        })
     })
 }
 
@@ -331,8 +333,7 @@ pub(super) fn deliver_batch(
         }
 
         // 2. Check local mailbox epochs in one short SQLite lease.
-        let unique_folders: BTreeSet<&str> =
-            candidates.iter().map(|c| c.folder.as_str()).collect();
+        let unique_folders: BTreeSet<&str> = candidates.iter().map(|c| c.folder.as_str()).collect();
         let local_epochs_result: std::result::Result<HashMap<String, Option<i64>>, MailFfiError> =
             (|| {
                 let conn = lease(pool)?;
@@ -480,8 +481,7 @@ pub(super) fn deliver_batch(
                             epoch_checks.insert(epoch_key, EpochCheck::Ok);
                         }
                         Err(AppError::Validation(msg)) => {
-                            epoch_checks
-                                .insert(epoch_key, EpochCheck::EpochChanged(msg.clone()));
+                            epoch_checks.insert(epoch_key, EpochCheck::EpochChanged(msg.clone()));
                             exec_results.push((item.index, Err(Failure::EpochChanged(msg))));
                             pos += 1;
                             continue;
@@ -730,7 +730,10 @@ fn classify(error: AppError) -> Failure {
 /// Reports a dead-lettered (`drop == false`) or dropped intent and removes the
 /// local traces that only made sense while it was pending.
 fn discard(pool: &SqlitePool, mutation: &PendingMutation, error: &str, drop: bool) -> Result<()> {
-    let message_id = payload(mutation).get("message_id").and_then(|v| v.as_str()).map(str::to_string);
+    let message_id = payload(mutation)
+        .get("message_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     let email_ids = {
         let conn = lease(pool)?;
         let ids = affected_email_ids(&conn, mutation, message_id.as_deref())?;
@@ -741,7 +744,9 @@ fn discard(pool: &SqlitePool, mutation: &PendingMutation, error: &str, drop: boo
             // The local row sits in the target under a placeholder UID that no
             // sync will ever adopt. Removing it lets the next sync show the
             // message wherever the server actually holds it.
-            if let (Some(target), Some(message_id)) = (mutation.target_folder.as_deref(), message_id.as_deref()) {
+            if let (Some(target), Some(message_id)) =
+                (mutation.target_folder.as_deref(), message_id.as_deref())
+            {
                 conn.execute(
                     "DELETE FROM emails WHERE account_id = ?1 AND message_id = ?2 AND uid < 0
                        AND folder_id = (SELECT id FROM folders WHERE account_id = ?1 AND path = ?3)",
@@ -753,9 +758,16 @@ fn discard(pool: &SqlitePool, mutation: &PendingMutation, error: &str, drop: boo
     };
     log::warn!(
         "[mail-ffi] {} intent {} for {} discarded: {error}",
-        mutation.mutation_type, mutation.id, mutation.account_id
+        mutation.mutation_type,
+        mutation.id,
+        mutation.account_id
     );
-    emit_mutation_failed(&mutation.account_id, &mutation.mutation_type, &email_ids, error);
+    emit_mutation_failed(
+        &mutation.account_id,
+        &mutation.mutation_type,
+        &email_ids,
+        error,
+    );
     Ok(())
 }
 
@@ -765,17 +777,27 @@ fn affected_email_ids(
     message_id: Option<&str>,
 ) -> Result<Vec<String>> {
     let mut ids = Vec::new();
-    if let (Some(uid), Some(folder)) = (mutation.email_uid.filter(|uid| *uid != 0), mutation.folder_path.as_deref()) {
+    if let (Some(uid), Some(folder)) = (
+        mutation.email_uid.filter(|uid| *uid != 0),
+        mutation.folder_path.as_deref(),
+    ) {
         let mut statement = conn.prepare(
             "SELECT e.id FROM emails e JOIN folders f ON f.id = e.folder_id
               WHERE e.account_id = ?1 AND f.path = ?2 AND e.uid = ?3",
         )?;
-        let rows = statement.query_map(rusqlite::params![mutation.account_id, folder, uid], |row| row.get::<_, String>(0))?;
+        let rows = statement
+            .query_map(rusqlite::params![mutation.account_id, folder, uid], |row| {
+                row.get::<_, String>(0)
+            })?;
         ids.extend(rows.filter_map(std::result::Result::ok));
     }
     if let Some(message_id) = message_id.filter(|value| !value.is_empty()) {
-        let mut statement = conn.prepare("SELECT id FROM emails WHERE account_id = ?1 AND message_id = ?2")?;
-        let rows = statement.query_map(rusqlite::params![mutation.account_id, message_id], |row| row.get::<_, String>(0))?;
+        let mut statement =
+            conn.prepare("SELECT id FROM emails WHERE account_id = ?1 AND message_id = ?2")?;
+        let rows = statement
+            .query_map(rusqlite::params![mutation.account_id, message_id], |row| {
+                row.get::<_, String>(0)
+            })?;
         ids.extend(rows.filter_map(std::result::Result::ok));
     }
     ids.sort();
@@ -843,8 +865,13 @@ pub(super) async fn flush(ctx: &crate::state::AppCtx, account: &str) -> Result<u
             crate::ffi::emit_pending_mutations_event(&account, "flushed");
         }
         if !errors.is_empty() {
-            return Err(MailFfiError::Internal(format!("Pending mail delivery failed: {}", errors.join("; "))));
+            return Err(MailFfiError::Internal(format!(
+                "Pending mail delivery failed: {}",
+                errors.join("; ")
+            )));
         }
         Ok(delivered)
-    }).await.map_err(|e| MailFfiError::Internal(format!("mail replay task: {e}")))?
+    })
+    .await
+    .map_err(|e| MailFfiError::Internal(format!("mail replay task: {e}")))?
 }

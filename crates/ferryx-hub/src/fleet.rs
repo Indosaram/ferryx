@@ -291,9 +291,10 @@ pub fn merge_sessions(
                 .get(&entry.host_id)
                 .map_or(entry.host_id.as_str(), String::as_str);
             let stale = entry.stale || entry.error.is_some();
-            entry.sessions.iter().filter_map(move |value| {
-                fleet_session(&entry.host_id, label, value, stale, now_ms)
-            })
+            entry
+                .sessions
+                .iter()
+                .filter_map(move |value| fleet_session(&entry.host_id, label, value, stale, now_ms))
         })
         .collect()
 }
@@ -336,11 +337,17 @@ fn fleet_session(
         state_source: text("stateSource").unwrap_or("none").to_owned(),
         // Wire compat only: screen text is never a supervisor decision input. An older peer
         // that omits it reads as unreadable here, and no prompt of it is answered.
-        screen_readable: value.get("screenReadable").and_then(Value::as_bool).unwrap_or(false),
+        screen_readable: value
+            .get("screenReadable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         // Typed agent-event provenance. Absent from older peers: no supervisor decision may
         // treat such a session as typed.
         event_sequence: value.get("eventSequence").and_then(Value::as_u64),
-        event_is_snapshot: value.get("eventIsSnapshot").and_then(Value::as_bool).unwrap_or(false),
+        event_is_snapshot: value
+            .get("eventIsSnapshot")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         state_since_ms: millis("stateSince"),
         screen_changed_at_ms: millis("screenChangedAt"),
         pending_prompt: value
@@ -385,8 +392,14 @@ fn fleet_session(
 /// handling entry for the session with no pending decision for it makes the supervisor the
 /// owner of the next step; a pending decision hands it back to the owner. A session with no
 /// attention (an older peer) is left as it is.
-pub fn overlay_attention(session: &mut FleetSession, handling: &[ActionEntry], decisions: &[Escalation]) {
-    let Some(attention) = session.attention.as_mut() else { return };
+pub fn overlay_attention(
+    session: &mut FleetSession,
+    handling: &[ActionEntry],
+    decisions: &[Escalation],
+) {
+    let Some(attention) = session.attention.as_mut() else {
+        return;
+    };
     let ours = |session_ref: &SessionRef| session_ref.as_str() == session.session_ref.as_str();
     let decided = decisions.iter().any(|decision| ours(&decision.session_ref));
     let handled = handling
@@ -471,7 +484,10 @@ pub fn pending_prompt(pending: &Value, screen_revision: Option<&str>) -> Option<
         secret_meta: None,
         prompt_id,
         kind: kind.to_owned(),
-        question: text("question").or(text("title")).unwrap_or_default().to_owned(),
+        question: text("question")
+            .or(text("title"))
+            .unwrap_or_default()
+            .to_owned(),
         command: (kind == "approval")
             .then(|| text("body").map(str::to_owned))
             .flatten(),
@@ -579,7 +595,11 @@ pub async fn assemble_panel(
 /// summary row is shown; a dry-run-only row or no row leaves the session as it is. Rows are keyed
 /// by the daemon session id the summary pass ran for. A read failure is logged and leaves that
 /// session without a summary. Never calls a model.
-pub async fn apply_summaries(pool: &sqlx::SqlitePool, sessions: &mut [FleetSession], enabled: bool) {
+pub async fn apply_summaries(
+    pool: &sqlx::SqlitePool,
+    sessions: &mut [FleetSession],
+    enabled: bool,
+) {
     if !enabled {
         return;
     }
@@ -669,7 +689,10 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(first_ts, second_ts, "only observedAt changed so SQLite row must not be rewritten");
+        assert_eq!(
+            first_ts, second_ts,
+            "only observedAt changed so SQLite row must not be rewritten"
+        );
 
         *control.result.lock().unwrap() =
             json!({"sessions": [{"sessionId": "p1", "state": "blocked", "observedAt": 3000}]});
@@ -679,10 +702,18 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert!(third_sessions.contains("blocked"), "semantic change must persist immediately");
+        assert!(
+            third_sessions.contains("blocked"),
+            "semantic change must persist immediately"
+        );
     }
 
-    fn host_entry(host: &str, sessions: Vec<Value>, error: Option<&str>, stale: bool) -> InventoryEntry {
+    fn host_entry(
+        host: &str,
+        sessions: Vec<Value>,
+        error: Option<&str>,
+        stale: bool,
+    ) -> InventoryEntry {
         InventoryEntry {
             host_id: host.into(),
             sessions,
@@ -723,7 +754,11 @@ mod tests {
             host_entry("down", Vec::new(), Some("down unreachable"), false),
         ];
         let merged = merge_sessions(&labels, &entries, 42);
-        assert_eq!(merged.len(), 3, "an offline machine with no cache has no sessions");
+        assert_eq!(
+            merged.len(),
+            3,
+            "an offline machine with no cache has no sessions"
+        );
 
         let mac = &merged[0];
         assert_eq!(mac.session_ref, SessionRef::new("mac", "s1"));
@@ -732,7 +767,10 @@ mod tests {
         assert_eq!(mac.state, "blocked");
         assert_eq!(mac.state_since_ms, Some(1000));
         assert_eq!(mac.screen_changed_at_ms, Some(2000));
-        assert_eq!(mac.last_assistant_line.as_deref(), Some("Done with the migration"));
+        assert_eq!(
+            mac.last_assistant_line.as_deref(),
+            Some("Done with the migration")
+        );
         assert_eq!(mac.updated_at_ms, 42);
         assert!(!mac.stale);
         let prompt = mac.pending_prompt.as_ref().expect("pending prompt");
@@ -745,14 +783,20 @@ mod tests {
         let win = &merged[1];
         assert_eq!(win.session_ref, SessionRef::new("win", "w1"));
         assert_eq!(win.host_label, "win", "an unlabeled host shows its id");
-        assert_eq!(win.state_since_ms, None, "an older daemon omits the timestamps");
+        assert_eq!(
+            win.state_since_ms, None,
+            "an older daemon omits the timestamps"
+        );
         assert_eq!(win.screen_changed_at_ms, None);
         assert_eq!(win.last_assistant_line, None);
         assert!(!win.stale);
 
         let linux = &merged[2];
         assert_eq!(linux.session_ref, SessionRef::new("linux", "l1"));
-        assert!(linux.stale, "a host that timed out is served from cache, stale");
+        assert!(
+            linux.stale,
+            "a host that timed out is served from cache, stale"
+        );
     }
 
     #[test]
@@ -767,10 +811,16 @@ mod tests {
             true,
         )];
         let merged = merge_sessions(&HashMap::new(), &entries, 99_000);
-        assert_eq!(merged[0].updated_at_ms, 5000, "a cached entry keeps its real age");
+        assert_eq!(
+            merged[0].updated_at_ms, 5000,
+            "a cached entry keeps its real age"
+        );
         assert_eq!(merged[0].state_since_ms, Some(1000));
         assert!(merged[0].stale);
-        assert_eq!(merged[1].updated_at_ms, 99_000, "no observedAt falls back to the merge time");
+        assert_eq!(
+            merged[1].updated_at_ms, 99_000,
+            "no observedAt falls back to the merge time"
+        );
     }
 
     struct FakeLog(Vec<ActionEntry>);
@@ -829,12 +879,22 @@ mod tests {
     fn one_session() -> Vec<FleetSession> {
         merge_sessions(
             &HashMap::new(),
-            &[host_entry("mac", vec![json!({"sessionId": "s1"})], None, false)],
+            &[host_entry(
+                "mac",
+                vec![json!({"sessionId": "s1"})],
+                None,
+                false,
+            )],
             1,
         )
     }
 
-    async fn store_summary(pool: &sqlx::SqlitePool, session_id: &str, text: &str, dry_run_at: Option<i64>) {
+    async fn store_summary(
+        pool: &sqlx::SqlitePool,
+        session_id: &str,
+        text: &str,
+        dry_run_at: Option<i64>,
+    ) {
         sqlx::query(
             "INSERT INTO session_summaries(session_id, summary_text, source_message_count,
                 source_content_hash, model_id, input_tokens, output_tokens, estimated_cost_microusd,
@@ -854,20 +914,38 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let mut sessions = merge_sessions(
             &HashMap::new(),
-            &[host_entry("mac", vec![json!({"sessionId": "s1"}), json!({"sessionId": "s2"})], None, false)],
+            &[host_entry(
+                "mac",
+                vec![json!({"sessionId": "s1"}), json!({"sessionId": "s2"})],
+                None,
+                false,
+            )],
             1,
         );
         store_summary(&pool, "s1", "Fixing the release build", None).await;
 
         apply_summaries(&pool, &mut sessions, false).await;
-        assert!(sessions.iter().all(|session| session.summary_text.is_none()), "off by default");
-        assert!(sessions.iter().all(|session| session.summary_updated_at_ms.is_none()));
+        assert!(
+            sessions
+                .iter()
+                .all(|session| session.summary_text.is_none()),
+            "off by default"
+        );
+        assert!(sessions
+            .iter()
+            .all(|session| session.summary_updated_at_ms.is_none()));
 
         apply_summaries(&pool, &mut sessions, true).await;
-        assert_eq!(sessions[0].summary_text.as_deref(), Some("Fixing the release build"));
+        assert_eq!(
+            sessions[0].summary_text.as_deref(),
+            Some("Fixing the release build")
+        );
         assert_eq!(sessions[0].summary_updated_at_ms, Some(42));
         assert_eq!(sessions[0].summary_stale, Some(false));
-        assert_eq!(sessions[1].summary_text, None, "a session without a row has no summary");
+        assert_eq!(
+            sessions[1].summary_text, None,
+            "a session without a row has no summary"
+        );
 
         let wire = serde_json::to_value(&sessions[0]).unwrap();
         assert_eq!(wire["summaryText"], "Fixing the release build");
@@ -913,7 +991,14 @@ mod tests {
         assert_eq!(panel.decisions, vec![escalation]);
         assert_eq!(panel.sessions.len(), 1);
         assert_eq!(panel.log.len(), 2);
-        assert_eq!(panel.handling.iter().map(|entry| entry.id).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(
+            panel
+                .handling
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
         assert_eq!(panel.rules.len(), 4);
         assert!(panel.paused);
         assert!(!panel.setup_required);
@@ -922,7 +1007,8 @@ mod tests {
         assert!(no_hub.setup_required, "no hub running asks for setup");
         assert!(!no_hub.paused);
 
-        let unconfigured = assemble_panel(&PanelSources::default(), one_session(), false, true, 0).await;
+        let unconfigured =
+            assemble_panel(&PanelSources::default(), one_session(), false, true, 0).await;
         assert!(unconfigured.decisions.is_empty());
         assert!(unconfigured.handling.is_empty());
         assert!(unconfigured.log.is_empty());
@@ -933,7 +1019,10 @@ mod tests {
     #[tokio::test]
     async fn the_panel_hides_legacy_refusal_noise_without_deleting_it() {
         use crate::supervisor::panel_contract::{ActionKind, EvidenceRef};
-        let evidence = vec![EvidenceRef { kind: "session".into(), id: "mac:s1".into() }];
+        let evidence = vec![EvidenceRef {
+            kind: "session".into(),
+            id: "mac:s1".into(),
+        }];
         let mut noise = action(1, false);
         noise.kind = ActionKind::Finished;
         noise.incident_key = "recovery:refused:mac:s1:g0".into();
@@ -956,7 +1045,10 @@ mod tests {
             ..PanelSources::default()
         };
         let panel = assemble_panel(&sources, Vec::new(), false, true, 0).await;
-        assert_eq!(panel.log.iter().map(|e| e.id).collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!(
+            panel.log.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
         assert!(is_refusal_noise(&noise));
         // The store itself still returns every row.
         assert_eq!(sources.log.unwrap().list_today(0).await.unwrap(), rows);
@@ -978,7 +1070,10 @@ mod tests {
         use crate::supervisor::panel_contract::{AttentionDemand, AttentionGroup};
         let entries = vec![host_entry(
             "mac",
-            vec![json!({"sessionId": "old", "state": "idle"}), attended("new", "question")],
+            vec![
+                json!({"sessionId": "old", "state": "idle"}),
+                attended("new", "question"),
+            ],
             None,
             false,
         )];
@@ -1010,7 +1105,10 @@ mod tests {
         assert_eq!(merged[1].branch.as_deref(), Some("ferryx/ws1/refactor"));
         assert_eq!(merged[2].branch, None, "an empty branch is no branch");
         let wire = serde_json::to_value(&merged[0]).unwrap();
-        assert!(wire.get("branch").is_none(), "an absent branch stays off the wire: {wire}");
+        assert!(
+            wire.get("branch").is_none(),
+            "an absent branch stays off the wire: {wire}"
+        );
     }
 
     #[test]
@@ -1048,9 +1146,15 @@ mod tests {
         use crate::supervisor::panel_contract::{AttentionActivity, AttentionGroup};
         let mut session = merge_sessions(
             &HashMap::new(),
-            &[host_entry("mac", vec![attended("s1", "error")], None, false)],
+            &[host_entry(
+                "mac",
+                vec![attended("s1", "error")],
+                None,
+                false,
+            )],
             1,
-        ).remove(0);
+        )
+        .remove(0);
         session.attention.as_mut().unwrap().axes.activity = AttentionActivity::Working;
         let handling = [handled("s1", true)];
         overlay_attention(&mut session, &handling, &[]);
@@ -1066,7 +1170,10 @@ mod tests {
     }
 
     fn handled(session: &str, live: bool) -> ActionEntry {
-        ActionEntry { session_ref: Some(SessionRef::new("mac", session)), ..action(9, live) }
+        ActionEntry {
+            session_ref: Some(SessionRef::new("mac", session)),
+            ..action(9, live)
+        }
     }
 
     #[tokio::test]
@@ -1075,7 +1182,12 @@ mod tests {
         let sessions = || {
             merge_sessions(
                 &HashMap::new(),
-                &[host_entry("mac", vec![attended("s1", "error"), attended("s2", "error")], None, false)],
+                &[host_entry(
+                    "mac",
+                    vec![attended("s1", "error"), attended("s2", "error")],
+                    None,
+                    false,
+                )],
                 1,
             )
         };
@@ -1089,7 +1201,11 @@ mod tests {
         assert_eq!(s1.axes.ownership, AttentionOwnership::Supervisor);
         assert_eq!(s1.group, AttentionGroup::Seen);
         let s2 = panel.sessions[1].attention.unwrap();
-        assert_eq!(s2.group, AttentionGroup::NeedsYou, "a finished handling entry hands nothing over");
+        assert_eq!(
+            s2.group,
+            AttentionGroup::NeedsYou,
+            "a finished handling entry hands nothing over"
+        );
 
         let escalation = Escalation {
             session_ref: SessionRef::new("mac", "s1"),
@@ -1115,10 +1231,18 @@ mod tests {
         };
         let frame = overlay_attention_from_sources(sessions().remove(0), &escalated, 0).await;
         let s1 = frame.attention.unwrap();
-        assert_eq!(s1.axes.ownership, AttentionOwnership::Owner, "an escalation returns it to the owner");
+        assert_eq!(
+            s1.axes.ownership,
+            AttentionOwnership::Owner,
+            "an escalation returns it to the owner"
+        );
         assert_eq!(s1.group, AttentionGroup::NeedsYou);
         let frame = overlay_attention_from_sources(sessions().remove(0), &sources, 0).await;
-        assert_eq!(frame.attention.unwrap().group, AttentionGroup::Seen, "a live frame uses the same rule");
+        assert_eq!(
+            frame.attention.unwrap().group,
+            AttentionGroup::Seen,
+            "a live frame uses the same rule"
+        );
     }
 
     #[tokio::test]
@@ -1145,12 +1269,11 @@ mod tests {
             }]
         });
         list_persisted(control.as_ref(), &pool, &hosts, Duration::from_millis(30)).await;
-        let initial_updated: String = sqlx::query_scalar(
-            "SELECT updated_at FROM fleet_inventory_cache WHERE host_id = 'h1'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let initial_updated: String =
+            sqlx::query_scalar("SELECT updated_at FROM fleet_inventory_cache WHERE host_id = 'h1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         let wal_after_first = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
 
         for tick in 1..=100 {
@@ -1165,12 +1288,11 @@ mod tests {
             });
             list_persisted(control.as_ref(), &pool, &hosts, Duration::from_millis(30)).await;
         }
-        let updated_after_idle: String = sqlx::query_scalar(
-            "SELECT updated_at FROM fleet_inventory_cache WHERE host_id = 'h1'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let updated_after_idle: String =
+            sqlx::query_scalar("SELECT updated_at FROM fleet_inventory_cache WHERE host_id = 'h1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         let wal_after_idle = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
         assert_eq!(updated_after_idle, initial_updated);
         assert_eq!(
@@ -1186,12 +1308,11 @@ mod tests {
             .await
             .unwrap();
         list_persisted(control.as_ref(), &pool, &hosts, Duration::from_millis(30)).await;
-        let refreshed_updated: String = sqlx::query_scalar(
-            "SELECT updated_at FROM fleet_inventory_cache WHERE host_id = 'h1'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let refreshed_updated: String =
+            sqlx::query_scalar("SELECT updated_at FROM fleet_inventory_cache WHERE host_id = 'h1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_ne!(
             refreshed_updated, expired_ts,
             "stale cache entry past FLEET_CACHE_HEARTBEAT must refresh updated_at"
@@ -1208,13 +1329,15 @@ mod tests {
             }]
         });
         list_persisted(control.as_ref(), &pool, &hosts, Duration::from_millis(30)).await;
-        let stored: String = sqlx::query_scalar(
-            "SELECT sessions FROM fleet_inventory_cache WHERE host_id = 'h1'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert!(stored.contains("\"working\""), "real state change must persist: {stored}");
+        let stored: String =
+            sqlx::query_scalar("SELECT sessions FROM fleet_inventory_cache WHERE host_id = 'h1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            stored.contains("\"working\""),
+            "real state change must persist: {stored}"
+        );
 
         crate::storage::close_fully(&pool).await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -1271,7 +1394,11 @@ mod tests {
             )],
             1,
         );
-        let handling = vec![handled("s1", true), handled("s2", true), handled("s3", false)];
+        let handling = vec![
+            handled("s1", true),
+            handled("s2", true),
+            handled("s3", false),
+        ];
         let escalations = vec![Escalation {
             session_ref: SessionRef::new("mac", "s2"),
             prompt: PendingPrompt {
@@ -1396,9 +1523,11 @@ mod tests {
         let control = PerHostControl {
             hang: AtomicBool::new(false),
         };
-        assert!(list_persisted(&control, &pool, &[], Duration::from_millis(30))
-            .await
-            .is_empty());
+        assert!(
+            list_persisted(&control, &pool, &[], Duration::from_millis(30))
+                .await
+                .is_empty()
+        );
 
         let hosts = vec!["h3".to_string(), "h1".to_string(), "h2".to_string()];
         let live = list_persisted(&control, &pool, &hosts, Duration::from_secs(2)).await;

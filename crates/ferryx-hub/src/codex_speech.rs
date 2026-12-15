@@ -42,7 +42,10 @@ fn login_at(path: &std::path::Path) -> Option<CodexLogin> {
         return None;
     }
     let tokens = value.get("tokens")?;
-    let access_token = tokens.get("access_token").and_then(|token| token.as_str())?.trim();
+    let access_token = tokens
+        .get("access_token")
+        .and_then(|token| token.as_str())?
+        .trim();
     if access_token.is_empty() {
         return None;
     }
@@ -52,7 +55,10 @@ fn login_at(path: &std::path::Path) -> Option<CodexLogin> {
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_owned);
-    Some(CodexLogin { access_token: access_token.to_owned(), account_id })
+    Some(CodexLogin {
+        access_token: access_token.to_owned(),
+        account_id,
+    })
 }
 
 impl CodexLogin {
@@ -115,7 +121,10 @@ mod tests {
 
     #[test]
     fn an_api_key_login_is_not_mistaken_for_a_usable_sign_in() {
-        let path = auth_file("apikey", r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-x"}"#);
+        let path = auth_file(
+            "apikey",
+            r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-x"}"#,
+        );
         assert!(login_at(&path).is_none());
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }

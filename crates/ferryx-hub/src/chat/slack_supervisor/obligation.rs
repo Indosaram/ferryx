@@ -49,7 +49,8 @@ pub(crate) async fn settle_owner_delivery(
             }
         }
     }
-    if let Err(error) = mark_delivery_uncertain(pool, "slack", source_message_id, &last_error).await {
+    if let Err(error) = mark_delivery_uncertain(pool, "slack", source_message_id, &last_error).await
+    {
         tracing::error!(%error, "uncertain owner answer was not recorded");
     }
     tracing::error!(error = %last_error, "owner answer delivery failed after retry");
@@ -63,7 +64,9 @@ impl crate::supervisor::obligations::ObligationNotifier for SlackObligationNotif
         obligation: &crate::supervisor::obligations::Obligation,
         text: &str,
     ) -> crate::error::Result<bool> {
-        let Some(channel) = obligation.channel_id.as_deref() else { return Ok(false) };
+        let Some(channel) = obligation.channel_id.as_deref() else {
+            return Ok(false);
+        };
         let outcome =
             super::slack_turn::post_checked(channel, obligation.thread_id.as_deref(), text).await?;
         Ok(outcome.answered_owner())

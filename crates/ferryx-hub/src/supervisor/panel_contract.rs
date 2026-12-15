@@ -300,7 +300,10 @@ pub struct Attention {
 
 impl Attention {
     pub fn of(axes: AttentionAxes) -> Self {
-        Self { axes, group: attention_group(&axes) }
+        Self {
+            axes,
+            group: attention_group(&axes),
+        }
     }
 }
 
@@ -667,7 +670,10 @@ mod tests {
         assert_eq!(parsed.host_id(), "host-1");
         assert_eq!(parsed.backend_session_id(), "abc:123");
         assert_eq!(parsed.to_string(), "host-1:abc:123");
-        assert_eq!(serde_json::to_value(&parsed).unwrap(), json!("host-1:abc:123"));
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap(),
+            json!("host-1:abc:123")
+        );
         assert!(SessionRef::parse("nohost").is_err());
         assert!(SessionRef::parse(":x").is_err());
         assert!(SessionRef::parse("x:").is_err());
@@ -781,7 +787,8 @@ mod tests {
             "sessionRef": "mac:s1", "hostId": "mac", "hostLabel": "Mac",
             "title": "task", "cwd": "/work", "agent": "claude", "state": "idle",
             "stateSource": "provider", "updatedAtMs": 1, "stale": false
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(session.episode_id, None);
         assert_eq!(session.completed_at_ms, None);
         assert_eq!(session.last_seen_at_ms, None);
@@ -789,9 +796,20 @@ mod tests {
         assert_eq!(session.outcome, None);
         assert_eq!(session.workspace_id, None);
         let value = serde_json::to_value(&session).unwrap();
-        for key in ["settledAtMs", "snoozeUntilMs", "triageRevision", "lastAction",
-            "summaryText", "summaryUpdatedAtMs", "summaryStale", "accountId",
-            "accountLabel", "hostResourceRef", "deliveryState", "draftHeld"] {
+        for key in [
+            "settledAtMs",
+            "snoozeUntilMs",
+            "triageRevision",
+            "lastAction",
+            "summaryText",
+            "summaryUpdatedAtMs",
+            "summaryStale",
+            "accountId",
+            "accountLabel",
+            "hostResourceRef",
+            "deliveryState",
+            "draftHeld",
+        ] {
             assert!(value.get(key).is_none(), "{key}");
         }
     }
@@ -813,7 +831,10 @@ mod tests {
             assert_eq!(value["leaseExpiresAtMs"], json!(5_000));
             assert_eq!(value["outcome"], json!(outcome));
             assert_eq!(value["workspaceId"], json!("workspace-1"));
-            assert_eq!(serde_json::from_value::<FleetSession>(value).unwrap(), session);
+            assert_eq!(
+                serde_json::from_value::<FleetSession>(value).unwrap(),
+                session
+            );
         }
     }
 
@@ -933,7 +954,13 @@ mod tests {
                 for c in [C::Reported, C::None] {
                     for r in [R::Read, R::Unread] {
                         for o in [O::Owner, O::Delegated, O::Supervisor] {
-                            let axes = AttentionAxes { demand: d, activity: a, completion: c, read: r, ownership: o };
+                            let axes = AttentionAxes {
+                                demand: d,
+                                activity: a,
+                                completion: c,
+                                read: r,
+                                ownership: o,
+                            };
                             let group = attention_group(&axes);
                             assert_eq!(group, expected(d, a, c, r, o), "{axes:?}");
                             groups.insert(group);
@@ -967,28 +994,86 @@ mod tests {
                 "group": "needsYou"
             })
         );
-        assert_eq!(serde_json::from_value::<Attention>(value).unwrap(), attention);
+        assert_eq!(
+            serde_json::from_value::<Attention>(value).unwrap(),
+            attention
+        );
     }
 
     #[test]
     fn effective_attention_group_matches_all_576_triage_combinations() {
         let mut count = 0;
-        for demand in [AttentionDemand::None, AttentionDemand::Question, AttentionDemand::Approval, AttentionDemand::Error] {
-            for activity in [AttentionActivity::Working, AttentionActivity::Stopped, AttentionActivity::Unknown] {
+        for demand in [
+            AttentionDemand::None,
+            AttentionDemand::Question,
+            AttentionDemand::Approval,
+            AttentionDemand::Error,
+        ] {
+            for activity in [
+                AttentionActivity::Working,
+                AttentionActivity::Stopped,
+                AttentionActivity::Unknown,
+            ] {
                 for completion in [AttentionCompletion::Reported, AttentionCompletion::None] {
                     for read in [AttentionRead::Read, AttentionRead::Unread] {
-                        for ownership in [AttentionOwnership::Owner, AttentionOwnership::Delegated, AttentionOwnership::Supervisor] {
-                            let axes = AttentionAxes { demand, activity, completion, read, ownership };
+                        for ownership in [
+                            AttentionOwnership::Owner,
+                            AttentionOwnership::Delegated,
+                            AttentionOwnership::Supervisor,
+                        ] {
+                            let axes = AttentionAxes {
+                                demand,
+                                activity,
+                                completion,
+                                read,
+                                ownership,
+                            };
                             for settled in [false, true] {
                                 for snoozed in [false, true] {
-                                    let expected = match (demand, ownership, activity, completion, read, settled || snoozed) {
-                                        (AttentionDemand::Question | AttentionDemand::Approval | AttentionDemand::Error, _, _, _, _, _) => AttentionGroup::NeedsYou,
-                                        (_, AttentionOwnership::Supervisor, AttentionActivity::Stopped | AttentionActivity::Unknown, _, _, _) => AttentionGroup::Seen,
-                                        (_, _, AttentionActivity::Working, _, _, _) => AttentionGroup::Working,
-                                        (_, _, _, AttentionCompletion::Reported, AttentionRead::Unread, false) => AttentionGroup::Unread,
+                                    let expected = match (
+                                        demand,
+                                        ownership,
+                                        activity,
+                                        completion,
+                                        read,
+                                        settled || snoozed,
+                                    ) {
+                                        (
+                                            AttentionDemand::Question
+                                            | AttentionDemand::Approval
+                                            | AttentionDemand::Error,
+                                            _,
+                                            _,
+                                            _,
+                                            _,
+                                            _,
+                                        ) => AttentionGroup::NeedsYou,
+                                        (
+                                            _,
+                                            AttentionOwnership::Supervisor,
+                                            AttentionActivity::Stopped | AttentionActivity::Unknown,
+                                            _,
+                                            _,
+                                            _,
+                                        ) => AttentionGroup::Seen,
+                                        (_, _, AttentionActivity::Working, _, _, _) => {
+                                            AttentionGroup::Working
+                                        }
+                                        (
+                                            _,
+                                            _,
+                                            _,
+                                            AttentionCompletion::Reported,
+                                            AttentionRead::Unread,
+                                            false,
+                                        ) => AttentionGroup::Unread,
                                         _ => AttentionGroup::Seen,
                                     };
-                                    assert_eq!(effective_attention_group(&axes, settled, snoozed), expected, "{axes:?}, {settled}, {snoozed}");
+                                    assert_eq!(
+                                        effective_attention_group(&axes, settled, snoozed),
+                                        expected,
+                                        "{axes:?}, {settled}, {snoozed}"
+                                    );
                                     count += 1;
                                 }
                             }
@@ -1007,13 +1092,24 @@ mod tests {
         for blocking in [false, true] {
             prompt.blocking = blocking;
             let axes = AttentionAxes {
-                demand: if prompt.blocking { AttentionDemand::Question } else { AttentionDemand::None },
+                demand: if prompt.blocking {
+                    AttentionDemand::Question
+                } else {
+                    AttentionDemand::None
+                },
                 activity: AttentionActivity::Stopped,
                 completion: AttentionCompletion::Reported,
                 read: AttentionRead::Unread,
                 ownership: AttentionOwnership::Owner,
             };
-            assert_eq!(effective_attention_group(&axes, false, false), if blocking { AttentionGroup::NeedsYou } else { AttentionGroup::Unread });
+            assert_eq!(
+                effective_attention_group(&axes, false, false),
+                if blocking {
+                    AttentionGroup::NeedsYou
+                } else {
+                    AttentionGroup::Unread
+                }
+            );
         }
     }
 
@@ -1021,14 +1117,20 @@ mod tests {
     fn legacy_prompt_defaults_and_secret_metadata_rejects_plaintext() {
         let prompt: PendingPrompt = serde_json::from_value(json!({
             "promptId": "p1", "kind": "question", "question": "Continue?", "options": []
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(prompt.origin, PromptOrigin::Screen);
         assert!(!prompt.blocking);
         assert_eq!(prompt.replace_key, None);
         assert_eq!(prompt.secret_meta, None);
-        for (origin, wire) in [(PromptOrigin::Screen, "screen"), (PromptOrigin::Hook, "hook"),
-            (PromptOrigin::Osc, "osc"), (PromptOrigin::WorkerBlocked, "workerBlocked"),
-            (PromptOrigin::InboxAsk, "inboxAsk"), (PromptOrigin::InboxSecret, "inboxSecret")] {
+        for (origin, wire) in [
+            (PromptOrigin::Screen, "screen"),
+            (PromptOrigin::Hook, "hook"),
+            (PromptOrigin::Osc, "osc"),
+            (PromptOrigin::WorkerBlocked, "workerBlocked"),
+            (PromptOrigin::InboxAsk, "inboxAsk"),
+            (PromptOrigin::InboxSecret, "inboxSecret"),
+        ] {
             assert_eq!(serde_json::to_value(origin).unwrap(), json!(wire));
         }
         let metadata = json!({ "name": "token", "ephemeralPubkeyB64": "public-a", "machineAttachPubkeyB64": "public-b" });
@@ -1066,25 +1168,39 @@ mod tests {
     #[test]
     fn session_triage_undo_round_trips_in_camel_case() {
         let data = SessionTriageUndo {
-            session_id: "mac:s1".into(), expected_episode: "episode-1".into(), expected_revision: 2,
-            previous_settled_at_ms: None, previous_snooze_until_ms: Some(30),
+            session_id: "mac:s1".into(),
+            expected_episode: "episode-1".into(),
+            expected_revision: 2,
+            previous_settled_at_ms: None,
+            previous_snooze_until_ms: Some(30),
         };
         let handle = UndoHandle::session_triage(&data);
         let value = serde_json::to_value(&handle).unwrap();
-        assert_eq!(value, json!({ "kind": "sessionTriage", "payload": {
-            "sessionId": "mac:s1", "expectedEpisode": "episode-1", "expectedRevision": 2,
-            "previousSettledAtMs": null, "previousSnoozeUntilMs": 30
-        }}));
+        assert_eq!(
+            value,
+            json!({ "kind": "sessionTriage", "payload": {
+                "sessionId": "mac:s1", "expectedEpisode": "episode-1", "expectedRevision": 2,
+                "previousSettledAtMs": null, "previousSnoozeUntilMs": 30
+            }})
+        );
         assert_eq!(serde_json::from_value::<UndoHandle>(value).unwrap(), handle);
         assert_eq!(handle.as_session_triage(), Some(data));
-        assert_eq!(UndoHandle {
-            kind: "restoreRule".into(),
-            payload: handle.payload.clone(),
-        }.as_session_triage(), None);
-        assert_eq!(UndoHandle {
-            kind: SESSION_TRIAGE_UNDO_KIND.into(),
-            payload: json!({}),
-        }.as_session_triage(), None);
+        assert_eq!(
+            UndoHandle {
+                kind: "restoreRule".into(),
+                payload: handle.payload.clone(),
+            }
+            .as_session_triage(),
+            None
+        );
+        assert_eq!(
+            UndoHandle {
+                kind: SESSION_TRIAGE_UNDO_KIND.into(),
+                payload: json!({}),
+            }
+            .as_session_triage(),
+            None
+        );
     }
 
     #[test]

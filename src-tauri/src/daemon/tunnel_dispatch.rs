@@ -98,7 +98,11 @@ impl TunnelPaths {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        Self { definitions, hosts, data }
+        Self {
+            definitions,
+            hosts,
+            data,
+        }
     }
 }
 
@@ -225,14 +229,18 @@ fn absorb(memory: &mut TunnelStore, disk: &TunnelStore) {
                     || (incoming.revision == existing.revision
                         && (existing.recorded_at_unix_ms.is_none()
                             || incoming.recorded_at_unix_ms.is_some_and(|stamp| {
-                                existing.recorded_at_unix_ms.is_some_and(|current| stamp >= current)
+                                existing
+                                    .recorded_at_unix_ms
+                                    .is_some_and(|current| stamp >= current)
                             })));
                 if take {
                     *existing = incoming.clone();
                 }
             }
             None => {
-                memory.host_identities.insert(host.clone(), incoming.clone());
+                memory
+                    .host_identities
+                    .insert(host.clone(), incoming.clone());
             }
         }
     }
@@ -277,7 +285,10 @@ impl Runtime {
             Arc::new(PsProcessIdentity),
         )?);
         let registry = registry.with_records(Arc::clone(&records));
-        Ok(Self { registry: Arc::new(registry), records })
+        Ok(Self {
+            registry: Arc::new(registry),
+            records,
+        })
     }
 }
 
@@ -292,7 +303,9 @@ impl TunnelDispatch {
         #[cfg(unix)]
         let registry = crate::ssh::tunnel::registry::TunnelRegistry::new(
             Arc::new(crate::ssh::tunnel::registry::ProcessSpawner),
-            crate::ssh::tunnel::argv::ConfigSource::Real, Arc::default(), Arc::clone(&clock),
+            crate::ssh::tunnel::argv::ConfigSource::Real,
+            Arc::default(),
+            Arc::clone(&clock),
         );
         #[cfg(windows)]
         let registry = ();
@@ -308,9 +321,15 @@ impl TunnelDispatch {
         spawner: Arc<dyn crate::ssh::tunnel::registry::TunnelSpawner>,
     ) -> Self {
         let registry = crate::ssh::tunnel::registry::TunnelRegistry::new(
-            spawner, crate::ssh::tunnel::argv::ConfigSource::Fixture { user: "", system: "" },
-            Arc::default(), Arc::clone(&clock),
-        ).with_runtime_dir(&paths.data.join("runtime"));
+            spawner,
+            crate::ssh::tunnel::argv::ConfigSource::Fixture {
+                user: "",
+                system: "",
+            },
+            Arc::default(),
+            Arc::clone(&clock),
+        )
+        .with_runtime_dir(&paths.data.join("runtime"));
         Self::build(paths, clock, registry)
     }
 
@@ -343,7 +362,11 @@ impl TunnelDispatch {
         Self {
             paths,
             clock,
-            memory: Arc::new(Mutex::new(Memory { store, definitions, definitions_revision })),
+            memory: Arc::new(Mutex::new(Memory {
+                store,
+                definitions,
+                definitions_revision,
+            })),
             drained: Arc::new(Mutex::new(HashMap::new())),
             background_stop,
             background_start: Mutex::new(Some(start)),
@@ -364,7 +387,11 @@ impl TunnelDispatch {
         Self {
             paths,
             clock,
-            memory: Arc::new(Mutex::new(Memory { store, definitions, definitions_revision })),
+            memory: Arc::new(Mutex::new(Memory {
+                store,
+                definitions,
+                definitions_revision,
+            })),
             drained: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -384,7 +411,9 @@ impl TunnelDispatch {
     }
 
     #[cfg(unix)]
-    pub fn records(&self) -> Result<Arc<crate::ssh::tunnel::runtime_records::RuntimeRecords>, IpcError> {
+    pub fn records(
+        &self,
+    ) -> Result<Arc<crate::ssh::tunnel::runtime_records::RuntimeRecords>, IpcError> {
         Ok(Arc::clone(&self.runtime()?.records))
     }
 
@@ -409,9 +438,13 @@ impl TunnelDispatch {
     pub fn start_background_tasks(self: &Arc<Self>) {
         #[cfg(unix)]
         {
-            let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
             let Some(runtime) = &self.runtime else { return };
-            let Some(mut stop) = self.background_start.lock().unwrap().take() else { return };
+            let Some(mut stop) = self.background_start.lock().unwrap().take() else {
+                return;
+            };
             let mut sweep_stop = stop.clone();
             let dispatch = Arc::downgrade(self);
             let sweep_registry = Arc::clone(&runtime.registry);
@@ -426,7 +459,9 @@ impl TunnelDispatch {
                         _ = sweep_stop.wait_for(|stopped| *stopped) => return,
                         _ = ticker.tick() => {}
                     }
-                    let Some(owner) = dispatch.upgrade() else { return };
+                    let Some(owner) = dispatch.upgrade() else {
+                        return;
+                    };
                     let first = std::mem::take(&mut boot);
                     // The sweep takes the sidecar flock with a bounded retry and
                     // reads start times through `ps`: never on a runtime worker.
@@ -472,7 +507,9 @@ impl TunnelDispatch {
                             _ = registry.wait_until_idle() => break,
                             _ = ticker.tick() => {}
                         }
-                        let Some(owner) = dispatch.upgrade() else { return };
+                        let Some(owner) = dispatch.upgrade() else {
+                            return;
+                        };
                         owner.observe_hosts().await;
                     }
                 }
@@ -532,7 +569,8 @@ impl TunnelDispatch {
     /// Returns true when it bumped the revision.
     #[cfg(unix)]
     async fn adopt_if_changed(&self, host: &crate::ssh::SshHost, record_missing: bool) -> bool {
-        self.adopt_if_changed_locked(host, record_missing, None).await
+        self.adopt_if_changed_locked(host, record_missing, None)
+            .await
     }
 
     // Ungated would name `registry`, `runtime_records` and the unix-only
@@ -619,7 +657,11 @@ impl TunnelDispatch {
             Err(error) => {
                 // Best effort: the in-memory bump still happens and the next lock
                 // holder re-persists `max(file, memory)`.
-                tracing::warn!(host = host_id, ?error, "Cannot lock the tunnel store to adopt a host");
+                tracing::warn!(
+                    host = host_id,
+                    ?error,
+                    "Cannot lock the tunnel store to adopt a host"
+                );
                 return self.bump_memory(host_id, identity, now);
             }
         };
@@ -638,7 +680,11 @@ impl TunnelDispatch {
         memory.store.stamp_identity(host_id, revision, now);
         if let Err(error) = lock.persist_authority(&memory.store, now) {
             // A failed repair is logged and never fails the call.
-            tracing::warn!(host = host_id, ?error, "Cannot persist the adopted host revision");
+            tracing::warn!(
+                host = host_id,
+                ?error,
+                "Cannot persist the adopted host revision"
+            );
         }
         revision
     }
@@ -747,7 +793,9 @@ impl TunnelDispatch {
         {
             match self.specs_save_unix(request).await {
                 Ok(definitions_revision) => DaemonResponse::SshTunnelSpecsSave {
-                    response: TunnelSpecsSaveResponse { definitions_revision },
+                    response: TunnelSpecsSaveResponse {
+                        definitions_revision,
+                    },
                 },
                 Err(error) => error_response(&error),
             }
@@ -836,11 +884,17 @@ impl TunnelDispatch {
         }
         let (host, strict) = match load_hosts_strict(&self.paths.hosts) {
             StrictHosts::Ok(hosts) => (
-                hosts.iter().find(|host| host.id == request.host_id).cloned(),
+                hosts
+                    .iter()
+                    .find(|host| host.id == request.host_id)
+                    .cloned(),
                 true,
             ),
             StrictHosts::Degraded(hosts) => (
-                hosts.iter().find(|host| host.id == request.host_id).cloned(),
+                hosts
+                    .iter()
+                    .find(|host| host.id == request.host_id)
+                    .cloned(),
                 false,
             ),
             StrictHosts::Absent | StrictHosts::WholeFileInvalid => (None, false),
@@ -903,7 +957,7 @@ impl TunnelDispatch {
                     IpcErrorCode::InvalidArgument,
                     "Exactly one of spec and specId is required",
                     "invalid_request",
-                ))
+                ));
             }
         };
         if saved {
@@ -912,7 +966,10 @@ impl TunnelDispatch {
         self.cache_specs(&request.host_id, &store);
         drop(lock);
         let view = self.runtime()?.registry.start(&host, spec, saved).await?;
-        Ok(TunnelStartResponse { view, accepted_revision })
+        Ok(TunnelStartResponse {
+            view,
+            accepted_revision,
+        })
     }
 
     /// Revision authority is `max(file, memory)`. The returned lock is held so the
@@ -941,7 +998,8 @@ impl TunnelDispatch {
             // failed is re-persisted before it answers. Best effort by contract:
             // a failed repair is logged and never fails the call.
             if healthy(&fresh)
-                && fresh.host_revision(&request.host_id) < memory.store.host_revision(&request.host_id)
+                && fresh.host_revision(&request.host_id)
+                    < memory.store.host_revision(&request.host_id)
             {
                 if let Err(error) = lock.persist_authority(&memory.store, now) {
                     tracing::warn!(?error, "Cannot re-persist the tunnel revision authority");
@@ -977,7 +1035,10 @@ impl TunnelDispatch {
                 self.adopt_if_changed(host, false).await;
             }
         }
-        let Snapshot { store, definitions_revision } = self.snapshot(&hosts, now)?;
+        let Snapshot {
+            store,
+            definitions_revision,
+        } = self.snapshot(&hosts, now)?;
         let views = registry.list(&store.hosts)?;
         // Report every host the daemon can still see, including one whose only
         // trace is the host file (a corrupt boot reads no host_revisions rows but
@@ -1055,7 +1116,10 @@ impl TunnelDispatch {
                 }
             }
         }
-        Ok(Snapshot { store: memory.store.clone(), definitions_revision: memory.definitions_revision })
+        Ok(Snapshot {
+            store: memory.store.clone(),
+            definitions_revision: memory.definitions_revision,
+        })
     }
 
     #[cfg(unix)]
@@ -1078,7 +1142,10 @@ impl TunnelDispatch {
                 .store
                 .host_revision(&request.host_id)
                 .max(fresh.host_revision(&request.host_id));
-            memory.store.host_revisions.insert(request.host_id.clone(), raised);
+            memory
+                .store
+                .host_revisions
+                .insert(request.host_id.clone(), raised);
             let revision = memory
                 .store
                 .bump_host_revision(&request.host_id, identity, now)?;
@@ -1203,11 +1270,11 @@ impl TunnelDispatch {
     fn cache_specs(&self, host_id: &str, store: &TunnelStore) {
         let mut memory = self.memory.lock().unwrap();
         if let Some(specs) = store.hosts.get(host_id) {
-            memory.definitions.insert(host_id.to_string(), specs.clone());
+            memory
+                .definitions
+                .insert(host_id.to_string(), specs.clone());
         }
-        memory.definitions_revision = memory
-            .definitions_revision
-            .max(store.definitions_revision);
+        memory.definitions_revision = memory.definitions_revision.max(store.definitions_revision);
     }
 
     /// Orderly exit: the daemon's shutdown path calls this beside the session
@@ -1233,7 +1300,9 @@ impl TunnelDispatch {
                         );
                     }
                 }
-                records.retire().map_err(|error| IpcError::internal(error.to_string()))
+                records
+                    .retire()
+                    .map_err(|error| IpcError::internal(error.to_string()))
             })
             .await;
             if let Err(error) = retired {

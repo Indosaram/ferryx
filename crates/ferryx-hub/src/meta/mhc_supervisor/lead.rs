@@ -53,7 +53,9 @@ impl LeadActivity for SqliteLeadActivity {
             return Ok(Some("pending approval"));
         }
         if self
-            .exists("SELECT EXISTS(SELECT 1 FROM supervisor_pending_wakes WHERE consumed_at IS NULL)")
+            .exists(
+                "SELECT EXISTS(SELECT 1 FROM supervisor_pending_wakes WHERE consumed_at IS NULL)",
+            )
             .await?
         {
             return Ok(Some("pending waking message"));

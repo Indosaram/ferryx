@@ -183,7 +183,11 @@ impl SnapshotSlot {
         if !self.is_stale() {
             return true;
         }
-        let builder = self.frame_builder.lock().as_ref().map(|builder| Arc::clone(&builder.0));
+        let builder = self
+            .frame_builder
+            .lock()
+            .as_ref()
+            .map(|builder| Arc::clone(&builder.0));
         builder.is_none_or(|builder| builder())
     }
 
@@ -224,7 +228,9 @@ impl SnapshotSlot {
         };
         // A frame older than the grid is not what the pane shows; acknowledging it would tell a
         // waiter the current content is on screen when it is not.
-        if !receipt.presented || receipt.render_deferred || receipt.render_suspended
+        if !receipt.presented
+            || receipt.render_deferred
+            || receipt.render_suspended
             || self.stale.load(Ordering::Acquire)
             || !self.is_attached_with_epoch(attachment_epoch)
             || current_frame.generation != generation
@@ -330,17 +336,38 @@ mod tests {
         slot.set_attached(true);
         presentations.borrow_and_update();
         let layout = SurfaceCompositionLayout {
-            cols: 80, rows: 24,
-            physical_bounds: PhysicalBounds { x: 0, y: 0, width: 800, height: 480 },
+            cols: 80,
+            rows: 24,
+            physical_bounds: PhysicalBounds {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 480,
+            },
         };
-        let bounds = LogicalBounds { x: 0.0, y: 0.0, width: 800.0, height: 480.0, scale_factor: 1.0 };
+        let bounds = LogicalBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 480.0,
+            scale_factor: 1.0,
+        };
         let generation = slot.publish(layout, bounds, mock_input(), None, None);
         slot.consume().expect("submitted frame");
         assert!(presentations.borrow().is_none());
         let mut receipt = NativeTerminalSurfaceReceipt {
-            presented: false, render_deferred: true, render_suspended: false, renderer_released: false,
-            cols: 80, rows: 24, rebuilt_rows: 0, reused_rows: 0,
-            cursor_col: 0, cursor_row: 0, cell_width_px: 10, cell_height_px: 20,
+            presented: false,
+            render_deferred: true,
+            render_suspended: false,
+            renderer_released: false,
+            cols: 80,
+            rows: 24,
+            rebuilt_rows: 0,
+            reused_rows: 0,
+            cursor_col: 0,
+            cursor_row: 0,
+            cell_width_px: 10,
+            cell_height_px: 20,
             effective_scale_factor: Some(1.0),
         };
         assert!(!slot.publish_presentation(generation, slot.current_epoch(), None, receipt));
@@ -348,8 +375,17 @@ mod tests {
         receipt.presented = true;
         receipt.render_deferred = false;
         assert!(slot.publish_presentation(generation, slot.current_epoch(), None, receipt));
-        assert!(presentations.has_changed().expect("actual completion notification"));
-        assert!(presentations.borrow_and_update().as_ref().expect("completion").receipt.presented);
+        assert!(presentations
+            .has_changed()
+            .expect("actual completion notification"));
+        assert!(
+            presentations
+                .borrow_and_update()
+                .as_ref()
+                .expect("completion")
+                .receipt
+                .presented
+        );
     }
 
     #[test]
@@ -401,20 +437,45 @@ mod tests {
         slot.set_attached(true);
         let mut presentations = slot.subscribe_presentations();
         let active = crate::daemon::protocol::PaneAttachTuple {
-            backend_session_id: "backend".into(), incarnation: Some("incarnation".into()),
-            daemon_epoch: "7".into(), frontend_session_id: "frontend".into(),
-            pane_identity: "pane".into(), binding_key: "binding".into(), attempt_generation: 3,
+            backend_session_id: "backend".into(),
+            incarnation: Some("incarnation".into()),
+            daemon_epoch: "7".into(),
+            frontend_session_id: "frontend".into(),
+            pane_identity: "pane".into(),
+            binding_key: "binding".into(),
+            attempt_generation: 3,
         };
         let layout = SurfaceCompositionLayout {
-            cols: 80, rows: 24,
-            physical_bounds: PhysicalBounds { x: 0, y: 0, width: 800, height: 480 },
+            cols: 80,
+            rows: 24,
+            physical_bounds: PhysicalBounds {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 480,
+            },
         };
-        let bounds = LogicalBounds { x: 0.0, y: 0.0, width: 800.0, height: 480.0, scale_factor: 1.0 };
+        let bounds = LogicalBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 480.0,
+            scale_factor: 1.0,
+        };
         let generation = slot.publish(layout, bounds, mock_input(), Some(active.clone()), None);
         let receipt = NativeTerminalSurfaceReceipt {
-            presented: true, render_deferred: false, render_suspended: false, renderer_released: false,
-            cols: 80, rows: 24, rebuilt_rows: 0, reused_rows: 0,
-            cursor_col: 0, cursor_row: 0, cell_width_px: 10, cell_height_px: 20,
+            presented: true,
+            render_deferred: false,
+            render_suspended: false,
+            renderer_released: false,
+            cols: 80,
+            rows: 24,
+            rebuilt_rows: 0,
+            reused_rows: 0,
+            cursor_col: 0,
+            cursor_row: 0,
+            cell_width_px: 10,
+            cell_height_px: 20,
             effective_scale_factor: Some(1.0),
         };
         for field in 0..7 {
@@ -429,14 +490,29 @@ mod tests {
                 6 => stale.attempt_generation = 4,
                 _ => unreachable!(),
             }
-            assert!(!slot.publish_presentation(generation, slot.current_epoch(), Some(&stale), receipt));
+            assert!(!slot.publish_presentation(
+                generation,
+                slot.current_epoch(),
+                Some(&stale),
+                receipt
+            ));
             assert!(presentations.borrow().is_none());
         }
-        assert!(slot.publish_presentation(generation, slot.current_epoch(), Some(&active), receipt));
+        assert!(slot.publish_presentation(
+            generation,
+            slot.current_epoch(),
+            Some(&active),
+            receipt
+        ));
         presentations.borrow_and_update();
         let mut stale = active.clone();
         stale.attempt_generation -= 1;
-        assert!(!slot.publish_presentation(generation, slot.current_epoch(), Some(&stale), receipt));
+        assert!(!slot.publish_presentation(
+            generation,
+            slot.current_epoch(),
+            Some(&stale),
+            receipt
+        ));
         assert!(!presentations.has_changed().unwrap());
         assert!(presentations.borrow().as_ref().unwrap().receipt.presented);
     }

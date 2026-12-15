@@ -381,7 +381,13 @@ fn missing_files_produce_structured_errors_instead_of_a_silent_false() {
     assert_eq!(details["reason"].as_str(), Some("missing"));
     assert_eq!(
         details["path"].as_str(),
-        Some(cwd.path().join("missing").join("app.rs").to_string_lossy().as_ref())
+        Some(
+            cwd.path()
+                .join("missing")
+                .join("app.rs")
+                .to_string_lossy()
+                .as_ref()
+        )
     );
 }
 
@@ -662,7 +668,11 @@ fn relative_token_resolves_inside_a_sibling_project_of_the_cwd() {
     let projects = temp.path().join("projects");
     let cwd = projects.join("ferryx");
     std::fs::create_dir_all(&cwd).unwrap();
-    let target = projects.join("video").join("launch").join("renders").join("v5.mp4");
+    let target = projects
+        .join("video")
+        .join("launch")
+        .join("renders")
+        .join("v5.mp4");
     touch(&target);
 
     let resolved = resolve_file_link("launch/renders/v5.mp4", Some(&cwd.to_string_lossy()), None);
@@ -675,13 +685,19 @@ fn relative_token_resolves_under_a_child_directory_or_an_ancestor_of_the_cwd() {
     let cwd = temp.path().join("repo");
     let child = cwd.join("ui").join("src").join("App.tsx");
     touch(&child);
-    assert_eq!(find_relative_near_cwd(&cwd, "src/App.tsx", None), Some(child));
+    assert_eq!(
+        find_relative_near_cwd(&cwd, "src/App.tsx", None),
+        Some(child)
+    );
 
     let nested = cwd.join("crates").join("core");
     std::fs::create_dir_all(&nested).unwrap();
     let at_root = cwd.join("docs").join("guide.md");
     touch(&at_root);
-    assert_eq!(find_relative_near_cwd(&nested, "docs/guide.md", None), Some(at_root));
+    assert_eq!(
+        find_relative_near_cwd(&nested, "docs/guide.md", None),
+        Some(at_root)
+    );
 }
 
 #[test]
@@ -724,12 +740,18 @@ fn near_search_skips_hidden_dirs_dot_segments_and_shallow_or_home_ancestors() {
     let in_home = home.join("project");
     std::fs::create_dir_all(&in_home).unwrap();
     touch(&temp.path().join("other").join("x.txt"));
-    assert_eq!(find_relative_near_cwd(&in_home, "other/x.txt", Some(&home)), None);
+    assert_eq!(
+        find_relative_near_cwd(&in_home, "other/x.txt", Some(&home)),
+        None
+    );
     assert_eq!(
         find_relative_near_cwd(&in_home, "other/x.txt", None),
         Some(temp.path().join("other").join("x.txt"))
     );
-    assert_eq!(find_relative_near_cwd(Path::new("/"), "etc/hosts", None), None);
+    assert_eq!(
+        find_relative_near_cwd(Path::new("/"), "etc/hosts", None),
+        None
+    );
 }
 
 // --- R3-RS-1: fetched remote cache files never launch through the OS opener ---
@@ -797,8 +819,13 @@ fn assert_not_launchable(result: Result<Option<String>, IpcError>, path: &str) {
 async fn system_open_refuses_fetched_launchers_from_a_remote_workspace() {
     let cache = fetched_cache();
     for remote in [
-        "/srv/run.bat", "/srv/run.command", "/srv/x.terminal", "/srv/setup.exe", "/srv/evil.py",
-        "/srv/main.rs", "/srv/x.rb",
+        "/srv/run.bat",
+        "/srv/run.command",
+        "/srv/x.terminal",
+        "/srv/setup.exe",
+        "/srv/evil.py",
+        "/srv/main.rs",
+        "/srv/x.rb",
     ] {
         let local = cache.fetch(remote);
         assert_not_launchable(
@@ -811,7 +838,13 @@ async fn system_open_refuses_fetched_launchers_from_a_remote_workspace() {
 #[tokio::test]
 async fn system_open_allows_fetched_passive_documents() {
     let cache = fetched_cache();
-    for remote in ["/srv/a.png", "/srv/doc.pdf", "/srv/notes.txt", "/srv/run.log", "/srv/README.md"] {
+    for remote in [
+        "/srv/a.png",
+        "/srv/doc.pdf",
+        "/srv/notes.txt",
+        "/srv/run.log",
+        "/srv/README.md",
+    ] {
         let local = cache.fetch(remote);
         admit(&cache, &local, Some("ssh-session"), EditorTarget::System)
             .await
@@ -823,7 +856,11 @@ async fn system_open_allows_fetched_passive_documents() {
 async fn editor_cli_targets_may_open_fetched_launchers() {
     let cache = fetched_cache();
     let local = cache.fetch("/srv/run.bat");
-    for editor in [EditorTarget::VsCode, EditorTarget::Cursor, EditorTarget::Zed] {
+    for editor in [
+        EditorTarget::VsCode,
+        EditorTarget::Cursor,
+        EditorTarget::Zed,
+    ] {
         admit(&cache, &local, Some("ssh-session"), editor)
             .await
             .unwrap_or_else(|error| panic!("{editor:?} must open the file as text: {error:?}"));
@@ -834,7 +871,10 @@ async fn editor_cli_targets_may_open_fetched_launchers() {
 async fn sessionless_system_open_refuses_fetched_launchers_but_not_local_files() {
     let cache = fetched_cache();
     let launcher = cache.fetch("/srv/run.command");
-    assert_not_launchable(admit(&cache, &launcher, None, EditorTarget::System).await, &launcher);
+    assert_not_launchable(
+        admit(&cache, &launcher, None, EditorTarget::System).await,
+        &launcher,
+    );
 
     let image = cache.fetch("/srv/a.png");
     admit(&cache, &image, None, EditorTarget::System)
@@ -843,8 +883,12 @@ async fn sessionless_system_open_refuses_fetched_launchers_but_not_local_files()
 
     let local_script = cache.outside_dir.join("build.command");
     std::fs::write(&local_script, b"echo local").unwrap();
-    admit(&cache, &local_script.to_string_lossy(), None, EditorTarget::System)
-        .await
-        .expect("a local file outside the remote cache is not this guard's business");
+    admit(
+        &cache,
+        &local_script.to_string_lossy(),
+        None,
+        EditorTarget::System,
+    )
+    .await
+    .expect("a local file outside the remote cache is not this guard's business");
 }
-

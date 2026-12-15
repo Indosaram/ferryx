@@ -74,7 +74,6 @@ pub fn parse_element_pick(json: &str) -> Result<ElementPick, String> {
     })
 }
 
-
 pub fn element_pick_to_design_snapshot(pick: &ElementPick, png: &[u8]) -> DesignModeSnapshot {
     let tag = pick
         .outer_html
@@ -293,10 +292,7 @@ pub fn parse_browser_highlight_callback(
     }
 
     let rect = callback.rect.ok_or_else(|| {
-        IpcError::new(
-            IpcErrorCode::ParseError,
-            "highlight callback missing rect",
-        )
+        IpcError::new(IpcErrorCode::ParseError, "highlight callback missing rect")
     })?;
 
     Ok(BrowserHighlightResult {

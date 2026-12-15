@@ -26,7 +26,8 @@ impl PlatformBook {
     pub(crate) fn record_probe(&mut self, entry: HostPlatformView) -> bool {
         if let Some(current) = self.map.get(&entry.host_id) {
             if entry.generation.0 < current.generation.0
-                || (entry.generation == current.generation && entry.updated_at_ms < current.updated_at_ms)
+                || (entry.generation == current.generation
+                    && entry.updated_at_ms < current.updated_at_ms)
                 || current == &entry
             {
                 return false;
@@ -37,7 +38,11 @@ impl PlatformBook {
     }
 
     pub(crate) fn seed_if_absent(&mut self, entry: HostPlatformView) -> bool {
-        if self.map.get(&entry.host_id).is_some_and(|current| current.generation.0 >= entry.generation.0) {
+        if self
+            .map
+            .get(&entry.host_id)
+            .is_some_and(|current| current.generation.0 >= entry.generation.0)
+        {
             return false;
         }
         self.map.insert(entry.host_id.clone(), entry);
@@ -45,7 +50,9 @@ impl PlatformBook {
     }
 
     pub(crate) fn get(&self, host_id: &str, generation: Epoch) -> Option<&HostPlatformView> {
-        self.map.get(host_id).filter(|entry| entry.generation == generation)
+        self.map
+            .get(host_id)
+            .filter(|entry| entry.generation == generation)
     }
 
     pub(crate) fn remove(&mut self, host_id: &str) {

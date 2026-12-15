@@ -69,7 +69,9 @@ impl DaemonSessionService {
                     terminal: false,
                 };
                 if let Some(metadata) = record.metadata {
-                    self.session_metadata.write().insert(id.to_owned(), metadata);
+                    self.session_metadata
+                        .write()
+                        .insert(id.to_owned(), metadata);
                 }
                 let (restore_cols, restore_rows) = (record.descriptor.cols, record.descriptor.rows);
                 if let Err(error) = self.terminal_service.remote().restore(record.descriptor) {
@@ -94,7 +96,11 @@ impl DaemonSessionService {
         id: &str,
         paired_hosts: &crate::paired_host::service::PairedHostService,
     ) -> Result<(), String> {
-        if self.session_router.find_legacy_peer_for_session(id).is_none() {
+        if self
+            .session_router
+            .find_legacy_peer_for_session(id)
+            .is_none()
+        {
             return Ok(());
         }
         let _recovery = self.session_router.recovery_lock.lock().await;
@@ -145,7 +151,11 @@ impl DaemonSessionService {
         id: &str,
         paired_hosts: &crate::paired_host::service::PairedHostService,
     ) -> Result<bool, String> {
-        if self.session_router.find_legacy_peer_for_session(id).is_none() {
+        if self
+            .session_router
+            .find_legacy_peer_for_session(id)
+            .is_none()
+        {
             return Ok(false);
         }
         let _recovery = self.session_router.recovery_lock.lock().await;
@@ -191,7 +201,11 @@ impl DaemonSessionService {
         };
 
         if !matches!(response, DaemonResponse::ReleaseRetainedSessionOk) {
-            tracing::debug!(session_id = id, ?response, "Predecessor declined cooperative retained session release");
+            tracing::debug!(
+                session_id = id,
+                ?response,
+                "Predecessor declined cooperative retained session release"
+            );
             return Ok(false);
         }
 
@@ -210,7 +224,10 @@ impl DaemonSessionService {
     ) -> usize {
         let mut drained = 0usize;
         let peers = self.session_router.legacy_peers();
-        let holding = peers.iter().filter(|peer| !peer.session_ids().is_empty()).count();
+        let holding = peers
+            .iter()
+            .filter(|peer| !peer.session_ids().is_empty())
+            .count();
         if holding >= 2 {
             tracing::warn!(
                 predecessors = holding,

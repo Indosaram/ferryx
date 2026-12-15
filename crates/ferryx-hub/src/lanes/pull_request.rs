@@ -167,10 +167,12 @@ pub async fn record(pool: &SqlitePool, pr: &LanePullRequest) -> Result<bool> {
 /// The eight columns [`LanePullRequest`] is built from, in select order.
 type LanePullRequestRow = (String, String, i64, String, String, String, String, String);
 
-const ONE_SQL: &str = "SELECT lane_key, repo, pr_number, state, url, title, head_branch, observed_at
+const ONE_SQL: &str =
+    "SELECT lane_key, repo, pr_number, state, url, title, head_branch, observed_at
    FROM lane_pull_requests WHERE lane_key = ?";
 
-const ALL_SQL: &str = "SELECT lane_key, repo, pr_number, state, url, title, head_branch, observed_at
+const ALL_SQL: &str =
+    "SELECT lane_key, repo, pr_number, state, url, title, head_branch, observed_at
    FROM lane_pull_requests ORDER BY lane_key";
 
 fn from_row(
@@ -401,17 +403,29 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         lane(&pool, "ledger").await;
         let first = pr("ledger", "open");
-        assert!(record(&pool, &first).await.unwrap(), "the first record inserts");
+        assert!(
+            record(&pool, &first).await.unwrap(),
+            "the first record inserts"
+        );
         // A later read that observed the same state: a different observation time, nothing else.
         let mut again = pr("ledger", "open");
         again.observed_at = "2026-11-15T06:00:00+00:00".to_string();
-        assert!(!record(&pool, &again).await.unwrap(), "identical state writes nothing");
+        assert!(
+            !record(&pool, &again).await.unwrap(),
+            "identical state writes nothing"
+        );
         let stored = for_lane(&pool, "ledger").await.unwrap().unwrap();
-        assert_eq!(stored.observed_at, first.observed_at, "observed_at is unchanged");
+        assert_eq!(
+            stored.observed_at, first.observed_at,
+            "observed_at is unchanged"
+        );
         // A change still lands, and stamps the read that saw it.
         let mut merged = pr("ledger", "merged");
         merged.observed_at = "2026-11-15T07:00:00+00:00".to_string();
-        assert!(record(&pool, &merged).await.unwrap(), "a new state is written");
+        assert!(
+            record(&pool, &merged).await.unwrap(),
+            "a new state is written"
+        );
         let stored = for_lane(&pool, "ledger").await.unwrap().unwrap();
         assert!(stored.is_merged());
         assert_eq!(stored.observed_at, "2026-11-15T07:00:00+00:00");
@@ -425,12 +439,26 @@ mod tests {
     #[tokio::test]
     async fn a_row_finds_its_lanes_pull_request_by_slug_and_by_path() {
         let pool = crate::storage::memory().await.unwrap();
-        insert_lane(&pool, "ledger", "Ledger", "lead", "/code/ledger", "file marker")
-            .await
-            .unwrap();
-        insert_lane(&pool, "other", "Other", "lead", "/code/other", "file marker")
-            .await
-            .unwrap();
+        insert_lane(
+            &pool,
+            "ledger",
+            "Ledger",
+            "lead",
+            "/code/ledger",
+            "file marker",
+        )
+        .await
+        .unwrap();
+        insert_lane(
+            &pool,
+            "other",
+            "Other",
+            "lead",
+            "/code/other",
+            "file marker",
+        )
+        .await
+        .unwrap();
         record(&pool, &pr("ledger", "merged")).await.unwrap();
 
         // (a) the managed-worktree row: `w:<ws>/<slug>` -> slug `ledger`.
@@ -447,7 +475,9 @@ mod tests {
         assert_eq!(by_path.lane_key, "ledger");
         // (c) a row naming neither a linked lane nor a claimed path.
         assert_eq!(
-            for_row(&pool, "p:ferryx/code/mine", "/code/mine").await.unwrap(),
+            for_row(&pool, "p:ferryx/code/mine", "/code/mine")
+                .await
+                .unwrap(),
             None
         );
 

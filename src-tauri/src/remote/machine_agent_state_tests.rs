@@ -142,7 +142,12 @@ impl Fixture {
     async fn close(mut self) {
         let sessions = self.host.terminal_service().list_sessions();
         for session_id in sessions {
-            match self.host.terminal_service().close_session(&session_id).await {
+            match self
+                .host
+                .terminal_service()
+                .close_session(&session_id)
+                .await
+            {
                 Ok(()) | Err(crate::terminal::PtyError::SessionNotFound(_)) => {}
                 Err(err) => panic!("fixture session close failed for {session_id}: {err:?}"),
             }
@@ -293,9 +298,12 @@ async fn machine_terminal_websocket_publishes_authoritative_agent_state_and_igno
             }
         };
 
-        let captured_initial: AgentState = tokio::time::timeout(Duration::from_secs(10), receive_initial)
-            .await
-            .map_err(|_| anyhow::anyhow!("timeout waiting for initial agent state via websocket"))??;
+        let captured_initial: AgentState =
+            tokio::time::timeout(Duration::from_secs(10), receive_initial)
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("timeout waiting for initial agent state via websocket")
+                })??;
 
         assert_eq!(captured_initial.session_id, proxy.id());
         assert_eq!(captured_initial.state, "working");
@@ -353,9 +361,12 @@ async fn machine_terminal_websocket_publishes_authoritative_agent_state_and_igno
             }
         };
 
-        let captured_rotated: AgentState = tokio::time::timeout(Duration::from_secs(10), receive_rotation)
-            .await
-            .map_err(|_| anyhow::anyhow!("timeout waiting for rotated agent state via websocket"))??;
+        let captured_rotated: AgentState =
+            tokio::time::timeout(Duration::from_secs(10), receive_rotation)
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("timeout waiting for rotated agent state via websocket")
+                })??;
 
         assert_eq!(captured_rotated.session_id, proxy.id());
         assert_eq!(captured_rotated.state, "waiting");
@@ -369,7 +380,12 @@ async fn machine_terminal_websocket_publishes_authoritative_agent_state_and_igno
         );
 
         let all_recorded = sink.snapshots();
-        assert_eq!(all_recorded.len(), 2, "sink must only receive the 2 own states, got: {:?}", all_recorded);
+        assert_eq!(
+            all_recorded.len(),
+            2,
+            "sink must only receive the 2 own states, got: {:?}",
+            all_recorded
+        );
         assert_eq!(
             all_recorded[0].provider_session.as_ref().unwrap().id,
             "initial-provider-id-42"
@@ -397,8 +413,14 @@ async fn machine_terminal_websocket_publishes_authoritative_agent_state_and_igno
             )
             .await
             .map_err(|e| anyhow::anyhow!("CloseSession error: {:?}", e))?;
-        assert!(matches!(close_res.result, OperationResult::CloseSession(())));
-        proxy.detach().await.map_err(|e| anyhow::anyhow!("detach error: {:?}", e))?;
+        assert!(matches!(
+            close_res.result,
+            OperationResult::CloseSession(())
+        ));
+        proxy
+            .detach()
+            .await
+            .map_err(|e| anyhow::anyhow!("detach error: {:?}", e))?;
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -594,7 +616,9 @@ async fn gateway_stop_for_a_paired_session_ref_is_forwarded_and_audited_once_und
         let (token, _) = auth
             .exchange_pairing_code(&pin, "phone")
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let device = auth.validate_token(&token).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let device = auth
+            .validate_token(&token)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         state.agent_control_policy.restrict_to([device.id.clone()]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -622,12 +646,29 @@ async fn gateway_stop_for_a_paired_session_ref_is_forwarded_and_audited_once_und
         server.abort();
         anyhow::ensure!(status == 200, "{status}: {body}");
         assert_eq!(body["receipt"]["stage"], "accepted", "{body}");
-        assert_eq!(body["receipt"]["target"]["hostId"], host_view.host_id, "the receipt names the paired host: {body}");
+        assert_eq!(
+            body["receipt"]["target"]["hostId"], host_view.host_id,
+            "the receipt names the paired host: {body}"
+        );
 
         let audit = state.agent_control_audit.recent();
-        assert_eq!(audit.len(), 1, "exactly one gateway-side audit line: {audit:?}");
-        assert_eq!((audit[0].op.as_str(), audit[0].device_id.as_str(), audit[0].code.as_str()), ("stop", device.id.as_str(), "OK"));
-        assert!(audit[0].request_id.is_some(), "a request id was minted before the forward");
+        assert_eq!(
+            audit.len(),
+            1,
+            "exactly one gateway-side audit line: {audit:?}"
+        );
+        assert_eq!(
+            (
+                audit[0].op.as_str(),
+                audit[0].device_id.as_str(),
+                audit[0].code.as_str()
+            ),
+            ("stop", device.id.as_str(), "OK")
+        );
+        assert!(
+            audit[0].request_id.is_some(),
+            "a request id was minted before the forward"
+        );
         let host_stops: Vec<_> = fixture
             .host_state
             .agent_control_audit
@@ -635,7 +676,11 @@ async fn gateway_stop_for_a_paired_session_ref_is_forwarded_and_audited_once_und
             .into_iter()
             .filter(|record| record.op == "stop")
             .collect();
-        assert_eq!(host_stops.len(), 1, "the paired host executed exactly one stop: {host_stops:?}");
+        assert_eq!(
+            host_stops.len(),
+            1,
+            "the paired host executed exactly one stop: {host_stops:?}"
+        );
         assert_eq!(
             host_stops[0].request_id, audit[0].request_id,
             "the id minted at the gateway is the id the host executed"
@@ -695,16 +740,26 @@ async fn loopback_fleet_lists_a_live_host_a_failure_and_a_stale_cache() {
             service: &fixture.paired_service,
         };
         let mut cache = std::collections::HashMap::new();
-        cache.insert("hung".into(), vec![serde_json::json!({"sessionId": "cached-before-hang"})]);
+        cache.insert(
+            "hung".into(),
+            vec![serde_json::json!({"sessionId": "cached-before-hang"})],
+        );
         let entries = ferryx_hub::fleet::list_hosts(
             &control,
-            &[host_view.host_id.clone(), "missing-host".into(), "hung".into()],
+            &[
+                host_view.host_id.clone(),
+                "missing-host".into(),
+                "hung".into(),
+            ],
             std::time::Duration::from_secs(5),
             &mut cache,
         )
         .await;
         assert!(
-            entries[0].sessions.iter().any(|entry| entry["sessionId"] == session.target.session_id),
+            entries[0]
+                .sessions
+                .iter()
+                .any(|entry| entry["sessionId"] == session.target.session_id),
             "live host lists the pane: {entries:?}"
         );
         assert!(entries[0].error.is_none());
@@ -734,14 +789,24 @@ async fn paired_machine_input_is_fenced_by_the_admitted_host_controller() {
         expected: &[u8],
     ) {
         let (_, mut output) = hub.subscribe(host_id).unwrap();
-        sessions.write_machine_input(id, generation, b"stty size\n").await.unwrap();
+        sessions
+            .write_machine_input(id, generation, b"stty size\n")
+            .await
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut bytes = Vec::new();
             loop {
                 bytes.extend_from_slice(&output.recv().await.unwrap().bytes);
-                if bytes.windows(expected.len()).any(|window| window == expected) { break; }
+                if bytes
+                    .windows(expected.len())
+                    .any(|window| window == expected)
+                {
+                    break;
+                }
             }
-        }).await.expect("host PTY must report the expected geometry");
+        })
+        .await
+        .expect("host PTY must report the expected geometry");
     }
 
     async fn output_barrier(
@@ -754,17 +819,28 @@ async fn paired_machine_input_is_fenced_by_the_admitted_host_controller() {
         let (_, mut output) = hub.subscribe(host_id).unwrap();
         let marker = uuid::Uuid::new_v4().simple().to_string();
         let (left, right) = marker.split_at(16);
-        sessions.write_machine_input(id, generation,
-            format!("printf '%s%s\\n' '{left}' '{right}'\n").as_bytes()).await.unwrap();
+        sessions
+            .write_machine_input(
+                id,
+                generation,
+                format!("printf '%s%s\\n' '{left}' '{right}'\n").as_bytes(),
+            )
+            .await
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut bytes = Vec::new();
             loop {
                 bytes.extend_from_slice(&output.recv().await.unwrap().bytes);
-                if bytes.windows(marker.len()).any(|window| window == marker.as_bytes()) {
+                if bytes
+                    .windows(marker.len())
+                    .any(|window| window == marker.as_bytes())
+                {
                     break;
                 }
             }
-        }).await.expect("host shell must execute the accepted input");
+        })
+        .await
+        .expect("host shell must execute the accepted input");
     }
 
     let root = tempfile::tempdir().unwrap();
@@ -925,7 +1001,9 @@ async fn paired_machine_input_is_fenced_by_the_admitted_host_controller() {
     }).catch_unwind().await;
     desktop.cleanup().await;
     fixture.close().await;
-    if let Err(panic) = outcome { std::panic::resume_unwind(panic); }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 struct LiveAndFakeHosts<'a> {
@@ -949,7 +1027,8 @@ impl ferryx_hub::agent_control::AgentControl for LiveAndFakeHosts<'_> {
         if host != self.live_host {
             return Err(ferryx_hub::HubError::message(format!("host {host} failed")));
         }
-        let request = crate::hub_runtime::to_agent_control_op(&op).map_err(ferryx_hub::HubError::message)?;
+        let request =
+            crate::hub_runtime::to_agent_control_op(&op).map_err(ferryx_hub::HubError::message)?;
         let response = self
             .client
             .execute(
@@ -957,14 +1036,19 @@ impl ferryx_hub::agent_control::AgentControl for LiveAndFakeHosts<'_> {
                 OperationRequest {
                     host_id: self.live_host.clone(),
                     generation: self.generation,
-                    operation: Operation::AgentControl { op: request, fence: None },
+                    operation: Operation::AgentControl {
+                        op: request,
+                        fence: None,
+                    },
                 },
             )
             .await
             .map_err(|error| ferryx_hub::HubError::message(format!("{error:?}")))?;
         match response.result {
             OperationResult::AgentControl(value) => Ok(value),
-            other => Err(ferryx_hub::HubError::message(format!("unexpected {other:?}"))),
+            other => Err(ferryx_hub::HubError::message(format!(
+                "unexpected {other:?}"
+            ))),
         }
     }
 }

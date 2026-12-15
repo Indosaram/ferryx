@@ -1,8 +1,8 @@
+use rusqlite::Connection;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
-use rusqlite::Connection;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 
@@ -251,7 +251,9 @@ pub fn init_schema(conn: &mut Connection, read_only: bool) -> Result<(), String>
         .map_err(|error| format!("Failed to create schema tables: {error}"))?;
 
         tx.pragma_update(None, "user_version", BASE_SCHEMA_VERSION)
-            .map_err(|error| format!("Failed to set user_version to {BASE_SCHEMA_VERSION}: {error}"))?;
+            .map_err(|error| {
+                format!("Failed to set user_version to {BASE_SCHEMA_VERSION}: {error}")
+            })?;
 
         tx.commit()
             .map_err(|error| format!("Failed to commit schema initialization: {error}"))?;
@@ -395,7 +397,9 @@ fn migrate_to_v4(conn: &mut Connection) -> Result<(), String> {
     )
     .map_err(|error| format!("Failed to apply v4 continuity migration: {error}"))?;
     tx.pragma_update(None, "user_version", CONTINUITY_SCHEMA_VERSION)
-        .map_err(|error| format!("Failed to set user_version to {CONTINUITY_SCHEMA_VERSION}: {error}"))?;
+        .map_err(|error| {
+            format!("Failed to set user_version to {CONTINUITY_SCHEMA_VERSION}: {error}")
+        })?;
     tx.commit()
         .map_err(|error| format!("Failed to commit v4 continuity migration: {error}"))
 }
@@ -440,7 +444,9 @@ fn migrate_to_v5(conn: &mut Connection) -> Result<(), String> {
     )
     .map_err(|error| format!("Failed to apply v5 browser sync migration: {error}"))?;
     tx.pragma_update(None, "user_version", BROWSER_SYNC_SCHEMA_VERSION)
-        .map_err(|error| format!("Failed to set user_version to {BROWSER_SYNC_SCHEMA_VERSION}: {error}"))?;
+        .map_err(|error| {
+            format!("Failed to set user_version to {BROWSER_SYNC_SCHEMA_VERSION}: {error}")
+        })?;
     tx.commit()
         .map_err(|error| format!("Failed to commit v5 browser sync migration: {error}"))
 }
@@ -484,10 +490,23 @@ mod tests {
             }
             init_schema(&mut conn, false).unwrap();
             init_schema(&mut conn, false).unwrap();
-            assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0)).unwrap(), CURRENT_SCHEMA_VERSION);
-            assert_eq!(conn.query_row("SELECT count(*) FROM continuity_pointers", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+            assert_eq!(
+                conn.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+                    .unwrap(),
+                CURRENT_SCHEMA_VERSION
+            );
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM continuity_pointers", [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
             let expected_users = if version == 0 { 0 } else { 1 };
-            assert_eq!(conn.query_row("SELECT count(*) FROM users", [], |row| row.get::<_, i64>(0)).unwrap(), expected_users);
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM users", [], |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                expected_users
+            );
         }
     }
 
@@ -500,7 +519,11 @@ mod tests {
                 migrate_to_v3(&mut conn).unwrap();
             }
             init_schema(&mut conn, true).unwrap();
-            assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0)).unwrap(), version);
+            assert_eq!(
+                conn.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+                    .unwrap(),
+                version
+            );
             assert!(!super::super::codec::table_exists(&conn, "continuity_pointers").unwrap());
             init_schema(&mut conn, false).unwrap();
             assert!(super::super::codec::table_exists(&conn, "continuity_pointers").unwrap());
@@ -523,16 +546,29 @@ mod tests {
         migrate_to_v3(&mut conn).unwrap();
         migrate_to_v4(&mut conn).unwrap();
         init_schema(&mut conn, false).unwrap();
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0)).unwrap(), 5);
-        assert_eq!(conn.query_row("SELECT count(*) FROM users", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM users", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
         conn.execute_batch(
             "INSERT INTO sync_accounts (user_id, key_id, seq) VALUES ('u', 'k', 1);
              INSERT INTO sync_records VALUES ('u', 'bookmarks', 'r', 1, 1, x'00', 1);
              INSERT INTO sync_devices VALUES ('u', 'd', 'Mac', 1, 1);
              DELETE FROM users WHERE user_id = 'u';",
-        ).unwrap();
+        )
+        .unwrap();
         for table in ["sync_accounts", "sync_records", "sync_devices"] {
-            let count: i64 = conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+            let count: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
             assert_eq!(count, 0, "{table} must cascade from users");
         }
     }
@@ -605,7 +641,10 @@ mod tests {
         match file.try_lock() {
             Ok(()) => {
                 println!("{}acquired", PROBE_SENTINEL);
-                assert_eq!(want, "acquired", "helper took the init lock while it was held");
+                assert_eq!(
+                    want, "acquired",
+                    "helper took the init lock while it was held"
+                );
             }
             Err(std::fs::TryLockError::WouldBlock) => {
                 println!("{}blocked", PROBE_SENTINEL);
@@ -685,7 +724,9 @@ mod tests {
             .expect("legacy row keeps its data and gains kind");
         assert_eq!(kind, "code");
         let requests: i64 = conn
-            .query_row("SELECT count(*) FROM machine_requests", [], |row| row.get(0))
+            .query_row("SELECT count(*) FROM machine_requests", [], |row| {
+                row.get(0)
+            })
             .expect("machine_requests table exists");
         assert_eq!(requests, 0);
     }
@@ -728,8 +769,10 @@ mod tests {
             .expect("version");
         assert_eq!(version, CURRENT_SCHEMA_VERSION);
         let count = |table: &str| -> i64 {
-            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))
-                .expect("count rows")
+            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .expect("count rows")
         };
         assert_eq!(count("users"), 1);
         assert_eq!(count("machines"), 1);
@@ -737,7 +780,9 @@ mod tests {
         assert_eq!(count("supervisor_leases"), 0);
         assert_eq!(count("supervisor_lease_fences"), 0);
         let epoch: i64 = conn
-            .query_row("SELECT epoch FROM supervisor_relay_epoch", [], |row| row.get(0))
+            .query_row("SELECT epoch FROM supervisor_relay_epoch", [], |row| {
+                row.get(0)
+            })
             .expect("relay epoch row");
         assert_eq!(epoch, 0);
         drop(conn);
@@ -766,7 +811,9 @@ mod tests {
         let (opened_tx, opened_rx) = mpsc::channel::<()>();
         let contender_path = path.clone();
         let contender = std::thread::spawn(move || {
-            attempting_tx.send(()).expect("contender announces its attempt");
+            attempting_tx
+                .send(())
+                .expect("contender announces its attempt");
             let conn = crate::account::store::store_sqlite::open_sqlite_connection(&contender_path)
                 .expect("contender opens the store once the init lock is released");
             let version: u32 = conn

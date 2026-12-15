@@ -36,9 +36,9 @@ impl BrowserLeaseFields {
                 .ok_or_else(|| format!("the driver claim answer has no `{key}`"))
         };
         let number = |key: &str| {
-            text(key)?
-                .parse::<u64>()
-                .map_err(|_| format!("the driver claim answer's `{key}` is not an unsigned integer"))
+            text(key)?.parse::<u64>().map_err(|_| {
+                format!("the driver claim answer's `{key}` is not an unsigned integer")
+            })
         };
         Ok(Self {
             lease_epoch: Some(number("leaseEpoch")?),
@@ -55,15 +55,23 @@ impl BrowserLeaseFields {
 /// `<runtime>/browser-driver-leases/<sha256(host)>/<browser>.json`, owner-only. A host id is
 /// `{origin}/host/{machine}`, so it names its directory by hash; a browser id that is not a
 /// plain token is refused so it cannot name a path outside that directory.
-pub fn lease_path(runtime_dir: &std::path::Path, host_id: &str, browser_id: &str) -> Result<std::path::PathBuf, String> {
+pub fn lease_path(
+    runtime_dir: &std::path::Path,
+    host_id: &str,
+    browser_id: &str,
+) -> Result<std::path::PathBuf, String> {
     use sha2::{Digest, Sha256};
     let plain = !browser_id.is_empty()
         && browser_id.len() <= 200
-        && browser_id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && browser_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         && browser_id != "."
         && browser_id != "..";
     if host_id.is_empty() || !plain {
-        return Err("a host id is required and a browser id must be a plain token ([A-Za-z0-9._-])".into());
+        return Err(
+            "a host id is required and a browser id must be a plain token ([A-Za-z0-9._-])".into(),
+        );
     }
     let host_dir: String = Sha256::digest(host_id.as_bytes())
         .iter()
@@ -187,8 +195,7 @@ pub async fn request_browser_daemon(
     match response {
         DaemonResponse::BrowserOk { result } => {
             let mut value = serde_json::json!({ "ok": true });
-            if let (Some(out), serde_json::Value::Object(fields)) =
-                (value.as_object_mut(), result)
+            if let (Some(out), serde_json::Value::Object(fields)) = (value.as_object_mut(), result)
             {
                 out.extend(fields);
             }
@@ -253,7 +260,9 @@ type Session = (
 );
 
 async fn open_session() -> Result<Session, String> {
-    let stream = connect_daemon().await.map_err(|(value, _)| value.to_string())?;
+    let stream = connect_daemon()
+        .await
+        .map_err(|(value, _)| value.to_string())?;
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
     exchange(
@@ -381,7 +390,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         remove_lease(&path).unwrap();
         remove_lease(&path).unwrap();
@@ -391,10 +403,20 @@ mod tests {
     #[test]
     fn a_partial_claim_or_a_path_like_id_is_refused() {
         let partial = serde_json::json!({ "leaseEpoch": "7", "deviceId": "dev-1" });
-        assert!(BrowserLeaseFields::from_claim(&partial).unwrap_err().contains("connectionId"));
+        assert!(BrowserLeaseFields::from_claim(&partial)
+            .unwrap_err()
+            .contains("connectionId"));
         let root = std::path::Path::new("/run");
-        for (host, browser) in [("host", "../b1"), ("host", "b/1"), ("host", ".."), ("", "b1")] {
-            assert!(lease_path(root, host, browser).is_err(), "{host:?} {browser:?}");
+        for (host, browser) in [
+            ("host", "../b1"),
+            ("host", "b/1"),
+            ("host", ".."),
+            ("", "b1"),
+        ] {
+            assert!(
+                lease_path(root, host, browser).is_err(),
+                "{host:?} {browser:?}"
+            );
         }
     }
 
@@ -407,10 +429,19 @@ mod tests {
         let path = lease_path(root, "https://relay.x/host/m-1", "b1").unwrap();
         assert_eq!(path.parent().unwrap().parent().unwrap(), leases);
         assert_eq!(path.file_name().unwrap(), "b1.json");
-        let dir = path.parent().unwrap().file_name().unwrap().to_str().unwrap();
+        let dir = path
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
         assert_eq!(dir.len(), 64);
         assert!(dir.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(path, lease_path(root, "https://relay.x/host/m-2", "b1").unwrap());
+        assert_ne!(
+            path,
+            lease_path(root, "https://relay.x/host/m-2", "b1").unwrap()
+        );
         let escaped = lease_path(root, "../../etc", "b1").unwrap();
         assert_eq!(escaped.parent().unwrap().parent().unwrap(), leases);
     }

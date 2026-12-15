@@ -37,7 +37,10 @@ pub fn auto_trust_enabled() -> bool {
 }
 
 pub fn auto_trust_enabled_from(value: Option<&str>) -> bool {
-    !matches!(value.map(str::trim), Some("0") | Some("false") | Some("off") | Some("no"))
+    !matches!(
+        value.map(str::trim),
+        Some("0") | Some("false") | Some("off") | Some("no")
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -128,7 +131,9 @@ impl DirectTrustStore {
     fn read(&self) -> Result<Disk, TrustError> {
         let bytes = match std::fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Disk::default()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Disk::default())
+            }
             Err(error) => return Err(TrustError::Io(error.to_string())),
         };
         let value: serde_json::Value =
@@ -142,7 +147,16 @@ impl DirectTrustStore {
                     peers: v1
                         .peers
                         .into_iter()
-                        .map(|(id, key)| (id, Pin { key, source: PinSource::Manual, epoch: None }))
+                        .map(|(id, key)| {
+                            (
+                                id,
+                                Pin {
+                                    key,
+                                    source: PinSource::Manual,
+                                    epoch: None,
+                                },
+                            )
+                        })
                         .collect(),
                     revoked: BTreeSet::new(),
                 })
@@ -163,7 +177,12 @@ impl DirectTrustStore {
     /// Explicitly (manually) trust `machine_id`. An existing different pin is only overwritten
     /// when `replace` is set (the user re-keyed that machine). An account-sourced pin with the
     /// same key is upgraded to manual. A manual provision clears a revocation tombstone.
-    pub fn provision(&self, machine_id: &str, public_key_b64: &str, replace: bool) -> Result<(), TrustError> {
+    pub fn provision(
+        &self,
+        machine_id: &str,
+        public_key_b64: &str,
+        replace: bool,
+    ) -> Result<(), TrustError> {
         validate_machine_id(machine_id)?;
         let key = STANDARD.encode(parse_verifying_key(public_key_b64)?.to_bytes());
         let _guard = WRITE_LOCK.lock();
@@ -176,11 +195,20 @@ impl DirectTrustStore {
             {
                 return Ok(())
             }
-            Some(existing) if existing.key != key && !replace => return Err(TrustError::PinConflict),
+            Some(existing) if existing.key != key && !replace => {
+                return Err(TrustError::PinConflict)
+            }
             _ => {}
         }
         disk.revoked.remove(machine_id);
-        disk.peers.insert(machine_id.to_owned(), Pin { key, source: PinSource::Manual, epoch: None });
+        disk.peers.insert(
+            machine_id.to_owned(),
+            Pin {
+                key,
+                source: PinSource::Manual,
+                epoch: None,
+            },
+        );
         self.write(&disk)
     }
 
@@ -202,7 +230,11 @@ impl DirectTrustStore {
         }
         match disk.peers.get(machine_id) {
             Some(existing) if existing.source == PinSource::Manual => {
-                return if existing.key == key { Ok(()) } else { Err(TrustError::ManualPinWins) };
+                return if existing.key == key {
+                    Ok(())
+                } else {
+                    Err(TrustError::ManualPinWins)
+                };
             }
             Some(existing) if existing.key == key => {
                 if existing.epoch.is_some_and(|known| known >= epoch) {
@@ -216,13 +248,22 @@ impl DirectTrustStore {
         }
         disk.peers.insert(
             machine_id.to_owned(),
-            Pin { key, source: PinSource::Account, epoch: Some(epoch) },
+            Pin {
+                key,
+                source: PinSource::Account,
+                epoch: Some(epoch),
+            },
         );
         self.write(&disk)
     }
 
     pub fn list(&self) -> Result<Vec<(String, String)>, TrustError> {
-        Ok(self.read()?.peers.into_iter().map(|(id, pin)| (id, pin.key)).collect())
+        Ok(self
+            .read()?
+            .peers
+            .into_iter()
+            .map(|(id, pin)| (id, pin.key))
+            .collect())
     }
 
     /// Removes trust and tombstones the id so account records cannot re-pin it;
@@ -346,9 +387,18 @@ mod tests {
     fn malformed_inputs_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let store = DirectTrustStore::at(dir.path());
-        assert_eq!(store.provision("", &key_b64(1), false), Err(TrustError::InvalidMachineId));
-        assert_eq!(store.provision("a/b", &key_b64(1), false), Err(TrustError::InvalidMachineId));
-        assert_eq!(store.provision("host", "not-base64!", false), Err(TrustError::InvalidKey));
+        assert_eq!(
+            store.provision("", &key_b64(1), false),
+            Err(TrustError::InvalidMachineId)
+        );
+        assert_eq!(
+            store.provision("a/b", &key_b64(1), false),
+            Err(TrustError::InvalidMachineId)
+        );
+        assert_eq!(
+            store.provision("host", "not-base64!", false),
+            Err(TrustError::InvalidKey)
+        );
         assert_eq!(
             store.provision("host", &STANDARD.encode([1u8; 31]), false),
             Err(TrustError::InvalidKey)
@@ -361,7 +411,10 @@ mod tests {
         let store = DirectTrustStore::at(dir.path());
         store.provision("host", &key_b64(1), false).unwrap();
         store.provision("host", &key_b64(1), false).unwrap();
-        assert_eq!(store.provision("host", &key_b64(2), false), Err(TrustError::PinConflict));
+        assert_eq!(
+            store.provision("host", &key_b64(2), false),
+            Err(TrustError::PinConflict)
+        );
         store.provision("host", &key_b64(2), true).unwrap();
         assert_eq!(
             store.trusted_key("host").unwrap(),
@@ -373,7 +426,10 @@ mod tests {
     fn unknown_version_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(TRUST_FILE), br#"{"version":3,"peers":{}}"#).unwrap();
-        assert_eq!(DirectTrustStore::at(dir.path()).trusted_key("h"), Err(TrustError::Corrupt));
+        assert_eq!(
+            DirectTrustStore::at(dir.path()).trusted_key("h"),
+            Err(TrustError::Corrupt)
+        );
     }
 
     #[test]
@@ -415,14 +471,22 @@ mod tests {
             store.provision_from_account("host", &key_b64(2), 100),
             Err(TrustError::ManualPinWins)
         );
-        assert_eq!(store.provision_from_account("host", &key_b64(1), 100), Ok(()));
+        assert_eq!(
+            store.provision_from_account("host", &key_b64(1), 100),
+            Ok(())
+        );
         assert_eq!(
             store.trusted_key("host").unwrap(),
             Some(parse_verifying_key(&key_b64(1)).unwrap())
         );
         // A manual provision over an account pin with a different key still needs --replace.
-        store.provision_from_account("other", &key_b64(3), 1).unwrap();
-        assert_eq!(store.provision("other", &key_b64(4), false), Err(TrustError::PinConflict));
+        store
+            .provision_from_account("other", &key_b64(3), 1)
+            .unwrap();
+        assert_eq!(
+            store.provision("other", &key_b64(4), false),
+            Err(TrustError::PinConflict)
+        );
         store.provision("other", &key_b64(3), false).unwrap();
         assert_eq!(
             store.provision_from_account("other", &key_b64(4), 2),
@@ -435,16 +499,28 @@ mod tests {
     fn account_key_change_needs_newer_epoch() {
         let dir = tempfile::tempdir().unwrap();
         let store = DirectTrustStore::at(dir.path());
-        store.provision_from_account("host", &key_b64(1), 5).unwrap();
-        assert_eq!(store.provision_from_account("host", &key_b64(2), 5), Err(TrustError::StaleEpoch));
-        assert_eq!(store.provision_from_account("host", &key_b64(2), 4), Err(TrustError::StaleEpoch));
+        store
+            .provision_from_account("host", &key_b64(1), 5)
+            .unwrap();
+        assert_eq!(
+            store.provision_from_account("host", &key_b64(2), 5),
+            Err(TrustError::StaleEpoch)
+        );
+        assert_eq!(
+            store.provision_from_account("host", &key_b64(2), 4),
+            Err(TrustError::StaleEpoch)
+        );
         assert_eq!(
             store.trusted_key("host").unwrap(),
             Some(parse_verifying_key(&key_b64(1)).unwrap())
         );
         // Same key at an older epoch is a no-op, not a downgrade.
-        store.provision_from_account("host", &key_b64(1), 3).unwrap();
-        store.provision_from_account("host", &key_b64(2), 6).unwrap();
+        store
+            .provision_from_account("host", &key_b64(1), 3)
+            .unwrap();
+        store
+            .provision_from_account("host", &key_b64(2), 6)
+            .unwrap();
         assert_eq!(
             store.trusted_key("host").unwrap(),
             Some(parse_verifying_key(&key_b64(2)).unwrap())
@@ -455,13 +531,21 @@ mod tests {
     fn revoked_peer_not_auto_repinned() {
         let dir = tempfile::tempdir().unwrap();
         let store = DirectTrustStore::at(dir.path());
-        store.provision_from_account("host", &key_b64(1), 1).unwrap();
+        store
+            .provision_from_account("host", &key_b64(1), 1)
+            .unwrap();
         assert!(store.revoke("host").unwrap());
-        assert_eq!(store.provision_from_account("host", &key_b64(1), 2), Err(TrustError::Revoked));
+        assert_eq!(
+            store.provision_from_account("host", &key_b64(1), 2),
+            Err(TrustError::Revoked)
+        );
         assert_eq!(store.trusted_key("host").unwrap(), None);
         // Revoking an id that was never pinned still tombstones it.
         assert!(!store.revoke("never").unwrap());
-        assert_eq!(store.provision_from_account("never", &key_b64(2), 1), Err(TrustError::Revoked));
+        assert_eq!(
+            store.provision_from_account("never", &key_b64(2), 1),
+            Err(TrustError::Revoked)
+        );
         // A manual provision clears the tombstone.
         store.provision("host", &key_b64(1), false).unwrap();
         assert!(store.trusted_key("host").unwrap().is_some());

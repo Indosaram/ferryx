@@ -94,7 +94,10 @@ pub fn render(
         lines.push(line);
     }
     if let Some(recommended) = recommendation {
-        lines.push(format!("Recommended: {}. {}", recommended.option, recommended.reason));
+        lines.push(format!(
+            "Recommended: {}. {}",
+            recommended.option, recommended.reason
+        ));
     }
     lines.join("\n")
 }
@@ -188,7 +191,9 @@ pub enum RecommendError {
     /// No open question with that id for this owner.
     NotFound,
     /// The option is not one of the question's (1-based).
-    OptionOutOfRange { options: usize },
+    OptionOutOfRange {
+        options: usize,
+    },
     /// The reason is empty, longer than one line or too long.
     Reason,
     Store(String),
@@ -258,9 +263,13 @@ pub async fn recommend(
     let options: Vec<QuestionOption> = serde_json::from_str(&options_json)
         .map_err(|error| RecommendError::Store(error.to_string()))?;
     if option == 0 || option > options.len() {
-        return Err(RecommendError::OptionOutOfRange { options: options.len() });
+        return Err(RecommendError::OptionOutOfRange {
+            options: options.len(),
+        });
     }
-    let index = i64::try_from(option).map_err(|_| RecommendError::OptionOutOfRange { options: options.len() })?;
+    let index = i64::try_from(option).map_err(|_| RecommendError::OptionOutOfRange {
+        options: options.len(),
+    })?;
     let changed = sqlx::query(
         "UPDATE supervisor_questions SET recommended_index = ?, recommendation_reason = ?
          WHERE question_id = ? AND owner_principal = ? AND status = 'open'",
@@ -276,13 +285,21 @@ pub async fn recommend(
     }
     let before = previous_index
         .zip(previous_reason)
-        .and_then(|(index, reason)| Some(Recommendation { option: usize::try_from(index).ok()?, reason }));
+        .and_then(|(index, reason)| {
+            Some(Recommendation {
+                option: usize::try_from(index).ok()?,
+                reason,
+            })
+        });
     let shown = render(question_id, &missing, &options, before.as_ref());
     let now = render(
         question_id,
         &missing,
         &options,
-        Some(&Recommendation { option, reason: reason.to_owned() }),
+        Some(&Recommendation {
+            option,
+            reason: reason.to_owned(),
+        }),
     );
     Ok((shown, now))
 }
@@ -352,7 +369,11 @@ pub async fn answer_question(
         .ok()
         .and_then(|number| number.checked_sub(1))
         .and_then(|index| options.get(index))
-        .or_else(|| options.iter().find(|option| option.name.eq_ignore_ascii_case(answer)))
+        .or_else(|| {
+            options
+                .iter()
+                .find(|option| option.name.eq_ignore_ascii_case(answer))
+        })
         .or_else(|| {
             answer
                 .split_whitespace()

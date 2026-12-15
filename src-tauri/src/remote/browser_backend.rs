@@ -125,7 +125,10 @@ impl RemoteBrowserError {
                 .unwrap_or_default()
                 .to_string()
         };
-        RemoteBrowserError::DialogBlocking { kind: field("type"), message: field("message") }
+        RemoteBrowserError::DialogBlocking {
+            kind: field("type"),
+            message: field("message"),
+        }
     }
 }
 
@@ -681,7 +684,9 @@ impl LocalIpcBrowserBackend {
                 .unwrap_or("Operation failed")
                 .to_string();
             return Err(match code {
-                "BROWSER_FORBIDDEN" | "BROWSER_CLI_UNAUTHORIZED" => RemoteBrowserError::Forbidden(msg),
+                "BROWSER_FORBIDDEN" | "BROWSER_CLI_UNAUTHORIZED" => {
+                    RemoteBrowserError::Forbidden(msg)
+                }
                 "BROWSER_NOT_FOUND" | "BROWSER_CLI_NOT_FOUND" => RemoteBrowserError::NotFound(msg),
                 "BROWSER_INVALID_REQUEST" | "BROWSER_CLI_REQUEST_INVALID" => {
                     RemoteBrowserError::InvalidRequest(msg)
@@ -1885,13 +1890,18 @@ impl InProcessBrowserServiceBackend {
         let device_id = paired_device_id(ctx)?;
         let broker = self.remote_service.driver_broker();
         let not_found = |e: crate::browser::security::BrowserError| match e {
-            crate::browser::security::BrowserError::NotFound(id) => RemoteBrowserError::NotFound(id),
+            crate::browser::security::BrowserError::NotFound(id) => {
+                RemoteBrowserError::NotFound(id)
+            }
             other => RemoteBrowserError::ExecutionFailed(other.to_string()),
         };
         if action == PairedDriverAction::Claim {
             let connection_id = format!("paired-{}", uuid::Uuid::new_v4());
             let state = self.manager.get_state(&ctx.browser_id).map_err(not_found)?;
-            let instance_id = self.manager.get_instance_id(&ctx.browser_id).map_err(not_found)?;
+            let instance_id = self
+                .manager
+                .get_instance_id(&ctx.browser_id)
+                .map_err(not_found)?;
             let lease = broker
                 .claim(
                     device_id,
@@ -1922,10 +1932,9 @@ impl InProcessBrowserServiceBackend {
         let value = if action == PairedDriverAction::Release {
             // The subscription is derived from the host-minted connection id, so only the
             // claimer can name it; releasing an already expired or reclaimed lease is a no-op.
-            if broker
-                .current_lease()
-                .is_some_and(|lease| lease.subscription_id == subscription_id && lease.device_id != device_id)
-            {
+            if broker.current_lease().is_some_and(|lease| {
+                lease.subscription_id == subscription_id && lease.device_id != device_id
+            }) {
                 return Err(RemoteBrowserError::Forbidden(
                     "the driver lease belongs to another device".into(),
                 ));
@@ -2193,13 +2202,11 @@ impl RemoteBrowserBackend for InProcessBrowserServiceBackend {
                         .get_state(&ctx.browser_id)
                         .map_err(|_e| RemoteBrowserError::NotFound(ctx.browser_id.clone()))?;
                     let (_, _, vp_rev) =
-                        self.manager
-                            .get_geometry(&ctx.browser_id)
-                            .map_err(|e| {
-                                RemoteBrowserError::ExecutionFailed(format!(
-                                    "viewport revision unavailable: {e}"
-                                ))
-                            })?;
+                        self.manager.get_geometry(&ctx.browser_id).map_err(|e| {
+                            RemoteBrowserError::ExecutionFailed(format!(
+                                "viewport revision unavailable: {e}"
+                            ))
+                        })?;
                     let val = serde_json::json!({
                         "browserId": state.browser_id,
                         "url": state.url,
@@ -2625,7 +2632,10 @@ pub mod tests {
     async fn in_process_navigate_fallback_rejects_local_file_url() {
         let manager = Arc::new(BrowserManager::new());
         let broker = Arc::new(crate::browser::remote_driver::RemoteDriverBroker::new());
-        let service = Arc::new(BrowserRemoteService::new((*manager).clone(), Arc::clone(&broker)));
+        let service = Arc::new(BrowserRemoteService::new(
+            (*manager).clone(),
+            Arc::clone(&broker),
+        ));
         let backend =
             InProcessBrowserServiceBackend::new(Arc::clone(&service), Arc::clone(&manager));
         let state = manager
@@ -2676,7 +2686,10 @@ pub mod tests {
     async fn in_process_mutation_requires_complete_fencing_tuple() {
         let manager = Arc::new(BrowserManager::new());
         let broker = Arc::new(crate::browser::remote_driver::RemoteDriverBroker::new());
-        let service = Arc::new(BrowserRemoteService::new((*manager).clone(), Arc::clone(&broker)));
+        let service = Arc::new(BrowserRemoteService::new(
+            (*manager).clone(),
+            Arc::clone(&broker),
+        ));
         let backend =
             InProcessBrowserServiceBackend::new(Arc::clone(&service), Arc::clone(&manager));
         let state = manager
@@ -2694,16 +2707,15 @@ pub mod tests {
         let lease = broker
             .claim("dev1", "conn1", "sub1", &state.browser_id, true)
             .unwrap();
-        let navigate = |lease_epoch: Option<String>, device_id: Option<String>| {
-            BrowserCommandContext {
+        let navigate =
+            |lease_epoch: Option<String>, device_id: Option<String>| BrowserCommandContext {
                 browser_id: state.browser_id.clone(),
                 command: "navigate".into(),
                 params: Some(serde_json::json!({ "url": "https://example.org/" })),
                 lease_epoch,
                 device_id,
                 ..Default::default()
-            }
-        };
+            };
         for ctx in [
             navigate(None, None),
             navigate(Some(lease.lease_epoch.to_string()), Some("dev1".into())),
@@ -2721,7 +2733,10 @@ pub mod tests {
     #[tokio::test]
     async fn local_ipc_token_missing_file_reads_empty() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read_local_ipc_token(&dir.path().join("absent.token")).await, "");
+        assert_eq!(
+            read_local_ipc_token(&dir.path().join("absent.token")).await,
+            ""
+        );
         let present = dir.path().join("browser.sock.token");
         std::fs::write(&present, "  tok-123\n").unwrap();
         assert_eq!(read_local_ipc_token(&present).await, "tok-123");
@@ -2807,7 +2822,10 @@ pub mod tests {
         assert_eq!(reason, None);
         let (available, reason) = local_ipc_availability(true, &absent);
         assert!(!available);
-        assert_eq!(reason, Some("GUI process not running or socket unconnected"));
+        assert_eq!(
+            reason,
+            Some("GUI process not running or socket unconnected")
+        );
         let (available, reason) = local_ipc_availability(true, "");
         assert!(!available);
         assert_eq!(reason, Some("Local IPC socket path empty"));
@@ -4051,8 +4069,8 @@ pub mod tests {
                     .await;
                 let mut header = [0u8; 5];
                 if reader.read_exact(&mut header).await.is_ok() {
-                    let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]])
-                        as usize;
+                    let len =
+                        u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
                     let mut payload = vec![0u8; len];
                     let _ = reader.read_exact(&mut payload).await;
                 }
@@ -4212,7 +4230,9 @@ pub mod tests {
             let _ = writer.write_all(&vec![b'a'; 200 * 1024]).await;
             let _ = writer.flush().await;
             let mut sink = [0u8; 64];
-            while matches!(tokio::io::AsyncReadExt::read(&mut reader, &mut sink).await, Ok(n) if n > 0) {}
+            while matches!(tokio::io::AsyncReadExt::read(&mut reader, &mut sink).await, Ok(n) if n > 0)
+            {
+            }
         });
         let backend = mock_backend(&sock).with_io_timeout(std::time::Duration::from_secs(30));
         let res = tokio::time::timeout(
@@ -4240,7 +4260,9 @@ pub mod tests {
         spawn_mock_gui(
             &sock,
             true,
-            Some(json_frame(&serde_json::json!({ "result": { "unexpected": 1 } }))),
+            Some(json_frame(
+                &serde_json::json!({ "result": { "unexpected": 1 } }),
+            )),
         );
         let res = mock_backend(&sock).list_sessions(&scope).await;
         assert!(
@@ -4270,7 +4292,9 @@ pub mod tests {
         spawn_mock_gui(
             &sock,
             true,
-            Some(json_frame(&serde_json::json!({ "result": { "error": "boom" } }))),
+            Some(json_frame(
+                &serde_json::json!({ "result": { "error": "boom" } }),
+            )),
         );
         let res = mock_backend(&sock)
             .get_state(
@@ -4300,9 +4324,7 @@ pub mod tests {
                 "type": "error", "code": "BROWSER_INVALID_REQUEST", "message": "bad",
             }))),
         );
-        let res = mock_backend(&sock)
-            .heartbeat_driver("d", "c", "s", 1)
-            .await;
+        let res = mock_backend(&sock).heartbeat_driver("d", "c", "s", 1).await;
         assert!(
             matches!(res, Err(RemoteBrowserError::InvalidRequest(_))),
             "got {res:?}"
@@ -4321,18 +4343,31 @@ pub mod tests {
         });
         let good_options = serde_json::json!({ "format": "jpeg" });
         let cases = [
-            ("missing", serde_json::json!({
-                "subscriptionId": "s", "options": good_options, "identity": identity })),
-            ("oversized", serde_json::json!({
+            (
+                "missing",
+                serde_json::json!({
+                "subscriptionId": "s", "options": good_options, "identity": identity }),
+            ),
+            (
+                "oversized",
+                serde_json::json!({
                 "subscriptionId": "s", "streamId": 4_294_967_296u64,
-                "options": good_options, "identity": identity })),
-            ("bad-options", serde_json::json!({
+                "options": good_options, "identity": identity }),
+            ),
+            (
+                "bad-options",
+                serde_json::json!({
                 "subscriptionId": "s", "streamId": 1,
-                "options": { "format": "bogus" }, "identity": identity })),
+                "options": { "format": "bogus" }, "identity": identity }),
+            ),
         ];
         for (name, result) in cases {
             let sock = dir.path().join(format!("b12-{name}.sock"));
-            spawn_mock_gui(&sock, true, Some(json_frame(&serde_json::json!({ "result": result }))));
+            spawn_mock_gui(
+                &sock,
+                true,
+                Some(json_frame(&serde_json::json!({ "result": result }))),
+            );
             let res = mock_backend(&sock)
                 .subscribe_viewer("b1", "d", "v", None)
                 .await;
@@ -4370,7 +4405,10 @@ pub mod tests {
     async fn in_process_claim_reports_busy_and_rate_limited() {
         let manager = Arc::new(BrowserManager::new());
         let broker = Arc::new(crate::browser::remote_driver::RemoteDriverBroker::new());
-        let service = Arc::new(BrowserRemoteService::new((*manager).clone(), Arc::clone(&broker)));
+        let service = Arc::new(BrowserRemoteService::new(
+            (*manager).clone(),
+            Arc::clone(&broker),
+        ));
         let backend =
             InProcessBrowserServiceBackend::new(Arc::clone(&service), Arc::clone(&manager));
         manager
@@ -4392,7 +4430,10 @@ pub mod tests {
         let busy = backend
             .claim_driver("b-claim", "dev2", "conn2", "sub2", 6)
             .await;
-        assert!(matches!(busy, Err(RemoteBrowserError::DriverBusy(_))), "got {busy:?}");
+        assert!(
+            matches!(busy, Err(RemoteBrowserError::DriverBusy(_))),
+            "got {busy:?}"
+        );
         // dev1 already used 1 of its 2 claims per second; the renewal is the 2nd, the next is over.
         backend
             .claim_driver("b-claim", "dev1", "conn1", "sub1", 5)
@@ -4511,18 +4552,29 @@ pub mod tests {
         }
         assert_eq!(claim["deviceId"], "machine-a");
 
-        let admitted = backend.execute_command(tuple_command("reload", &claim)).await;
-        assert!(admitted.is_ok(), "full tuple from a paired claim must be admitted: {admitted:?}");
+        let admitted = backend
+            .execute_command(tuple_command("reload", &claim))
+            .await;
+        assert!(
+            admitted.is_ok(),
+            "full tuple from a paired claim must be admitted: {admitted:?}"
+        );
 
         let mut partial = tuple_command("reload", &claim);
         partial.document_generation = None;
         let refused = backend.execute_command(partial).await;
-        assert!(matches!(refused, Err(RemoteBrowserError::Forbidden(_))), "got {refused:?}");
+        assert!(
+            matches!(refused, Err(RemoteBrowserError::Forbidden(_))),
+            "got {refused:?}"
+        );
 
         let mut other_device = tuple_command("reload", &claim);
         other_device.device_id = Some("machine-b".into());
         let refused = backend.execute_command(other_device).await;
-        assert!(matches!(refused, Err(RemoteBrowserError::Forbidden(_))), "got {refused:?}");
+        assert!(
+            matches!(refused, Err(RemoteBrowserError::Forbidden(_))),
+            "got {refused:?}"
+        );
     }
 
     /// 26b: desktop reclaim invalidates a paired lease, for commands and heartbeats alike.
@@ -4540,12 +4592,20 @@ pub mod tests {
             .await
             .expect("a live lease heartbeats");
         service.driver_broker().desktop_reclaim();
-        let command = backend.execute_command(tuple_command("reload", &claim)).await;
-        assert!(matches!(command, Err(RemoteBrowserError::Forbidden(_))), "got {command:?}");
+        let command = backend
+            .execute_command(tuple_command("reload", &claim))
+            .await;
+        assert!(
+            matches!(command, Err(RemoteBrowserError::Forbidden(_))),
+            "got {command:?}"
+        );
         let beat = backend
             .execute_command(tuple_command("driverHeartbeat", &claim))
             .await;
-        assert!(matches!(beat, Err(RemoteBrowserError::Forbidden(_))), "got {beat:?}");
+        assert!(
+            matches!(beat, Err(RemoteBrowserError::Forbidden(_))),
+            "got {beat:?}"
+        );
     }
 
     /// 26b: a second device is busy while the lease lives, a release frees it, and a release
@@ -4562,12 +4622,18 @@ pub mod tests {
         let busy = backend
             .execute_command(paired_call("driverClaim", "machine-b"))
             .await;
-        assert!(matches!(busy, Err(RemoteBrowserError::DriverBusy(_))), "got {busy:?}");
+        assert!(
+            matches!(busy, Err(RemoteBrowserError::DriverBusy(_))),
+            "got {busy:?}"
+        );
 
         let mut stolen = tuple_command("driverRelease", &claim);
         stolen.device_id = Some("machine-b".into());
         let refused = backend.execute_command(stolen).await;
-        assert!(matches!(refused, Err(RemoteBrowserError::Forbidden(_))), "got {refused:?}");
+        assert!(
+            matches!(refused, Err(RemoteBrowserError::Forbidden(_))),
+            "got {refused:?}"
+        );
 
         let released = backend
             .execute_command(tuple_command("driverRelease", &claim))
@@ -4582,7 +4648,10 @@ pub mod tests {
         let limited = backend
             .execute_command(paired_call("driverClaim", "machine-b"))
             .await;
-        assert!(matches!(limited, Err(RemoteBrowserError::RateLimited(_))), "got {limited:?}");
+        assert!(
+            matches!(limited, Err(RemoteBrowserError::RateLimited(_))),
+            "got {limited:?}"
+        );
     }
 
     /// D8: a daemon-hosted claim reads the browser's state first, so a browser the GUI does
@@ -4607,10 +4676,13 @@ pub mod tests {
                 if reader.read_exact(&mut hdr).await.is_err() {
                     continue;
                 }
-                let mut payload = vec![0u8; u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize];
+                let mut payload =
+                    vec![0u8; u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize];
                 let _ = reader.read_exact(&mut payload).await;
                 let op: serde_json::Value = serde_json::from_slice(&payload).unwrap();
-                seen_by_gui.lock().push(op["operation"].as_str().unwrap_or_default().to_string());
+                seen_by_gui
+                    .lock()
+                    .push(op["operation"].as_str().unwrap_or_default().to_string());
                 let answer = serde_json::to_vec(&serde_json::json!({
                     "code": "BROWSER_NOT_FOUND", "message": "no such browser"
                 }))
@@ -4622,7 +4694,8 @@ pub mod tests {
                 let _ = writer.flush().await;
             }
         });
-        let backend = LocalIpcBrowserBackend::new(sock_path.to_str().unwrap().to_string(), Some("t".into()));
+        let backend =
+            LocalIpcBrowserBackend::new(sock_path.to_str().unwrap().to_string(), Some("t".into()));
         let refused = backend
             .execute_command(BrowserCommandContext {
                 browser_id: "made-up".into(),
@@ -4631,8 +4704,15 @@ pub mod tests {
                 ..Default::default()
             })
             .await;
-        assert!(matches!(refused, Err(RemoteBrowserError::NotFound(_))), "got {refused:?}");
-        assert_eq!(*seen.lock(), vec!["getState".to_string()], "no ClaimDriver reached the GUI");
+        assert!(
+            matches!(refused, Err(RemoteBrowserError::NotFound(_))),
+            "got {refused:?}"
+        );
+        assert_eq!(
+            *seen.lock(),
+            vec!["getState".to_string()],
+            "no ClaimDriver reached the GUI"
+        );
     }
 
     /// 26b: a lease call without the caller's device id is refused before touching the broker.
@@ -4642,7 +4722,10 @@ pub mod tests {
         let mut call = paired_call("driverClaim", "");
         call.device_id = None;
         let refused = backend.execute_command(call).await;
-        assert!(matches!(refused, Err(RemoteBrowserError::InvalidRequest(_))), "got {refused:?}");
+        assert!(
+            matches!(refused, Err(RemoteBrowserError::InvalidRequest(_))),
+            "got {refused:?}"
+        );
         assert!(service.driver_broker().current_lease().is_none());
     }
 
@@ -4655,7 +4738,10 @@ pub mod tests {
     ) {
         let manager = Arc::new(BrowserManager::new());
         let broker = Arc::new(crate::browser::remote_driver::RemoteDriverBroker::new());
-        let service = Arc::new(BrowserRemoteService::new((*manager).clone(), Arc::clone(&broker)));
+        let service = Arc::new(BrowserRemoteService::new(
+            (*manager).clone(),
+            Arc::clone(&broker),
+        ));
         let backend =
             InProcessBrowserServiceBackend::new(Arc::clone(&service), Arc::clone(&manager));
         let state = manager
@@ -4670,7 +4756,9 @@ pub mod tests {
                 visible: Some(true),
             })
             .unwrap();
-        let lease = broker.claim("dev1", "conn1", "sub1", &state.browser_id, true).unwrap();
+        let lease = broker
+            .claim("dev1", "conn1", "sub1", &state.browser_id, true)
+            .unwrap();
         let browser_id = state.browser_id.clone();
         let desktop_epoch = service.desktop_epoch().to_string();
         let command = move |command: &str, instance: &str, generation: u64| BrowserCommandContext {
@@ -4693,12 +4781,20 @@ pub mod tests {
     async fn a_stale_instance_is_a_stale_identity() {
         let (backend, manager, state, command) = stale_fixture();
         for name in ["navigate", "getState"] {
-            let res = backend.execute_command(command(name, "recreated-tab", state.generation)).await;
-            assert!(matches!(res, Err(RemoteBrowserError::StaleIdentity(_))), "{name}: got {res:?}");
+            let res = backend
+                .execute_command(command(name, "recreated-tab", state.generation))
+                .await;
+            assert!(
+                matches!(res, Err(RemoteBrowserError::StaleIdentity(_))),
+                "{name}: got {res:?}"
+            );
         }
         assert_eq!(manager.get_state(&state.browser_id).unwrap().url, state.url);
         assert_eq!(
-            crate::remote::browser_ws::map_remote_browser_error(&RemoteBrowserError::StaleIdentity("x".into())).0,
+            crate::remote::browser_ws::map_remote_browser_error(
+                &RemoteBrowserError::StaleIdentity("x".into())
+            )
+            .0,
             "BROWSER_STALE_IDENTITY"
         );
     }
@@ -4710,12 +4806,20 @@ pub mod tests {
         let (backend, manager, state, command) = stale_fixture();
         let instance = manager.get_instance_id(&state.browser_id).unwrap();
         for name in ["navigate", "getState"] {
-            let res = backend.execute_command(command(name, &instance, state.generation + 1)).await;
-            assert!(matches!(res, Err(RemoteBrowserError::StaleGeneration(_))), "{name}: got {res:?}");
+            let res = backend
+                .execute_command(command(name, &instance, state.generation + 1))
+                .await;
+            assert!(
+                matches!(res, Err(RemoteBrowserError::StaleGeneration(_))),
+                "{name}: got {res:?}"
+            );
         }
         assert_eq!(manager.get_state(&state.browser_id).unwrap().url, state.url);
         let stale = RemoteBrowserError::StaleGeneration("x".into());
-        assert_eq!(crate::remote::browser_ws::map_remote_browser_error(&stale).0, "BROWSER_STALE_GENERATION");
+        assert_eq!(
+            crate::remote::browser_ws::map_remote_browser_error(&stale).0,
+            "BROWSER_STALE_GENERATION"
+        );
         assert!(matches!(
             typed_ipc_error("BROWSER_STALE_GENERATION", "m", None),
             RemoteBrowserError::StaleGeneration(_)
@@ -4729,7 +4833,10 @@ pub mod tests {
         let details = serde_json::json!({ "type": "confirm", "message": "Leave?" });
         assert_eq!(
             typed_ipc_error("BROWSER_DIALOG_BLOCKING", "m", Some(&details)),
-            RemoteBrowserError::DialogBlocking { kind: "confirm".into(), message: "Leave?".into() }
+            RemoteBrowserError::DialogBlocking {
+                kind: "confirm".into(),
+                message: "Leave?".into()
+            }
         );
     }
 }

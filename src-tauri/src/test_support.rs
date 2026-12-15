@@ -26,9 +26,14 @@ pub(crate) fn remote_helper_binary() -> PathBuf {
     let candidates: Vec<PathBuf> = cli_next_to_test(&exe)
         .and_then(|cli| cli.parent().map(|profile| profile.join(&name)))
         .into_iter()
-        .chain(std::env::var_os("CARGO_TARGET_DIR").map(|dir| PathBuf::from(dir).join("debug").join(&name)))
+        .chain(
+            std::env::var_os("CARGO_TARGET_DIR")
+                .map(|dir| PathBuf::from(dir).join("debug").join(&name)),
+        )
         .chain(std::iter::once(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../remote-helper/target/debug").join(&name),
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../remote-helper/target/debug")
+                .join(&name),
         ))
         .collect();
     let found = candidates.iter().find(|path| path.is_file()).unwrap_or_else(|| {
@@ -42,9 +47,13 @@ fn cli_next_to_test(exe: &Path) -> Option<PathBuf> {
     let profile = if dir.ends_with("deps") {
         dir.parent()?
     } else {
-        if !dir.ends_with("out") { return None; }
+        if !dir.ends_with("out") {
+            return None;
+        }
         let build = dir.ancestors().nth(3)?;
-        if !build.ends_with("build") { return None; }
+        if !build.ends_with("build") {
+            return None;
+        }
         build.parent()?
     };
     Some(profile.join(format!("ferryx-cli{}", std::env::consts::EXE_SUFFIX)))
@@ -122,12 +131,15 @@ pub(crate) fn highlight_moved_down(screen: &str, marker: char, rows: &[&str]) ->
 /// The screen a pane shows once `writes` reached it: each Down moves the highlight one frame on,
 /// each Up one back, within the frames `moved` draws (see [highlight_moved_down]).
 pub(crate) fn screen_after_moves(screen: &[u8], moved: &[Vec<u8>], writes: &[Vec<u8>]) -> Vec<u8> {
-    let row = writes.iter().fold(0usize, |row, write| match write.as_slice() {
-        b"\x1b[B" => (row + 1).min(moved.len()),
-        b"\x1b[A" => row.saturating_sub(1),
-        _ => row,
-    });
-    row.checked_sub(1).map_or_else(|| screen.to_vec(), |index| moved[index].clone())
+    let row = writes
+        .iter()
+        .fold(0usize, |row, write| match write.as_slice() {
+            b"\x1b[B" => (row + 1).min(moved.len()),
+            b"\x1b[A" => row.saturating_sub(1),
+            _ => row,
+        });
+    row.checked_sub(1)
+        .map_or_else(|| screen.to_vec(), |index| moved[index].clone())
 }
 
 /// The hub sequence a fake pane's history ends at once `writes` reached it. A live pane's output
@@ -153,17 +165,26 @@ mod tests {
 
     #[test]
     fn cargo_build_tree_does_not_treat_the_fingerprint_as_a_profile() {
-        assert_layout("shared/triple/debug/build/ferryx/3c561bacd2034271/out/tests", "shared/triple/debug");
+        assert_layout(
+            "shared/triple/debug/build/ferryx/3c561bacd2034271/out/tests",
+            "shared/triple/debug",
+        );
     }
 
     #[test]
     fn explicit_target_does_not_nest_or_rebuild_as_host() {
-        assert_layout("target/aarch64-apple-darwin/debug/deps/tests", "target/aarch64-apple-darwin/debug");
+        assert_layout(
+            "target/aarch64-apple-darwin/debug/deps/tests",
+            "target/aarch64-apple-darwin/debug",
+        );
     }
 
     #[test]
     fn explicit_release_preserves_profile_and_binary_location() {
-        assert_layout("shared/aarch64-apple-darwin/release/deps/tests", "shared/aarch64-apple-darwin/release");
+        assert_layout(
+            "shared/aarch64-apple-darwin/release/deps/tests",
+            "shared/aarch64-apple-darwin/release",
+        );
     }
 
     #[test]

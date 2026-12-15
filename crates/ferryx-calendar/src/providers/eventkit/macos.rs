@@ -32,7 +32,8 @@ const STATUS_FULL_ACCESS: isize = 3;
 const DENIED: &str = "Ferryx may not read your calendars: allow it in System Settings > Privacy & Security > Calendars (full access), then try again";
 
 fn class(name: &std::ffi::CStr) -> Result<&'static AnyClass> {
-    AnyClass::get(name).ok_or_else(|| CalendarError::Unavailable("EventKit is not available on this Mac".into()))
+    AnyClass::get(name)
+        .ok_or_else(|| CalendarError::Unavailable("EventKit is not available on this Mac".into()))
 }
 
 fn store() -> Result<Retained<AnyObject>> {
@@ -48,14 +49,19 @@ fn status() -> Result<isize> {
 
 fn ask(store: &AnyObject) -> Result<bool> {
     let (tx, rx) = mpsc::channel::<bool>();
-    let block: RcBlock<dyn Fn(Bool, *mut AnyObject)> = RcBlock::new(move |granted: Bool, _error: *mut AnyObject| {
-        let _ = tx.send(granted.as_bool());
-    });
-    let modern: Bool = unsafe { msg_send![store, respondsToSelector: sel!(requestFullAccessToEventsWithCompletion:)] };
+    let block: RcBlock<dyn Fn(Bool, *mut AnyObject)> =
+        RcBlock::new(move |granted: Bool, _error: *mut AnyObject| {
+            let _ = tx.send(granted.as_bool());
+        });
+    let modern: Bool = unsafe {
+        msg_send![store, respondsToSelector: sel!(requestFullAccessToEventsWithCompletion:)]
+    };
     if modern.as_bool() {
         let _: () = unsafe { msg_send![store, requestFullAccessToEventsWithCompletion: &*block] };
     } else {
-        let _: () = unsafe { msg_send![store, requestAccessToEntityType: ENTITY_EVENT, completion: &*block] };
+        let _: () = unsafe {
+            msg_send![store, requestAccessToEntityType: ENTITY_EVENT, completion: &*block]
+        };
     }
     rx.recv_timeout(Duration::from_secs(300))
         .map_err(|_| CalendarError::Auth("the calendar access prompt was not answered".into()))
@@ -76,7 +82,9 @@ fn ensure_access(store: &AnyObject) -> Result<()> {
     }
 }
 
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|error| CalendarError::Io(format!("the EventKit worker failed: {error}")))?
@@ -89,14 +97,16 @@ fn string(object: Option<Retained<NSString>>) -> Option<String> {
 fn date(at: DateTime<Utc>) -> Result<Retained<AnyObject>> {
     let cls = class(c"NSDate")?;
     let seconds = at.timestamp() as f64 + f64::from(at.timestamp_subsec_millis()) / 1000.0;
-    let date: Option<Retained<AnyObject>> = unsafe { msg_send![cls, dateWithTimeIntervalSince1970: seconds] };
+    let date: Option<Retained<AnyObject>> =
+        unsafe { msg_send![cls, dateWithTimeIntervalSince1970: seconds] };
     date.ok_or_else(|| CalendarError::Io("NSDate returned nothing".into()))
 }
 
 fn from_date(object: Option<Retained<AnyObject>>) -> Option<DateTime<Utc>> {
     let object = object?;
     let seconds: f64 = unsafe { msg_send![&*object, timeIntervalSince1970] };
-    Utc.timestamp_millis_opt((seconds * 1000.0).round() as i64).single()
+    Utc.timestamp_millis_opt((seconds * 1000.0).round() as i64)
+        .single()
 }
 
 fn event_of(connection_id: &str, event: &AnyObject) -> Option<CalendarEvent> {
@@ -129,16 +139,19 @@ fn selected_calendars(store: &AnyObject, ids: &[String]) -> Result<Option<Retain
     if ids.is_empty() {
         return Ok(None);
     }
-    let all: Option<Retained<AnyObject>> = unsafe { msg_send![store, calendarsForEntityType: ENTITY_EVENT] };
+    let all: Option<Retained<AnyObject>> =
+        unsafe { msg_send![store, calendarsForEntityType: ENTITY_EVENT] };
     let Some(all) = all else {
         return Ok(None);
     };
     let count: usize = unsafe { msg_send![&*all, count] };
     let array_class = class(c"NSMutableArray")?;
     let chosen: Option<Retained<AnyObject>> = unsafe { msg_send![array_class, array] };
-    let chosen = chosen.ok_or_else(|| CalendarError::Io("NSMutableArray returned nothing".into()))?;
+    let chosen =
+        chosen.ok_or_else(|| CalendarError::Io("NSMutableArray returned nothing".into()))?;
     for index in 0..count {
-        let calendar: Option<Retained<AnyObject>> = unsafe { msg_send![&*all, objectAtIndex: index] };
+        let calendar: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*all, objectAtIndex: index] };
         let Some(calendar) = calendar else { continue };
         let id = string(unsafe { msg_send![&*calendar, calendarIdentifier] }).unwrap_or_default();
         if ids.iter().any(|wanted| *wanted == id) {
@@ -156,8 +169,13 @@ pub(super) async fn request_access() -> Result<()> {
     .await
 }
 
-pub(super) async fn list_events(connection_id: &str, calendars: &[String], window: &TimeWindow) -> Result<Vec<CalendarEvent>> {
-    let (connection_id, calendars, window) = (connection_id.to_owned(), calendars.to_vec(), *window);
+pub(super) async fn list_events(
+    connection_id: &str,
+    calendars: &[String],
+    window: &TimeWindow,
+) -> Result<Vec<CalendarEvent>> {
+    let (connection_id, calendars, window) =
+        (connection_id.to_owned(), calendars.to_vec(), *window);
     blocking(move || {
         let store = store()?;
         ensure_access(&store)?;
@@ -186,13 +204,23 @@ pub(super) async fn list_events(connection_id: &str, calendars: &[String], windo
     .await
 }
 
-pub(super) async fn save_event(connection_id: &str, event_id: Option<&str>, draft: &EventDraft) -> Result<CalendarEvent> {
-    let (connection_id, event_id, draft) = (connection_id.to_owned(), event_id.map(str::to_owned), draft.clone());
+pub(super) async fn save_event(
+    connection_id: &str,
+    event_id: Option<&str>,
+    draft: &EventDraft,
+) -> Result<CalendarEvent> {
+    let (connection_id, event_id, draft) = (
+        connection_id.to_owned(),
+        event_id.map(str::to_owned),
+        draft.clone(),
+    );
     blocking(move || {
         let store = store()?;
         ensure_access(&store)?;
         let event: Option<Retained<AnyObject>> = match &event_id {
-            Some(id) => unsafe { msg_send![&*store, eventWithIdentifier: &*NSString::from_str(id)] },
+            Some(id) => unsafe {
+                msg_send![&*store, eventWithIdentifier: &*NSString::from_str(id)]
+            },
             None => {
                 let cls = class(c"EKEvent")?;
                 unsafe { msg_send![cls, eventWithEventStore: &*store] }
@@ -200,8 +228,12 @@ pub(super) async fn save_event(connection_id: &str, event_id: Option<&str>, draf
         };
         let event = event.ok_or_else(|| CalendarError::Invalid("no such Calendar event".into()))?;
         let calendar: Option<Retained<AnyObject>> = match &draft.calendar_id {
-            Some(id) => unsafe { msg_send![&*store, calendarWithIdentifier: &*NSString::from_str(id)] },
-            None if event_id.is_none() => unsafe { msg_send![&*store, defaultCalendarForNewEvents] },
+            Some(id) => unsafe {
+                msg_send![&*store, calendarWithIdentifier: &*NSString::from_str(id)]
+            },
+            None if event_id.is_none() => unsafe {
+                msg_send![&*store, defaultCalendarForNewEvents]
+            },
             None => None,
         };
         let start = date(draft.start)?;
@@ -222,11 +254,17 @@ pub(super) async fn save_event(connection_id: &str, event_id: Option<&str>, draf
             }
         }
         let mut error: *mut AnyObject = std::ptr::null_mut();
-        let saved: Bool = unsafe { msg_send![&*store, saveEvent: &*event, span: SPAN_THIS_EVENT, error: &mut error] };
+        let saved: Bool = unsafe {
+            msg_send![&*store, saveEvent: &*event, span: SPAN_THIS_EVENT, error: &mut error]
+        };
         if !saved.as_bool() {
-            return Err(CalendarError::Io(format!("Calendar refused the event{}", describe(error))));
+            return Err(CalendarError::Io(format!(
+                "Calendar refused the event{}",
+                describe(error)
+            )));
         }
-        event_of(&connection_id, &event).ok_or_else(|| CalendarError::Io("the saved event has no identifier".into()))
+        event_of(&connection_id, &event)
+            .ok_or_else(|| CalendarError::Io("the saved event has no identifier".into()))
     })
     .await
 }
@@ -240,11 +278,16 @@ pub(super) async fn delete_event(event_id: &str) -> Result<()> {
             unsafe { msg_send![&*store, eventWithIdentifier: &*NSString::from_str(&event_id)] };
         let event = event.ok_or_else(|| CalendarError::Invalid("no such Calendar event".into()))?;
         let mut error: *mut AnyObject = std::ptr::null_mut();
-        let removed: Bool = unsafe { msg_send![&*store, removeEvent: &*event, span: SPAN_THIS_EVENT, error: &mut error] };
+        let removed: Bool = unsafe {
+            msg_send![&*store, removeEvent: &*event, span: SPAN_THIS_EVENT, error: &mut error]
+        };
         if removed.as_bool() {
             Ok(())
         } else {
-            Err(CalendarError::Io(format!("Calendar refused the removal{}", describe(error))))
+            Err(CalendarError::Io(format!(
+                "Calendar refused the removal{}",
+                describe(error)
+            )))
         }
     })
     .await
@@ -256,5 +299,7 @@ fn describe(error: *mut AnyObject) -> String {
         return String::new();
     }
     let text: Option<Retained<NSString>> = unsafe { msg_send![&*error, localizedDescription] };
-    string(text).map(|text| format!(": {text}")).unwrap_or_default()
+    string(text)
+        .map(|text| format!(": {text}"))
+        .unwrap_or_default()
 }

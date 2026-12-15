@@ -527,7 +527,10 @@ pub fn render_posix_shim(bypass_log: &str) -> String {
 /// The Windows `cmd` shim (`<data>/shims/git.cmd`), with CRLF line endings.
 pub fn render_windows_cmd_shim(bypass_log: &str) -> String {
     let body = CMD_BODY.replace("@LOG@", &bypass_log.replace('%', "%%"));
-    let text = format!("@echo off\n{}rem ferryx-git-shim: {WINDOWS_CMD_SHIM_NAME}\n{body}", cmd_marker().replace("\r\n", "\n"));
+    let text = format!(
+        "@echo off\n{}rem ferryx-git-shim: {WINDOWS_CMD_SHIM_NAME}\n{body}",
+        cmd_marker().replace("\r\n", "\n")
+    );
     text.lines().map(|line| format!("{line}\r\n")).collect()
 }
 
@@ -612,7 +615,15 @@ mod tests {
         assert!(script.starts_with(&format!("#!/bin/sh\n{SCRIPT_MARKER}")));
         assert!(is_ferryx_shim(&script));
         assert!(script.contains("ferryx_log='/run/ferryx/git-guard-bypass.log'\n"));
-        for bashism in ["[[", "declare ", "local ", "=(", "BASH_SOURCE", "$'", "function "] {
+        for bashism in [
+            "[[",
+            "declare ",
+            "local ",
+            "=(",
+            "BASH_SOURCE",
+            "$'",
+            "function ",
+        ] {
             assert!(!script.contains(bashism), "uses {bashism}");
         }
     }
@@ -621,7 +632,8 @@ mod tests {
     fn log_paths_are_quoted_for_each_shell() {
         assert!(render_posix_shim("/tmp/it's/log").contains(r"ferryx_log='/tmp/it'\''s/log'"));
         assert!(render_windows_ps1_shim(r"C:\it's\log").contains(r"$ferryxLog = 'C:\it''s\log'"));
-        assert!(render_windows_cmd_shim(r"C:\100%\log").contains(r#"set "FERRYX_SHIM_LOG=C:\100%%\log""#));
+        assert!(render_windows_cmd_shim(r"C:\100%\log")
+            .contains(r#"set "FERRYX_SHIM_LOG=C:\100%%\log""#));
         assert!(render_posix_shim("").contains("ferryx_log=''\n"));
     }
 
@@ -629,7 +641,10 @@ mod tests {
     fn windows_shims_are_marked_and_cmd_uses_crlf() {
         let cmd = render_windows_cmd_shim(r"C:\Ferryx\git-guard-bypass.log");
         assert!(cmd.starts_with("@echo off\r\nrem installed by ferryx\r\n"));
-        assert!(!cmd.replace("\r\n", "").contains('\n'), "bare LF in git.cmd");
+        assert!(
+            !cmd.replace("\r\n", "").contains('\n'),
+            "bare LF in git.cmd"
+        );
         assert!(is_ferryx_shim(&cmd));
         let ps1 = render_windows_ps1_shim(r"C:\Ferryx\git-guard-bypass.log");
         assert!(ps1.starts_with(SCRIPT_MARKER));
@@ -639,7 +654,12 @@ mod tests {
 
     #[test]
     fn each_platform_gets_its_own_files() {
-        let names = |windows| render_git_shims("", windows).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        let names = |windows| {
+            render_git_shims("", windows)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(names(false), vec!["git"]);
         assert_eq!(names(true), vec!["git.cmd", "git.ps1"]);
     }

@@ -350,7 +350,10 @@ fn given_passphrase(passphrase: Option<String>) -> Option<String> {
 /// Whether the primary key or a subkey of `key` is protected by a passphrase.
 fn is_protected(key: &SignedSecretKey) -> bool {
     key.primary_key.secret_params().is_encrypted()
-        || key.secret_subkeys.iter().any(|sub| sub.key.secret_params().is_encrypted())
+        || key
+            .secret_subkeys
+            .iter()
+            .any(|sub| sub.key.secret_params().is_encrypted())
 }
 
 /// The passphrase that opens `key`: empty for an unprotected key. A protected key needs
@@ -754,10 +757,9 @@ pub extern "C" fn MahoMailExportPgpKey(
 
                 let exported = if is_private {
                     if include_private {
-                        get_private_key(&conn, &ctx.credential_key, &key_id, true)?
-                            .ok_or_else(|| {
-                            not_found_err("Private key data not found in credential store")
-                        })?
+                        get_private_key(&conn, &ctx.credential_key, &key_id, true)?.ok_or_else(
+                            || not_found_err("Private key data not found in credential store"),
+                        )?
                     } else {
                         let armored = get_private_key(&conn, &ctx.credential_key, &key_id, true)?
                             .ok_or_else(|| not_found_err("Private key data not found"))?;
@@ -1114,7 +1116,12 @@ pub extern "C" fn MahoMailSignEmailPgp(
                 let mut rng = rand::thread_rng();
                 let lit_msg = Message::new_literal_bytes("message.txt", req.message.as_bytes());
                 let signed_msg = lit_msg
-                    .sign(&mut rng, &secret_key, || key_pw.clone(), HashAlgorithm::SHA2_256)
+                    .sign(
+                        &mut rng,
+                        &secret_key,
+                        || key_pw.clone(),
+                        HashAlgorithm::SHA2_256,
+                    )
                     .map_err(|e| internal_err(format!("Failed to sign message: {}", e)))?;
 
                 let armored = signed_msg
@@ -1585,19 +1592,24 @@ pub extern "C" fn MahoMailEncryptEmailSmime(
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
                 if req.recipient_emails.is_empty()
-                    || req.recipient_emails.iter().any(|email| !smime::recipient::mailbox(email))
+                    || req
+                        .recipient_emails
+                        .iter()
+                        .any(|email| !smime::recipient::mailbox(email))
                 {
-                    return Err(validation_err("A complete list of recipient mailboxes is required"));
+                    return Err(validation_err(
+                        "A complete list of recipient mailboxes is required",
+                    ));
                 }
                 let mut candidates = Vec::new();
                 for pem in req.recipient_certs_pem {
                     let emails = smime::recipient::emails(&pem)?;
                     candidates.push((pem, emails));
                 }
-                let mut statement = conn.prepare(
-                    "SELECT cert_pem FROM smime_identities WHERE account_id = ?1",
-                )?;
-                let stored = statement.query_map(params![req.account_id], |row| row.get::<_, String>(0))?;
+                let mut statement =
+                    conn.prepare("SELECT cert_pem FROM smime_identities WHERE account_id = ?1")?;
+                let stored =
+                    statement.query_map(params![req.account_id], |row| row.get::<_, String>(0))?;
                 for pem in stored {
                     let pem = pem?;
                     match smime::recipient::emails(&pem) {
@@ -1610,24 +1622,36 @@ pub extern "C" fn MahoMailEncryptEmailSmime(
                 }
                 let mut recipients = Vec::new();
                 for email in &req.recipient_emails {
-                    let (pem, _) = candidates.iter().find(|(_, names)| names.iter().any(|name| name == email))
-                        .ok_or_else(|| validation_err(format!("No usable S/MIME certificate for {email}")))?;
-                    if !recipients.contains(pem) { recipients.push(pem.clone()); }
+                    let (pem, _) = candidates
+                        .iter()
+                        .find(|(_, names)| names.iter().any(|name| name == email))
+                        .ok_or_else(|| {
+                            validation_err(format!("No usable S/MIME certificate for {email}"))
+                        })?;
+                    if !recipients.contains(pem) {
+                        recipients.push(pem.clone());
+                    }
                 }
-                let mut entity = String::from_utf8(ferryx_mail_core::smtp_client::build_mime_entity(
-                    Some(&req.body), req.body_html.as_deref(), &req.attachments,
-                )?).map_err(|error| internal_err(error.to_string()))?;
+                let mut entity =
+                    String::from_utf8(ferryx_mail_core::smtp_client::build_mime_entity(
+                        Some(&req.body),
+                        req.body_html.as_deref(),
+                        &req.attachments,
+                    )?)
+                    .map_err(|error| internal_err(error.to_string()))?;
                 if req.sign {
                     let (id, cert, _) = get_default_smime_identity(&conn, &req.account_id)?;
-                    let key = get_private_key(&conn, &ctx.credential_key, &id, false)?
-                        .ok_or_else(|| not_found_err("S/MIME private key not found in credential store"))?;
-                    entity = smime::backend().sign(&cert, &key, &entity, smime_key_scope(&ctx, &req.account_id)?)?;
+                    let key = get_private_key(&conn, &ctx.credential_key, &id, false)?.ok_or_else(
+                        || not_found_err("S/MIME private key not found in credential store"),
+                    )?;
+                    entity = smime::backend().sign(
+                        &cert,
+                        &key,
+                        &entity,
+                        smime_key_scope(&ctx, &req.account_id)?,
+                    )?;
                 }
-                let smime = smime::backend().encrypt(
-                    &recipients,
-                    None,
-                    &entity,
-                )?;
+                let smime = smime::backend().encrypt(&recipients, None, &entity)?;
 
                 Ok(EncryptEmailSmimeResponse { smime })
             })
@@ -1887,11 +1911,18 @@ mod tests {
 
         let protected = ed25519_secret_key(Some("correct horse"));
         assert!(is_protected(&protected));
-        let refusal = |passphrase: Option<&str>| key_passphrase(&protected, passphrase).unwrap_err().to_string();
+        let refusal = |passphrase: Option<&str>| {
+            key_passphrase(&protected, passphrase)
+                .unwrap_err()
+                .to_string()
+        };
         assert!(refusal(None).contains(MAIL_PGP_PASSPHRASE_REQUIRED));
         assert!(refusal(Some("")).contains(MAIL_PGP_PASSPHRASE_REQUIRED));
         assert!(refusal(Some("wrong")).contains(MAIL_PGP_PASSPHRASE_INCORRECT));
-        assert_eq!(key_passphrase(&protected, Some("correct horse")).unwrap(), "correct horse");
+        assert_eq!(
+            key_passphrase(&protected, Some("correct horse")).unwrap(),
+            "correct horse"
+        );
     }
 
     #[test]
@@ -1899,11 +1930,21 @@ mod tests {
         let protected = ed25519_secret_key(Some("correct horse"));
         let key_pw = key_passphrase(&protected, Some("correct horse")).unwrap();
         let signed = Message::new_literal_bytes("message.txt", b"hello")
-            .sign(rand::thread_rng(), &protected, || key_pw.clone(), HashAlgorithm::SHA2_256)
+            .sign(
+                rand::thread_rng(),
+                &protected,
+                || key_pw.clone(),
+                HashAlgorithm::SHA2_256,
+            )
             .unwrap();
         signed.verify(&protected).unwrap();
         assert!(Message::new_literal_bytes("message.txt", b"hello")
-            .sign(rand::thread_rng(), &protected, String::new, HashAlgorithm::SHA2_256)
+            .sign(
+                rand::thread_rng(),
+                &protected,
+                String::new,
+                HashAlgorithm::SHA2_256
+            )
             .is_err());
     }
 
@@ -1968,9 +2009,18 @@ mod tests {
 
     #[test]
     fn from_addresses_reduce_to_the_bare_lowercase_address() {
-        assert_eq!(bare_address("Alice <Alice@Example.COM>").as_deref(), Some("alice@example.com"));
-        assert_eq!(bare_address(" bob@example.com ").as_deref(), Some("bob@example.com"));
-        assert_eq!(bare_address("mailto:c@example.com").as_deref(), Some("c@example.com"));
+        assert_eq!(
+            bare_address("Alice <Alice@Example.COM>").as_deref(),
+            Some("alice@example.com")
+        );
+        assert_eq!(
+            bare_address(" bob@example.com ").as_deref(),
+            Some("bob@example.com")
+        );
+        assert_eq!(
+            bare_address("mailto:c@example.com").as_deref(),
+            Some("c@example.com")
+        );
         assert_eq!(bare_address(""), None);
         assert_eq!(bare_address("Undisclosed"), None);
     }

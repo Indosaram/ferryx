@@ -36,12 +36,20 @@ fn fixture(trust_client: bool) -> Fixture {
         Some(dir.path().join("remote-config.json")),
         Some(dir.path().join("remote-auth.json")),
     ));
-    let host_id = load_or_generate_machine_identity(dir.path()).unwrap().machine_id;
+    let host_id = load_or_generate_machine_identity(dir.path())
+        .unwrap()
+        .machine_id;
     if trust_client {
         let public = STANDARD.encode(client_key().verifying_key().to_bytes());
-        DirectTrustStore::at(dir.path()).provision(CLIENT, &public, false).unwrap();
+        DirectTrustStore::at(dir.path())
+            .provision(CLIENT, &public, false)
+            .unwrap();
     }
-    Fixture { _dir: dir, state, host_id }
+    Fixture {
+        _dir: dir,
+        state,
+        host_id,
+    }
 }
 
 fn bearer(state: &RemoteGatewayState, scope: DeviceAccessScope) -> HeaderMap {
@@ -49,9 +57,15 @@ fn bearer(state: &RemoteGatewayState, scope: DeviceAccessScope) -> HeaderMap {
         .auth_manager
         .create_scoped_pairing_code(DevicePermission::Control, scope)
         .unwrap();
-    let (token, _) = state.auth_manager.exchange_pairing_code(&code, "direct fixture").unwrap();
+    let (token, _) = state
+        .auth_manager
+        .exchange_pairing_code(&code, "direct fixture")
+        .unwrap();
     let mut headers = HeaderMap::new();
-    headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+    );
     headers
 }
 
@@ -75,18 +89,35 @@ fn offer_body(signer: &SigningKey, target: &str, version: u32) -> Vec<u8> {
 }
 
 fn manager(now_ms: fn() -> u64) -> DirectHostManager {
-    DirectHostManager::new(DirectHostConfig { now_ms, ..DirectHostConfig::default() })
+    DirectHostManager::new(DirectHostConfig {
+        now_ms,
+        ..DirectHostConfig::default()
+    })
 }
 
-async fn post(fx: &Fixture, headers: HeaderMap, body: Vec<u8>, now_ms: fn() -> u64) -> (u16, String, usize) {
+async fn post(
+    fx: &Fixture,
+    headers: HeaderMap,
+    body: Vec<u8>,
+    now_ms: fn() -> u64,
+) -> (u16, String, usize) {
     let manager = manager(now_ms);
-    let response = tokio::time::timeout(LIMIT, handle_offer(Arc::clone(&fx.state), &headers, &body, &manager))
-        .await
-        .expect("bounded negotiation");
+    let response = tokio::time::timeout(
+        LIMIT,
+        handle_offer(Arc::clone(&fx.state), &headers, &body, &manager),
+    )
+    .await
+    .expect("bounded negotiation");
     let status = response.status().as_u16();
-    let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
     let text = String::from_utf8_lossy(&bytes).into_owned();
-    assert_eq!(manager.active_tasks(), 0, "a rejected offer must not spawn a host task");
+    assert_eq!(
+        manager.active_tasks(),
+        0,
+        "a rejected offer must not spawn a host task"
+    );
     (status, text, manager.udp_binds())
 }
 
@@ -178,7 +209,11 @@ fn gateway_target_must_be_loopback_with_a_real_port() {
         (None, None),
     ] {
         *fx.state.bound_address.write() = bound.map(str::to_string);
-        assert_eq!(local_gateway_addr(&fx.state), expected.map(|a| a.parse().unwrap()), "{bound:?}");
+        assert_eq!(
+            local_gateway_addr(&fx.state),
+            expected.map(|a| a.parse().unwrap()),
+            "{bound:?}"
+        );
     }
 }
 

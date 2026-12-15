@@ -1,7 +1,9 @@
 use std::time::{Duration, Instant};
 
 use ferryx_rd_app::{CursorState, FrameAssembler, MediaAssemblyError};
-use ferryx_rd_proto::{CursorUpdate, FrameChunk, FrameHeader, MAX_CHUNKS_PER_FRAME, MAX_FRAME_BYTES};
+use ferryx_rd_proto::{
+    CursorUpdate, FrameChunk, FrameHeader, MAX_CHUNKS_PER_FRAME, MAX_FRAME_BYTES,
+};
 
 #[test]
 fn video_chunks_reassemble_out_of_order_and_from_orphans() {

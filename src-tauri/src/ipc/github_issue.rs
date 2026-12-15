@@ -141,10 +141,7 @@ fn plan_issue(repo_root: &Path, issue_ref: &str) -> Result<IssueTarget, IpcError
     })?;
     let repository = parse_github_origin(&remote)?;
     match reference {
-        IssueReference::Number(number) => Ok(IssueTarget {
-            repository,
-            number,
-        }),
+        IssueReference::Number(number) => Ok(IssueTarget { repository, number }),
         IssueReference::Url {
             owner,
             repository: name,
@@ -163,10 +160,7 @@ fn plan_issue(repo_root: &Path, issue_ref: &str) -> Result<IssueTarget, IpcError
                     "found": format!("{owner}/{name}"),
                 })));
             }
-            Ok(IssueTarget {
-                repository,
-                number,
-            })
+            Ok(IssueTarget { repository, number })
         }
     }
 }
@@ -215,11 +209,7 @@ fn fetch_issue(program: &Path, target: &IssueTarget) -> Result<GitHubIssuePrevie
         ));
     }
 
-    let title = bound_chars(
-        sanitize_text(&issue.title).trim(),
-        ISSUE_TITLE_MAX_CHARS,
-    )
-    .0;
+    let title = bound_chars(sanitize_text(&issue.title).trim(), ISSUE_TITLE_MAX_CHARS).0;
     let (body, body_truncated) = bound_bytes(
         sanitize_text(issue.body.as_deref().unwrap_or_default()).trim(),
         ISSUE_BODY_MAX_BYTES,
@@ -299,7 +289,10 @@ fn spawn_gh_with(
     loop {
         match spawn() {
             Ok(child) => return Ok(child),
-            Err(error) if attempt < GH_SPAWN_RETRIES && TRANSIENT.contains(&error.raw_os_error().unwrap_or(0)) => {
+            Err(error)
+                if attempt < GH_SPAWN_RETRIES
+                    && TRANSIENT.contains(&error.raw_os_error().unwrap_or(0)) =>
+            {
                 attempt += 1;
                 std::thread::sleep(GH_SPAWN_RETRY_DELAY * attempt);
             }
@@ -579,7 +572,11 @@ fn parse_issue_reference(raw: &str) -> Result<IssueReference, IpcError> {
     {
         return Err(invalid_reference());
     }
-    let segments: Vec<&str> = url.path().split('/').filter(|part| !part.is_empty()).collect();
+    let segments: Vec<&str> = url
+        .path()
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
     let [owner, repository, kind, number] = segments[..] else {
         return Err(invalid_reference());
     };
@@ -600,7 +597,8 @@ fn parse_github_origin(remote: &str) -> Result<RepositorySlug, IpcError> {
     let trimmed = remote.trim();
     let path = if trimmed.contains("://") {
         let url = Url::parse(trimmed).map_err(|_| unsupported_origin())?;
-        if !matches!(url.scheme(), "ssh" | "git" | "https" | "http") || !is_github_host(url.host_str())
+        if !matches!(url.scheme(), "ssh" | "git" | "https" | "http")
+            || !is_github_host(url.host_str())
         {
             return Err(unsupported_origin());
         }
@@ -1132,11 +1130,7 @@ mod tests {
             path
         }
 
-        fn fixture_gh(
-            dir: &Path,
-            stdout_json: &str,
-            args_log: Option<&Path>,
-        ) -> PathBuf {
+        fn fixture_gh(dir: &Path, stdout_json: &str, args_log: Option<&Path>) -> PathBuf {
             let mut script = String::new();
             if let Some(log) = args_log {
                 script.push_str(&format!("printf '%s\\n' \"$@\" > {}\n", log.display()));
@@ -1405,7 +1399,9 @@ mod star_tests {
             Some(204)
         );
         assert_eq!(
-            http_status_from_gh_response("HTTP/1.1 404 Not Found\r\ncontent-type: application/json"),
+            http_status_from_gh_response(
+                "HTTP/1.1 404 Not Found\r\ncontent-type: application/json"
+            ),
             Some(404)
         );
         assert_eq!(http_status_from_gh_response("{\"ok\":true}"), None);
@@ -1413,10 +1409,19 @@ mod star_tests {
 
     #[test]
     fn maps_star_responses_onto_a_tri_state_answer() {
-        assert_eq!(star_status_from_response("HTTP/2.0 204 No Content\n"), Some(true));
+        assert_eq!(
+            star_status_from_response("HTTP/2.0 204 No Content\n"),
+            Some(true)
+        );
         assert_eq!(star_status_from_response("HTTP/2.0 200 OK\n{}"), Some(true));
-        assert_eq!(star_status_from_response("HTTP/2.0 404 Not Found\n"), Some(false));
-        assert_eq!(star_status_from_response("HTTP/2.0 500 Server Error\n"), None);
+        assert_eq!(
+            star_status_from_response("HTTP/2.0 404 Not Found\n"),
+            Some(false)
+        );
+        assert_eq!(
+            star_status_from_response("HTTP/2.0 500 Server Error\n"),
+            None
+        );
         assert_eq!(star_status_from_response(""), None);
     }
 

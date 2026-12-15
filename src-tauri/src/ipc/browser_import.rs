@@ -40,8 +40,9 @@ fn import_failed(reason: &str, message: impl Into<String>) -> IpcError {
 }
 
 fn target_profile(profile_id: &str) -> Result<BrowserProfileId, IpcError> {
-    let profile = BrowserProfileId::from_id(profile_id)
-        .ok_or_else(|| import_failed("invalid-profile", format!("unknown profile: {profile_id}")))?;
+    let profile = BrowserProfileId::from_id(profile_id).ok_or_else(|| {
+        import_failed("invalid-profile", format!("unknown profile: {profile_id}"))
+    })?;
     if profile.is_private() {
         return Err(import_failed(
             "private-profile",
@@ -59,7 +60,10 @@ struct Stores {
 }
 
 impl Stores {
-    fn of<R: tauri::Runtime>(app: &AppHandle<R>, profile: &BrowserProfileId) -> Result<Self, IpcError> {
+    fn of<R: tauri::Runtime>(
+        app: &AppHandle<R>,
+        profile: &BrowserProfileId,
+    ) -> Result<Self, IpcError> {
         let data_dir = crate::ipc::browser::engine_data_dir(app)
             .map_err(|error| import_failed("no-data-dir", error.message))?;
         Ok(Self {
@@ -71,14 +75,21 @@ impl Stores {
 
     /// Blocking: stores and deletes the staged files, then puts the counts into `results`.
     fn ingest(&self, results: &mut Vec<ImportTypeResult>) {
-        let ingested = ingest::ingest_pending(&self.pending, &self.library, &self.vault as &dyn PasswordVault);
+        let ingested = ingest::ingest_pending(
+            &self.pending,
+            &self.library,
+            &self.vault as &dyn PasswordVault,
+        );
         ingest::apply(results, ingested);
     }
 }
 
 fn library_changed(results: &[ImportTypeResult]) -> bool {
     results.iter().any(|result| {
-        matches!(result.data_type, ImportDataType::Bookmarks | ImportDataType::History) && result.imported > 0
+        matches!(
+            result.data_type,
+            ImportDataType::Bookmarks | ImportDataType::History
+        ) && result.imported > 0
     })
 }
 
@@ -96,39 +107,60 @@ fn profile_sink<R: tauri::Runtime>(
     let staging = StagingWriter::new(pending_dir(&data_dir, profile.as_str()), source_name);
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    let (cef_cache_dir, notify): (Option<PathBuf>, crate::browser::import::cookie_sink::EngineNotify) = {
-        let dir = engine_installed.then(|| crate::browser::data_paths::cef_profile_dir(&data_dir, profile.as_str()));
+    let (cef_cache_dir, notify): (
+        Option<PathBuf>,
+        crate::browser::import::cookie_sink::EngineNotify,
+    ) = {
+        let dir = engine_installed
+            .then(|| crate::browser::data_paths::cef_profile_dir(&data_dir, profile.as_str()));
         let name = profile.as_str().to_string();
         (
             dir,
-            Box::new(move |path: &std::path::Path| crate::browser::cef_engine::import_cookies(&name, path)),
+            Box::new(move |path: &std::path::Path| {
+                crate::browser::cef_engine::import_cookies(&name, path)
+            }),
         )
     };
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    let (cef_cache_dir, notify): (Option<PathBuf>, crate::browser::import::cookie_sink::EngineNotify) = {
+    let (cef_cache_dir, notify): (
+        Option<PathBuf>,
+        crate::browser::import::cookie_sink::EngineNotify,
+    ) = {
         let _ = engine_installed;
         (None, Box::new(|_: &std::path::Path| false))
     };
 
     let labels = manager.webview_labels_for_profile(profile);
     let app = app.clone();
-    let apply = Box::new(move |cookies: &[cookie::Cookie<'static>]| -> Result<usize, String> {
-        let mut applied = 0;
-        for webview in labels.iter().filter_map(|label| app.get_webview(label)) {
-            for cookie in cookies {
-                webview.set_cookie(cookie.clone()).map_err(|error| error.to_string())?;
+    let apply = Box::new(
+        move |cookies: &[cookie::Cookie<'static>]| -> Result<usize, String> {
+            let mut applied = 0;
+            for webview in labels.iter().filter_map(|label| app.get_webview(label)) {
+                for cookie in cookies {
+                    webview
+                        .set_cookie(cookie.clone())
+                        .map_err(|error| error.to_string())?;
+                }
+                applied += 1;
             }
-            applied += 1;
-        }
-        Ok(applied)
-    });
-    Ok(ProfileSink::new(staging, CookieSink::new(cef_cache_dir, notify, apply)))
+            Ok(applied)
+        },
+    );
+    Ok(ProfileSink::new(
+        staging,
+        CookieSink::new(cef_cache_dir, notify, apply),
+    ))
 }
 
 #[tauri::command]
 pub async fn cmd_browser_import_sources() -> Result<Vec<ImportSource>, IpcError> {
-    crate::ipc::run_blocking(|| Ok(detect_sources().into_iter().map(|(source, _)| source).collect()))
-        .await
+    crate::ipc::run_blocking(|| {
+        Ok(detect_sources()
+            .into_iter()
+            .map(|(source, _)| source)
+            .collect())
+    })
+    .await
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -178,7 +210,12 @@ pub async fn cmd_browser_import_run<R: tauri::Runtime>(
             .into_iter()
             .find(|(source, _)| source.id == source_id)
             .map(|(_, browser)| browser)
-            .ok_or_else(|| import_failed("unknown-source", format!("no importable browser {source_id}")))?;
+            .ok_or_else(|| {
+                import_failed(
+                    "unknown-source",
+                    format!("no importable browser {source_id}"),
+                )
+            })?;
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         let engine_installed = crate::ipc::browser::engine_data_dir(&blocking_app)
             .is_ok_and(|data_dir| crate::browser::cef_engine::engine_dir(&data_dir).is_some());
@@ -191,7 +228,13 @@ pub async fn cmd_browser_import_run<R: tauri::Runtime>(
     })
     .await?;
 
-    let sink = profile_sink(&app, &manager, &profile, &browser.display_name, engine_installed)?;
+    let sink = profile_sink(
+        &app,
+        &manager,
+        &profile,
+        &browser.display_name,
+        engine_installed,
+    )?;
     let stores = Stores::of(&app, &profile)?;
     let password_file = request.password_csv_path.map(PathBuf::from);
     let has_password_file = password_file.is_some();
@@ -269,18 +312,27 @@ mod tests {
         let reason = |result: Result<BrowserProfileId, IpcError>| {
             let error = result.unwrap_err();
             assert_eq!(error.code, IpcErrorCode::BrowserImportFailed);
-            error.details.unwrap()["reason"].as_str().unwrap().to_string()
+            error.details.unwrap()["reason"]
+                .as_str()
+                .unwrap()
+                .to_string()
         };
         assert_eq!(reason(target_profile("private")), "private-profile");
         assert_eq!(reason(target_profile("../etc")), "invalid-profile");
-        assert_eq!(target_profile("work").unwrap(), BrowserProfileId::Named("work".into()));
+        assert_eq!(
+            target_profile("work").unwrap(),
+            BrowserProfileId::Named("work".into())
+        );
     }
 
     #[test]
     fn the_error_code_round_trips_through_its_wire_string() {
         let wire = serde_json::to_value(IpcErrorCode::BrowserImportFailed).unwrap();
         assert_eq!(wire, "BROWSER_IMPORT_FAILED");
-        assert_eq!(IpcErrorCode::from_code_str("BROWSER_IMPORT_FAILED"), IpcErrorCode::BrowserImportFailed);
+        assert_eq!(
+            IpcErrorCode::from_code_str("BROWSER_IMPORT_FAILED"),
+            IpcErrorCode::BrowserImportFailed
+        );
     }
 
     #[test]
@@ -291,7 +343,10 @@ mod tests {
             "types": ["bookmarks", "cookies"],
         }))
         .unwrap();
-        assert_eq!(request.types, vec![ImportDataType::Bookmarks, ImportDataType::Cookies]);
+        assert_eq!(
+            request.types,
+            vec![ImportDataType::Bookmarks, ImportDataType::Cookies]
+        );
         assert_eq!(request.password_csv_path, None);
         let file: BrowserImportPasswordFileRequest = serde_json::from_value(serde_json::json!({
             "format": "bitwardenJson", "path": "/tmp/x.json", "profileId": "default",

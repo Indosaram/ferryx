@@ -5,7 +5,11 @@
 //! (omp), `.omo-parity/facts/gjc-raw/sample-session.jsonl` (gjc).
 use super::*;
 
-pub(super) fn decode(provider: CanonicalProvider, cand: &Candidate, budget: usize) -> Result<Decoded> {
+pub(super) fn decode(
+    provider: CanonicalProvider,
+    cand: &Candidate,
+    budget: usize,
+) -> Result<Decoded> {
     let bytes = load(&cand.root, &cand.path, budget)?;
     let mut warnings = vec![];
     let mut identity: Option<(String, String)> = None;
@@ -14,9 +18,16 @@ pub(super) fn decode(provider: CanonicalProvider, cand: &Candidate, budget: usiz
     for (ordinal, v) in records(&bytes, &mut warnings) {
         match v["type"].as_str().unwrap_or("") {
             "session" => {
-                let (Some(id), Some(cwd)) = (field(&v, "id"), field(&v, "cwd")) else { return Err(HistoryError::InvalidIdentity) };
+                let (Some(id), Some(cwd)) = (field(&v, "id"), field(&v, "cwd")) else {
+                    return Err(HistoryError::InvalidIdentity);
+                };
                 let (id, cwd) = (checked_id(&id)?, checked_cwd(&cwd)?);
-                if identity.as_ref().is_some_and(|old| old != &(id.clone(), cwd.clone())) { return Err(HistoryError::InvalidIdentity); }
+                if identity
+                    .as_ref()
+                    .is_some_and(|old| old != &(id.clone(), cwd.clone()))
+                {
+                    return Err(HistoryError::InvalidIdentity);
+                }
                 identity = Some((id, cwd));
             }
             "message" => {
@@ -25,7 +36,13 @@ pub(super) fn decode(provider: CanonicalProvider, cand: &Candidate, budget: usiz
                 let message = &v["message"];
                 let text = content_text(&message["content"]);
                 if !text.is_empty() {
-                    messages.push(Message { ordinal, role: field(message, "role").unwrap_or_default(), text, id: field(&v, "id"), parent_id: field(&v, "parentId") });
+                    messages.push(Message {
+                        ordinal,
+                        role: field(message, "role").unwrap_or_default(),
+                        text,
+                        id: field(&v, "id"),
+                        parent_id: field(&v, "parentId"),
+                    });
                 }
             }
             _ => {}
@@ -33,8 +50,15 @@ pub(super) fn decode(provider: CanonicalProvider, cand: &Candidate, budget: usiz
     }
     let (id, cwd) = identity.ok_or(HistoryError::InvalidIdentity)?;
     // `pi --session` takes a transcript path and `omp --resume` prefers one; omo and gjc resume by id.
-    let transcript_path = matches!(provider, CanonicalProvider::Pi | CanonicalProvider::Omp).then(|| cand.path.to_string_lossy().into_owned());
+    let transcript_path = matches!(provider, CanonicalProvider::Pi | CanonicalProvider::Omp)
+        .then(|| cand.path.to_string_lossy().into_owned());
     // Forking is unmeasured for this family, so every message record is reported in file order
     // rather than guessing an active branch from `parentId`.
-    Ok(Decoded { used: bytes.len(), hash: digest(&bytes), entry: make_entry(provider, id, cwd, version, None, transcript_path), messages, warnings })
+    Ok(Decoded {
+        used: bytes.len(),
+        hash: digest(&bytes),
+        entry: make_entry(provider, id, cwd, version, None, transcript_path),
+        messages,
+        warnings,
+    })
 }

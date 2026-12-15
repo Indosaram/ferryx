@@ -23,7 +23,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
-use super::{derive_status, AgentControlState, AgentStateSource, AgentTier, ProviderReport, TriageState};
+use super::{
+    derive_status, AgentControlState, AgentStateSource, AgentTier, ProviderReport, TriageState,
+};
 
 /// Machine-events type for one slim agent-control change.
 pub const AGENT_CONTROL_EVENT: &str = "agentControlChanged";
@@ -266,7 +268,12 @@ impl ObservationHistory {
     ///
     /// A reading of another epoch replaces the tail. Two epochs are never spliced: their
     /// sequences overlap and a cursor of one orders nothing in the other.
-    pub fn push(&mut self, instance: &str, observation: &AgentObservation, capacity: usize) -> bool {
+    pub fn push(
+        &mut self,
+        instance: &str,
+        observation: &AgentObservation,
+        capacity: usize,
+    ) -> bool {
         let capacity = capacity.max(1);
         if self.instance.as_deref() != Some(instance) {
             *self = Self {
@@ -388,7 +395,11 @@ impl SessionTriage {
 
     /// A mark for `episode`, carrying `revision` and nothing else.
     fn open(episode: Option<String>, revision: Option<u64>) -> Self {
-        Self { episode, triage_revision: revision, ..Self::default() }
+        Self {
+            episode,
+            triage_revision: revision,
+            ..Self::default()
+        }
     }
 
     /// A mark as the companion store persisted it, for [`AgentEventBus::seed_triage`]. It has
@@ -399,7 +410,13 @@ impl SessionTriage {
         snooze_until_ms: Option<u64>,
         revision: u64,
     ) -> Self {
-        Self { episode, settled_at_ms, snooze_until_ms, triage_revision: Some(revision), previous: None }
+        Self {
+            episode,
+            settled_at_ms,
+            snooze_until_ms,
+            triage_revision: Some(revision),
+            previous: None,
+        }
     }
 }
 
@@ -426,7 +443,10 @@ pub enum TriageRefusal {
 /// The effective mark of `session_id`: its stored mark while that still names the current
 /// episode, else an open mark for the current episode that keeps the revision counting.
 fn effective_triage(log: &Log, session_id: &str) -> SessionTriage {
-    let episode = log.reads.get(session_id).and_then(|mark| mark.episode.clone());
+    let episode = log
+        .reads
+        .get(session_id)
+        .and_then(|mark| mark.episode.clone());
     match log.triage.get(session_id) {
         Some(mark) if mark.episode == episode => mark.clone(),
         Some(mark) => SessionTriage::open(episode, mark.triage_revision),
@@ -640,9 +660,14 @@ fn opened_episode(
     draft: &ObservationDraft,
     state_since_ms: Option<i64>,
 ) -> Option<String> {
-    if draft.interrupted && draft.outcome.is_none() { return None; }
+    if draft.interrupted && draft.outcome.is_none() {
+        return None;
+    }
     if draft.outcome.is_some() {
-        return Some(format!("{DONE_EPISODE}{}", state_since_ms.unwrap_or_default()));
+        return Some(format!(
+            "{DONE_EPISODE}{}",
+            state_since_ms.unwrap_or_default()
+        ));
     }
     if let Some(prompt_id) = &draft.prompt_id {
         return Some(format!("prompt:{prompt_id}"));
@@ -651,8 +676,12 @@ fn opened_episode(
         || (draft.state == AgentControlState::Unknown
             && draft.state_source != AgentStateSource::None);
     if (done && previous == Some(AgentControlState::Working))
-        || (draft.state == AgentControlState::Idle && previous == Some(AgentControlState::Blocked)) {
-        return Some(format!("{DONE_EPISODE}{}", state_since_ms.unwrap_or_default()));
+        || (draft.state == AgentControlState::Idle && previous == Some(AgentControlState::Blocked))
+    {
+        return Some(format!(
+            "{DONE_EPISODE}{}",
+            state_since_ms.unwrap_or_default()
+        ));
     }
     None
 }
@@ -671,8 +700,16 @@ fn next_read(
     let current = log.reads.get(&draft.session_id);
     let continuing_outcome = draft.outcome.is_some()
         && previous == Some(draft.state)
-        && current.is_some_and(|mark| mark.episode.as_deref().is_some_and(|ep| ep.starts_with(DONE_EPISODE)));
-    let opening = if ack.is_some() || continuing_outcome { None } else { opened_episode(previous, draft, Some(now)) };
+        && current.is_some_and(|mark| {
+            mark.episode
+                .as_deref()
+                .is_some_and(|ep| ep.starts_with(DONE_EPISODE))
+        });
+    let opening = if ack.is_some() || continuing_outcome {
+        None
+    } else {
+        opened_episode(previous, draft, Some(now))
+    };
     let mut mark = match opening {
         // A done edge always leaves `working`, so it is a new completion even when its time
         // repeats the last one's; a prompt is new only under a new id.
@@ -681,19 +718,30 @@ fn next_read(
                 || current.and_then(|mark| mark.episode.as_ref()) != Some(&episode) =>
         {
             Some(ReadMark {
-                completed_at_ms: if episode.starts_with(DONE_EPISODE) { Some(now) } else { current.and_then(|mark| mark.completed_at_ms) },
+                completed_at_ms: if episode.starts_with(DONE_EPISODE) {
+                    Some(now)
+                } else {
+                    current.and_then(|mark| mark.completed_at_ms)
+                },
                 last_seen_at_ms: current.and_then(|mark| mark.last_seen_at_ms),
                 lease_expires_at_ms: draft.lease_expires_at_ms,
-                episode: Some(episode), read: false,
+                episode: Some(episode),
+                read: false,
             })
         }
-        _ => current.cloned().or_else(|| ack.map(|_| ReadMark {
-            episode: None, read: false, completed_at_ms: None,
-            last_seen_at_ms: None, lease_expires_at_ms: draft.lease_expires_at_ms,
-        })),
+        _ => current.cloned().or_else(|| {
+            ack.map(|_| ReadMark {
+                episode: None,
+                read: false,
+                completed_at_ms: None,
+                last_seen_at_ms: None,
+                lease_expires_at_ms: draft.lease_expires_at_ms,
+            })
+        }),
     };
     if let Some(mark) = mark.as_mut() {
-        if draft.state == AgentControlState::Working && previous != Some(AgentControlState::Working) {
+        if draft.state == AgentControlState::Working && previous != Some(AgentControlState::Working)
+        {
             mark.completed_at_ms = None;
         }
         mark.lease_expires_at_ms = draft.lease_expires_at_ms;
@@ -723,8 +771,15 @@ fn draft_of(observation: &AgentObservation) -> ObservationDraft {
 }
 
 fn mark_is_read(mark: &ReadMark) -> bool {
-    mark.read || (mark.episode.as_deref().is_some_and(|ep| ep.starts_with(DONE_EPISODE))
-        && mark.completed_at_ms.zip(mark.last_seen_at_ms).is_some_and(|(done, seen)| seen >= done))
+    mark.read
+        || (mark
+            .episode
+            .as_deref()
+            .is_some_and(|ep| ep.starts_with(DONE_EPISODE))
+            && mark
+                .completed_at_ms
+                .zip(mark.last_seen_at_ms)
+                .is_some_and(|(done, seen)| seen >= done))
 }
 
 impl AgentEventBus {
@@ -822,7 +877,12 @@ impl AgentEventBus {
             *sequence = (*sequence).max(revision);
         }
         self.raise_machine_events_floor(revision);
-        tracing::debug!(stored_instance = instance, current_instance, revision, "adopted agent history as a snapshot under a fresh epoch");
+        tracing::debug!(
+            stored_instance = instance,
+            current_instance,
+            revision,
+            "adopted agent history as a snapshot under a fresh epoch"
+        );
         true
     }
 
@@ -923,7 +983,10 @@ impl AgentEventBus {
 
     /// The session's current state, without copying its reading.
     pub fn state_of(&self, session_id: &str) -> Option<AgentControlState> {
-        self.reader_log().latest.get(session_id).map(|reading| reading.state)
+        self.reader_log()
+            .latest
+            .get(session_id)
+            .map(|reading| reading.state)
     }
 
     fn reader_log(&self) -> parking_lot::MutexGuard<'_, Log> {
@@ -943,10 +1006,17 @@ impl AgentEventBus {
     /// new episode. Read from the read store, so a completion and its read mark are one episode.
     pub fn completion(&self, session_id: &str) -> Option<Option<i64>> {
         let log = self.log.lock();
-        if effective_stamps(&log, session_id).is_some_and(|seen| seen.state == AgentControlState::Working) {
+        if effective_stamps(&log, session_id)
+            .is_some_and(|seen| seen.state == AgentControlState::Working)
+        {
             return None;
         }
-        let since = log.reads.get(session_id)?.episode.as_deref()?.strip_prefix(DONE_EPISODE)?;
+        let since = log
+            .reads
+            .get(session_id)?
+            .episode
+            .as_deref()?
+            .strip_prefix(DONE_EPISODE)?;
         Some(since.parse().ok())
     }
 
@@ -986,7 +1056,9 @@ impl AgentEventBus {
         for (session_id, stamps) in seeds {
             if !log.latest.contains_key(&session_id) {
                 if let Some(read) = &stamps.read {
-                    log.reads.entry(session_id.clone()).or_insert_with(|| read.clone());
+                    log.reads
+                        .entry(session_id.clone())
+                        .or_insert_with(|| read.clone());
                 }
                 log.seeds.insert(session_id, stamps);
             }
@@ -996,7 +1068,11 @@ impl AgentEventBus {
     /// Whether the owner acknowledged the session's current episode. A session with no episode
     /// yet, or one this bus never saw, is unread.
     pub fn read_state(&self, session_id: &str) -> bool {
-        self.log.lock().reads.get(session_id).is_some_and(mark_is_read)
+        self.log
+            .lock()
+            .reads
+            .get(session_id)
+            .is_some_and(mark_is_read)
     }
 
     /// The session's effective triage of its current episode. A mark left on an older episode
@@ -1008,7 +1084,11 @@ impl AgentEventBus {
     /// Restores a mark the companion store persisted. It only takes effect while it still names
     /// the session's current episode, and never replaces a mark this run already made.
     pub fn seed_triage(&self, session_id: &str, mark: SessionTriage) {
-        self.log.lock().triage.entry(session_id.to_string()).or_insert(mark);
+        self.log
+            .lock()
+            .triage
+            .entry(session_id.to_string())
+            .or_insert(mark);
     }
 
     /// Applies one triage change to the session's current episode and returns the new mark.
@@ -1028,7 +1108,10 @@ impl AgentEventBus {
         if change.expected_episode.is_some() && change.expected_episode != mark.episode {
             return Err(TriageRefusal::StaleEpisode);
         }
-        if change.expected_revision.is_some_and(|revision| revision != mark.revision()) {
+        if change
+            .expected_revision
+            .is_some_and(|revision| revision != mark.revision())
+        {
             return Err(TriageRefusal::StaleRevision);
         }
         let replaced = (mark.settled_at_ms, mark.snooze_until_ms);
@@ -1068,25 +1151,47 @@ impl AgentEventBus {
         self.acknowledge_episode(session_id, None)
     }
 
-    pub fn acknowledge_episode(&self, session_id: &str, expected_episode: Option<&str>) -> Option<AgentObservation> {
+    pub fn acknowledge_episode(
+        &self,
+        session_id: &str,
+        expected_episode: Option<&str>,
+    ) -> Option<AgentObservation> {
         let (latest, episode) = {
             let log = self.log.lock();
-            if expected_episode.is_some_and(|expected| log.reads.get(session_id).and_then(|mark| mark.episode.as_deref()) != Some(expected)) {
+            if expected_episode.is_some_and(|expected| {
+                log.reads
+                    .get(session_id)
+                    .and_then(|mark| mark.episode.as_deref())
+                    != Some(expected)
+            }) {
                 return None;
             }
             let latest = log.latest.get(session_id).cloned();
-            (latest, log.reads.get(session_id).and_then(|mark| mark.episode.clone()))
+            (
+                latest,
+                log.reads
+                    .get(session_id)
+                    .and_then(|mark| mark.episode.clone()),
+            )
         };
         let now = (self.now_ms)();
         let Some(latest) = latest else {
             let stamps = {
                 let mut log = self.log.lock();
-                if expected_episode.is_some_and(|expected| log.reads.get(session_id).and_then(|mark| mark.episode.as_deref()) != Some(expected)) {
+                if expected_episode.is_some_and(|expected| {
+                    log.reads
+                        .get(session_id)
+                        .and_then(|mark| mark.episode.as_deref())
+                        != Some(expected)
+                }) {
                     return None;
                 }
                 let mark = log.reads.entry(session_id.to_string()).or_insert(ReadMark {
-                    episode: None, read: false, completed_at_ms: None,
-                    last_seen_at_ms: None, lease_expires_at_ms: None,
+                    episode: None,
+                    read: false,
+                    completed_at_ms: None,
+                    last_seen_at_ms: None,
+                    lease_expires_at_ms: None,
                 });
                 mark.read = true;
                 mark.last_seen_at_ms = Some(mark.last_seen_at_ms.unwrap_or(now).max(now));
@@ -1099,14 +1204,17 @@ impl AgentEventBus {
             };
             if let Some(stamps) = stamps {
                 let sink = self.stamp_sink.lock().clone();
-                if let Some(sink) = sink { sink(session_id, &stamps); }
+                if let Some(sink) = sink {
+                    sink(session_id, &stamps);
+                }
             }
             return None;
         };
         let draft = draft_of(&latest);
         let sequence = self.allocate(&draft, now, Some(&episode));
         let observation = self.record_read(sequence, draft, now, Some(&episode));
-        if expected_episode.is_some() && self.episode_id(session_id).as_deref() != expected_episode {
+        if expected_episode.is_some() && self.episode_id(session_id).as_deref() != expected_episode
+        {
             return None;
         }
         Some(observation)
@@ -1164,7 +1272,9 @@ impl AgentEventBus {
             ledger.issued = ledger.issued.saturating_add(1);
             let mark = ledger.issued;
             let session = ledger.sessions.entry(session_id.to_string()).or_default();
-            session.marks.push_back((mark, request_id.map(str::to_string)));
+            session
+                .marks
+                .push_back((mark, request_id.map(str::to_string)));
             while session.marks.len() > INPUT_MARKS_PER_SESSION {
                 if let Some((evicted, _)) = session.marks.pop_front() {
                     session.evicted_through = session.evicted_through.max(evicted);
@@ -1199,14 +1309,22 @@ impl AgentEventBus {
     /// input started. A pane no input reached is settled.
     pub fn input_observed(&self, session_id: &str, reading: u64, horizon: Duration) -> bool {
         let ledger = self.inputs.lock();
-        let Some(last) = ledger.sessions.get(session_id).and_then(|session| session.last) else {
+        let Some(last) = ledger
+            .sessions
+            .get(session_id)
+            .and_then(|session| session.last)
+        else {
             return true;
         };
         reading > last.head && last.at.elapsed() >= horizon
     }
 
     /// When the newest input that reached `session_id` becomes `horizon` old, if any did.
-    pub fn input_settles_at(&self, session_id: &str, horizon: Duration) -> Option<tokio::time::Instant> {
+    pub fn input_settles_at(
+        &self,
+        session_id: &str,
+        horizon: Duration,
+    ) -> Option<tokio::time::Instant> {
         let ledger = self.inputs.lock();
         ledger
             .sessions
@@ -1292,7 +1410,8 @@ impl AgentEventBus {
                 read: read.as_ref().is_some_and(mark_is_read),
             };
             if let Some(read) = &read {
-                log.reads.insert(observation.session_id.clone(), read.clone());
+                log.reads
+                    .insert(observation.session_id.clone(), read.clone());
             }
             // A new episode wakes a settled or snoozed session: its mark named the old one.
             let episode = read.as_ref().and_then(|read| read.episode.clone());
@@ -1754,7 +1873,13 @@ mod tests {
         let second = bus.publish(draft("s", AgentControlState::Working));
         match bus.replay(0) {
             AgentReplay::Events { events, .. } => {
-                assert_eq!(events.iter().map(|event| event.sequence).collect::<Vec<_>>(), vec![first.sequence, second.sequence]);
+                assert_eq!(
+                    events
+                        .iter()
+                        .map(|event| event.sequence)
+                        .collect::<Vec<_>>(),
+                    vec![first.sequence, second.sequence]
+                );
             }
             AgentReplay::Gap { .. } => panic!("nothing was evicted, so a cursor of 0 is not a gap"),
         }
@@ -1780,7 +1905,10 @@ mod tests {
         bus.record(in_flight, draft("s", AgentControlState::Working), 0);
         match bus.replay(head) {
             AgentReplay::Events { events, .. } => {
-                assert!(events.is_empty(), "a reading at or before head is not newer: {events:?}")
+                assert!(
+                    events.is_empty(),
+                    "a reading at or before head is not newer: {events:?}"
+                )
             }
             AgentReplay::Gap { .. } => panic!("head is a valid cursor"),
         }
@@ -1793,7 +1921,10 @@ mod tests {
             std::time::Duration::from_secs(1),
         )
         .await;
-        assert!(hit.is_none(), "the in-flight reading must not satisfy a wait from head");
+        assert!(
+            hit.is_none(),
+            "the in-flight reading must not satisfy a wait from head"
+        );
     }
 
     fn clocked_bus() -> (AgentEventBus, Arc<std::sync::atomic::AtomicI64>) {
@@ -1835,7 +1966,10 @@ mod tests {
         assert_eq!(idle.state_since_ms, Some(5_000));
         assert_eq!(idle.screen_changed_at_ms, Some(1_000));
         assert_eq!(idle.slim()["stateSince"], 5_000);
-        assert_eq!(bus.latest("s").and_then(|seen| seen.state_since_ms), Some(5_000));
+        assert_eq!(
+            bus.latest("s").and_then(|seen| seen.state_since_ms),
+            Some(5_000)
+        );
     }
 
     #[test]
@@ -1863,7 +1997,10 @@ mod tests {
 
     #[test]
     fn explicit_outcomes_complete_without_a_working_reading() {
-        for outcome in [crate::daemon::protocol::AgentOutcome::Done, crate::daemon::protocol::AgentOutcome::Error] {
+        for outcome in [
+            crate::daemon::protocol::AgentOutcome::Done,
+            crate::daemon::protocol::AgentOutcome::Error,
+        ] {
             let (bus, _) = clocked_bus();
             let mut reading = draft("s", AgentControlState::Idle);
             reading.outcome = Some(outcome);
@@ -1993,12 +2130,18 @@ mod tests {
         let bus = AgentEventBus::new(8);
         bus.note_input("pane", Some("before"));
         let cursor = bus.input_cursor();
-        assert!(!bus.foreign_input_since("pane", cursor, "mine"), "earlier input is not foreign");
+        assert!(
+            !bus.foreign_input_since("pane", cursor, "mine"),
+            "earlier input is not foreign"
+        );
         bus.note_input("pane", Some("mine"));
         bus.note_input("other-pane", Some("theirs"));
         assert!(!bus.foreign_input_since("pane", cursor, "mine"));
         bus.note_input("pane", None);
-        assert!(bus.foreign_input_since("pane", cursor, "mine"), "untagged input is foreign");
+        assert!(
+            bus.foreign_input_since("pane", cursor, "mine"),
+            "untagged input is foreign"
+        );
 
         // Marks that fell out of the bounded ledger after the cursor count as foreign.
         let cursor = bus.input_cursor();
@@ -2015,18 +2158,30 @@ mod tests {
     async fn an_input_is_observed_only_by_a_later_reading_past_the_horizon() {
         let bus = AgentEventBus::new(8);
         let horizon = std::time::Duration::from_secs(3);
-        assert!(bus.input_observed("pane", 0, horizon), "a pane no input reached is settled");
+        assert!(
+            bus.input_observed("pane", 0, horizon),
+            "a pane no input reached is settled"
+        );
         assert!(bus.input_settles_at("pane", horizon).is_none());
 
         let earlier = bus.publish(draft("pane", AgentControlState::Idle));
         let typed = tokio::time::Instant::now();
         bus.note_input("pane", Some("theirs"));
         assert_eq!(bus.input_settles_at("pane", horizon), Some(typed + horizon));
-        assert!(!bus.input_observed("pane", earlier.sequence, horizon), "a reading from before");
+        assert!(
+            !bus.input_observed("pane", earlier.sequence, horizon),
+            "a reading from before"
+        );
         let later = bus.publish(draft("pane", AgentControlState::Working));
-        assert!(!bus.input_observed("pane", later.sequence, horizon), "within the horizon");
+        assert!(
+            !bus.input_observed("pane", later.sequence, horizon),
+            "within the horizon"
+        );
         tokio::time::advance(horizon).await;
-        assert!(!bus.input_observed("pane", earlier.sequence, horizon), "still from before");
+        assert!(
+            !bus.input_observed("pane", earlier.sequence, horizon),
+            "still from before"
+        );
         assert!(bus.input_observed("pane", later.sequence, horizon));
         assert!(bus.input_observed("other-pane", 0, horizon), "per pane");
     }
@@ -2047,29 +2202,52 @@ mod tests {
     #[test]
     fn a_fresh_bus_keeps_seeded_stamps_when_state_and_revision_are_unchanged() {
         let (bus, clock) = clocked_bus();
-        bus.seed_stamps([("s".to_string(), seed(AgentControlState::Working, "rev", 100, 200))]);
+        bus.seed_stamps([(
+            "s".to_string(),
+            seed(AgentControlState::Working, "rev", 100, 200),
+        )]);
         // The restart happened at 1_000 (the bus clock), long after both seeded times.
         clock.store(9_000, std::sync::atomic::Ordering::SeqCst);
         let first = bus.publish(draft("s", AgentControlState::Working));
         assert_eq!(first.state_since_ms, Some(100));
-        assert_eq!(first.screen_changed_at_ms, Some(200), "downtime is not hidden by a reset");
+        assert_eq!(
+            first.screen_changed_at_ms,
+            Some(200),
+            "downtime is not hidden by a reset"
+        );
         assert_eq!(first.slim()["screenChangedAt"], 200);
     }
 
     #[test]
     fn a_seed_stands_in_before_the_first_reading_and_is_not_a_reading() {
         let (bus, _clock) = clocked_bus();
-        bus.seed_stamps([("s".to_string(), seed(AgentControlState::Idle, "rev", 100, 200))]);
-        assert_eq!(bus.stamps("s"), Some(seed(AgentControlState::Idle, "rev", 100, 200)));
-        assert!(bus.latest("s").is_none() && bus.snapshot().is_empty(), "a seed is not an observation");
+        bus.seed_stamps([(
+            "s".to_string(),
+            seed(AgentControlState::Idle, "rev", 100, 200),
+        )]);
+        assert_eq!(
+            bus.stamps("s"),
+            Some(seed(AgentControlState::Idle, "rev", 100, 200))
+        );
+        assert!(
+            bus.latest("s").is_none() && bus.snapshot().is_empty(),
+            "a seed is not an observation"
+        );
         assert_eq!(bus.revision(), 0);
-        assert_eq!(bus.stamps("unknown-session"), None, "a session nobody persisted stays None");
+        assert_eq!(
+            bus.stamps("unknown-session"),
+            None,
+            "a session nobody persisted stays None"
+        );
     }
 
     #[test]
     fn a_changed_state_after_restart_moves_only_state_since() {
         let (bus, clock) = clocked_bus();
-        bus.seed_stamps([("s".to_string(), seed(AgentControlState::Working, "rev", 100, 200))]);
+        bus.seed_stamps([(
+            "s".to_string(),
+            seed(AgentControlState::Working, "rev", 100, 200),
+        )]);
         clock.store(5_000, std::sync::atomic::Ordering::SeqCst);
         let idle = bus.publish(draft("s", AgentControlState::Idle));
         assert_eq!(idle.state_since_ms, Some(5_000));
@@ -2079,7 +2257,10 @@ mod tests {
     #[test]
     fn a_changed_revision_after_restart_moves_only_screen_changed_at() {
         let (bus, clock) = clocked_bus();
-        bus.seed_stamps([("s".to_string(), seed(AgentControlState::Working, "old", 100, 200))]);
+        bus.seed_stamps([(
+            "s".to_string(),
+            seed(AgentControlState::Working, "old", 100, 200),
+        )]);
         clock.store(6_000, std::sync::atomic::Ordering::SeqCst);
         let next = bus.publish(revised("s", AgentControlState::Working, "new"));
         assert_eq!(next.state_since_ms, Some(100));
@@ -2089,7 +2270,10 @@ mod tests {
     #[test]
     fn an_unseeded_session_after_restart_starts_at_the_observation_time() {
         let (bus, _clock) = clocked_bus();
-        bus.seed_stamps([("other".to_string(), seed(AgentControlState::Working, "rev", 100, 200))]);
+        bus.seed_stamps([(
+            "other".to_string(),
+            seed(AgentControlState::Working, "rev", 100, 200),
+        )]);
         let first = bus.publish(draft("s", AgentControlState::Working));
         assert_eq!(first.state_since_ms, Some(1_000));
         assert_eq!(first.screen_changed_at_ms, Some(1_000));
@@ -2099,8 +2283,14 @@ mod tests {
     fn a_seed_never_overrides_a_reading_this_run_already_made() {
         let (bus, _clock) = clocked_bus();
         bus.publish(draft("s", AgentControlState::Working));
-        bus.seed_stamps([("s".to_string(), seed(AgentControlState::Working, "rev", 1, 2))]);
-        assert_eq!(bus.stamps("s").and_then(|seen| seen.state_since_ms), Some(1_000));
+        bus.seed_stamps([(
+            "s".to_string(),
+            seed(AgentControlState::Working, "rev", 1, 2),
+        )]);
+        assert_eq!(
+            bus.stamps("s").and_then(|seen| seen.state_since_ms),
+            Some(1_000)
+        );
     }
 
     #[test]
@@ -2108,7 +2298,9 @@ mod tests {
         let (bus, clock) = clocked_bus();
         let heard = Arc::new(Mutex::new(Vec::<(String, SessionStamps)>::new()));
         let sink_heard = Arc::clone(&heard);
-        bus.set_stamp_sink(Arc::new(move |id, stamps| sink_heard.lock().push((id.to_string(), stamps.clone()))));
+        bus.set_stamp_sink(Arc::new(move |id, stamps| {
+            sink_heard.lock().push((id.to_string(), stamps.clone()))
+        }));
         bus.publish(revised("s", AgentControlState::Working, "r1"));
         // Same state, revision and stamps, and the same prompt again: nothing to persist.
         let mut prompt_only = revised("s", AgentControlState::Working, "r1");
@@ -2119,11 +2311,32 @@ mod tests {
         bus.publish(revised("s", AgentControlState::Working, "r2"));
         let heard = heard.lock();
         // The new prompt opened an unread episode, which the journal keeps with the stamps.
-        let episode = Some(ReadMark { episode: Some("prompt:p".into()), read: false , completed_at_ms: None, last_seen_at_ms: None, lease_expires_at_ms: None });
+        let episode = Some(ReadMark {
+            episode: Some("prompt:p".into()),
+            read: false,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
+        });
         assert_eq!(heard.len(), 3, "{heard:?}");
-        assert_eq!(heard[0].1, seed(AgentControlState::Working, "r1", 1_000, 1_000));
-        assert_eq!(heard[1].1, SessionStamps { read: episode.clone(), ..seed(AgentControlState::Working, "r1", 1_000, 1_000) });
-        assert_eq!(heard[2].1, SessionStamps { read: episode, ..seed(AgentControlState::Working, "r2", 1_000, 4_000) });
+        assert_eq!(
+            heard[0].1,
+            seed(AgentControlState::Working, "r1", 1_000, 1_000)
+        );
+        assert_eq!(
+            heard[1].1,
+            SessionStamps {
+                read: episode.clone(),
+                ..seed(AgentControlState::Working, "r1", 1_000, 1_000)
+            }
+        );
+        assert_eq!(
+            heard[2].1,
+            SessionStamps {
+                read: episode,
+                ..seed(AgentControlState::Working, "r2", 1_000, 4_000)
+            }
+        );
     }
 
     #[test]
@@ -2132,7 +2345,10 @@ mod tests {
         let heard = Arc::new(Mutex::new(0usize));
         let sink_heard = Arc::clone(&heard);
         bus.set_stamp_sink(Arc::new(move |_, _| *sink_heard.lock() += 1));
-        bus.seed_stamps([("s".to_string(), seed(AgentControlState::Working, "rev", 100, 200))]);
+        bus.seed_stamps([(
+            "s".to_string(),
+            seed(AgentControlState::Working, "rev", 100, 200),
+        )]);
         bus.publish(draft("s", AgentControlState::Working));
         assert_eq!(*heard.lock(), 0);
     }
@@ -2159,7 +2375,10 @@ mod tests {
             bus.publish(draft("s", AgentControlState::Working));
             clock.store(3_000, std::sync::atomic::Ordering::SeqCst);
             let done = bus.publish(draft("s", AgentControlState::Idle));
-            assert!(!done.read, "a working -> idle edge is a new unread completion");
+            assert!(
+                !done.read,
+                "a working -> idle edge is a new unread completion"
+            );
             assert!(!bus.read_state("s"));
         }
 
@@ -2170,8 +2389,15 @@ mod tests {
             let mut events = bus.subscribe();
             let acked = bus.acknowledge("s").expect("the session has a reading");
             assert!(acked.read && bus.read_state("s"));
-            assert!(acked.sequence > before.sequence, "the flip is a new sequence");
-            assert_eq!(events.recv().await.unwrap(), acked, "subscribers hear the flip");
+            assert!(
+                acked.sequence > before.sequence,
+                "the flip is a new sequence"
+            );
+            assert_eq!(
+                events.recv().await.unwrap(),
+                acked,
+                "subscribers hear the flip"
+            );
             match bus.replay(before.sequence) {
                 AgentReplay::Events { events, .. } => {
                     assert_eq!(events.len(), 1);
@@ -2193,11 +2419,17 @@ mod tests {
             bus.acknowledge("s");
             assert!(bus.read_state("s"));
             let next = bus.publish(prompt("s", "p2"));
-            assert!(!next.read && !bus.read_state("s"), "a new prompt id reopens attention");
+            assert!(
+                !next.read && !bus.read_state("s"),
+                "a new prompt id reopens attention"
+            );
             bus.acknowledge("s");
             bus.publish(draft("s", AgentControlState::Working));
             clock.store(9_000, std::sync::atomic::Ordering::SeqCst);
-            assert!(!bus.publish(draft("s", AgentControlState::Idle)).read, "a new completion reopens it");
+            assert!(
+                !bus.publish(draft("s", AgentControlState::Idle)).read,
+                "a new completion reopens it"
+            );
         }
 
         #[test]
@@ -2207,10 +2439,20 @@ mod tests {
             let acked = bus.acknowledge("s").unwrap();
             assert!(acked.read);
             assert_eq!(acked.state, AgentControlState::Blocked, "still waiting");
-            assert_eq!(acked.prompt_id.as_deref(), Some("p1"), "the prompt stays open");
+            assert_eq!(
+                acked.prompt_id.as_deref(),
+                Some("p1"),
+                "the prompt stays open"
+            );
             assert_eq!(acked.kind.as_deref(), Some("question"));
-            let repaint = bus.publish(ObservationDraft { screen_revision: Some("r2".into()), ..prompt("s", "p1") });
-            assert!(repaint.read, "the same prompt stays seen until a new prompt id");
+            let repaint = bus.publish(ObservationDraft {
+                screen_revision: Some("r2".into()),
+                ..prompt("s", "p1")
+            });
+            assert!(
+                repaint.read,
+                "the same prompt stays seen until a new prompt id"
+            );
         }
 
         #[test]
@@ -2235,10 +2477,21 @@ mod tests {
             bus.publish(prompt("s", "p1"));
             armed.store(true, std::sync::atomic::Ordering::SeqCst);
             let acked = bus.acknowledge("s").expect("the session has a reading");
-            assert_eq!(acked.prompt_id.as_deref(), Some("p2"), "the ack re-records the newest reading");
-            assert!(!acked.read, "the prompt that opened during the ack is unread");
+            assert_eq!(
+                acked.prompt_id.as_deref(),
+                Some("p2"),
+                "the ack re-records the newest reading"
+            );
+            assert!(
+                !acked.read,
+                "the prompt that opened during the ack is unread"
+            );
             assert!(!bus.read_state("s"));
-            assert_eq!(bus.latest("s").unwrap().prompt_id.as_deref(), Some("p2"), "no stale copy replaced it");
+            assert_eq!(
+                bus.latest("s").unwrap().prompt_id.as_deref(),
+                Some("p2"),
+                "no stale copy replaced it"
+            );
             assert!(bus.acknowledge("s").unwrap().read, "a later ack marks it");
         }
 
@@ -2247,11 +2500,19 @@ mod tests {
             let bus = AgentEventBus::new(8);
             let heard = Arc::new(Mutex::new(None::<SessionStamps>));
             let sink_heard = Arc::clone(&heard);
-            bus.set_stamp_sink(Arc::new(move |_, stamps| *sink_heard.lock() = Some(stamps.clone())));
+            bus.set_stamp_sink(Arc::new(move |_, stamps| {
+                *sink_heard.lock() = Some(stamps.clone())
+            }));
             bus.publish(prompt("s", "p1"));
             bus.acknowledge("s");
             let persisted = heard.lock().clone().expect("the ack was journaled");
-            assert_eq!(persisted.read.as_ref().and_then(|mark| mark.episode.as_deref()), Some("prompt:p1"));
+            assert_eq!(
+                persisted
+                    .read
+                    .as_ref()
+                    .and_then(|mark| mark.episode.as_deref()),
+                Some("prompt:p1")
+            );
             assert!(persisted.read.as_ref().unwrap().read);
             assert!(persisted.last_seen_at_ms.is_some());
             let restarted = AgentEventBus::new(8);
@@ -2266,7 +2527,9 @@ mod tests {
             let (bus, clock) = clocked_bus();
             let heard = Arc::new(Mutex::new(None::<SessionStamps>));
             let sink_heard = Arc::clone(&heard);
-            bus.set_stamp_sink(Arc::new(move |_, stamps| *sink_heard.lock() = Some(stamps.clone())));
+            bus.set_stamp_sink(Arc::new(move |_, stamps| {
+                *sink_heard.lock() = Some(stamps.clone())
+            }));
             bus.publish(draft("s", AgentControlState::Working));
             clock.store(5_000, std::sync::atomic::Ordering::SeqCst);
             bus.publish(draft("s", AgentControlState::Idle));
@@ -2274,7 +2537,11 @@ mod tests {
             let persisted = heard.lock().clone().expect("the completion was journaled");
             let restarted = AgentEventBus::new(8);
             restarted.seed_stamps([("s".to_string(), persisted)]);
-            assert_eq!(restarted.completion("s"), Some(Some(5_000)), "a restart keeps the completion");
+            assert_eq!(
+                restarted.completion("s"),
+                Some(Some(5_000)),
+                "a restart keeps the completion"
+            );
             assert!(!restarted.read_state("s"), "and keeps it unread");
             restarted.publish(draft("s", AgentControlState::Working));
             assert_eq!(restarted.completion("s"), None, "a new turn ends it");
@@ -2336,9 +2603,17 @@ mod tests {
         queue.send(observed(4)).unwrap();
         queue.send(observed(5)).unwrap();
         drop(queue);
-        let (batch, closed) = next_journal_batch(&updates, Duration::from_secs(5)).expect("a batch");
-        assert!(closed, "a disconnected queue ends the writer without waiting out the window");
-        assert_eq!(batch.stamps.len(), 1, "stamps collapse to the newest per session");
+        let (batch, closed) =
+            next_journal_batch(&updates, Duration::from_secs(5)).expect("a batch");
+        assert!(
+            closed,
+            "a disconnected queue ends the writer without waiting out the window"
+        );
+        assert_eq!(
+            batch.stamps.len(),
+            1,
+            "stamps collapse to the newest per session"
+        );
         assert_eq!(batch.stamps["a"].screen_revision.as_deref(), Some("r2"));
         assert_eq!(
             batch
@@ -2376,7 +2651,10 @@ mod tests {
         assert_eq!(frame, serde_json::to_string(&event).expect("opaque frame"));
         assert!(!frame.contains("path"));
         assert!(!frame.contains("/tmp"));
-        assert_eq!(reference_history_frame_session(&frame).as_deref(), Some("sess"));
+        assert_eq!(
+            reference_history_frame_session(&frame).as_deref(),
+            Some("sess")
+        );
         let value: serde_json::Value = serde_json::from_str(&frame).expect("json");
         assert_eq!(value["type"], "referenceHistoryChanged");
         assert_eq!(value["changeSeq"], "7");
@@ -2387,7 +2665,12 @@ mod tests {
     mod durable_history {
         use super::*;
 
-        fn row(instance: &str, sequence: u64, session: &str, state: AgentControlState) -> DurableObservation {
+        fn row(
+            instance: &str,
+            sequence: u64,
+            session: &str,
+            state: AgentControlState,
+        ) -> DurableObservation {
             DurableObservation {
                 instance: instance.into(),
                 observation: AgentObservation {
@@ -2424,20 +2707,34 @@ mod tests {
         fn push_evicts_at_capacity_and_reports_through_evicted_through() {
             let mut log = ObservationHistory::default();
             for sequence in 1..=4 {
-                assert!(log.push("epoch-a", &row("epoch-a", sequence, "s", AgentControlState::Working).observation, 2));
+                assert!(log.push(
+                    "epoch-a",
+                    &row("epoch-a", sequence, "s", AgentControlState::Working).observation,
+                    2
+                ));
             }
             assert_eq!(log.retained.len(), 2, "the tail is bounded by capacity");
             assert_eq!(
-                log.retained.iter().map(|row| row.observation.sequence).collect::<Vec<_>>(),
+                log.retained
+                    .iter()
+                    .map(|row| row.observation.sequence)
+                    .collect::<Vec<_>>(),
                 vec![3, 4]
             );
             assert_eq!(log.evicted_through, 2, "a cursor at 2 missed a reading");
             assert_eq!(log.head, 4);
 
             // A retried write of the newest row is not a second reading.
-            assert!(!log.push("epoch-a", &row("epoch-a", 4, "s", AgentControlState::Idle).observation, 2));
+            assert!(!log.push(
+                "epoch-a",
+                &row("epoch-a", 4, "s", AgentControlState::Idle).observation,
+                2
+            ));
             assert_eq!(log.retained.len(), 2);
-            assert_eq!(log.retained.last().map(|row| row.observation.state), Some(AgentControlState::Working));
+            assert_eq!(
+                log.retained.last().map(|row| row.observation.state),
+                Some(AgentControlState::Working)
+            );
         }
 
         /// `snapshot` is one row per session: the newest reading, ordered by session id.
@@ -2450,11 +2747,18 @@ mod tests {
                 (3, "b", AgentControlState::Idle),
                 (4, "a", AgentControlState::Working),
             ] {
-                log.push("epoch-a", &row("epoch-a", sequence, session, state).observation, 8);
+                log.push(
+                    "epoch-a",
+                    &row("epoch-a", sequence, session, state).observation,
+                    8,
+                );
             }
             let snapshot = log.snapshot();
             assert_eq!(
-                snapshot.iter().map(|seen| seen.session_id.as_str()).collect::<Vec<_>>(),
+                snapshot
+                    .iter()
+                    .map(|seen| seen.session_id.as_str())
+                    .collect::<Vec<_>>(),
                 vec!["a", "b"],
                 "one row per session, sorted"
             );
@@ -2468,12 +2772,23 @@ mod tests {
         #[test]
         fn a_row_of_another_epoch_replaces_the_tail_instead_of_splicing() {
             let mut log = ObservationHistory::default();
-            log.push("epoch-a", &row("epoch-a", 7, "s", AgentControlState::Working).observation, 8);
-            log.push("epoch-b", &row("epoch-b", 1, "s", AgentControlState::Idle).observation, 8);
+            log.push(
+                "epoch-a",
+                &row("epoch-a", 7, "s", AgentControlState::Working).observation,
+                8,
+            );
+            log.push(
+                "epoch-b",
+                &row("epoch-b", 1, "s", AgentControlState::Idle).observation,
+                8,
+            );
             assert_eq!(log.instance.as_deref(), Some("epoch-b"));
             assert_eq!(log.retained.len(), 1);
             assert_eq!(log.retained[0].observation.sequence, 1);
-            assert_eq!(log.evicted_through, 0, "the new epoch starts with nothing evicted");
+            assert_eq!(
+                log.evicted_through, 0,
+                "the new epoch starts with nothing evicted"
+            );
             assert_eq!(log.head, 1);
         }
 
@@ -2488,15 +2803,29 @@ mod tests {
             let epoch = before.instance().to_string();
             let tail = history(
                 &epoch,
-                vec![DurableObservation { instance: epoch.clone(), observation: first.expect("row at agent head 5") }],
+                vec![DurableObservation {
+                    instance: epoch.clone(),
+                    observation: first.expect("row at agent head 5"),
+                }],
                 5,
             );
             drop(before);
 
             let after = AgentEventBus::new(8);
-            assert!(after.adopt_history(tail.clone()), "a fresh bus adopts the stored epoch");
-            assert_ne!(after.instance(), epoch, "a restart mints a different cursor epoch");
-            assert_eq!(after.snapshot().len(), 1, "stored rows remain available in the recovery snapshot");
+            assert!(
+                after.adopt_history(tail.clone()),
+                "a fresh bus adopts the stored epoch"
+            );
+            assert_ne!(
+                after.instance(),
+                epoch,
+                "a restart mints a different cursor epoch"
+            );
+            assert_eq!(
+                after.snapshot().len(),
+                1,
+                "stored rows remain available in the recovery snapshot"
+            );
             match after.replay_in_instance(cursor, Some(&epoch)) {
                 AgentReplay::Gap { snapshot, .. } => {
                     assert_eq!(snapshot.len(), 1);
@@ -2505,31 +2834,57 @@ mod tests {
                     panic!("old shared cursor 10 must not replay the retained agent history: {events:?}")
                 }
             }
-            assert!(matches!(after.replay(10), AgentReplay::Gap { .. }), "a numeric cursor without the old epoch gaps");
+            assert!(
+                matches!(after.replay(10), AgentReplay::Gap { .. }),
+                "a numeric cursor without the old epoch gaps"
+            );
             for sequence in 1..=10 {
                 after.publish(draft("s", AgentControlState::Idle));
                 assert_eq!(after.head(), 5 + sequence);
             }
-            assert!(after.head() > cursor, "the new shared sequence domain passed the old cursor");
+            assert!(
+                after.head() > cursor,
+                "the new shared sequence domain passed the old cursor"
+            );
             let next = after.publish(draft("s", AgentControlState::Working));
-            assert!(next.sequence > cursor, "the new sequence domain advances beyond the old shared cursor: {next:?}");
-            assert!(matches!(after.replay_in_instance(cursor, Some(&epoch)), AgentReplay::Gap { .. }));
+            assert!(
+                next.sequence > cursor,
+                "the new sequence domain advances beyond the old shared cursor: {next:?}"
+            );
+            assert!(matches!(
+                after.replay_in_instance(cursor, Some(&epoch)),
+                AgentReplay::Gap { .. }
+            ));
             // The same number presented under the NEW epoch is a new-domain cursor: sequences below
             // the adopted head were never minted here, so the replay starts after the cursor and
             // every row it returns belongs to this run. (The old epoch, asserted above, gaps.)
             match after.replay_in_instance(cursor, Some(after.instance())) {
                 AgentReplay::Events { events, .. } => {
-                    assert!(events.iter().all(|event| event.sequence > cursor), "a replay never re-sends consumed rows");
-                    assert!(!events.is_empty(), "the rows published in this epoch replay after the cursor");
-                    assert!(events.iter().all(|event| event.sequence <= after.head()), "a replay never runs past the head");
+                    assert!(
+                        events.iter().all(|event| event.sequence > cursor),
+                        "a replay never re-sends consumed rows"
+                    );
+                    assert!(
+                        !events.is_empty(),
+                        "the rows published in this epoch replay after the cursor"
+                    );
+                    assert!(
+                        events.iter().all(|event| event.sequence <= after.head()),
+                        "a replay never runs past the head"
+                    );
                 }
-                AgentReplay::Gap { .. } => panic!("a cursor inside this epoch's retained tail must replay, not gap"),
+                AgentReplay::Gap { .. } => {
+                    panic!("a cursor inside this epoch's retained tail must replay, not gap")
+                }
             }
 
             let mut emptied = tail;
             emptied.retained.clear();
             let without_rows = AgentEventBus::new(8);
-            assert!(without_rows.adopt_history(emptied), "the epoch and head are still durable");
+            assert!(
+                without_rows.adopt_history(emptied),
+                "the epoch and head are still durable"
+            );
             assert_ne!(without_rows.instance(), epoch);
             match without_rows.replay_in_instance(cursor, Some(&epoch)) {
                 AgentReplay::Gap { .. } => {}
@@ -2548,14 +2903,18 @@ mod tests {
             // A cursor from a previous daemon run: inside this run's domain, below its head.
             let stale = first.sequence.saturating_sub(1).min(bus.revision());
             match bus.replay(stale) {
-                AgentReplay::Gap { .. } => panic!("a same-epoch cursor inside the tail is not a gap"),
+                AgentReplay::Gap { .. } => {
+                    panic!("a same-epoch cursor inside the tail is not a gap")
+                }
                 AgentReplay::Events { events, .. } => assert_eq!(events.len(), 2),
             }
             // A cursor past this run's head belongs to another daemon run: a gap with the
             // current snapshot, which is the designed recovery, not a bug.
             match bus.replay(bus.revision() + 1) {
                 AgentReplay::Gap { .. } => {}
-                AgentReplay::Events { events, .. } => panic!("a cross-epoch cursor must gap: {events:?}"),
+                AgentReplay::Events { events, .. } => {
+                    panic!("a cross-epoch cursor must gap: {events:?}")
+                }
             }
 
             // Two runs with different epochs: the old cursor cannot order the new run's rows.
@@ -2573,7 +2932,10 @@ mod tests {
             let old_epoch = old.instance().to_string();
             let old_tail = history(
                 &old_epoch,
-                vec![DurableObservation { instance: old_epoch.clone(), observation: minted.clone() }],
+                vec![DurableObservation {
+                    instance: old_epoch.clone(),
+                    observation: minted.clone(),
+                }],
                 minted.sequence,
             );
             drop(old);
@@ -2582,10 +2944,19 @@ mod tests {
             // This run bound its epoch first (a reading landed before the journal was read), so
             // the stored history is refused and its rows are never spliced in.
             let own = new_run.publish(draft("s", AgentControlState::Idle));
-            assert!(!new_run.adopt_history(old_tail), "a bound epoch refuses another epoch's tail");
+            assert!(
+                !new_run.adopt_history(old_tail),
+                "a bound epoch refuses another epoch's tail"
+            );
             assert_ne!(new_run.instance(), old_epoch);
-            assert_eq!(minted.sequence, 5, "the refused head covers this run's early numbers");
-            assert_eq!(own.sequence, 1, "this run's first row shares a number with the refused epoch");
+            assert_eq!(
+                minted.sequence, 5,
+                "the refused head covers this run's early numbers"
+            );
+            assert_eq!(
+                own.sequence, 1,
+                "this run's first row shares a number with the refused epoch"
+            );
             // THE FALSIFICATION OF THE HEADLINE GUARANTEE: stale cursors of another epoch whose
             // NUMBER falls inside this run's range. `replay` takes only a number, so no guard on
             // `after > head` can catch these; only the refused epoch's boundary can. Before the
@@ -2596,7 +2967,10 @@ mod tests {
                     AgentReplay::Gap { snapshot, .. } => {
                         assert_eq!(snapshot.len(), 1, "a gap still carries the snapshot");
                         assert_eq!(snapshot[0].session_id, "s");
-                        assert_eq!(snapshot[0], own, "the snapshot is this run's newest reading");
+                        assert_eq!(
+                            snapshot[0], own,
+                            "the snapshot is this run's newest reading"
+                        );
                     }
                     AgentReplay::Events { events, .. } => panic!(
                         "a cursor at {stale} of the refused epoch must gap even though its number \
@@ -2617,7 +2991,11 @@ mod tests {
             let later = new_run.publish(draft("s", AgentControlState::Idle));
             match new_run.replay(after_refusal.sequence) {
                 AgentReplay::Events { events, .. } => {
-                    assert_eq!(events, vec![later.clone()], "only rows above the boundary replay");
+                    assert_eq!(
+                        events,
+                        vec![later.clone()],
+                        "only rows above the boundary replay"
+                    );
                 }
                 AgentReplay::Gap { .. } => panic!("a cursor above the refused boundary replays"),
             }
@@ -2664,14 +3042,21 @@ mod tests {
             let (batch, closed) =
                 next_journal_batch(&updates, Duration::from_millis(1)).expect("a batch");
             assert!(closed, "clearing the sinks closes the writer's queue");
-            assert_eq!(batch.observations.len(), 2, "every row, not only the newest");
+            assert_eq!(
+                batch.observations.len(),
+                2,
+                "every row, not only the newest"
+            );
             assert_eq!(
                 batch
                     .observations
                     .iter()
                     .map(|(instance, observation)| (instance.as_str(), observation.sequence))
                     .collect::<Vec<_>>(),
-                vec![(epoch.as_str(), published[0].sequence), (epoch.as_str(), published[1].sequence)]
+                vec![
+                    (epoch.as_str(), published[0].sequence),
+                    (epoch.as_str(), published[1].sequence)
+                ]
             );
         }
     }
@@ -2680,7 +3065,12 @@ mod tests {
         use super::*;
 
         fn change(state: TriageState) -> TriageChange {
-            TriageChange { state, snooze_until_ms: None, expected_episode: None, expected_revision: None }
+            TriageChange {
+                state,
+                snooze_until_ms: None,
+                expected_episode: None,
+                expected_revision: None,
+            }
         }
 
         /// A pane that finished a turn: its current episode is a completion.
@@ -2697,34 +3087,87 @@ mod tests {
             assert_eq!(bus.triage("s").state(), TriageState::Open);
 
             let snoozed = bus
-                .apply_triage("s", &TriageChange { snooze_until_ms: Some(5_000), ..change(TriageState::Snoozed) }, 1_000)
+                .apply_triage(
+                    "s",
+                    &TriageChange {
+                        snooze_until_ms: Some(5_000),
+                        ..change(TriageState::Snoozed)
+                    },
+                    1_000,
+                )
                 .unwrap();
-            assert_eq!((snoozed.state(), snoozed.revision()), (TriageState::Snoozed, 1));
+            assert_eq!(
+                (snoozed.state(), snoozed.revision()),
+                (TriageState::Snoozed, 1)
+            );
             let done = bus
-                .apply_triage("s", &TriageChange { expected_episode: Some(episode.clone()), ..change(TriageState::Done) }, 1_100)
+                .apply_triage(
+                    "s",
+                    &TriageChange {
+                        expected_episode: Some(episode.clone()),
+                        ..change(TriageState::Done)
+                    },
+                    1_100,
+                )
                 .unwrap();
-            assert_eq!((done.state(), done.settled_at_ms, done.revision()), (TriageState::Done, Some(1_100), 2));
+            assert_eq!(
+                (done.state(), done.settled_at_ms, done.revision()),
+                (TriageState::Done, Some(1_100), 2)
+            );
 
             let undone = bus
-                .apply_triage("s", &TriageChange { expected_revision: Some(2), ..change(TriageState::Open) }, 1_200)
+                .apply_triage(
+                    "s",
+                    &TriageChange {
+                        expected_revision: Some(2),
+                        ..change(TriageState::Open)
+                    },
+                    1_200,
+                )
                 .unwrap();
-            assert_eq!(undone.state(), TriageState::Snoozed, "the undo restores the snooze the done replaced");
-            assert_eq!((undone.snooze_until_ms, undone.revision()), (Some(5_000), 3));
+            assert_eq!(
+                undone.state(),
+                TriageState::Snoozed,
+                "the undo restores the snooze the done replaced"
+            );
+            assert_eq!(
+                (undone.snooze_until_ms, undone.revision()),
+                (Some(5_000), 3)
+            );
         }
 
         #[test]
         fn a_stale_undo_or_episode_is_refused_and_changes_nothing() {
             let bus = AgentEventBus::with_clock(16, Box::new(|| 1_000));
             let episode = finished(&bus, "s");
-            bus.apply_triage("s", &change(TriageState::Done), 1_000).unwrap();
+            bus.apply_triage("s", &change(TriageState::Done), 1_000)
+                .unwrap();
             let before = bus.triage("s");
 
-            let stale = TriageChange { expected_revision: Some(0), ..change(TriageState::Open) };
-            assert_eq!(bus.apply_triage("s", &stale, 1_100), Err(TriageRefusal::StaleRevision));
-            let other = TriageChange { expected_episode: Some(format!("{episode}-old")), ..change(TriageState::Done) };
-            assert_eq!(bus.apply_triage("s", &other, 1_100), Err(TriageRefusal::StaleEpisode));
-            let past = TriageChange { snooze_until_ms: Some(999), ..change(TriageState::Snoozed) };
-            assert_eq!(bus.apply_triage("s", &past, 1_100), Err(TriageRefusal::InvalidSnooze));
+            let stale = TriageChange {
+                expected_revision: Some(0),
+                ..change(TriageState::Open)
+            };
+            assert_eq!(
+                bus.apply_triage("s", &stale, 1_100),
+                Err(TriageRefusal::StaleRevision)
+            );
+            let other = TriageChange {
+                expected_episode: Some(format!("{episode}-old")),
+                ..change(TriageState::Done)
+            };
+            assert_eq!(
+                bus.apply_triage("s", &other, 1_100),
+                Err(TriageRefusal::StaleEpisode)
+            );
+            let past = TriageChange {
+                snooze_until_ms: Some(999),
+                ..change(TriageState::Snoozed)
+            };
+            assert_eq!(
+                bus.apply_triage("s", &past, 1_100),
+                Err(TriageRefusal::InvalidSnooze)
+            );
             assert_eq!(bus.triage("s"), before);
         }
 
@@ -2732,18 +3175,33 @@ mod tests {
         fn a_new_episode_wakes_a_settled_session_and_an_old_undo_goes_stale() {
             let now = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
             let clock = Arc::clone(&now);
-            let bus = AgentEventBus::with_clock(16, Box::new(move || clock.load(std::sync::atomic::Ordering::SeqCst)));
+            let bus = AgentEventBus::with_clock(
+                16,
+                Box::new(move || clock.load(std::sync::atomic::Ordering::SeqCst)),
+            );
             finished(&bus, "s");
-            let done = bus.apply_triage("s", &change(TriageState::Done), 1_000).unwrap();
+            let done = bus
+                .apply_triage("s", &change(TriageState::Done), 1_000)
+                .unwrap();
 
             now.store(2_000, std::sync::atomic::Ordering::SeqCst);
             let next = finished(&bus, "s");
             let woken = bus.triage("s");
-            assert_eq!(woken.state(), TriageState::Open, "the new completion is not settled");
+            assert_eq!(
+                woken.state(),
+                TriageState::Open,
+                "the new completion is not settled"
+            );
             assert_eq!(woken.episode.as_deref(), Some(next.as_str()));
             assert_eq!(woken.settled_at_ms, None);
-            let undo = TriageChange { expected_revision: Some(done.revision()), ..change(TriageState::Open) };
-            assert_eq!(bus.apply_triage("s", &undo, 2_000), Err(TriageRefusal::StaleRevision));
+            let undo = TriageChange {
+                expected_revision: Some(done.revision()),
+                ..change(TriageState::Open)
+            };
+            assert_eq!(
+                bus.apply_triage("s", &undo, 2_000),
+                Err(TriageRefusal::StaleRevision)
+            );
         }
 
         #[test]
@@ -2755,15 +3213,25 @@ mod tests {
                 sink.lock().push(serde_json::to_value(stamps).unwrap());
             }));
             finished(&bus, "s");
-            bus.apply_triage("s", &TriageChange { snooze_until_ms: Some(9_000), ..change(TriageState::Snoozed) }, 1_000)
-                .unwrap();
+            bus.apply_triage(
+                "s",
+                &TriageChange {
+                    snooze_until_ms: Some(9_000),
+                    ..change(TriageState::Snoozed)
+                },
+                1_000,
+            )
+            .unwrap();
             bus.acknowledge("s");
             let heard = heard.lock();
             assert!(!heard.is_empty());
             for stamps in heard.iter() {
                 let text = stamps.to_string();
                 for field in ["settledAtMs", "snoozeUntilMs", "triageRevision"] {
-                    assert!(!text.contains(field), "{field} leaked into the journal: {text}");
+                    assert!(
+                        !text.contains(field),
+                        "{field} leaked into the journal: {text}"
+                    );
                 }
             }
         }
@@ -2772,15 +3240,28 @@ mod tests {
         fn a_seeded_mark_counts_only_for_the_episode_it_names() {
             let bus = AgentEventBus::with_clock(16, Box::new(|| 1_000));
             let episode = finished(&bus, "s");
-            bus.seed_triage("s", SessionTriage {
-                episode: Some("done:1".into()), settled_at_ms: Some(5), triage_revision: Some(4), ..Default::default()
-            });
+            bus.seed_triage(
+                "s",
+                SessionTriage {
+                    episode: Some("done:1".into()),
+                    settled_at_ms: Some(5),
+                    triage_revision: Some(4),
+                    ..Default::default()
+                },
+            );
             assert_eq!(bus.triage("s").state(), TriageState::Open);
             assert_eq!(bus.triage("s").revision(), 4, "the revision keeps counting");
             let fresh = AgentEventBus::with_clock(16, Box::new(|| 1_000));
             let current = finished(&fresh, "s");
             assert_eq!(current, episode);
-            fresh.seed_triage("s", SessionTriage { episode: Some(current), settled_at_ms: Some(5), ..Default::default() });
+            fresh.seed_triage(
+                "s",
+                SessionTriage {
+                    episode: Some(current),
+                    settled_at_ms: Some(5),
+                    ..Default::default()
+                },
+            );
             assert_eq!(fresh.triage("s").state(), TriageState::Done);
         }
     }

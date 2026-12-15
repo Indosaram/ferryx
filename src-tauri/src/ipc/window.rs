@@ -21,7 +21,9 @@ use std::sync::OnceLock;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, Runtime, State, WebviewUrl, WebviewWindowBuilder, Window};
+use tauri::{
+    AppHandle, Emitter, Manager, Runtime, State, WebviewUrl, WebviewWindowBuilder, Window,
+};
 
 use crate::ipc::{run_blocking, IpcError, IpcErrorCode};
 use crate::window_registry::{
@@ -91,12 +93,14 @@ pub fn new_window_label() -> String {
 
 /// True for a `ws-` label whose id is non-empty and uses only characters Tauri accepts in labels.
 pub fn is_secondary_window_label(label: &str) -> bool {
-    label.strip_prefix(SECONDARY_WINDOW_PREFIX).is_some_and(|id| {
-        !id.is_empty()
-            && id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    })
+    label
+        .strip_prefix(SECONDARY_WINDOW_PREFIX)
+        .is_some_and(|id| {
+            !id.is_empty()
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
 }
 
 /// Rejects non-finite or empty bounds and clamps the size to the window minimum.
@@ -209,8 +213,9 @@ fn write_windows_file(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(io_error)?;
     }
-    let json = serde_json::to_vec_pretty(&windows)
-        .map_err(|error| IpcError::internal(format!("Failed to encode the window list: {error}")))?;
+    let json = serde_json::to_vec_pretty(&windows).map_err(|error| {
+        IpcError::internal(format!("Failed to encode the window list: {error}"))
+    })?;
     let seq = WINDOWS_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
     std::fs::write(&tmp_path, json).map_err(io_error)?;
@@ -584,7 +589,11 @@ impl PendingWindowAdoptions {
         if inner.booted.contains(label) {
             return AdoptionDelivery::Emit(payload);
         }
-        inner.queued.entry(label.to_string()).or_default().push(payload);
+        inner
+            .queued
+            .entry(label.to_string())
+            .or_default()
+            .push(payload);
         AdoptionDelivery::Queued
     }
 
@@ -592,7 +601,11 @@ impl PendingWindowAdoptions {
     pub fn requeue(&self, label: &str, payload: WindowSessionsAdoptPayload) {
         let mut inner = self.inner.lock();
         inner.booted.remove(label);
-        inner.queued.entry(label.to_string()).or_default().push(payload);
+        inner
+            .queued
+            .entry(label.to_string())
+            .or_default()
+            .push(payload);
     }
 
     /// Drains the queued requests of `label` in arrival order and marks the window booted.
@@ -752,11 +765,22 @@ pub async fn cmd_window_move_sessions<R: Runtime>(
         .map(|host| {
             plan.movable
                 .iter()
-                .filter_map(|id| host.session_attempt_generation(id).map(|generation| (id.clone(), generation)))
+                .filter_map(|id| {
+                    host.session_attempt_generation(id)
+                        .map(|generation| (id.clone(), generation))
+                })
                 .collect()
         })
         .unwrap_or_default();
-    apply_move(&app, &registry, &pending, &target, plan, workspace_id, attempt_generations)
+    apply_move(
+        &app,
+        &registry,
+        &pending,
+        &target,
+        plan,
+        workspace_id,
+        attempt_generations,
+    )
 }
 
 /// Adoption requests queued for the calling window while it booted. A window calls this once its
@@ -776,12 +800,27 @@ mod tests {
     #[test]
     fn minimized_visibility_changes_only_on_transitions() {
         let mut hidden = HashSet::new();
-        assert_eq!(minimized_visibility_change(&mut hidden, "main", false), None);
-        assert_eq!(minimized_visibility_change(&mut hidden, "main", true), Some(false));
+        assert_eq!(
+            minimized_visibility_change(&mut hidden, "main", false),
+            None
+        );
+        assert_eq!(
+            minimized_visibility_change(&mut hidden, "main", true),
+            Some(false)
+        );
         assert_eq!(minimized_visibility_change(&mut hidden, "main", true), None);
-        assert_eq!(minimized_visibility_change(&mut hidden, "ws-1", true), Some(false));
-        assert_eq!(minimized_visibility_change(&mut hidden, "main", false), Some(true));
-        assert_eq!(minimized_visibility_change(&mut hidden, "main", false), None);
+        assert_eq!(
+            minimized_visibility_change(&mut hidden, "ws-1", true),
+            Some(false)
+        );
+        assert_eq!(
+            minimized_visibility_change(&mut hidden, "main", false),
+            Some(true)
+        );
+        assert_eq!(
+            minimized_visibility_change(&mut hidden, "main", false),
+            None
+        );
         assert!(hidden.contains("ws-1"));
     }
 
@@ -929,7 +968,10 @@ mod tests {
         let windows = vec![entry("ws-a", 1.0)];
         write_windows_file(&path, &windows, &HashSet::new()).unwrap();
         assert_eq!(read_windows_file(&path), windows);
-        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
     }
 
     #[test]
@@ -1021,13 +1063,25 @@ mod tests {
     #[test]
     fn pending_adoptions_queue_until_the_window_boots_then_emit_directly() {
         let pending = PendingWindowAdoptions::default();
-        assert_eq!(pending.deliver("ws-a", adopt(&["s1"])), AdoptionDelivery::Queued);
-        assert_eq!(pending.deliver("ws-a", adopt(&["s2"])), AdoptionDelivery::Queued);
+        assert_eq!(
+            pending.deliver("ws-a", adopt(&["s1"])),
+            AdoptionDelivery::Queued
+        );
+        assert_eq!(
+            pending.deliver("ws-a", adopt(&["s2"])),
+            AdoptionDelivery::Queued
+        );
         // Another window's queue is independent.
-        assert_eq!(pending.deliver("ws-b", adopt(&["s3"])), AdoptionDelivery::Queued);
+        assert_eq!(
+            pending.deliver("ws-b", adopt(&["s3"])),
+            AdoptionDelivery::Queued
+        );
 
         assert_eq!(pending.take("ws-a"), vec![adopt(&["s1"]), adopt(&["s2"])]);
-        assert!(pending.take("ws-a").is_empty(), "each request is delivered once");
+        assert!(
+            pending.take("ws-a").is_empty(),
+            "each request is delivered once"
+        );
         assert_eq!(
             pending.deliver("ws-a", adopt(&["s4"])),
             AdoptionDelivery::Emit(adopt(&["s4"]))
@@ -1040,16 +1094,25 @@ mod tests {
         let pending = PendingWindowAdoptions::default();
         assert!(pending.take("ws-a").is_empty());
         pending.requeue("ws-a", adopt(&["s1"]));
-        assert_eq!(pending.deliver("ws-a", adopt(&["s2"])), AdoptionDelivery::Queued);
+        assert_eq!(
+            pending.deliver("ws-a", adopt(&["s2"])),
+            AdoptionDelivery::Queued
+        );
         pending.forget("ws-a");
-        assert!(pending.take("ws-a").is_empty(), "a destroyed window keeps no queue");
+        assert!(
+            pending.take("ws-a").is_empty(),
+            "a destroyed window keeps no queue"
+        );
         assert_eq!(
             pending.deliver("ws-a", adopt(&["s3"])),
             AdoptionDelivery::Emit(adopt(&["s3"])),
             "take after forget booted it again"
         );
         pending.forget("ws-a");
-        assert_eq!(pending.deliver("ws-a", adopt(&["s4"])), AdoptionDelivery::Queued);
+        assert_eq!(
+            pending.deliver("ws-a", adopt(&["s4"])),
+            AdoptionDelivery::Queued
+        );
     }
 
     #[test]
@@ -1063,7 +1126,10 @@ mod tests {
             workspace_id: Some("w1".into()),
             ..adopt(&["s1"])
         };
-        assert_eq!(serde_json::to_value(with_workspace).unwrap()["workspaceId"], "w1");
+        assert_eq!(
+            serde_json::to_value(with_workspace).unwrap()["workspaceId"],
+            "w1"
+        );
     }
 
     #[test]
@@ -1135,7 +1201,10 @@ mod tests {
                 "attemptGenerations": { "s1": 4 },
             })
         );
-        assert!(main_events.try_recv().is_err(), "the source window is not a target");
+        assert!(
+            main_events.try_recv().is_err(),
+            "the source window is not a target"
+        );
     }
 
     #[test]
@@ -1147,13 +1216,23 @@ mod tests {
         let ws_events = record_adoptions(&secondary);
 
         let plan = plan_move(&registry, "main", Some("ws-test"), &["s1".to_string()]).unwrap();
-        let outcome =
-            apply_move(app.handle(), &registry, &pending, "ws-test", plan, None, BTreeMap::new())
-                .unwrap();
+        let outcome = apply_move(
+            app.handle(),
+            &registry,
+            &pending,
+            "ws-test",
+            plan,
+            None,
+            BTreeMap::new(),
+        )
+        .unwrap();
 
         assert!(outcome.queued);
         assert_eq!(registry.owner("s1").as_deref(), Some("ws-test"));
-        assert!(ws_events.try_recv().is_err(), "nothing is emitted to a window that cannot listen yet");
+        assert!(
+            ws_events.try_recv().is_err(),
+            "nothing is emitted to a window that cannot listen yet"
+        );
         assert!(main_events.try_recv().is_err());
         assert_eq!(pending.take("ws-test"), vec![adopt(&["s1"])]);
     }
@@ -1168,10 +1247,16 @@ mod tests {
             movable: vec!["s1".into()],
             skipped: vec![],
         };
-        assert!(
-            apply_move(app.handle(), &registry, &pending, "ws-gone", plan, None, BTreeMap::new())
-                .is_err()
-        );
+        assert!(apply_move(
+            app.handle(),
+            &registry,
+            &pending,
+            "ws-gone",
+            plan,
+            None,
+            BTreeMap::new()
+        )
+        .is_err());
         assert_eq!(registry.owner("s1").as_deref(), Some("main"));
         assert!(pending.take("ws-gone").is_empty());
     }
@@ -1184,6 +1269,9 @@ mod tests {
                 .build()
                 .expect("mock window");
         }
-        assert_eq!(app_window_labels(app.handle()), vec!["main", "ws-a", "ws-b"]);
+        assert_eq!(
+            app_window_labels(app.handle()),
+            vec!["main", "ws-a", "ws-b"]
+        );
     }
 }

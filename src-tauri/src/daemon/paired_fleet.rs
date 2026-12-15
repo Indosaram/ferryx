@@ -7,7 +7,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
-use ferryx_hub::supervisor::panel_contract::{AttentionGroup, FleetSession, HealthKind, SessionRef};
+use ferryx_hub::supervisor::panel_contract::{
+    AttentionGroup, FleetSession, HealthKind, SessionRef,
+};
 use tokio::sync::broadcast;
 
 use super::{emit_panel_resync, DaemonServer, SUPERVISOR_PANEL_EVENT};
@@ -49,7 +51,10 @@ fn remote_fingerprint(session: &FleetSession) -> RemoteSessionFingerprint {
         state_since_ms: session.state_since_ms,
         stale: session.stale,
         reason: session.reason.clone(),
-        pending_prompt_id: session.pending_prompt.as_ref().map(|prompt| prompt.prompt_id.clone()),
+        pending_prompt_id: session
+            .pending_prompt
+            .as_ref()
+            .map(|prompt| prompt.prompt_id.clone()),
         attention_group: session.attention.as_ref().map(|attention| attention.group),
         health: session.health.clone(),
         host_label: session.host_label.clone(),
@@ -71,10 +76,15 @@ pub(crate) fn diff_remote_fleet_sessions(
     succeeded: &HashSet<String>,
 ) -> (Vec<FleetSession>, Vec<SessionRef>) {
     let mut changed = Vec::new();
-    let next_refs: HashSet<_> = next.iter().map(|session| session.session_ref.clone()).collect();
+    let next_refs: HashSet<_> = next
+        .iter()
+        .map(|session| session.session_ref.clone())
+        .collect();
     let removed: Vec<_> = previous
         .keys()
-        .filter(|reference| succeeded.contains(reference.host_id()) && !next_refs.contains(*reference))
+        .filter(|reference| {
+            succeeded.contains(reference.host_id()) && !next_refs.contains(*reference)
+        })
         .cloned()
         .collect();
     for reference in &removed {
@@ -82,7 +92,9 @@ pub(crate) fn diff_remote_fleet_sessions(
     }
     for session in next {
         let fp = remote_fingerprint(session);
-        let moved = previous.get(&session.session_ref).is_none_or(|old| *old != fp);
+        let moved = previous
+            .get(&session.session_ref)
+            .is_none_or(|old| *old != fp);
         if moved {
             changed.push(session.clone());
         }
@@ -95,7 +107,9 @@ impl DaemonServer {
     /// Starts sending this daemon's paired fleet changes to the desktop. The subscription is
     /// taken before the task starts; rows the watcher held before it are sent from its snapshot.
     pub(super) fn spawn_paired_fleet_forwarder(&self) {
-        let Some(watcher) = self.paired_fleet.get() else { return };
+        let Some(watcher) = self.paired_fleet.get() else {
+            return;
+        };
         tokio::spawn(forward(
             Arc::downgrade(watcher),
             watcher.subscribe(),
@@ -179,18 +193,24 @@ async fn send_snapshot(
 }
 
 fn send_session(desktop: &broadcast::Sender<DaemonRemoteEvent>, session: &FleetSession) {
-    send(desktop, serde_json::json!({
-        "type": "panel.session",
-        "sessionRef": session.session_ref,
-        "session": session,
-    }));
+    send(
+        desktop,
+        serde_json::json!({
+            "type": "panel.session",
+            "sessionRef": session.session_ref,
+            "session": session,
+        }),
+    );
 }
 
 fn send_removed(desktop: &broadcast::Sender<DaemonRemoteEvent>, reference: &SessionRef) {
-    send(desktop, serde_json::json!({
-        "type": "panel.sessionRemoved",
-        "sessionRef": reference,
-    }));
+    send(
+        desktop,
+        serde_json::json!({
+            "type": "panel.sessionRemoved",
+            "sessionRef": reference,
+        }),
+    );
 }
 
 fn send(desktop: &broadcast::Sender<DaemonRemoteEvent>, payload: serde_json::Value) {

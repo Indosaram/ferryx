@@ -133,33 +133,83 @@ fn is_drafts_folder(name: &str, path: &str) -> bool {
 /// so the list is deliberately broad.
 pub const LOCALIZED_TRASH_NAMES: &[&str] = &[
     // English
-    "trash", "deleted", "deleted items", "deleted messages", "deleted mail",
+    "trash",
+    "deleted",
+    "deleted items",
+    "deleted messages",
+    "deleted mail",
     // German
-    "papierkorb", "gelöschte elemente", "gelöschte objekte", "gelöschte nachrichten",
+    "papierkorb",
+    "gelöschte elemente",
+    "gelöschte objekte",
+    "gelöschte nachrichten",
     // French
-    "corbeille", "éléments supprimés", "messages supprimés",
+    "corbeille",
+    "éléments supprimés",
+    "messages supprimés",
     // Spanish
-    "papelera", "elementos eliminados", "mensajes eliminados",
+    "papelera",
+    "elementos eliminados",
+    "mensajes eliminados",
     // Italian
-    "cestino", "posta eliminata", "elementi eliminati",
+    "cestino",
+    "posta eliminata",
+    "elementi eliminati",
     // Portuguese
-    "lixeira", "lixo", "itens excluídos", "itens eliminados", "mensagens excluídas",
+    "lixeira",
+    "lixo",
+    "itens excluídos",
+    "itens eliminados",
+    "mensagens excluídas",
     // Dutch
-    "prullenbak", "verwijderde items", "verwijderde berichten",
+    "prullenbak",
+    "verwijderde items",
+    "verwijderde berichten",
     // Scandinavian
-    "papperskorg", "papperskorgen", "borttagna meddelanden", "borttaget",
-    "papirkurv", "slettede elementer", "slettet post", "roskakori", "poistetut",
+    "papperskorg",
+    "papperskorgen",
+    "borttagna meddelanden",
+    "borttaget",
+    "papirkurv",
+    "slettede elementer",
+    "slettet post",
+    "roskakori",
+    "poistetut",
     // Polish, Czech, Hungarian, Turkish, Greek
-    "kosz", "elementy usunięte", "koš", "odstraněná pošta", "kuka", "törölt elemek",
-    "çöp kutusu", "silinmiş öğeler", "κάδος απορριμμάτων", "διαγραμμένα",
+    "kosz",
+    "elementy usunięte",
+    "koš",
+    "odstraněná pošta",
+    "kuka",
+    "törölt elemek",
+    "çöp kutusu",
+    "silinmiş öğeler",
+    "κάδος απορριμμάτων",
+    "διαγραμμένα",
     // Russian, Ukrainian
-    "корзина", "удаленные", "удалённые", "удаленные элементы", "кошик", "видалені",
+    "корзина",
+    "удаленные",
+    "удалённые",
+    "удаленные элементы",
+    "кошик",
+    "видалені",
     // Japanese
-    "ゴミ箱", "ごみ箱", "削除済みアイテム", "削除済み",
+    "ゴミ箱",
+    "ごみ箱",
+    "削除済みアイテム",
+    "削除済み",
     // Chinese. Not 垃圾箱: QQ Mail uses it for spam, and a delete must never land there.
-    "已删除", "已删除邮件", "废纸篓", "已刪除", "已刪除郵件", "垃圾桶",
+    "已删除",
+    "已删除邮件",
+    "废纸篓",
+    "已刪除",
+    "已刪除郵件",
+    "垃圾桶",
     // Korean
-    "휴지통", "삭제", "지운편지함", "삭제된 항목",
+    "휴지통",
+    "삭제",
+    "지운편지함",
+    "삭제된 항목",
 ];
 
 /// The last hierarchy segment of a folder path or name.
@@ -409,7 +459,11 @@ mod tests {
                 is_canonical: true,
                 delimiter: Some("/".to_string()),
             };
-            assert_eq!(classify_folder(&metadata), FolderType::Trash, "{display} must be Trash");
+            assert_eq!(
+                classify_folder(&metadata),
+                FolderType::Trash,
+                "{display} must be Trash"
+            );
         }
     }
 

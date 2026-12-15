@@ -362,12 +362,12 @@ pub extern "C" fn MahoMailImportEmlContent(
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
                 if message_id_exists(&db, &email.message_id, &account_id, &folder_id) {
-                    return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(
-                        format!(
+                    return Err(MailFfiError::Core(
+                        ferryx_mail_core::error::AppError::Validation(format!(
                             "Email with message_id {} already exists in this folder",
                             email.message_id
-                        ),
-                    )));
+                        )),
+                    ));
                 }
                 insert_email(&db, &email)?;
                 crate::ffi::emit_import_progress_event(&account_id, "completed", 1, 1, 1, None);
@@ -619,7 +619,12 @@ pub extern "C" fn MahoMailUpdateBehaviorSetting(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                let updated = update_behavior_setting_atomic(&ctx.pool, expected_revision, &key, &value_json)?;
+                let updated = update_behavior_setting_atomic(
+                    &ctx.pool,
+                    expected_revision,
+                    &key,
+                    &value_json,
+                )?;
                 crate::ffi::emit_behavior_prefs_changed_event();
                 Ok(updated)
             })

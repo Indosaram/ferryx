@@ -167,7 +167,9 @@ impl Registry {
     }
 
     fn marks(&self) -> std::sync::MutexGuard<'_, HashMap<String, Mark>> {
-        self.marks.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.marks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Marks `model` unavailable for `window`. Returns `true` when this opened a new window
@@ -337,7 +339,10 @@ mod tests {
 
     #[test]
     fn a_retry_delay_the_client_waits_out_is_not_exhaustion() {
-        assert_eq!(parse_exhaustion("Server requested 30s retry delay (max: 60s)."), None);
+        assert_eq!(
+            parse_exhaustion("Server requested 30s retry delay (max: 60s)."),
+            None
+        );
         assert_eq!(parse_exhaustion("Server requested 45s retry delay"), None);
         assert!(parse_exhaustion("Server requested 90s retry delay").is_some());
     }
@@ -354,7 +359,12 @@ mod tests {
 
     #[test]
     fn other_failures_are_not_exhaustion() {
-        for error in ["HTTP 503 overloaded", "429 too many requests", "mhc turn failed: boom", ""] {
+        for error in [
+            "HTTP 503 overloaded",
+            "429 too many requests",
+            "mhc turn failed: boom",
+            "",
+        ] {
             assert_eq!(parse_exhaustion(error), None, "{error}");
         }
     }
@@ -367,7 +377,9 @@ mod tests {
             .record_failure(Some("mahoquot/gpt-6-luna"), LIVE_503)
             .unwrap();
         assert_eq!(mark.until_ms, 1_000_000 + 30 * 60 * 1000);
-        assert!(mark.message().starts_with("MODEL_UNAVAILABLE: model 'mahoquot/gpt-6-luna'"));
+        assert!(mark
+            .message()
+            .starts_with("MODEL_UNAVAILABLE: model 'mahoquot/gpt-6-luna'"));
         assert!(!registry.is_available("mahoquot/gpt-6-luna"));
         assert!(!registry.is_available(" MAHOQUOT/gpt-6-luna "));
         assert!(registry.is_available("mahoquot/claude-opus-5-5"));

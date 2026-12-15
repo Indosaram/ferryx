@@ -1,10 +1,10 @@
-use futures_util::{SinkExt, StreamExt};
 use ferryx_rd_app::{ClientSession, SessionConfig};
 use ferryx_rd_net::{PskIdentity, TlsPskServer};
 use ferryx_rd_proto::{
     Capabilities, Handshake, PacketHeader, PacketType, PairingGrant, PairingTrust,
     RelayConnectCode, RelayControl, WireCodec,
 };
+use futures_util::{SinkExt, StreamExt};
 use std::{
     net::{TcpListener, UdpSocket},
     thread,

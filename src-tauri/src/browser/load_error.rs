@@ -200,7 +200,11 @@ mod tests {
             (-999, None),
         ];
         for (code, expected) in table {
-            assert_eq!(map_nsurl_error(NSURL_ERROR_DOMAIN, code), expected, "{code}");
+            assert_eq!(
+                map_nsurl_error(NSURL_ERROR_DOMAIN, code),
+                expected,
+                "{code}"
+            );
         }
     }
 
@@ -236,13 +240,22 @@ mod tests {
     #[test]
     fn plugin_handled_loads_are_not_load_errors() {
         assert_eq!(map_nsurl_error(WEBKIT_ERROR_DOMAIN, 204), None);
-        assert_eq!(map_webkitgtk_error(WEBKITGTK_PLUGIN_ERROR_DOMAIN, 204), None);
-        assert_eq!(map_webkitgtk_error(WEBKITGTK_PLUGIN_ERROR_DOMAIN, 201), Some(LoadErrorCode::Network));
+        assert_eq!(
+            map_webkitgtk_error(WEBKITGTK_PLUGIN_ERROR_DOMAIN, 204),
+            None
+        );
+        assert_eq!(
+            map_webkitgtk_error(WEBKITGTK_PLUGIN_ERROR_DOMAIN, 201),
+            Some(LoadErrorCode::Network)
+        );
     }
 
     #[test]
     fn challenge_closed_payload_matches_the_ui_contract() {
-        let closed = BrowserChallengeClosed { browser_id: "b1".into(), challenge_id: "b1:c".into() };
+        let closed = BrowserChallengeClosed {
+            browser_id: "b1".into(),
+            challenge_id: "b1:c".into(),
+        };
         assert_eq!(
             serde_json::to_value(&closed).unwrap(),
             serde_json::json!({ "browserId": "b1", "challengeId": "b1:c" })
@@ -258,30 +271,58 @@ mod tests {
             (GIO_ERROR_DOMAIN, 24, Some(LoadErrorCode::Timeout)),
             (GIO_ERROR_DOMAIN, 38, Some(LoadErrorCode::Offline)),
             (GIO_TLS_ERROR_DOMAIN, 3, Some(LoadErrorCode::Tls)),
-            (WEBKITGTK_NETWORK_ERROR_DOMAIN, 303, Some(LoadErrorCode::NotFound)),
-            (WEBKITGTK_NETWORK_ERROR_DOMAIN, 399, Some(LoadErrorCode::Network)),
+            (
+                WEBKITGTK_NETWORK_ERROR_DOMAIN,
+                303,
+                Some(LoadErrorCode::NotFound),
+            ),
+            (
+                WEBKITGTK_NETWORK_ERROR_DOMAIN,
+                399,
+                Some(LoadErrorCode::Network),
+            ),
             (WEBKITGTK_NETWORK_ERROR_DOMAIN, 302, None),
             (WEBKITGTK_POLICY_ERROR_DOMAIN, 102, None),
-            (WEBKITGTK_POLICY_ERROR_DOMAIN, 101, Some(LoadErrorCode::Network)),
+            (
+                WEBKITGTK_POLICY_ERROR_DOMAIN,
+                101,
+                Some(LoadErrorCode::Network),
+            ),
             (GIO_ERROR_DOMAIN, 19, None),
         ];
         for (domain, code, expected) in table {
-            assert_eq!(map_webkitgtk_error(domain, code), expected, "{domain} {code}");
+            assert_eq!(
+                map_webkitgtk_error(domain, code),
+                expected,
+                "{domain} {code}"
+            );
         }
     }
 
     #[test]
     fn auth_headers_name_their_realm() {
-        assert_eq!(auth_header_realm(r#"Basic realm="Staging", charset="UTF-8""#).as_deref(), Some("Staging"));
-        assert_eq!(auth_header_realm("Digest REALM=intranet, nonce=1").as_deref(), Some("intranet"));
+        assert_eq!(
+            auth_header_realm(r#"Basic realm="Staging", charset="UTF-8""#).as_deref(),
+            Some("Staging")
+        );
+        assert_eq!(
+            auth_header_realm("Digest REALM=intranet, nonce=1").as_deref(),
+            Some("intranet")
+        );
         assert_eq!(auth_header_realm("Basic"), None);
-        assert_eq!(challenge_host("https://user.example.com:8443/a"), "user.example.com");
+        assert_eq!(
+            challenge_host("https://user.example.com:8443/a"),
+            "user.example.com"
+        );
     }
 
     #[test]
     fn webkit_policy_interruptions_are_not_load_errors() {
         assert_eq!(map_nsurl_error(WEBKIT_ERROR_DOMAIN, 102), None);
-        assert_eq!(map_nsurl_error(WEBKIT_ERROR_DOMAIN, 101), Some(LoadErrorCode::Network));
+        assert_eq!(
+            map_nsurl_error(WEBKIT_ERROR_DOMAIN, 101),
+            Some(LoadErrorCode::Network)
+        );
     }
 
     #[test]
@@ -301,7 +342,16 @@ mod tests {
         .collect();
         assert_eq!(
             codes,
-            ["dns", "connection-refused", "timeout", "offline", "tls", "ats", "not-found", "network"]
+            [
+                "dns",
+                "connection-refused",
+                "timeout",
+                "offline",
+                "tls",
+                "ats",
+                "not-found",
+                "network"
+            ]
         );
     }
 
@@ -315,7 +365,10 @@ mod tests {
             challenge_kind("NSURLAuthenticationMethodHTTPBasic"),
             Some(BrowserChallengeKind::Credentials)
         );
-        assert_eq!(challenge_kind("NSURLAuthenticationMethodClientCertificate"), None);
+        assert_eq!(
+            challenge_kind("NSURLAuthenticationMethodClientCertificate"),
+            None
+        );
     }
 
     #[test]

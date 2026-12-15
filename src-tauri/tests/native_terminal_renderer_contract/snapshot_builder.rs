@@ -79,82 +79,70 @@ pub fn build_test_snapshot() -> RenderSnapshot {
         CellWide::Narrow,
         rgb_fg,
         rgb_bg,
-        CellStyle { bold: true, ..Default::default() },
+        CellStyle {
+            bold: true,
+            ..Default::default()
+        },
     );
     grid[0][1] = make_cell(
         "e",
         CellWide::Narrow,
         rgb_fg,
         rgb_bg,
-        CellStyle { bold: true, ..Default::default() },
+        CellStyle {
+            bold: true,
+            ..Default::default()
+        },
     );
     grid[0][2] = make_cell(
         "l",
         CellWide::Narrow,
         rgb_fg,
         rgb_bg,
-        CellStyle { bold: true, ..Default::default() },
+        CellStyle {
+            bold: true,
+            ..Default::default()
+        },
     );
     grid[0][3] = make_cell(
         "l",
         CellWide::Narrow,
         rgb_fg,
         rgb_bg,
-        CellStyle { bold: true, ..Default::default() },
+        CellStyle {
+            bold: true,
+            ..Default::default()
+        },
     );
     grid[0][4] = make_cell(
         "o",
         CellWide::Narrow,
         rgb_fg,
         rgb_bg,
-        CellStyle { bold: true, ..Default::default() },
+        CellStyle {
+            bold: true,
+            ..Default::default()
+        },
     );
 
     // Row 1: CJK, Emoji, and Unicode combining marks
     grid[1][0] = make_cell("東", CellWide::Wide, None, None, CellStyle::default());
-    grid[1][1] = make_cell(
-        "",
-        CellWide::SpacerTail,
-        None,
-        None,
-        CellStyle::default(),
-    );
+    grid[1][1] = make_cell("", CellWide::SpacerTail, None, None, CellStyle::default());
     grid[1][2] = make_cell("京", CellWide::Wide, None, None, CellStyle::default());
-    grid[1][3] = make_cell(
-        "",
-        CellWide::SpacerTail,
-        None,
-        None,
-        CellStyle::default(),
-    );
-    grid[1][4] = make_cell(
-        " ",
-        CellWide::Narrow,
-        None,
-        None,
-        CellStyle::default(),
-    );
+    grid[1][3] = make_cell("", CellWide::SpacerTail, None, None, CellStyle::default());
+    grid[1][4] = make_cell(" ", CellWide::Narrow, None, None, CellStyle::default());
     grid[1][5] = make_cell("🦀", CellWide::Wide, None, None, CellStyle::default());
-    grid[1][6] = make_cell(
-        "",
-        CellWide::SpacerTail,
-        None,
-        None,
-        CellStyle::default(),
-    );
-    grid[1][7] = make_cell(
-        " ",
-        CellWide::Narrow,
-        None,
-        None,
-        CellStyle::default(),
-    );
+    grid[1][6] = make_cell("", CellWide::SpacerTail, None, None, CellStyle::default());
+    grid[1][7] = make_cell(" ", CellWide::Narrow, None, None, CellStyle::default());
     grid[1][8] = make_cell(
         "e\u{0301}",
         CellWide::Narrow,
         None,
         None,
-        CellStyle { italic: true, ..Default::default() },
+        CellStyle {
+            italic: true,
+            ..Default::default()
+        },
     );
 
     // Row 2: Long continuous text filling all 80 columns
@@ -162,13 +150,7 @@ pub fn build_test_snapshot() -> RenderSnapshot {
         b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!@#$%^&*()-_=+[]";
     for col in 0..(cols as usize) {
         let ch = (long_line_bytes[col % long_line_bytes.len()] as char).to_string();
-        grid[2][col] = make_cell(
-            &ch,
-            CellWide::Narrow,
-            None,
-            None,
-            CellStyle::default(),
-        );
+        grid[2][col] = make_cell(&ch, CellWide::Narrow, None, None, CellStyle::default());
     }
 
     RenderSnapshot {

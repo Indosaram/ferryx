@@ -70,7 +70,9 @@ impl GoogleCalendar {
         }
         let response = self.http.send(request).await?;
         if response.status == 401 {
-            return Err(CalendarError::Auth("Google refused the access token; connect again".into()));
+            return Err(CalendarError::Auth(
+                "Google refused the access token; connect again".into(),
+            ));
         }
         let response = response.check()?;
         if response.body.is_empty() {
@@ -118,7 +120,10 @@ impl GoogleTime {
         if let Some(at) = self.date_time.as_deref().and_then(utc_time) {
             return Some((at, false));
         }
-        self.date.as_deref().and_then(date_start).map(|at| (at, true))
+        self.date
+            .as_deref()
+            .and_then(date_start)
+            .map(|at| (at, true))
     }
 }
 
@@ -159,7 +164,8 @@ fn body_of(draft: &EventDraft) -> Value {
     };
     let mut end = draft.end;
     if draft.all_day
-        && end.with_timezone(&draft.zone()).date_naive() <= draft.start.with_timezone(&draft.zone()).date_naive()
+        && end.with_timezone(&draft.zone()).date_naive()
+            <= draft.start.with_timezone(&draft.zone()).date_naive()
     {
         end = draft.start + chrono::Duration::days(1);
     }
@@ -196,8 +202,9 @@ impl CalendarProvider for GoogleCalendar {
         for calendar in self.calendars() {
             let mut page_token: Option<String> = None;
             for _ in 0..MAX_PAGES {
-                let mut url = url::Url::parse(&format!("{API}/calendars/{}/events", segment(&calendar)))
-                    .map_err(|error| CalendarError::Invalid(error.to_string()))?;
+                let mut url =
+                    url::Url::parse(&format!("{API}/calendars/{}/events", segment(&calendar)))
+                        .map_err(|error| CalendarError::Invalid(error.to_string()))?;
                 {
                     let mut query = url.query_pairs_mut();
                     query
@@ -210,8 +217,13 @@ impl CalendarProvider for GoogleCalendar {
                         query.append_pair("pageToken", token);
                     }
                 }
-                let page: EventPage = serde_json::from_value(self.call("GET", url.into(), None).await?)?;
-                out.extend(page.items.iter().filter_map(|item| self.event_of(&calendar, item)));
+                let page: EventPage =
+                    serde_json::from_value(self.call("GET", url.into(), None).await?)?;
+                out.extend(
+                    page.items
+                        .iter()
+                        .filter_map(|item| self.event_of(&calendar, item)),
+                );
                 match page.next_page_token {
                     Some(token) => page_token = Some(token),
                     None => break,
@@ -226,7 +238,8 @@ impl CalendarProvider for GoogleCalendar {
         draft.validate()?;
         let calendar = self.default_calendar(Some(draft));
         let url = format!("{API}/calendars/{}/events", segment(&calendar));
-        let created: GoogleEvent = serde_json::from_value(self.call("POST", url, Some(body_of(draft))).await?)?;
+        let created: GoogleEvent =
+            serde_json::from_value(self.call("POST", url, Some(body_of(draft))).await?)?;
         self.event_of(&calendar, &created)
             .ok_or_else(|| CalendarError::Parse("Google returned an event without times".into()))
     }
@@ -234,15 +247,24 @@ impl CalendarProvider for GoogleCalendar {
     async fn update_event(&self, event_id: &str, draft: &EventDraft) -> Result<CalendarEvent> {
         draft.validate()?;
         let calendar = self.default_calendar(Some(draft));
-        let url = format!("{API}/calendars/{}/events/{}", segment(&calendar), segment(event_id));
-        let updated: GoogleEvent = serde_json::from_value(self.call("PATCH", url, Some(body_of(draft))).await?)?;
+        let url = format!(
+            "{API}/calendars/{}/events/{}",
+            segment(&calendar),
+            segment(event_id)
+        );
+        let updated: GoogleEvent =
+            serde_json::from_value(self.call("PATCH", url, Some(body_of(draft))).await?)?;
         self.event_of(&calendar, &updated)
             .ok_or_else(|| CalendarError::Parse("Google returned an event without times".into()))
     }
 
     async fn delete_event(&self, event_id: &str) -> Result<()> {
         let calendar = self.default_calendar(None);
-        let url = format!("{API}/calendars/{}/events/{}", segment(&calendar), segment(event_id));
+        let url = format!(
+            "{API}/calendars/{}/events/{}",
+            segment(&calendar),
+            segment(event_id)
+        );
         self.call("DELETE", url, None).await.map(|_| ())
     }
 }
@@ -263,11 +285,18 @@ mod tests {
             tokens: Tokens {
                 access_token: "ya29.old".into(),
                 refresh_token: Some("1//r".into()),
-                expires_at: if expired { Utc::now() - Duration::hours(1) } else { Utc::now() + Duration::hours(1) },
+                expires_at: if expired {
+                    Utc::now() - Duration::hours(1)
+                } else {
+                    Utc::now() + Duration::hours(1)
+                },
             },
         };
         secrets
-            .store(&secret_account("google-1"), &serde_json::to_vec(&secret).unwrap())
+            .store(
+                &secret_account("google-1"),
+                &serde_json::to_vec(&secret).unwrap(),
+            )
             .unwrap();
         secrets
     }
@@ -283,8 +312,18 @@ mod tests {
     async fn lists_events_across_pages() {
         let http = Arc::new(
             FixtureHttp::new()
-                .once("GET", &format!("{API}/calendars/primary/events"), 200, include_str!("../../tests/fixtures/google_events_page1.json"))
-                .on("GET", &format!("{API}/calendars/primary/events"), 200, include_str!("../../tests/fixtures/google_events_page2.json")),
+                .once(
+                    "GET",
+                    &format!("{API}/calendars/primary/events"),
+                    200,
+                    include_str!("../../tests/fixtures/google_events_page1.json"),
+                )
+                .on(
+                    "GET",
+                    &format!("{API}/calendars/primary/events"),
+                    200,
+                    include_str!("../../tests/fixtures/google_events_page2.json"),
+                ),
         );
         let google = GoogleCalendar::new("google-1", Vec::new(), store(false), http.clone());
         let events = google.list_events(&day()).await.unwrap();
@@ -296,8 +335,14 @@ mod tests {
         assert!(!events[2].busy, "transparent is free");
         let requests = http.requests();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].header_value("Authorization"), Some("Bearer ya29.old"));
-        assert!(requests[0].url.contains("singleEvents=true") && requests[0].url.contains("timeMin=2026-12-10"));
+        assert_eq!(
+            requests[0].header_value("Authorization"),
+            Some("Bearer ya29.old")
+        );
+        assert!(
+            requests[0].url.contains("singleEvents=true")
+                && requests[0].url.contains("timeMin=2026-12-10")
+        );
         assert!(requests[1].url.contains("pageToken=p2"));
     }
 
@@ -305,24 +350,46 @@ mod tests {
     async fn refreshes_an_expired_token_before_listing() {
         let http = Arc::new(
             FixtureHttp::new()
-                .on("POST", GOOGLE_TOKEN_URL, 200, r#"{"access_token":"ya29.new","expires_in":3600}"#)
+                .on(
+                    "POST",
+                    GOOGLE_TOKEN_URL,
+                    200,
+                    r#"{"access_token":"ya29.new","expires_in":3600}"#,
+                )
                 .on("GET", API, 200, r#"{"items":[]}"#),
         );
         let secrets = store(true);
-        let google = GoogleCalendar::new("google-1", vec!["team@group.calendar.google.com".into()], secrets.clone(), http.clone());
+        let google = GoogleCalendar::new(
+            "google-1",
+            vec!["team@group.calendar.google.com".into()],
+            secrets.clone(),
+            http.clone(),
+        );
         assert!(google.list_events(&day()).await.unwrap().is_empty());
         let requests = http.requests();
         assert_eq!(requests[0].method, "POST");
         assert!(requests[0].body_text().contains("grant_type=refresh_token"));
-        assert_eq!(requests[1].header_value("Authorization"), Some("Bearer ya29.new"));
-        assert!(requests[1].url.contains("/calendars/team%40group.calendar.google.com/events"));
-        let stored: OAuthSecret = serde_json::from_slice(&secrets.load(&secret_account("google-1")).unwrap().unwrap()).unwrap();
+        assert_eq!(
+            requests[1].header_value("Authorization"),
+            Some("Bearer ya29.new")
+        );
+        assert!(requests[1]
+            .url
+            .contains("/calendars/team%40group.calendar.google.com/events"));
+        let stored: OAuthSecret =
+            serde_json::from_slice(&secrets.load(&secret_account("google-1")).unwrap().unwrap())
+                .unwrap();
         assert_eq!(stored.tokens.access_token, "ya29.new");
     }
 
     #[tokio::test]
     async fn creates_an_event() {
-        let http = Arc::new(FixtureHttp::new().on("POST", &format!("{API}/calendars/primary/events"), 200, include_str!("../../tests/fixtures/google_created.json")));
+        let http = Arc::new(FixtureHttp::new().on(
+            "POST",
+            &format!("{API}/calendars/primary/events"),
+            200,
+            include_str!("../../tests/fixtures/google_created.json"),
+        ));
         let google = GoogleCalendar::new("google-1", Vec::new(), store(false), http.clone());
         let draft = EventDraft {
             calendar_id: None,
@@ -345,6 +412,9 @@ mod tests {
     async fn an_unauthorized_answer_is_an_auth_error() {
         let http = Arc::new(FixtureHttp::new().on("GET", API, 401, "{}"));
         let google = GoogleCalendar::new("google-1", Vec::new(), store(false), http);
-        assert!(matches!(google.list_events(&day()).await, Err(CalendarError::Auth(_))));
+        assert!(matches!(
+            google.list_events(&day()).await,
+            Err(CalendarError::Auth(_))
+        ));
     }
 }

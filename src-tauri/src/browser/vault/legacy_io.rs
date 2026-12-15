@@ -111,8 +111,13 @@ pub(super) fn seal_item(
         serde_json::to_vec(payload)
             .map_err(|error| VaultError::InvalidArgument(error.to_string()))?,
     );
-    encrypt_record(&plaintext, key, VaultCiphertextPurpose::VaultItem, &aad(id, origin))
-        .map_err(|error| VaultError::InvalidArgument(error.to_string()))
+    encrypt_record(
+        &plaintext,
+        key,
+        VaultCiphertextPurpose::VaultItem,
+        &aad(id, origin),
+    )
+    .map_err(|error| VaultError::InvalidArgument(error.to_string()))
 }
 
 /// One decrypted legacy login prepared for verified migration.

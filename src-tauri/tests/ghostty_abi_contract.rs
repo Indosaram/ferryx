@@ -11,23 +11,47 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Rust names that differ from their header name.
-const NAME_ALIASES: &[(&str, &str)] = &[("GHOSTTY_MODE_SYNCHRONIZED_OUTPUT", "GHOSTTY_MODE_SYNC_OUTPUT")];
+const NAME_ALIASES: &[(&str, &str)] = &[(
+    "GHOSTTY_MODE_SYNCHRONIZED_OUTPUT",
+    "GHOSTTY_MODE_SYNC_OUTPUT",
+)];
 
 /// Snapshot envelope facts that live in the snapshot.h format docs, not in an enum.
 const SNAPSHOT_ENVELOPE_CONSTS: &[&str] = &["GHOSTTY_SNAPSHOT_MAGIC", "GHOSTTY_SNAPSHOT_VERSION_1"];
 
 /// sys/kitty.rs short names -> header names. Every const in kitty.rs must be listed.
 const KITTY_NAMES: &[(&str, &str)] = &[
-    ("STORAGE_LIMIT", "GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT"),
+    (
+        "STORAGE_LIMIT",
+        "GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT",
+    ),
     ("GRAPHICS", "GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS"),
     ("DECODE_PNG", "GHOSTTY_SYS_OPT_DECODE_PNG"),
-    ("PLACEMENT_ITERATOR", "GHOSTTY_KITTY_GRAPHICS_DATA_PLACEMENT_ITERATOR"),
+    (
+        "PLACEMENT_ITERATOR",
+        "GHOSTTY_KITTY_GRAPHICS_DATA_PLACEMENT_ITERATOR",
+    ),
     ("GENERATION", "GHOSTTY_KITTY_GRAPHICS_DATA_GENERATION"),
-    ("PLACEMENT_IMAGE_ID", "GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID"),
-    ("PLACEMENT_ID", "GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID"),
-    ("PLACEMENT_IS_VIRTUAL", "GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IS_VIRTUAL"),
-    ("PLACEMENT_X_OFFSET", "GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_X_OFFSET"),
-    ("PLACEMENT_Y_OFFSET", "GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Y_OFFSET"),
+    (
+        "PLACEMENT_IMAGE_ID",
+        "GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID",
+    ),
+    (
+        "PLACEMENT_ID",
+        "GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID",
+    ),
+    (
+        "PLACEMENT_IS_VIRTUAL",
+        "GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IS_VIRTUAL",
+    ),
+    (
+        "PLACEMENT_X_OFFSET",
+        "GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_X_OFFSET",
+    ),
+    (
+        "PLACEMENT_Y_OFFSET",
+        "GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Y_OFFSET",
+    ),
     ("PLACEMENT_Z", "GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Z"),
     ("IMAGE_WIDTH", "GHOSTTY_KITTY_IMAGE_DATA_WIDTH"),
     ("IMAGE_HEIGHT", "GHOSTTY_KITTY_IMAGE_DATA_HEIGHT"),
@@ -59,7 +83,10 @@ fn compare(
     let mut problems = Vec::new();
     for (rust_name, header_name, raw) in rows {
         let Some(rust_value) = parse_int(&raw) else {
-            problems.push(format!("{}: {rust_name} = {raw} is not an integer literal", file.display()));
+            problems.push(format!(
+                "{}: {rust_name} = {raw} is not an integer literal",
+                file.display()
+            ));
             continue;
         };
         match header.get(&header_name) {
@@ -85,7 +112,9 @@ fn ghostty_prefixed_constants_match_headers() {
     for file in [sys_file("constants.rs"), sys_file("types.rs")] {
         let rows = rust_consts(&file)
             .into_iter()
-            .filter(|(name, _)| name.starts_with("GHOSTTY_") && !SNAPSHOT_ENVELOPE_CONSTS.contains(&name.as_str()))
+            .filter(|(name, _)| {
+                name.starts_with("GHOSTTY_") && !SNAPSHOT_ENVELOPE_CONSTS.contains(&name.as_str())
+            })
             .map(|(name, value)| {
                 let header_name = NAME_ALIASES
                     .iter()
@@ -97,8 +126,15 @@ fn ghostty_prefixed_constants_match_headers() {
         checked += n;
         problems.append(&mut p);
     }
-    assert!(problems.is_empty(), "ABI constant drift vs v1.4 headers:\n{}", problems.join("\n"));
-    assert!(checked >= 120, "guard checked only {checked} constants; parser regression?");
+    assert!(
+        problems.is_empty(),
+        "ABI constant drift vs v1.4 headers:\n{}",
+        problems.join("\n")
+    );
+    assert!(
+        checked >= 120,
+        "guard checked only {checked} constants; parser regression?"
+    );
 }
 
 #[test]
@@ -109,24 +145,35 @@ fn kitty_constants_match_headers() {
     let mut unmapped = Vec::new();
     let rows: Vec<_> = consts
         .into_iter()
-        .filter_map(|(name, value)| match KITTY_NAMES.iter().find(|(rust, _)| *rust == name) {
-            Some((_, h)) => Some((name, (*h).to_string(), value)),
-            None => {
-                unmapped.push(name);
-                None
-            }
-        })
+        .filter_map(
+            |(name, value)| match KITTY_NAMES.iter().find(|(rust, _)| *rust == name) {
+                Some((_, h)) => Some((name, (*h).to_string(), value)),
+                None => {
+                    unmapped.push(name);
+                    None
+                }
+            },
+        )
         .collect();
-    assert!(unmapped.is_empty(), "add these kitty.rs consts to KITTY_NAMES: {unmapped:?}");
+    assert!(
+        unmapped.is_empty(),
+        "add these kitty.rs consts to KITTY_NAMES: {unmapped:?}"
+    );
     let (checked, problems) = compare(&file, &header, rows);
-    assert!(problems.is_empty(), "Kitty ABI constant drift vs v1.4 headers:\n{}", problems.join("\n"));
+    assert!(
+        problems.is_empty(),
+        "Kitty ABI constant drift vs v1.4 headers:\n{}",
+        problems.join("\n")
+    );
     assert_eq!(checked, KITTY_NAMES.len());
 }
 
 #[test]
 fn snapshot_envelope_constants_match_header_docs() {
-    let snapshot_h = fs::read_to_string(vt_include_dir().join("snapshot.h")).expect("read snapshot.h");
-    let consts: BTreeMap<String, String> = rust_consts(&sys_file("constants.rs")).into_iter().collect();
+    let snapshot_h =
+        fs::read_to_string(vt_include_dir().join("snapshot.h")).expect("read snapshot.h");
+    let consts: BTreeMap<String, String> =
+        rust_consts(&sys_file("constants.rs")).into_iter().collect();
     assert_eq!(consts["GHOSTTY_SNAPSHOT_MAGIC"], "b\"GHOSTSNP\"");
     assert!(
         snapshot_h.contains("| \"GHOSTSNP\"") && snapshot_h.contains("8-byte magic  | u16"),

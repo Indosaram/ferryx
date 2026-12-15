@@ -44,9 +44,15 @@ pub const HOME_ENV: &str = "FERRYX_CLOUD_REAPER_HOME";
 pub enum ReaperError {
     /// This build's target has no scheduler integration; the caller must supply its own shutdown
     /// guarantee (a provider with native auto-stop) or refuse the request.
-    Unsupported { platform: &'static str, detail: String },
+    Unsupported {
+        platform: &'static str,
+        detail: String,
+    },
     /// The platform tool ran and refused, or could not be spawned.
-    Failed { action: &'static str, message: String },
+    Failed {
+        action: &'static str,
+        message: String,
+    },
 }
 
 impl ReaperError {
@@ -56,7 +62,10 @@ impl ReaperError {
 
     /// A tool or spawn failure.
     pub fn failed(action: &'static str, message: impl Into<String>) -> Self {
-        ReaperError::Failed { action, message: message.into() }
+        ReaperError::Failed {
+            action,
+            message: message.into(),
+        }
     }
 }
 
@@ -64,9 +73,14 @@ impl std::fmt::Display for ReaperError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ReaperError::Unsupported { platform, detail } => {
-                write!(f, "the cloud reaper has no scheduler integration on {platform}: {detail}")
+                write!(
+                    f,
+                    "the cloud reaper has no scheduler integration on {platform}: {detail}"
+                )
             }
-            ReaperError::Failed { action, message } => write!(f, "cloud reaper {action} failed: {message}"),
+            ReaperError::Failed { action, message } => {
+                write!(f, "cloud reaper {action} failed: {message}")
+            }
         }
     }
 }
@@ -100,18 +114,29 @@ impl ReaperConfig {
         let plist_path = std::env::var_os(PLIST_PATH_ENV)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
-        Ok(Self { executable, home, plist_path })
+        Ok(Self {
+            executable,
+            home,
+            plist_path,
+        })
     }
 
     /// An explicit configuration, for a fixture or an acceptance run.
     pub fn new(executable: impl Into<PathBuf>, home: impl Into<PathBuf>) -> Self {
-        Self { executable: executable.into(), home: Some(home.into()), plist_path: None }
+        Self {
+            executable: executable.into(),
+            home: Some(home.into()),
+            plist_path: None,
+        }
     }
 
     /// The home this configuration resolved, or an error naming the missing variable.
     fn require_home(&self) -> Result<PathBuf, ReaperError> {
         self.home.clone().ok_or_else(|| {
-            ReaperError::failed("resolve", "cannot determine the home directory (HOME is not set)")
+            ReaperError::failed(
+                "resolve",
+                "cannot determine the home directory (HOME is not set)",
+            )
         })
     }
 }
@@ -131,7 +156,11 @@ fn default_executable(home: Option<&std::path::Path>) -> Result<PathBuf, ReaperE
     let _ = home;
     // The bare name keeps the job working when the CLI is installed on `PATH` later; the caller
     // that needs certainty passes `FERRYX_CLI_PATH`.
-    Ok(PathBuf::from(if cfg!(windows) { "ferryx-cli.exe" } else { "ferryx-cli" }))
+    Ok(PathBuf::from(if cfg!(windows) {
+        "ferryx-cli.exe"
+    } else {
+        "ferryx-cli"
+    }))
 }
 
 /// The three questions the lifecycle asks the scheduler, on whichever platform this build targets.
@@ -209,10 +238,10 @@ where
 
 #[cfg(target_os = "macos")]
 use launchd as backend;
-#[cfg(target_os = "linux")]
-use systemd as backend;
 #[cfg(target_os = "windows")]
 use schtasks as backend;
+#[cfg(target_os = "linux")]
+use systemd as backend;
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 use unsupported as backend;
 
@@ -335,7 +364,10 @@ mod launchd {
     }
 
     pub(super) fn is_loaded(_config: &ReaperConfig) -> Result<bool, ReaperError> {
-        let output = run_tool("launchctl", &[OsString::from("print"), OsString::from(service_target())])?;
+        let output = run_tool(
+            "launchctl",
+            &[OsString::from("print"), OsString::from(service_target())],
+        )?;
         if output.success {
             return Ok(true);
         }
@@ -346,7 +378,12 @@ mod launchd {
         }
         Err(ReaperError::failed(
             "query",
-            format!("launchctl print {} exited {:?}: {}", service_target(), output.code, output.combined().trim()),
+            format!(
+                "launchctl print {} exited {:?}: {}",
+                service_target(),
+                output.code,
+                output.combined().trim()
+            ),
         ))
     }
 
@@ -357,53 +394,87 @@ mod launchd {
         let path = plist_path(config)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| {
-                ReaperError::failed("install", format!("cannot create {}: {error}", parent.display()))
+                ReaperError::failed(
+                    "install",
+                    format!("cannot create {}: {error}", parent.display()),
+                )
             })?;
         }
         std::fs::create_dir_all(log_dir(config)?).map_err(|error| {
-            ReaperError::failed("install", format!("cannot create the reaper log directory: {error}"))
+            ReaperError::failed(
+                "install",
+                format!("cannot create the reaper log directory: {error}"),
+            )
         })?;
         std::fs::write(&path, render_plist(config)?).map_err(|error| {
-            ReaperError::failed("install", format!("cannot write {}: {error}", path.display()))
+            ReaperError::failed(
+                "install",
+                format!("cannot write {}: {error}", path.display()),
+            )
         })?;
 
         let output = run_tool(
             "launchctl",
-            &[OsString::from("bootstrap"), OsString::from(domain()), path.clone().into_os_string()],
+            &[
+                OsString::from("bootstrap"),
+                OsString::from(domain()),
+                path.clone().into_os_string(),
+            ],
         )?;
         if output.success {
             return Ok(());
         }
         // Another process may have bootstrapped the same job between the query and the write.
-        if output.combined().contains("already bootstrapped") || output.combined().contains("Bootstrap failed: 5") {
+        if output.combined().contains("already bootstrapped")
+            || output.combined().contains("Bootstrap failed: 5")
+        {
             return if is_loaded(config)? {
                 Ok(())
             } else {
-                Err(ReaperError::failed("install", output.combined().trim().to_string()))
+                Err(ReaperError::failed(
+                    "install",
+                    output.combined().trim().to_string(),
+                ))
             };
         }
         Err(ReaperError::failed(
             "install",
-            format!("launchctl bootstrap {} exited {:?}: {}", domain(), output.code, output.combined().trim()),
+            format!(
+                "launchctl bootstrap {} exited {:?}: {}",
+                domain(),
+                output.code,
+                output.combined().trim()
+            ),
         ))
     }
 
     pub(super) fn remove(config: &ReaperConfig) -> Result<(), ReaperError> {
         let path = plist_path(config)?;
-        let output = run_tool("launchctl", &[OsString::from("bootout"), OsString::from(service_target())])?;
+        let output = run_tool(
+            "launchctl",
+            &[OsString::from("bootout"), OsString::from(service_target())],
+        )?;
         let absent = output.code == Some(113)
             || output.combined().contains("Could not find service")
             || output.combined().contains("No such process");
         if !output.success && !absent {
             return Err(ReaperError::failed(
                 "remove",
-                format!("launchctl bootout {} exited {:?}: {}", service_target(), output.code, output.combined().trim()),
+                format!(
+                    "launchctl bootout {} exited {:?}: {}",
+                    service_target(),
+                    output.code,
+                    output.combined().trim()
+                ),
             ));
         }
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(ReaperError::failed("remove", format!("cannot remove {}: {error}", path.display()))),
+            Err(error) => Err(ReaperError::failed(
+                "remove",
+                format!("cannot remove {}: {error}", path.display()),
+            )),
         }
     }
 
@@ -470,17 +541,35 @@ mod systemd {
     pub(super) fn install(config: &ReaperConfig) -> Result<(), ReaperError> {
         let dir = unit_dir(config)?;
         std::fs::create_dir_all(&dir).map_err(|error| {
-            ReaperError::failed("install", format!("cannot create {}: {error}", dir.display()))
+            ReaperError::failed(
+                "install",
+                format!("cannot create {}: {error}", dir.display()),
+            )
         })?;
-        for (name, body) in [(service_unit(), render_service(config)), (timer_unit(), render_timer())] {
+        for (name, body) in [
+            (service_unit(), render_service(config)),
+            (timer_unit(), render_timer()),
+        ] {
             let path = dir.join(&name);
             std::fs::write(&path, body).map_err(|error| {
-                ReaperError::failed("install", format!("cannot write {}: {error}", path.display()))
+                ReaperError::failed(
+                    "install",
+                    format!("cannot write {}: {error}", path.display()),
+                )
             })?;
         }
-        let reload = run_tool("systemctl", &[OsString::from("--user"), OsString::from("daemon-reload")])?;
+        let reload = run_tool(
+            "systemctl",
+            &[OsString::from("--user"), OsString::from("daemon-reload")],
+        )?;
         if !reload.success {
-            return Err(ReaperError::failed("install", format!("systemctl --user daemon-reload: {}", reload.combined().trim())));
+            return Err(ReaperError::failed(
+                "install",
+                format!(
+                    "systemctl --user daemon-reload: {}",
+                    reload.combined().trim()
+                ),
+            ));
         }
         let enable = run_tool(
             "systemctl",
@@ -492,7 +581,10 @@ mod systemd {
             ],
         )?;
         if !enable.success {
-            return Err(ReaperError::failed("install", format!("systemctl --user enable: {}", enable.combined().trim())));
+            return Err(ReaperError::failed(
+                "install",
+                format!("systemctl --user enable: {}", enable.combined().trim()),
+            ));
         }
         Ok(())
     }
@@ -513,11 +605,17 @@ mod systemd {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
-                    return Err(ReaperError::failed("remove", format!("cannot remove {name}: {error}")))
+                    return Err(ReaperError::failed(
+                        "remove",
+                        format!("cannot remove {name}: {error}"),
+                    ))
                 }
             }
         }
-        let _ = run_tool("systemctl", &[OsString::from("--user"), OsString::from("daemon-reload")])?;
+        let _ = run_tool(
+            "systemctl",
+            &[OsString::from("--user"), OsString::from("daemon-reload")],
+        )?;
         Ok(())
     }
 }
@@ -537,13 +635,21 @@ mod schtasks {
     pub(super) fn is_loaded(_config: &ReaperConfig) -> Result<bool, ReaperError> {
         let output = run_tool(
             "schtasks",
-            &[OsString::from("/Query"), OsString::from("/TN"), OsString::from(REAPER_LABEL)],
+            &[
+                OsString::from("/Query"),
+                OsString::from("/TN"),
+                OsString::from(REAPER_LABEL),
+            ],
         )?;
         Ok(output.success)
     }
 
     pub(super) fn install(config: &ReaperConfig) -> Result<(), ReaperError> {
-        let task_run = format!("{} {}", config.executable.display(), RECONCILE_ARGS.join(" "));
+        let task_run = format!(
+            "{} {}",
+            config.executable.display(),
+            RECONCILE_ARGS.join(" ")
+        );
         let output = run_tool(
             "schtasks",
             &[
@@ -562,7 +668,10 @@ mod schtasks {
         if output.success {
             Ok(())
         } else {
-            Err(ReaperError::failed("install", format!("schtasks /Create: {}", output.combined().trim())))
+            Err(ReaperError::failed(
+                "install",
+                format!("schtasks /Create: {}", output.combined().trim()),
+            ))
         }
     }
 
@@ -579,7 +688,10 @@ mod schtasks {
         if output.success || output.combined().contains("cannot find") {
             Ok(())
         } else {
-            Err(ReaperError::failed("remove", format!("schtasks /Delete: {}", output.combined().trim())))
+            Err(ReaperError::failed(
+                "remove",
+                format!("schtasks /Delete: {}", output.combined().trim()),
+            ))
         }
     }
 }
@@ -640,9 +752,18 @@ mod tests {
     #[test]
     fn the_launch_agent_carries_the_interval_the_argv_and_a_log_path() {
         let plist = launchd::render_plist(&config()).expect("render");
-        assert!(plist.contains("<key>Label</key>\n    <string>dev.ferryx.cloud-reaper</string>"), "{plist}");
-        assert!(plist.contains("<key>StartInterval</key>\n    <integer>300</integer>"), "{plist}");
-        assert!(plist.contains("<string>/opt/ferryx/bin/ferryx-cli</string>"), "{plist}");
+        assert!(
+            plist.contains("<key>Label</key>\n    <string>dev.ferryx.cloud-reaper</string>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<key>StartInterval</key>\n    <integer>300</integer>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<string>/opt/ferryx/bin/ferryx-cli</string>"),
+            "{plist}"
+        );
         assert!(plist.contains("<string>cloud</string>"), "{plist}");
         assert!(plist.contains("<string>reconcile</string>"), "{plist}");
         assert!(plist.contains("cloud-reaper.stderr.log"), "{plist}");
@@ -669,14 +790,20 @@ mod tests {
     #[test]
     fn the_systemd_units_carry_the_interval_and_the_argv() {
         assert!(systemd::render_timer().contains("OnUnitActiveSec=300"));
-        assert!(systemd::render_service(&config()).contains("/opt/ferryx/bin/ferryx-cli cloud reconcile"));
+        assert!(systemd::render_service(&config())
+            .contains("/opt/ferryx/bin/ferryx-cli cloud reconcile"));
     }
 
     #[test]
     fn an_unsupported_target_is_a_typed_error_not_a_no_op() {
-        let error = ReaperError::Unsupported { platform: "plan9", detail: "none".to_string() };
+        let error = ReaperError::Unsupported {
+            platform: "plan9",
+            detail: "none".to_string(),
+        };
         assert!(error.is_unsupported());
-        assert!(error.to_string().contains("no scheduler integration on plan9"));
+        assert!(error
+            .to_string()
+            .contains("no scheduler integration on plan9"));
         assert!(!ReaperError::failed("install", "boom").is_unsupported());
     }
 
@@ -694,6 +821,9 @@ mod tests {
         let mut without_home = config();
         without_home.home = None;
         let error = without_home.require_home().expect_err("no home");
-        assert_eq!(error.to_string(), "cloud reaper resolve failed: cannot determine the home directory (HOME is not set)");
+        assert_eq!(
+            error.to_string(),
+            "cloud reaper resolve failed: cannot determine the home directory (HOME is not set)"
+        );
     }
 }

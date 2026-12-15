@@ -15,7 +15,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use ferryx_mail_core::imap_client::ImapClient;
-use ferryx_mail_core::models::account::{Account, AccountResponse, CreateAccountRequest, Encryption};
+use ferryx_mail_core::models::account::{
+    Account, AccountResponse, CreateAccountRequest, Encryption,
+};
 use rusqlite::Connection;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -171,7 +173,6 @@ where
         Err(err) => Err(err),
     }
 }
-
 
 fn column_or_encrypted(
     column: Option<String>,
@@ -461,7 +462,9 @@ fn oauth_refresh_lock(account_id: &str) -> Arc<std::sync::Mutex<()>> {
     static LOCKS: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::Mutex<()>>>>,
     > = std::sync::LazyLock::new(Default::default);
-    let mut locks = LOCKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut locks = LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     Arc::clone(locks.entry(account_id.to_string()).or_default())
 }
 
@@ -504,7 +507,12 @@ pub fn store_microsoft_graph_token(
              scopes = excluded.scopes,
              expires_at = excluded.expires_at,
              updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
-        rusqlite::params![account_id, MS_GRAPH_RESOURCE, MS_GRAPH_CALENDAR_SCOPE, expires_at],
+        rusqlite::params![
+            account_id,
+            MS_GRAPH_RESOURCE,
+            MS_GRAPH_CALENDAR_SCOPE,
+            expires_at
+        ],
     )?;
     tx.commit()?;
     Ok(AccountResponse::from_account(&account))
@@ -531,12 +539,8 @@ pub fn resolve_microsoft_graph_token_pooled(
                 "Microsoft Graph calendar sync requires an Outlook OAuth2 account".into(),
             ));
         }
-        let cached_token = get_encrypted_credential(
-            &conn,
-            credential_key,
-            account_id,
-            MS_GRAPH_TOKEN_CREDENTIAL,
-        )?;
+        let cached_token =
+            get_encrypted_credential(&conn, credential_key, account_id, MS_GRAPH_TOKEN_CREDENTIAL)?;
         let cached_expires: Option<String> = conn
             .query_row(
                 "SELECT expires_at FROM account_oauth_tokens WHERE account_id = ?1 AND resource = ?2",
@@ -554,7 +558,8 @@ pub fn resolve_microsoft_graph_token_pooled(
         }
 
         let mut plan = prepare_oauth2_refresh(&conn, credential_key, &account)?;
-        plan.form.push(("scope", MS_GRAPH_CALENDAR_SCOPE.to_string()));
+        plan.form
+            .push(("scope", MS_GRAPH_CALENDAR_SCOPE.to_string()));
         (account, cached_token, cached_expires, plan)
     };
 
@@ -630,35 +635,51 @@ pub fn resolve_account_auth_pooled(
         if let Some(token) = current.as_ref().filter(|_| !expired) {
             return Ok(Lease::Ready(AccountAuth {
                 account,
-                auth: ImapAuth::OAuth2 { access_token: token.clone() },
+                auth: ImapAuth::OAuth2 {
+                    access_token: token.clone(),
+                },
             }));
         }
         let plan = prepare_oauth2_refresh(&conn, credential_key, &account);
-        Ok(Lease::Refresh { account, current, expired, plan })
+        Ok(Lease::Refresh {
+            account,
+            current,
+            expired,
+            plan,
+        })
     };
 
     if let Lease::Ready(auth) = read(pool)? {
         return Ok(auth);
     }
     let refresh_lock = oauth_refresh_lock(account_id);
-    let _refreshing = refresh_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _refreshing = refresh_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     // Another caller may have refreshed while this one waited for the lock.
     let (account, current, expired, plan) = match read(pool)? {
         Lease::Ready(auth) => return Ok(auth),
-        Lease::Refresh { account, current, expired, plan } => (account, current, expired, plan),
+        Lease::Refresh {
+            account,
+            current,
+            expired,
+            plan,
+        } => (account, current, expired, plan),
     };
-    let refreshed = plan.and_then(|plan| execute_oauth2_refresh(&plan)).and_then(|refreshed| {
-        let conn = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        persist_refreshed_oauth2_credentials(
-            &conn,
-            credential_key,
-            &account.id,
-            &refreshed.access_token,
-            refreshed.refresh_token.as_deref(),
-            refreshed.expires_at.as_deref(),
-        )?;
-        Ok(refreshed.access_token)
-    });
+    let refreshed = plan
+        .and_then(|plan| execute_oauth2_refresh(&plan))
+        .and_then(|refreshed| {
+            let conn = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+            persist_refreshed_oauth2_credentials(
+                &conn,
+                credential_key,
+                &account.id,
+                &refreshed.access_token,
+                refreshed.refresh_token.as_deref(),
+                refreshed.expires_at.as_deref(),
+            )?;
+            Ok(refreshed.access_token)
+        });
     let access_token = match refreshed {
         Ok(token) => {
             crate::ffi::emit_refresh_succeeded_event(&account.id);
@@ -1632,8 +1653,7 @@ mod tests {
             release_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("main thread must acquire pool lock while HTTP refresh is in flight");
-            let payload =
-                r#"{"access_token":"reconnected-access","refresh_token":"rotated-refresh","expires_in":3600}"#;
+            let payload = r#"{"access_token":"reconnected-access","refresh_token":"rotated-refresh","expires_in":3600}"#;
             write!(
                 wire.get_mut(),
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

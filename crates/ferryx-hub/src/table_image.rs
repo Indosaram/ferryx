@@ -436,10 +436,15 @@ mod tests {
     #[test]
     fn the_table_placeholder_is_in_the_owner_language() {
         let raw = "| A | B |\n|---|---|\n| 1 | 2 |";
-        assert!(transform_markdown_tables(raw).0.contains("아래 첨부된 표 [table_1.png] 참조"));
+        assert!(transform_markdown_tables(raw)
+            .0
+            .contains("아래 첨부된 표 [table_1.png] 참조"));
         let (english, _) = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
             transform_markdown_tables(raw)
         });
-        assert!(english.contains("see the attached table [table_1.png] below"), "{english}");
+        assert!(
+            english.contains("see the attached table [table_1.png] below"),
+            "{english}"
+        );
     }
 }

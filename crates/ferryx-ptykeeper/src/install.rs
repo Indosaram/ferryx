@@ -174,7 +174,10 @@ impl InstallDir {
             Err(error) => {
                 return Err(KeeperError::new(
                     KeeperErrorCode::InvalidSpawn,
-                    format!("cannot read keeper install root {}: {error}", self.root.display()),
+                    format!(
+                        "cannot read keeper install root {}: {error}",
+                        self.root.display()
+                    ),
                 ))
             }
         };
@@ -183,7 +186,10 @@ impl InstallDir {
             let entry = entry.map_err(|error| {
                 KeeperError::new(
                     KeeperErrorCode::InvalidSpawn,
-                    format!("cannot read keeper install root {}: {error}", self.root.display()),
+                    format!(
+                        "cannot read keeper install root {}: {error}",
+                        self.root.display()
+                    ),
                 )
             })?;
             let file_type = match entry.file_type() {
@@ -297,7 +303,10 @@ impl InstallDir {
             .map_err(|error| {
                 KeeperError::new(
                     KeeperErrorCode::InvalidSpawn,
-                    format!("cannot create the staging file {}: {error}", staging.display()),
+                    format!(
+                        "cannot create the staging file {}: {error}",
+                        staging.display()
+                    ),
                 )
             })?;
         let write_result = io::Write::write_all(&mut staged, &incoming)
@@ -308,7 +317,10 @@ impl InstallDir {
             let _ = fs::remove_file(&staging);
             return Err(KeeperError::new(
                 KeeperErrorCode::InvalidSpawn,
-                format!("cannot write keeper binary to {}: {error}", staging.display()),
+                format!(
+                    "cannot write keeper binary to {}: {error}",
+                    staging.display()
+                ),
             ));
         }
         if let Err(error) = set_executable(&staging) {
@@ -349,13 +361,19 @@ impl InstallDir {
         }
         let _ = fs::remove_file(&staging);
         if let Some(digest) = digest {
-            fs::write(target.join(DIGEST_NAME), format!("{}\n", digest.trim().to_ascii_lowercase()))
-                .map_err(|error| {
-                    KeeperError::new(
-                        KeeperErrorCode::InvalidSpawn,
-                        format!("cannot record the keeper digest in {}: {error}", target.display()),
-                    )
-                })?;
+            fs::write(
+                target.join(DIGEST_NAME),
+                format!("{}\n", digest.trim().to_ascii_lowercase()),
+            )
+            .map_err(|error| {
+                KeeperError::new(
+                    KeeperErrorCode::InvalidSpawn,
+                    format!(
+                        "cannot record the keeper digest in {}: {error}",
+                        target.display()
+                    ),
+                )
+            })?;
         }
         Ok(InstallOutcome::Installed(generation))
     }
@@ -377,13 +395,19 @@ impl InstallDir {
             .map_err(|error| {
                 KeeperError::new(
                     KeeperErrorCode::InvalidSpawn,
-                    format!("cannot open the keeper install lock {}: {error}", path.display()),
+                    format!(
+                        "cannot open the keeper install lock {}: {error}",
+                        path.display()
+                    ),
                 )
             })?;
         lock_exclusive(&file).map_err(|error| {
             KeeperError::new(
                 KeeperErrorCode::InvalidSpawn,
-                format!("cannot lock the keeper install root {}: {error}", path.display()),
+                format!(
+                    "cannot lock the keeper install root {}: {error}",
+                    path.display()
+                ),
             )
         })?;
         Ok(file)
@@ -454,7 +478,10 @@ impl InstallDir {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(KeeperError::new(
                 KeeperErrorCode::InvalidSpawn,
-                format!("cannot remove keeper generation {version} at {}: {error}", dir.display()),
+                format!(
+                    "cannot remove keeper generation {version} at {}: {error}",
+                    dir.display()
+                ),
             )),
         }
     }
@@ -469,7 +496,9 @@ pub fn looks_like_version(name: &str) -> bool {
     if parts.len() != 3 {
         return false;
     }
-    parts.iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    parts
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Refuses anything that is not exactly one normal path component holding a version string.
@@ -627,10 +656,7 @@ pub fn installed_versions(root: &Path) -> KeeperResult<Vec<String>> {
 
 /// Refuses when a requested version is not one of `available`. Typed so the failure path always
 /// names the versions that exist instead of silently substituting one.
-pub fn require_generation(
-    available: &[String],
-    requested: &str,
-) -> KeeperResult<String> {
+pub fn require_generation(available: &[String], requested: &str) -> KeeperResult<String> {
     if available.iter().any(|version| version == requested) {
         Ok(requested.to_owned())
     } else {
@@ -638,11 +664,7 @@ pub fn require_generation(
         let joined = if known.is_empty() {
             "<none>".to_owned()
         } else {
-            known
-                .iter()
-                .copied()
-                .collect::<Vec<_>>()
-                .join(", ")
+            known.iter().copied().collect::<Vec<_>>().join(", ")
         };
         known.clear();
         Err(KeeperError::new(
@@ -671,19 +693,31 @@ mod tests {
         fs::write(&source, b"binary-one").expect("source binary");
 
         let install = InstallDir::new(temp.path().join("keeper"), RETAINED_GENERATIONS);
-        let outcome = install.install("0.1.0", &source, Some("abc123")).expect("install");
+        let outcome = install
+            .install("0.1.0", &source, Some("abc123"))
+            .expect("install");
         let generation = outcome.generation();
         assert_eq!(generation.version(), "0.1.0");
-        assert_eq!(fs::read(generation.binary()).expect("read back"), b"binary-one");
+        assert_eq!(
+            fs::read(generation.binary()).expect("read back"),
+            b"binary-one"
+        );
         assert_eq!(generation.digest().as_deref(), Some("abc123"));
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = fs::metadata(generation.dir()).expect("stat").permissions().mode() & 0o777;
+            let mode = fs::metadata(generation.dir())
+                .expect("stat")
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, 0o700, "a generation directory is owner-only");
-            let binary_mode =
-                fs::metadata(generation.binary()).expect("stat").permissions().mode() & 0o777;
+            let binary_mode = fs::metadata(generation.binary())
+                .expect("stat")
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(binary_mode, 0o755);
         }
     }
@@ -695,9 +729,13 @@ mod tests {
         fs::write(&source, b"binary-one").expect("source binary");
         let install = InstallDir::new(temp.path().join("keeper"), RETAINED_GENERATIONS);
 
-        let first = install.install("0.1.0", &source, None).expect("first install");
+        let first = install
+            .install("0.1.0", &source, None)
+            .expect("first install");
         assert!(matches!(first, InstallOutcome::Installed(_)));
-        let second = install.install("0.1.0", &source, None).expect("second install");
+        let second = install
+            .install("0.1.0", &source, None)
+            .expect("second install");
         assert!(matches!(second, InstallOutcome::AlreadyPresent(_)));
         assert_eq!(install.generations().expect("generations").len(), 1);
     }
@@ -729,7 +767,13 @@ mod tests {
         // The oldest generation still owns a session: it must survive pruning beyond the window.
         let install = InstallDir::new(&root, RETAINED_GENERATIONS);
         let report = install
-            .prune(|generation| if generation.version() == "0.1.0" { 2 } else { 0 })
+            .prune(|generation| {
+                if generation.version() == "0.1.0" {
+                    2
+                } else {
+                    0
+                }
+            })
             .expect("prune");
 
         assert_eq!(report.removed, vec!["0.2.0".to_owned()]);
@@ -743,7 +787,10 @@ mod tests {
                 "0.1.0".to_owned()
             ]
         );
-        assert!(root.join("0.1.0").exists(), "an occupied generation is preserved");
+        assert!(
+            root.join("0.1.0").exists(),
+            "an occupied generation is preserved"
+        );
         assert!(!root.join("0.2.0").exists());
         assert!(root.join("0.3.0").exists());
     }
@@ -756,7 +803,9 @@ mod tests {
             plant(&root, version, b"binary");
         }
         let install = InstallDir::new(&root, RETAINED_GENERATIONS);
-        install.prune(|generation| usize::from(generation.version() == "0.1.0")).expect("first prune");
+        install
+            .prune(|generation| usize::from(generation.version() == "0.1.0"))
+            .expect("first prune");
         assert!(root.join("0.1.0").exists());
 
         let report = install.prune(|_| 0).expect("second prune");
@@ -770,10 +819,14 @@ mod tests {
         let root = temp.path().join("keeper");
         plant(&root, "0.1.0", b"binary");
         let install = InstallDir::new(&root, RETAINED_GENERATIONS);
-        let error = install.remove("0.1.0", 3).expect_err("occupied generations are preserved");
+        let error = install
+            .remove("0.1.0", 3)
+            .expect_err("occupied generations are preserved");
         assert_eq!(error.code, KeeperErrorCode::InvalidSpawn);
         assert!(root.join("0.1.0").exists());
-        install.remove("0.1.0", 0).expect("free generations are removable");
+        install
+            .remove("0.1.0", 0)
+            .expect("free generations are removable");
     }
 
     #[test]
@@ -835,7 +888,10 @@ mod tests {
             .install("1.2.3/../../../escaped", &source, None)
             .expect_err("a path-shaped version must be refused before any write");
         assert_eq!(error.code, KeeperErrorCode::InvalidSpawn);
-        assert!(!temp.path().join("escaped").exists(), "nothing was written outside the root");
+        assert!(
+            !temp.path().join("escaped").exists(),
+            "nothing was written outside the root"
+        );
 
         let outside = temp.path().join("outside");
         fs::create_dir_all(&outside).expect("outside dir");
@@ -861,8 +917,14 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.contains(".partial"))
             .collect();
-        assert!(leftovers.is_empty(), "staging files must not survive a publish: {leftovers:?}");
-        assert!(root.join(".install.lock").exists(), "the root lock is created and kept");
+        assert!(
+            leftovers.is_empty(),
+            "staging files must not survive a publish: {leftovers:?}"
+        );
+        assert!(
+            root.join(".install.lock").exists(),
+            "the root lock is created and kept"
+        );
         assert_eq!(
             installed_versions(&root).expect("versions"),
             vec!["0.1.0".to_owned()],
@@ -873,7 +935,10 @@ mod tests {
     #[test]
     fn an_unknown_generation_request_names_what_is_installed() {
         let available = vec!["0.1.0".to_owned(), "0.2.0".to_owned()];
-        assert_eq!(require_generation(&available, "0.2.0").expect("present"), "0.2.0");
+        assert_eq!(
+            require_generation(&available, "0.2.0").expect("present"),
+            "0.2.0"
+        );
         let error = require_generation(&available, "0.9.0").expect_err("absent");
         assert!(error.message.contains("0.1.0") && error.message.contains("0.2.0"));
     }
@@ -903,6 +968,9 @@ mod tests {
             .expect("resolve")
             .expect("an older compatible generation exists");
         assert_eq!(newest.version(), "0.1.0");
-        assert!(root.join("0.2.0").exists(), "the incompatible generation is preserved");
+        assert!(
+            root.join("0.2.0").exists(),
+            "the incompatible generation is preserved"
+        );
     }
 }

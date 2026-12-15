@@ -418,13 +418,20 @@ impl ScreenMirror {
         self.program_status_revision = revision;
         let changed = summary != self.published_summary;
         self.published_summary = summary.clone();
-        Some((changed, transient, ProgramStatusChange { revision, summary }))
+        Some((
+            changed,
+            transient,
+            ProgramStatusChange { revision, summary },
+        ))
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.epoch = super::program_status_ingest::next_revision();
         self.generation = self.generation.wrapping_add(1);
-        if let Err(error) = self.terminal.resize(cols, rows, CELL_WIDTH_PX, CELL_HEIGHT_PX) {
+        if let Err(error) = self
+            .terminal
+            .resize(cols, rows, CELL_WIDTH_PX, CELL_HEIGHT_PX)
+        {
             tracing::warn!(%error, cols, rows, "screen mirror resize failed");
         }
         self.mark_activity();
@@ -480,7 +487,8 @@ impl ScreenMirror {
         now: Instant,
         enabled: bool,
     ) -> Result<Option<CompressionStep>, NativeTerminalError> {
-        self.compression.run_due_step(now, enabled, &mut self.terminal)
+        self.compression
+            .run_due_step(now, enabled, &mut self.terminal)
     }
 
     /// The title-changed signal: the revision of the last completed title command (0 before
@@ -507,22 +515,31 @@ impl ScreenMirror {
     /// returning; subscribers never change the ingest parser's viewport or geometry.
     pub fn grid_frame(&mut self, back: usize) -> Result<MirrorFrame, NativeTerminalError> {
         if back == 0 {
-            if let Some(frame) = self.grid_cache.as_ref().filter(|f| {
-                f.generation == self.generation && f.epoch == self.epoch
-            }) {
+            if let Some(frame) = self
+                .grid_cache
+                .as_ref()
+                .filter(|f| f.generation == self.generation && f.epoch == self.epoch)
+            {
                 return Ok(frame.clone());
             }
         }
         let top = self.terminal.scrollback_rows()?;
         if back > 0 {
-            self.terminal.scroll_viewport(crate::native_terminal::ScrollViewport::Row(
-                top.saturating_sub(back),
-            ))?;
+            self.terminal
+                .scroll_viewport(crate::native_terminal::ScrollViewport::Row(
+                    top.saturating_sub(back),
+                ))?;
         }
-        let previous = self.grid_cache.as_ref().filter(|frame| back == 0 && frame.epoch == self.epoch);
-        let snapshot = self.terminal.shared_grid_snapshot(previous.map(|frame| frame.lines.as_slice()));
+        let previous = self
+            .grid_cache
+            .as_ref()
+            .filter(|frame| back == 0 && frame.epoch == self.epoch);
+        let snapshot = self
+            .terminal
+            .shared_grid_snapshot(previous.map(|frame| frame.lines.as_slice()));
         if back > 0 {
-            self.terminal.scroll_viewport(crate::native_terminal::ScrollViewport::Bottom)?;
+            self.terminal
+                .scroll_viewport(crate::native_terminal::ScrollViewport::Bottom)?;
         }
         let snapshot = snapshot?;
         let frame = MirrorFrame {
@@ -555,7 +572,13 @@ impl ScreenMirror {
             }
         }
         let title = self.title.value.clone();
-        Some(VisibleRows { title, cols, rows, alt_screen, lines })
+        Some(VisibleRows {
+            title,
+            cols,
+            rows,
+            alt_screen,
+            lines,
+        })
     }
 
     /// The mirror's screen as a seed, or `None` when the parser cannot serialize it.
@@ -601,9 +624,19 @@ mod tests {
         let changed = mirror.grid_frame(0).unwrap();
         assert!(!Arc::ptr_eq(&initial.lines[0], &changed.lines[0]));
         // Row 0 took the write and row 1 lost the cursor; every other row keeps its allocation.
-        let shared = initial.lines.iter().zip(&changed.lines).filter(|(a, b)| Arc::ptr_eq(a, b)).count();
+        let shared = initial
+            .lines
+            .iter()
+            .zip(&changed.lines)
+            .filter(|(a, b)| Arc::ptr_eq(a, b))
+            .count();
         println!("L24_ROW_REUSE shared={shared} of {}", changed.lines.len());
-        assert!(initial.lines.iter().zip(&changed.lines).skip(2).all(|(a, b)| Arc::ptr_eq(a, b)));
+        assert!(initial
+            .lines
+            .iter()
+            .zip(&changed.lines)
+            .skip(2)
+            .all(|(a, b)| Arc::ptr_eq(a, b)));
         assert_eq!(initial.epoch, changed.epoch);
         assert_ne!(initial.generation, changed.generation);
         mirror.resize(60, 12);
@@ -621,7 +654,10 @@ mod tests {
         let mut restored = ScreenMirror::from_seed(&seed).unwrap();
         let after = restored.grid_frame(0).unwrap();
         assert_ne!(before.epoch, after.epoch);
-        assert!(matches!(subscriber.frame(after), crate::remote::protocol::RemoteGridFrame::Grid { .. }));
+        assert!(matches!(
+            subscriber.frame(after),
+            crate::remote::protocol::RemoteGridFrame::Grid { .. }
+        ));
         mirror.feed_replay(b"\r\nreplay");
         assert_ne!(before.epoch, mirror.grid_frame(0).unwrap().epoch);
     }
@@ -631,7 +667,11 @@ mod tests {
         let mut mirror = ScreenMirror::new(80, 24).unwrap();
         for sequence in ["\x1b]0;⠋ Claude Code\x07", "\x1b]2;Ready\x1b\\"] {
             mirror.feed(sequence.as_bytes());
-            let expected = if sequence.contains("Ready") { "Ready" } else { "⠋ Claude Code" };
+            let expected = if sequence.contains("Ready") {
+                "Ready"
+            } else {
+                "⠋ Claude Code"
+            };
             assert_eq!(mirror.visible_rows().unwrap().into_screen().title, expected);
         }
     }
@@ -687,7 +727,12 @@ mod tests {
             let (revision, title) = mirror.title();
             let signalled = (revision != seen).then_some(title);
             seen = revision;
-            assert_eq!(signalled, reported, "chunk {:?}", String::from_utf8_lossy(chunk));
+            assert_eq!(
+                signalled,
+                reported,
+                "chunk {:?}",
+                String::from_utf8_lossy(chunk)
+            );
         }
     }
 
@@ -699,7 +744,11 @@ mod tests {
                 mirror.feed(&sequence.as_bytes()[..split]);
                 assert_eq!(mirror.visible_rows().unwrap().into_screen().title, "");
                 mirror.feed(&sequence.as_bytes()[split..]);
-                let expected = if sequence.contains("Ready") { "Ready" } else { "⠋ Claude Code" };
+                let expected = if sequence.contains("Ready") {
+                    "Ready"
+                } else {
+                    "⠋ Claude Code"
+                };
                 assert_eq!(mirror.visible_rows().unwrap().into_screen().title, expected);
             }
         }
@@ -729,8 +778,11 @@ mod tests {
     }
 
     fn mirror_rows(mirror: &ScreenMirror) -> Vec<String> {
-        let total = mirror.terminal.scrollback_rows().unwrap() + usize::from(mirror.terminal.rows().unwrap());
-        (0..total).map(|row| mirror.terminal.screen_row_text(row).unwrap()).collect()
+        let total = mirror.terminal.scrollback_rows().unwrap()
+            + usize::from(mirror.terminal.rows().unwrap());
+        (0..total)
+            .map(|row| mirror.terminal.screen_row_text(row).unwrap())
+            .collect()
     }
 
     /// A TUI that redraws its frame in place: each update moves the cursor up over the previous
@@ -761,12 +813,16 @@ mod tests {
 
         // Live output after the seed lands exactly where it lands on the original screen.
         let mut rebuilt = ScreenMirror::from_seed(&seed).unwrap();
-        let next = b"\x1b[3A\r\x1b[2Kframe 5 row 0\r\n\x1b[2Kframe 5 row 1\r\n\x1b[2Kframe 5 row 2\r\n";
+        let next =
+            b"\x1b[3A\r\x1b[2Kframe 5 row 0\r\n\x1b[2Kframe 5 row 1\r\n\x1b[2Kframe 5 row 2\r\n";
         mirror.feed(next);
         rebuilt.feed(next);
         let rows = mirror_rows(&mirror);
         assert_eq!(mirror_rows(&rebuilt), rows);
-        assert!(rows.iter().any(|row| row == "history 0"), "scrollback is part of the seed");
+        assert!(
+            rows.iter().any(|row| row == "history 0"),
+            "scrollback is part of the seed"
+        );
         assert!(rows.iter().any(|row| row == "frame 5 row 2"));
         assert!(!rows.iter().any(|row| row.starts_with("frame 4")));
     }
@@ -802,7 +858,12 @@ mod tests {
         }
         input.extend_from_slice(b"\x1b[?1000h\x1b[?1006hprompt$ ");
         mirror.feed(&input);
-        assert!(!mirror_rows(&mirror).iter().any(|row| row == "history 000000"), "oldest rows evicted");
+        assert!(
+            !mirror_rows(&mirror)
+                .iter()
+                .any(|row| row == "history 000000"),
+            "oldest rows evicted"
+        );
         mirror
     }
 
@@ -819,7 +880,10 @@ mod tests {
         assert!(!rebuilt.is_alternate_screen());
         assert!(rebuilt.terminal.mouse_tracking_enabled().unwrap());
         assert_eq!(screen_rows(&rebuilt), screen_rows(&mirror));
-        assert_eq!(rebuilt.terminal.cursor_position().unwrap(), mirror.terminal.cursor_position().unwrap());
+        assert_eq!(
+            rebuilt.terminal.cursor_position().unwrap(),
+            mirror.terminal.cursor_position().unwrap()
+        );
     }
 
     #[test]
@@ -828,11 +892,17 @@ mod tests {
         mirror.feed(b"\x1b[?1049h\x1b[H\x1b[2Jalt frame top\x1b[4;3Halt frame row 4");
         assert!(mirror.is_alternate_screen());
         let mut rebuilt = ScreenMirror::from_seed(&mirror.seed().unwrap()).unwrap();
-        assert!(rebuilt.is_alternate_screen(), "the seed rebuilds onto the alternate screen");
+        assert!(
+            rebuilt.is_alternate_screen(),
+            "the seed rebuilds onto the alternate screen"
+        );
         assert!(rebuilt.terminal.mouse_tracking_enabled().unwrap());
         assert_eq!(screen_rows(&rebuilt), screen_rows(&mirror));
         assert_eq!(screen_rows(&rebuilt)[0], "alt frame top");
-        assert_eq!(rebuilt.terminal.cursor_position().unwrap(), mirror.terminal.cursor_position().unwrap());
+        assert_eq!(
+            rebuilt.terminal.cursor_position().unwrap(),
+            mirror.terminal.cursor_position().unwrap()
+        );
 
         // Live output after the seed keeps landing on the same screen.
         for target in [&mut mirror, &mut rebuilt] {
@@ -858,7 +928,10 @@ mod tests {
             "../../../fixtures/terminal_protocol/screen_seed_6a508fd.json"
         ))
         .unwrap();
-        assert!(fixture.rows.len() > 200, "fixture carries the 200-line scrollback");
+        assert!(
+            fixture.rows.len() > 200,
+            "fixture carries the 200-line scrollback"
+        );
         assert_eq!(fixture.cursor.1, 10, "fixture cursor sits on row 10");
 
         let mirror = ScreenMirror::from_seed(&fixture.seed).unwrap();
@@ -874,7 +947,14 @@ mod tests {
         let mut mirror = ScreenMirror::new(200, 50).unwrap();
         let mut input = Vec::new();
         for line in 0..(MIRROR_SCROLLBACK_LINES * 2) {
-            input.extend_from_slice(format!("\x1b[3{}mmirror line {line:06} {}\x1b[0m\r\n", line % 8, "x".repeat(150)).as_bytes());
+            input.extend_from_slice(
+                format!(
+                    "\x1b[3{}mmirror line {line:06} {}\x1b[0m\r\n",
+                    line % 8,
+                    "x".repeat(150)
+                )
+                .as_bytes(),
+            );
         }
         mirror.feed(&input);
         let usage = mirror.terminal.memory_usage().unwrap();
@@ -892,7 +972,14 @@ mod tests {
         let mut mirror = ScreenMirror::new(200, 50).unwrap();
         let mut input = Vec::new();
         for line in 0..(MIRROR_SCROLLBACK_LINES * 2) {
-            input.extend_from_slice(format!("\x1b[3{}mmirror line {line:06} {}\x1b[0m\r\n", line % 8, "x".repeat(150)).as_bytes());
+            input.extend_from_slice(
+                format!(
+                    "\x1b[3{}mmirror line {line:06} {}\x1b[0m\r\n",
+                    line % 8,
+                    "x".repeat(150)
+                )
+                .as_bytes(),
+            );
         }
         mirror.feed(&input);
         mirror
@@ -904,12 +991,17 @@ mod tests {
         let before = mirror.seed().unwrap();
         let usage_before = mirror.terminal.memory_usage().unwrap();
         // The feed armed the scheduler at the real clock; nothing is due before the idle delay.
-        assert_eq!(mirror.run_due_compression(Instant::now(), true).unwrap(), None);
+        assert_eq!(
+            mirror.run_due_compression(Instant::now(), true).unwrap(),
+            None
+        );
 
         let mut now = Instant::now() + COMPRESSION_IDLE_DELAY;
         let mut last = None;
         for _ in 0..100_000 {
-            let Some(wait) = mirror.compression_wakeup(now) else { break };
+            let Some(wait) = mirror.compression_wakeup(now) else {
+                break;
+            };
             now += wait;
             last = mirror.run_due_compression(now, true).unwrap();
         }
@@ -918,7 +1010,11 @@ mod tests {
         // Measure before taking the seed: the formatter reads every scrollback page, and reading a
         // compressed page restores it, so a seed taken first would undo the pass being measured.
         let usage_after = mirror.terminal.memory_usage().unwrap();
-        assert_eq!(mirror.seed().unwrap(), before, "compression must not change the seed");
+        assert_eq!(
+            mirror.seed().unwrap(),
+            before,
+            "compression must not change the seed"
+        );
         if usage_after.compression_supported {
             assert_eq!(last, Some(CompressionStep::Complete));
             assert!(usage_after.primary_compressed_pages > 0, "{usage_after:?}");
@@ -939,8 +1035,19 @@ mod tests {
         let mut mirror = full_mirror();
         let due = Instant::now() + COMPRESSION_IDLE_DELAY;
         assert_eq!(mirror.run_due_compression(due, false).unwrap(), None);
-        assert_eq!(mirror.compression_wakeup(due), None, "the preference off disarms the pass");
-        assert_eq!(mirror.terminal.memory_usage().unwrap().primary_compressed_pages, 0);
+        assert_eq!(
+            mirror.compression_wakeup(due),
+            None,
+            "the preference off disarms the pass"
+        );
+        assert_eq!(
+            mirror
+                .terminal
+                .memory_usage()
+                .unwrap()
+                .primary_compressed_pages,
+            0
+        );
     }
 
     /// Runs every due compression step from one idle delay after now until the pass ends.
@@ -948,7 +1055,9 @@ mod tests {
         let mut now = Instant::now() + COMPRESSION_IDLE_DELAY;
         let mut last = None;
         for _ in 0..100_000 {
-            let Some(wait) = mirror.compression_wakeup(now) else { break };
+            let Some(wait) = mirror.compression_wakeup(now) else {
+                break;
+            };
             now += wait;
             last = mirror.run_due_compression(now, true).unwrap();
         }
@@ -971,7 +1080,10 @@ mod tests {
                 mirror.compression_wakeup(Instant::now()).is_some(),
                 "taking a seed must re-arm idle compression"
             );
-            assert_eq!(drain_compression(&mut mirror), Some(CompressionStep::Complete));
+            assert_eq!(
+                drain_compression(&mut mirror),
+                Some(CompressionStep::Complete)
+            );
             let after = mirror.terminal.memory_usage().unwrap();
             assert!(after.primary_compressed_pages > 0, "{after:?}");
         } else {

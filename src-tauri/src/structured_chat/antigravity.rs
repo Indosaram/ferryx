@@ -77,7 +77,11 @@ pub fn build_agy_argv(settings: &SessionSettings, conversation_id: Option<&str>)
         args.push("--model".to_owned());
         args.push(model.to_owned());
     }
-    if let Some(agent) = settings.agent_name.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(agent) = settings
+        .agent_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         args.push("--agent".to_owned());
         args.push(agent.to_owned());
     }
@@ -285,7 +289,11 @@ async fn handle_agy_frame(
                                 .and_then(Value::as_str)
                                 .unwrap_or("tool")
                                 .to_owned();
-                            state.lock().await.tool_names.insert(id.clone(), name.clone());
+                            state
+                                .lock()
+                                .await
+                                .tool_names
+                                .insert(id.clone(), name.clone());
                             let _ = events.send(ProviderEvent::Part(PartDraft {
                                 turn_id: turn_id.clone(),
                                 payload: PartKind::ToolCall {
@@ -400,8 +408,14 @@ async fn handle_agy_frame(
             }
             let turn_id = state.lock().await.active_turn_id.clone();
             if let Some(usage) = value.get("usage") {
-                let input_tokens = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let output_tokens = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let input_tokens = usage
+                    .get("input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let output_tokens = usage
+                    .get("output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 let cached = usage
                     .get("cache_read_input_tokens")
                     .and_then(Value::as_u64)
@@ -420,7 +434,10 @@ async fn handle_agy_frame(
                     }));
                 }
             }
-            let is_error = value.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+            let is_error = value
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let error = if is_error {
                 Some(
                     value
@@ -438,11 +455,18 @@ async fn handle_agy_frame(
             let completed = st.active_turn_id.take();
             drop(st);
             if let Some(tid) = completed {
-                let _ = events.send(ProviderEvent::TurnCompleted { turn_id: tid, error });
+                let _ = events.send(ProviderEvent::TurnCompleted {
+                    turn_id: tid,
+                    error,
+                });
             }
         }
         "error" => {
-            if let Some(msg) = value.get("message").or_else(|| value.get("error")).and_then(Value::as_str) {
+            if let Some(msg) = value
+                .get("message")
+                .or_else(|| value.get("error"))
+                .and_then(Value::as_str)
+            {
                 let turn_id = state.lock().await.active_turn_id.clone();
                 let _ = events.send(ProviderEvent::Part(PartDraft {
                     turn_id,
@@ -535,12 +559,14 @@ impl AntigravityProvider {
         let mut child = cmd.spawn().map_err(|err| {
             StructuredChatError::Provider(format!("failed to spawn agy stream-json: {err}"))
         })?;
-        let stdin = child.stdin.take().ok_or_else(|| {
-            StructuredChatError::Provider("failed to capture agy stdin".into())
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            StructuredChatError::Provider("failed to capture agy stdout".into())
-        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| StructuredChatError::Provider("failed to capture agy stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| StructuredChatError::Provider("failed to capture agy stdout".into()))?;
         let proc = AgyProcess::from_io(
             stdout,
             stdin,
@@ -629,13 +655,9 @@ impl StructuredProvider for AntigravityProvider {
         request_id: &str,
         decision: ApprovalDecision,
     ) -> Result<(), StructuredChatError> {
-        let proc = self
-            .proc
-            .lock()
-            .await
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| StructuredChatError::Conflict("SESSION_ENDED: agy not running".into()))?;
+        let proc = self.proc.lock().await.as_ref().cloned().ok_or_else(|| {
+            StructuredChatError::Conflict("SESSION_ENDED: agy not running".into())
+        })?;
         proc.state.lock().await.pending_approvals.remove(request_id);
         let behavior = match decision {
             ApprovalDecision::Accept | ApprovalDecision::AcceptForSession => "allow",
@@ -700,8 +722,12 @@ mod tests {
         };
         let args = build_agy_argv(&settings, Some("conv-42"));
         assert!(args.iter().any(|a| a == "--print"));
-        assert!(args.windows(2).any(|w| w == ["--input-format", "stream-json"]));
-        assert!(args.windows(2).any(|w| w == ["--output-format", "stream-json"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--input-format", "stream-json"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--output-format", "stream-json"]));
         assert!(args.windows(2).any(|w| w == ["--mode", "plan"]));
         assert!(args.windows(2).any(|w| w == ["--effort", "xhigh"]));
         assert!(args.windows(2).any(|w| w == ["--model", "gemini-3-pro"]));
@@ -718,17 +744,23 @@ mod tests {
             permission_mode: Some(PermissionMode::AutoAcceptEdits),
             ..SessionSettings::default()
         };
-        assert!(build_agy_argv(&s1, None).windows(2).any(|w| w == ["--mode", "accept-edits"]));
+        assert!(build_agy_argv(&s1, None)
+            .windows(2)
+            .any(|w| w == ["--mode", "accept-edits"]));
         let s2 = SessionSettings {
             permission_mode: Some(PermissionMode::Auto),
             ..SessionSettings::default()
         };
-        assert!(build_agy_argv(&s2, None).windows(2).any(|w| w == ["--mode", "auto"]));
+        assert!(build_agy_argv(&s2, None)
+            .windows(2)
+            .any(|w| w == ["--mode", "auto"]));
         let s3 = SessionSettings {
             permission_mode: Some(PermissionMode::Supervised),
             ..SessionSettings::default()
         };
-        assert!(!build_agy_argv(&s3, None).iter().any(|a| a == "--dangerously-skip-permissions"));
+        assert!(!build_agy_argv(&s3, None)
+            .iter()
+            .any(|a| a == "--dangerously-skip-permissions"));
     }
 
     #[test]
@@ -753,7 +785,10 @@ mod tests {
     fn capabilities_advertise_agy_modes_efforts_and_add_dir() {
         let caps = antigravity_capabilities();
         assert_eq!(caps.execution_modes, vec!["accept-edits", "auto", "plan"]);
-        assert_eq!(caps.thinking_levels, vec!["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(
+            caps.thinking_levels,
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
         assert!(caps.additional_dirs);
         assert!(!caps.steer);
     }
@@ -774,7 +809,10 @@ mod tests {
             cw,
         );
 
-        let tref = provider.turn("hello".into(), vec!["a.rs".into()], &settings).await.unwrap();
+        let tref = provider
+            .turn("hello".into(), vec!["a.rs".into()], &settings)
+            .await
+            .unwrap();
         let mut line = String::new();
         sreader.read_line(&mut line).await.unwrap();
         let sent: Value = serde_json::from_str(line.trim()).unwrap();
@@ -824,8 +862,15 @@ mod tests {
                 ProviderEvent::Part(p) => match p.payload {
                     PartKind::Reasoning { .. } => seen.push("thinking"),
                     PartKind::AssistantMessage { .. } => seen.push("text"),
-                    PartKind::ToolCall { status: ToolCallStatus::InProgress, .. } => seen.push("tool_use"),
-                    PartKind::ToolCall { status: ToolCallStatus::Completed, name, .. } => {
+                    PartKind::ToolCall {
+                        status: ToolCallStatus::InProgress,
+                        ..
+                    } => seen.push("tool_use"),
+                    PartKind::ToolCall {
+                        status: ToolCallStatus::Completed,
+                        name,
+                        ..
+                    } => {
                         assert_eq!(name, "bash");
                         seen.push("tool_result");
                     }
@@ -843,7 +888,18 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(seen, vec!["start", "thinking", "text", "tool_use", "tool_result", "usage", "end"]);
+        assert_eq!(
+            seen,
+            vec![
+                "start",
+                "thinking",
+                "text",
+                "tool_use",
+                "tool_result",
+                "usage",
+                "end"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -869,9 +925,14 @@ mod tests {
         sw.write_all(format!("{req}\n").as_bytes()).await.unwrap();
         sw.flush().await.unwrap();
         let ev = rx.recv().await.unwrap();
-        assert!(matches!(ev, ProviderEvent::Part(PartDraft { payload: PartKind::ApprovalRequest { request_id, .. }, .. }) if request_id == "p-1"));
+        assert!(
+            matches!(ev, ProviderEvent::Part(PartDraft { payload: PartKind::ApprovalRequest { request_id, .. }, .. }) if request_id == "p-1")
+        );
 
-        provider.answer_approval("p-1", ApprovalDecision::Accept).await.unwrap();
+        provider
+            .answer_approval("p-1", ApprovalDecision::Accept)
+            .await
+            .unwrap();
         let mut line = String::new();
         sreader.read_line(&mut line).await.unwrap();
         let resp: Value = serde_json::from_str(line.trim()).unwrap();
@@ -879,7 +940,10 @@ mod tests {
         assert_eq!(resp["request_id"], "p-1");
         assert_eq!(resp["decision"], "allow");
 
-        provider.answer_approval("p-2", ApprovalDecision::Decline).await.unwrap();
+        provider
+            .answer_approval("p-2", ApprovalDecision::Decline)
+            .await
+            .unwrap();
         line.clear();
         sreader.read_line(&mut line).await.unwrap();
         let resp2: Value = serde_json::from_str(line.trim()).unwrap();
@@ -903,7 +967,9 @@ mod tests {
         sw.write_all(b"{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n").await.unwrap();
         sw.flush().await.unwrap();
         let ev = rx.recv().await.unwrap();
-        assert!(matches!(ev, ProviderEvent::Part(PartDraft { payload: PartKind::AssistantMessage { text }, .. }) if text == "ok"));
+        assert!(
+            matches!(ev, ProviderEvent::Part(PartDraft { payload: PartKind::AssistantMessage { text }, .. }) if text == "ok")
+        );
     }
 
     #[tokio::test]
@@ -920,11 +986,16 @@ mod tests {
             cr,
             cw,
         );
-        let tref = provider.turn("run".into(), vec![], &settings).await.unwrap();
+        let tref = provider
+            .turn("run".into(), vec![], &settings)
+            .await
+            .unwrap();
         let _ = rx.recv().await.unwrap();
         drop(sw);
         let ev1 = rx.recv().await.unwrap();
-        assert!(matches!(ev1, ProviderEvent::TurnCompleted { turn_id, error: Some(_) } if turn_id == tref.turn_id));
+        assert!(
+            matches!(ev1, ProviderEvent::TurnCompleted { turn_id, error: Some(_) } if turn_id == tref.turn_id)
+        );
         let ev2 = rx.recv().await.unwrap();
         assert!(matches!(ev2, ProviderEvent::Ended { .. }));
     }
@@ -943,27 +1014,42 @@ mod tests {
             cr,
             cw,
         );
-        let _ = provider.turn("boom".into(), vec![], &settings).await.unwrap();
+        let _ = provider
+            .turn("boom".into(), vec![], &settings)
+            .await
+            .unwrap();
         let _ = rx.recv().await.unwrap();
-        sw.write_all(b"{\"type\":\"result\",\"is_error\":true,\"result\":\"quota exceeded\"}\n").await.unwrap();
+        sw.write_all(b"{\"type\":\"result\",\"is_error\":true,\"result\":\"quota exceeded\"}\n")
+            .await
+            .unwrap();
         sw.flush().await.unwrap();
         let ev = rx.recv().await.unwrap();
-        assert!(matches!(ev, ProviderEvent::TurnCompleted { error: Some(e), .. } if e == "quota exceeded"));
+        assert!(
+            matches!(ev, ProviderEvent::TurnCompleted { error: Some(e), .. } if e == "quota exceeded")
+        );
     }
 
     #[tokio::test]
     async fn unsupported_verbs_return_typed_errors() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let p = AntigravityProvider::spawn(PathBuf::from("/tmp"), tx, &SessionSettings::default()).unwrap();
-        assert_eq!(p.steer("t", "x".into()).await.unwrap_err().code(), "STEER_UNSUPPORTED");
+        let p = AntigravityProvider::spawn(PathBuf::from("/tmp"), tx, &SessionSettings::default())
+            .unwrap();
+        assert_eq!(
+            p.steer("t", "x".into()).await.unwrap_err().code(),
+            "STEER_UNSUPPORTED"
+        );
         assert_eq!(p.compact().await.unwrap_err().code(), "COMPACT_UNSUPPORTED");
-        assert_eq!(p.rollback("t").await.unwrap_err().code(), "UNSUPPORTED_METHOD");
+        assert_eq!(
+            p.rollback("t").await.unwrap_err().code(),
+            "UNSUPPORTED_METHOD"
+        );
     }
 
     #[tokio::test]
     async fn clear_resets_conversation_id() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let p = AntigravityProvider::spawn(PathBuf::from("/tmp"), tx, &SessionSettings::default()).unwrap();
+        let p = AntigravityProvider::spawn(PathBuf::from("/tmp"), tx, &SessionSettings::default())
+            .unwrap();
         let id1 = p.start(Some("old-conv".into())).await.unwrap();
         assert_eq!(id1, "old-conv");
         let id2 = p.clear().await.unwrap();
@@ -987,6 +1073,15 @@ mod tests {
         sw.write_all(b"{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"x\",\"content\":\"err\",\"is_error\":true}]}}\n").await.unwrap();
         sw.flush().await.unwrap();
         let ev = rx.recv().await.unwrap();
-        assert!(matches!(ev, ProviderEvent::Part(PartDraft { payload: PartKind::ToolCall { status: ToolCallStatus::Failed, .. }, .. })));
+        assert!(matches!(
+            ev,
+            ProviderEvent::Part(PartDraft {
+                payload: PartKind::ToolCall {
+                    status: ToolCallStatus::Failed,
+                    ..
+                },
+                ..
+            })
+        ));
     }
 }

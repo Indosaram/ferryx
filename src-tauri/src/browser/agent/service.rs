@@ -19,12 +19,17 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Notify;
 
-use super::authority::{AuthorityState, ControllerSummary, PendingApproval, PersistedRegistry, TabFacts};
+use super::authority::{
+    AuthorityState, ControllerSummary, PendingApproval, PersistedRegistry, TabFacts,
+};
 use super::catalog::{GrantScope, Platform, ToolId};
-use super::policy::{authorize, classify_cli, Authorization, Caller, Classification, Obligation, PolicyContext, Target};
+use super::policy::{
+    authorize, classify_cli, Authorization, Caller, Classification, Obligation, PolicyContext,
+    Target,
+};
 use super::protocol::{
-    ApprovalId, ApprovalResolution, AuthorityError, ControllerDirectory, ControllerId, ControllerStanding, Principal,
-    SessionEpoch, PAIRING_APPROVAL_TTL,
+    ApprovalId, ApprovalResolution, AuthorityError, ControllerDirectory, ControllerId,
+    ControllerStanding, Principal, SessionEpoch, PAIRING_APPROVAL_TTL,
 };
 use crate::browser::download::DownloadRecord;
 use crate::browser::{BrowserError, BrowserManager, BrowserSessionSummary};
@@ -48,7 +53,9 @@ const fn require_pairing_default() -> bool {
 
 impl Default for AgentSettings {
     fn default() -> Self {
-        Self { require_pairing: require_pairing_default() }
+        Self {
+            require_pairing: require_pairing_default(),
+        }
     }
 }
 
@@ -79,7 +86,8 @@ static SERVICE: LazyLock<parking_lot::Mutex<Service>> = LazyLock::new(|| {
     })
 });
 /// Sequence number of the registry snapshot last written to disk; held across write+rename.
-static PERSIST_WRITTEN: LazyLock<parking_lot::Mutex<u64>> = LazyLock::new(|| parking_lot::Mutex::new(0));
+static PERSIST_WRITTEN: LazyLock<parking_lot::Mutex<u64>> =
+    LazyLock::new(|| parking_lot::Mutex::new(0));
 /// Wakes requesters waiting on an approval outcome.
 static RESOLVED: LazyLock<Arc<Notify>> = LazyLock::new(|| Arc::new(Notify::new()));
 
@@ -101,7 +109,9 @@ fn store_path() -> Option<PathBuf> {
 /// itself is tested through [`token_only_admission`].
 fn initial_settings() -> AgentSettings {
     if cfg!(test) {
-        AgentSettings { require_pairing: false }
+        AgentSettings {
+            require_pairing: false,
+        }
     } else {
         AgentSettings::default()
     }
@@ -112,7 +122,9 @@ pub(super) async fn ensure_loaded() -> Result<(), IpcError> {
         return Ok(());
     }
     let file = crate::ipc::run_blocking(|| {
-        let Some(path) = store_path() else { return Ok(PersistedFile::default()) };
+        let Some(path) = store_path() else {
+            return Ok(PersistedFile::default());
+        };
         load_registry_file(&path)
     })
     .await?;
@@ -133,14 +145,21 @@ fn load_registry_file(path: &Path) -> Result<PersistedFile, IpcError> {
     let io = |error: std::io::Error| IpcError::new(IpcErrorCode::IoError, error.to_string());
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(PersistedFile::default()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PersistedFile::default())
+        }
         Err(error) => return Err(io(error)),
     };
     match serde_json::from_slice(&bytes) {
         Ok(file) => Ok(file),
         Err(error) => {
-            let millis = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis());
-            let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let millis = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis());
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
             let aside = path.with_file_name(format!("{name}.corrupt-{millis}"));
             // If it cannot be moved aside, refuse to start rather than overwrite it later.
             std::fs::rename(path, &aside).map_err(io)?;
@@ -160,11 +179,16 @@ pub(super) async fn persist() -> Result<(), IpcError> {
     let (seq, file) = {
         let mut service = SERVICE.lock();
         service.next_persist_seq += 1;
-        let file = PersistedFile { settings: service.settings.clone(), registry: service.state.to_persisted() };
+        let file = PersistedFile {
+            settings: service.settings.clone(),
+            registry: service.state.to_persisted(),
+        };
         (service.next_persist_seq, file)
     };
     crate::ipc::run_blocking(move || {
-        let Some(path) = store_path() else { return Ok(()) };
+        let Some(path) = store_path() else {
+            return Ok(());
+        };
         write_registry_file(&path, seq, &PERSIST_WRITTEN, &file)
     })
     .await
@@ -187,7 +211,8 @@ fn write_registry_file(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(io)?;
     }
-    let bytes = serde_json::to_vec_pretty(file).map_err(|error| IpcError::internal(error.to_string()))?;
+    let bytes =
+        serde_json::to_vec_pretty(file).map_err(|error| IpcError::internal(error.to_string()))?;
     let temp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
     write_private(&temp, &bytes).map_err(io)?;
     std::fs::rename(&temp, path).map_err(|error| {
@@ -202,7 +227,11 @@ fn write_registry_file(
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
     file.write_all(bytes)?;
     file.sync_all()
 }
@@ -212,7 +241,10 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
     file.write_all(bytes)?;
     file.sync_all()
 }
@@ -280,7 +312,9 @@ pub fn frame_origin_granted(url: &str, scope: GrantScope) -> bool {
         .try_with(|id| *id)
         .ok()
         .or_else(|| ACT_FENCE.try_with(|fence| fence.controller).ok());
-    let Some(controller) = controller else { return true };
+    let Some(controller) = controller else {
+        return true;
+    };
     if url.trim().eq_ignore_ascii_case("about:blank") && scope != GrantScope::Eval {
         return true;
     }
@@ -291,18 +325,34 @@ pub fn frame_origin_granted(url: &str, scope: GrantScope) -> bool {
 /// still paired in the same session and still holds the same tab lease. Desktop and
 /// token-only callers run without a fence and pass.
 pub fn recheck_act(browser_id: &str) -> Result<(), BrowserError> {
-    let Ok(fence) = ACT_FENCE.try_with(|fence| *fence) else { return Ok(()) };
+    let Ok(fence) = ACT_FENCE.try_with(|fence| *fence) else {
+        return Ok(());
+    };
     let service = SERVICE.lock();
     check_fence(&service.state, &fence, browser_id, Instant::now()).map_err(BrowserError::Authority)
 }
 
-fn check_fence(state: &AuthorityState, fence: &ActFence, browser_id: &str, now: Instant) -> Result<(), AuthorityError> {
+fn check_fence(
+    state: &AuthorityState,
+    fence: &ActFence,
+    browser_id: &str,
+    now: Instant,
+) -> Result<(), AuthorityError> {
     match state.standing(&fence.controller) {
         ControllerStanding::Active { session_epoch } if session_epoch == fence.session_epoch => {}
-        ControllerStanding::Active { session_epoch: current } => {
-            return Err(AuthorityError::StaleSession { presented: fence.session_epoch, current })
+        ControllerStanding::Active {
+            session_epoch: current,
+        } => {
+            return Err(AuthorityError::StaleSession {
+                presented: fence.session_epoch,
+                current,
+            })
         }
-        ControllerStanding::Revoked => return Err(AuthorityError::Revoked { controller: fence.controller }),
+        ControllerStanding::Revoked => {
+            return Err(AuthorityError::Revoked {
+                controller: fence.controller,
+            })
+        }
         ControllerStanding::Unpaired => return Err(AuthorityError::PairingRequired),
     }
     if state.lease_holder(browser_id, now) != Some((fence.controller, fence.lease_epoch)) {
@@ -320,17 +370,26 @@ fn act_fence(
     authorization: &Authorization,
     browser_id: Option<&str>,
 ) -> Option<ActFence> {
-    let Principal::LocalController { id, session_epoch } = principal else { return None };
+    let Principal::LocalController { id, session_epoch } = principal else {
+        return None;
+    };
     if !authorization.obligations.contains(&Obligation::TabLease) {
         return None;
     }
     let lease_epoch = state.lease_epoch(browser_id?)?;
-    Some(ActFence { controller: *id, session_epoch: *session_epoch, lease_epoch })
+    Some(ActFence {
+        controller: *id,
+        session_epoch: *session_epoch,
+        lease_epoch,
+    })
 }
 
 fn tab_url(manager: &BrowserManager, target: &Target) -> Option<(String, String)> {
     match target {
-        Target::Browser(browser_id) => manager.get_state(browser_id).ok().map(|state| (browser_id.clone(), state.url)),
+        Target::Browser(browser_id) => manager
+            .get_state(browser_id)
+            .ok()
+            .map(|state| (browser_id.clone(), state.url)),
         Target::TabIndex(index) => manager
             .list_sessions()
             .into_iter()
@@ -343,18 +402,38 @@ fn tab_url(manager: &BrowserManager, target: &Target) -> Option<(String, String)
 /// The tab a `tab close --index <n>` names right now; `None` for any other request or an
 /// index out of range (the dispatcher reports that).
 fn resolve_tab_close(manager: &BrowserManager, request: &BrowserCliRequest) -> Option<String> {
-    let BrowserCliRequest::TabClose { browser_id: None, index: Some(index) } = request else { return None };
+    let BrowserCliRequest::TabClose {
+        browser_id: None,
+        index: Some(index),
+    } = request
+    else {
+        return None;
+    };
     let position = index.checked_sub(1)?;
-    manager.list_sessions().into_iter().nth(position).map(|session| session.browser_id)
+    manager
+        .list_sessions()
+        .into_iter()
+        .nth(position)
+        .map(|session| session.browser_id)
 }
 
 /// Rewrites `tab close --index` to the tab admission resolved and authorized, so the
 /// dispatcher closes that tab and not whatever holds the index by then.
-pub fn with_resolved_tab(request: BrowserCliRequest, resolved: Option<String>) -> BrowserCliRequest {
+pub fn with_resolved_tab(
+    request: BrowserCliRequest,
+    resolved: Option<String>,
+) -> BrowserCliRequest {
     match (request, resolved) {
-        (BrowserCliRequest::TabClose { browser_id: None, index: Some(_) }, Some(id)) => {
-            BrowserCliRequest::TabClose { browser_id: Some(id), index: None }
-        }
+        (
+            BrowserCliRequest::TabClose {
+                browser_id: None,
+                index: Some(_),
+            },
+            Some(id),
+        ) => BrowserCliRequest::TabClose {
+            browser_id: Some(id),
+            index: None,
+        },
         (request, _) => request,
     }
 }
@@ -388,7 +467,10 @@ pub async fn admit_cli(
         },
     };
     match decide(&mut service.state, &caller, &classification, manager) {
-        Ok(admitted) => Admission::Allowed(Admitted { resolved_tab, ..admitted }),
+        Ok(admitted) => Admission::Allowed(Admitted {
+            resolved_tab,
+            ..admitted
+        }),
         Err(error) => Admission::Refused(error.into()),
     }
 }
@@ -396,7 +478,10 @@ pub async fn admit_cli(
 /// Admission of a request that carries only the transport token: `Some` decides it outright,
 /// `None` sends it through the policy as [`Caller::TransportOnly`] (which refuses browser tools
 /// with `BROWSER_CONTROLLER_PAIRING_REQUIRED`).
-fn token_only_admission(settings: &AgentSettings, request: &BrowserCliRequest) -> Option<Admission> {
+fn token_only_admission(
+    settings: &AgentSettings,
+    request: &BrowserCliRequest,
+) -> Option<Admission> {
     // Turning off general pairing must never turn off credential authority.
     if matches!(request, BrowserCliRequest::Vault { .. }) {
         return None;
@@ -414,25 +499,42 @@ fn decide(
     manager: &BrowserManager,
 ) -> Result<Admitted, AuthorityError> {
     let authorization = {
-        let ctx = PolicyContext { controllers: &*state, platform: Platform::current() };
+        let ctx = PolicyContext {
+            controllers: &*state,
+            platform: Platform::current(),
+        };
         authorize(caller, classification, &ctx)?
     };
     let Caller::Principal(principal) = caller else {
         return Ok(Admitted::default());
     };
     let tab = tab_url(manager, &classification.target);
-    let facts = tab.as_ref().map(|(browser_id, url)| TabFacts { browser_id, url });
+    let facts = tab
+        .as_ref()
+        .map(|(browser_id, url)| TabFacts { browser_id, url });
     state.enforce(principal, &authorization, facts, Instant::now())?;
     let Principal::LocalController { id, .. } = principal else {
         return Ok(Admitted::default());
     };
-    if let (ToolId::DownloadCancel, Target::Download(download)) = (authorization.tool, &classification.target) {
+    if let (ToolId::DownloadCancel, Target::Download(download)) =
+        (authorization.tool, &classification.target)
+    {
         let record = crate::browser::download::get_download(download);
-        may_cancel_download(state, id, record.as_ref(), |browser_id| tab_url_of(manager, browser_id))?;
+        may_cancel_download(state, id, record.as_ref(), |browser_id| {
+            tab_url_of(manager, browser_id)
+        })?;
     }
     Ok(Admitted {
-        listing: authorization.obligations.contains(&Obligation::FilterToGranted).then_some(*id),
-        fence: act_fence(state, principal, &authorization, tab.as_ref().map(|(browser_id, _)| browser_id.as_str())),
+        listing: authorization
+            .obligations
+            .contains(&Obligation::FilterToGranted)
+            .then_some(*id),
+        fence: act_fence(
+            state,
+            principal,
+            &authorization,
+            tab.as_ref().map(|(browser_id, _)| browser_id.as_str()),
+        ),
         resolved_tab: None,
         controller: Some(*id),
     })
@@ -442,32 +544,50 @@ fn tab_url_of(manager: &BrowserManager, browser_id: &str) -> Option<String> {
     manager.get_state(browser_id).ok().map(|state| state.url)
 }
 
-static CREDENTIAL_HANDLES: LazyLock<crate::browser::vault::grants::CredentialGrants> = LazyLock::new(Default::default);
-static CREDENTIAL_GRANTS: LazyLock<crate::browser::vault::grants::CredentialGrants> = LazyLock::new(Default::default);
+static CREDENTIAL_HANDLES: LazyLock<crate::browser::vault::grants::CredentialGrants> =
+    LazyLock::new(Default::default);
+static CREDENTIAL_GRANTS: LazyLock<crate::browser::vault::grants::CredentialGrants> =
+    LazyLock::new(Default::default);
 
 fn credential_binding(browser_id: &str, handle: &str, generation: u64) -> Result<String, IpcError> {
-    ACT_FENCE.try_with(|fence| {
-        format!("{}:{}:{browser_id}:{generation}:{handle}", fence.controller, fence.session_epoch)
-    })
-    .map_err(|_| IpcError::from(AuthorityError::CredentialBlocked))
+    ACT_FENCE
+        .try_with(|fence| {
+            format!(
+                "{}:{}:{browser_id}:{generation}:{handle}",
+                fence.controller, fence.session_epoch
+            )
+        })
+        .map_err(|_| IpcError::from(AuthorityError::CredentialBlocked))
 }
 
 /// Runs only inside the admitted controller's task-local lease fence.
 pub async fn execute_vault<R: tauri::Runtime>(
-    app: &AppHandle<R>, manager: &BrowserManager, browser_id: &str,
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    browser_id: &str,
     action: crate::ipc::browser_cli::BrowserVaultCliAction,
 ) -> Result<crate::ipc::browser_cli::VaultCliReply, IpcError> {
     use crate::browser::agent::protocol::VaultAction;
-    use crate::browser::vault::{origin_of_page, fill_for_page, credential_origin_matches, VaultError};
-    use crate::ipc::browser_cli::{BrowserVaultCliAction as A, VaultCliReply as Reply, VaultCredentialHandle};
+    use crate::browser::vault::{
+        credential_origin_matches, fill_for_page, origin_of_page, VaultError,
+    };
+    use crate::ipc::browser_cli::{
+        BrowserVaultCliAction as A, VaultCliReply as Reply, VaultCredentialHandle,
+    };
     use tauri::Manager;
-    let refused = || IpcError::new(IpcErrorCode::Custom("BROWSER_CREDENTIAL_BLOCKED".into()), "credential capability is expired, consumed, or does not match this origin; use `ferryx browser vault`");
-    if ACT_FENCE.try_with(|_| ()).is_err() { return Err(refused()); }
+    let refused = || {
+        IpcError::new(IpcErrorCode::Custom("BROWSER_CREDENTIAL_BLOCKED".into()), "credential capability is expired, consumed, or does not match this origin; use `ferryx browser vault`")
+    };
+    if ACT_FENCE.try_with(|_| ()).is_err() {
+        return Err(refused());
+    }
     recheck_act(browser_id)?;
     let state = manager.get_state(browser_id)?;
     if state.profile_id.is_private() {
         return match action {
-            A::ListForPage => Ok(Reply::ListForPage { handles: Vec::new() }),
+            A::ListForPage => Ok(Reply::ListForPage {
+                handles: Vec::new(),
+            }),
             _ => Err(refused()),
         };
     }
@@ -477,7 +597,9 @@ pub async fn execute_vault<R: tauri::Runtime>(
     // same origin; the controller has to give up the eval grant first.
     {
         let service = SERVICE.lock();
-        let fence = ACT_FENCE.try_with(|fence| (fence.controller, fence.session_epoch)).map_err(|_| refused())?;
+        let fence = ACT_FENCE
+            .try_with(|fence| (fence.controller, fence.session_epoch))
+            .map_err(|_| refused())?;
         if service.state.eval_blocks_vault(&fence.0, &state.url) {
             return Err(IpcError::new(
                 IpcErrorCode::Custom("BROWSER_CREDENTIAL_BLOCKED".into()),
@@ -488,33 +610,82 @@ pub async fn execute_vault<R: tauri::Runtime>(
     match action {
         A::ListForPage => {
             let url = state.url;
-            let items = crate::ipc::browser_vault::with_store(app, move |store, _| Ok(store.matches(&url))).await?;
+            let items =
+                crate::ipc::browser_vault::with_store(app, move |store, _| Ok(store.matches(&url)))
+                    .await?;
             recheck_act(browser_id)?;
-            if origin_of_page(&manager.get_state(browser_id)?.url).ok().as_ref() != Some(&origin) { return Err(refused()); }
+            if origin_of_page(&manager.get_state(browser_id)?.url)
+                .ok()
+                .as_ref()
+                != Some(&origin)
+            {
+                return Err(refused());
+            }
             let binding = credential_binding(browser_id, "", state.generation)?;
-            let handles = items.into_iter().map(|item| VaultCredentialHandle {
-                handle: CREDENTIAL_HANDLES.issue(&binding, &item.id, origin.clone(), VaultAction::RequestUse),
-                origin: item.origin, username: item.username,
-            }).collect();
+            let handles = items
+                .into_iter()
+                .map(|item| VaultCredentialHandle {
+                    handle: CREDENTIAL_HANDLES.issue(
+                        &binding,
+                        &item.id,
+                        origin.clone(),
+                        VaultAction::RequestUse,
+                    ),
+                    origin: item.origin,
+                    username: item.username,
+                })
+                .collect();
             Ok(Reply::ListForPage { handles })
         }
         A::RequestUse { handle } => {
-            let item_id = CREDENTIAL_HANDLES.take(&handle, &credential_binding(browser_id, "", state.generation)?, VaultAction::RequestUse, &origin).ok_or_else(refused)?;
+            let item_id = CREDENTIAL_HANDLES
+                .take(
+                    &handle,
+                    &credential_binding(browser_id, "", state.generation)?,
+                    VaultAction::RequestUse,
+                    &origin,
+                )
+                .ok_or_else(refused)?;
             let requested_item = item_id.clone();
             let requested_origin = origin.as_str().to_owned();
-            let principal = ACT_FENCE.try_with(|fence| fence.controller.to_string()).map_err(|_| refused())?;
+            let principal = ACT_FENCE
+                .try_with(|fence| fence.controller.to_string())
+                .map_err(|_| refused())?;
             let lease_id = crate::ipc::browser_vault::with_store(app, move |store, _| {
                 store.request_fill_lease(&requested_item, &requested_origin, &principal)
-            }).await?;
+            })
+            .await?;
             recheck_act(browser_id)?;
-            if origin_of_page(&manager.get_state(browser_id)?.url).ok().as_ref() != Some(&origin) { return Err(refused()); }
+            if origin_of_page(&manager.get_state(browser_id)?.url)
+                .ok()
+                .as_ref()
+                != Some(&origin)
+            {
+                return Err(refused());
+            }
             let generation = manager.get_state(browser_id)?.generation;
-            let grant = CREDENTIAL_GRANTS.issue_leased(&credential_binding(browser_id, &handle, generation)?, &item_id, origin, VaultAction::Fill, lease_id);
-            Ok(Reply::RequestUse { grant, expires_in_secs: 60 })
+            let grant = CREDENTIAL_GRANTS.issue_leased(
+                &credential_binding(browser_id, &handle, generation)?,
+                &item_id,
+                origin,
+                VaultAction::Fill,
+                lease_id,
+            );
+            Ok(Reply::RequestUse {
+                grant,
+                expires_in_secs: 60,
+            })
         }
         A::Fill { handle, grant } => {
             let generation = manager.get_state(browser_id)?.generation;
-            let (item_id, lease_id) = CREDENTIAL_GRANTS.take_leased(&grant, &credential_binding(browser_id, &handle, generation)?, VaultAction::Fill, &origin).ok_or_else(refused)?;
+            let (item_id, lease_id) = CREDENTIAL_GRANTS
+                .take_leased(
+                    &grant,
+                    &credential_binding(browser_id, &handle, generation)?,
+                    VaultAction::Fill,
+                    &origin,
+                )
+                .ok_or_else(refused)?;
             // Captured after the one-shot grant is consumed and before the store read: from
             // here until the write, a revocation, reclaim, or navigation must abort the fill.
             let captured = CREDENTIAL_GRANTS.generation();
@@ -523,33 +694,53 @@ pub async fn execute_vault<R: tauri::Runtime>(
             let script = crate::ipc::browser_vault::with_store(app, move |store, _| {
                 let credential = store.leased_credential(&item_id, &lease_id, &expected_origin)?;
                 if !credential_origin_matches(credential.origin.as_str(), &url) {
-                    return Err(VaultError::InvalidArgument("credential origin changed".into()));
+                    return Err(VaultError::InvalidArgument(
+                        "credential origin changed".into(),
+                    ));
                 }
                 fill_for_page(&credential, &url)
-            }).await?;
+            })
+            .await?;
             recheck_act(browser_id)?;
             let current = manager.get_state(browser_id)?;
-            if origin_of_page(&current.url).ok().as_ref() != Some(&origin) { return Err(refused()); }
+            if origin_of_page(&current.url).ok().as_ref() != Some(&origin) {
+                return Err(refused());
+            }
             // Last check before the secret leaves this process: the grant was consumed, so
             // only the generation can tell us that authority changed while we were reading.
-            if !CREDENTIAL_GRANTS.still_current(captured) { return Err(refused()); }
+            if !CREDENTIAL_GRANTS.still_current(captured) {
+                return Err(refused());
+            }
             match current.engine {
-                crate::browser::BrowserEngine::Chromium => crate::ipc::browser_vault::fill_chromium(browser_id, script.to_string())?,
+                crate::browser::BrowserEngine::Chromium => {
+                    crate::ipc::browser_vault::fill_chromium(browser_id, script.to_string())?
+                }
                 crate::browser::BrowserEngine::System => {
                     if current.trusted_bridge != crate::browser::TrustedBridgeKind::Isolated {
                         return Err(IpcError::new(IpcErrorCode::UnsupportedCapability, "this tab has no isolated script world, so a password cannot be filled safely"));
                     }
-                    let webview = app.get_webview(&current.webview_label)
-                        .ok_or_else(|| BrowserError::WebviewNotFound(current.webview_label.clone()))?;
-                    let outcome = crate::browser::bridge::eval_in_world(webview, script.to_string()).await?;
-                    return Ok(Reply::Fill { status: crate::ipc::browser_cli::VaultFillStatus::from_script_token(&outcome) });
+                    let webview = app.get_webview(&current.webview_label).ok_or_else(|| {
+                        BrowserError::WebviewNotFound(current.webview_label.clone())
+                    })?;
+                    let outcome =
+                        crate::browser::bridge::eval_in_world(webview, script.to_string()).await?;
+                    return Ok(Reply::Fill {
+                        status: crate::ipc::browser_cli::VaultFillStatus::from_script_token(
+                            &outcome,
+                        ),
+                    });
                 }
             }
             // The Chromium engine dispatches the script to the tab but does not return its
             // result to this caller, so success here means "dispatched", never "filled".
-            Ok(Reply::Fill { status: crate::ipc::browser_cli::VaultFillStatus::Dispatched })
+            Ok(Reply::Fill {
+                status: crate::ipc::browser_cli::VaultFillStatus::Dispatched,
+            })
         }
-        A::Totp { .. } => Err(IpcError::new(IpcErrorCode::UnsupportedCapability, "this vault stores no one-time-code secret")),
+        A::Totp { .. } => Err(IpcError::new(
+            IpcErrorCode::UnsupportedCapability,
+            "this vault stores no one-time-code secret",
+        )),
     }
 }
 
@@ -561,10 +752,9 @@ fn download_visible(
     record: &DownloadRecord,
     tab_url: &dyn Fn(&str) -> Option<String>,
 ) -> bool {
-    record
-        .browser_id
-        .as_deref()
-        .is_some_and(|browser_id| tab_url(browser_id).is_some_and(|url| state.may_list(controller, browser_id, &url)))
+    record.browser_id.as_deref().is_some_and(|browser_id| {
+        tab_url(browser_id).is_some_and(|url| state.may_list(controller, browser_id, &url))
+    })
 }
 
 /// A controller cancels only a download it may see; an unknown id is refused the same way.
@@ -588,7 +778,10 @@ fn visible_sessions(
     controller: &ControllerId,
     sessions: Vec<BrowserSessionSummary>,
 ) -> Vec<BrowserSessionSummary> {
-    sessions.into_iter().filter(|session| state.may_list(controller, &session.browser_id, &session.url)).collect()
+    sessions
+        .into_iter()
+        .filter(|session| state.may_list(controller, &session.browser_id, &session.url))
+        .collect()
 }
 
 fn visible_identified(
@@ -605,7 +798,10 @@ fn visible_downloads(
     downloads: Vec<DownloadRecord>,
     tab_url: impl Fn(&str) -> Option<String>,
 ) -> Vec<DownloadRecord> {
-    downloads.into_iter().filter(|record| download_visible(state, controller, record, &tab_url)).collect()
+    downloads
+        .into_iter()
+        .filter(|record| download_visible(state, controller, record, &tab_url))
+        .collect()
 }
 
 /// Limits listings (tabs, the identified tab, downloads) to what the controller may see.
@@ -614,18 +810,22 @@ pub fn filter_response(
     manager: &BrowserManager,
     response: BrowserCliResponse,
 ) -> BrowserCliResponse {
-    let Some(controller) = listing else { return response };
+    let Some(controller) = listing else {
+        return response;
+    };
     let service = SERVICE.lock();
     let state = &service.state;
     match response {
-        BrowserCliResponse::List { sessions } => {
-            BrowserCliResponse::List { sessions: visible_sessions(state, &controller, sessions) }
-        }
-        BrowserCliResponse::Identified { browser } => {
-            BrowserCliResponse::Identified { browser: visible_identified(state, &controller, browser) }
-        }
+        BrowserCliResponse::List { sessions } => BrowserCliResponse::List {
+            sessions: visible_sessions(state, &controller, sessions),
+        },
+        BrowserCliResponse::Identified { browser } => BrowserCliResponse::Identified {
+            browser: visible_identified(state, &controller, browser),
+        },
         BrowserCliResponse::Downloads { downloads } => BrowserCliResponse::Downloads {
-            downloads: visible_downloads(state, &controller, downloads, |browser_id| tab_url_of(manager, browser_id)),
+            downloads: visible_downloads(state, &controller, downloads, |browser_id| {
+                tab_url_of(manager, browser_id)
+            }),
         },
         other => other,
     }
@@ -640,7 +840,11 @@ pub async fn request_pairing<R: tauri::Runtime>(
 ) -> Result<ApprovalId, IpcError> {
     ensure_loaded().await?;
     let controller = ControllerId::parse(controller)?;
-    let approval = SERVICE.lock().state.request_pairing(controller, label, secret, Instant::now())?;
+    let approval =
+        SERVICE
+            .lock()
+            .state
+            .request_pairing(controller, label, secret, Instant::now())?;
     notify_approvals(app);
     Ok(approval)
 }
@@ -657,14 +861,23 @@ pub async fn request_grant<R: tauri::Runtime>(
     ensure_loaded().await?;
     let approval = {
         let mut service = SERVICE.lock();
-        let Principal::LocalController { id, .. } = service.state.authenticate(&auth.id, &auth.secret)? else {
+        let Principal::LocalController { id, .. } =
+            service.state.authenticate(&auth.id, &auth.secret)?
+        else {
             return Err(AuthorityError::PairingRequired.into());
         };
         match (origin, tool) {
-            (Some(origin), None) => service.state.request_origin_grant(id, origin, scopes, Instant::now())?,
-            (None, Some(tool)) => {
-                service.state.request_capability(id, tool.parse::<ToolId>()?, path, Instant::now())?
+            (Some(origin), None) => {
+                service
+                    .state
+                    .request_origin_grant(id, origin, scopes, Instant::now())?
             }
+            (None, Some(tool)) => service.state.request_capability(
+                id,
+                tool.parse::<ToolId>()?,
+                path,
+                Instant::now(),
+            )?,
             _ => {
                 return Err(IpcError::new(
                     IpcErrorCode::InvalidArgument,
@@ -711,10 +924,17 @@ fn take_resolution(approval: ApprovalId) -> Option<ApprovalResolution> {
 pub async fn controller_summary(auth: &ControllerAuth) -> Result<Vec<ControllerSummary>, IpcError> {
     ensure_loaded().await?;
     let service = SERVICE.lock();
-    let Principal::LocalController { id, .. } = service.state.authenticate(&auth.id, &auth.secret)? else {
+    let Principal::LocalController { id, .. } =
+        service.state.authenticate(&auth.id, &auth.secret)?
+    else {
         return Err(AuthorityError::PairingRequired.into());
     };
-    Ok(service.state.controllers().into_iter().filter(|summary| summary.id == id).collect())
+    Ok(service
+        .state
+        .controllers()
+        .into_iter()
+        .filter(|summary| summary.id == id)
+        .collect())
 }
 
 /// A controller revokes itself (`browser controllers revoke`).
@@ -722,11 +942,16 @@ pub async fn controller_summary(auth: &ControllerAuth) -> Result<Vec<ControllerS
 /// Its staged uploads are swept like the desktop revoke path does: `revoke` drops the controller's
 /// leases, so the tabs it held have to be collected *before* that call or the files stay on disk,
 /// unreachable until the tab closes.
-pub async fn revoke_self<R: tauri::Runtime>(app: &AppHandle<R>, auth: &ControllerAuth) -> Result<(), IpcError> {
+pub async fn revoke_self<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    auth: &ControllerAuth,
+) -> Result<(), IpcError> {
     ensure_loaded().await?;
     let leased_tabs = {
         let mut service = SERVICE.lock();
-        let Principal::LocalController { id, .. } = service.state.authenticate(&auth.id, &auth.secret)? else {
+        let Principal::LocalController { id, .. } =
+            service.state.authenticate(&auth.id, &auth.secret)?
+        else {
             return Err(AuthorityError::PairingRequired.into());
         };
         let leased_tabs = service.state.leased_tabs(&id);
@@ -790,7 +1015,11 @@ fn reclaim_for_help(
     now: Instant,
 ) -> Result<(), AuthorityError> {
     if let Some(caller) = caller {
-        if state.lease_holder(browser_id, now).map(|(holder, _)| holder) != Some(caller) {
+        if state
+            .lease_holder(browser_id, now)
+            .map(|(holder, _)| holder)
+            != Some(caller)
+        {
             return Err(AuthorityError::Forbidden {
                 tool: Some(ToolId::RequestHelp),
                 reason: "only the controller holding this tab's lease can hand it to the user",
@@ -809,7 +1038,9 @@ pub fn tab_closed(browser_id: &str) {
 }
 
 pub(super) fn desktop_only<R: tauri::Runtime>(webview: &tauri::Webview<R>) -> Result<(), IpcError> {
-    Principal::for_app_webview(webview.label()).map(|_| ()).map_err(IpcError::from)
+    Principal::for_app_webview(webview.label())
+        .map(|_| ())
+        .map_err(IpcError::from)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -821,7 +1052,9 @@ pub struct AgentOverview {
 }
 
 #[tauri::command]
-pub async fn cmd_browser_agent_overview<R: tauri::Runtime>(webview: tauri::Webview<R>) -> Result<AgentOverview, IpcError> {
+pub async fn cmd_browser_agent_overview<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+) -> Result<AgentOverview, IpcError> {
     desktop_only(&webview)?;
     ensure_loaded().await?;
     let mut service = SERVICE.lock();
@@ -843,7 +1076,10 @@ pub async fn cmd_browser_agent_resolve<R: tauri::Runtime>(
     ensure_loaded().await?;
     let approval = ApprovalId::parse(&approval_id)
         .ok_or_else(|| IpcError::new(IpcErrorCode::InvalidArgument, "unknown approval id"))?;
-    SERVICE.lock().state.resolve(approval, resolution, Instant::now())?;
+    SERVICE
+        .lock()
+        .state
+        .resolve(approval, resolution, Instant::now())?;
     persist().await?;
     notify_approvals(&app);
     Ok(())
@@ -919,7 +1155,9 @@ pub async fn cmd_browser_agent_set_settings<R: tauri::Runtime>(
 #[cfg(test)]
 pub(crate) fn lease_tab_for_test(browser_id: &str) -> Result<Option<u64>, AuthorityError> {
     let mut service = SERVICE.lock();
-    service.state.lease_for_test(ControllerId::generate(), browser_id, Instant::now())?;
+    service
+        .state
+        .lease_for_test(ControllerId::generate(), browser_id, Instant::now())?;
     Ok(service.state.lease_epoch(browser_id))
 }
 
@@ -931,7 +1169,10 @@ pub(crate) fn tab_lease_epoch_for_test(browser_id: &str) -> Option<u64> {
 
 /// Test seam: runs `f` on the process-wide registry (marked loaded, so a later admission
 /// does not replace it with the empty test store).
-#[cfg(all(test, any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    test,
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
 pub(crate) fn with_state_for_test<T>(f: impl FnOnce(&mut AuthorityState) -> T) -> T {
     let mut service = SERVICE.lock();
     service.loaded = true;
@@ -949,36 +1190,57 @@ pub(crate) fn origin_has_eval_grant(origin: &str) -> bool {
 /// Test seam: pairs a fresh controller with an interact grant on `https://fixture.test`,
 /// admits a click on `browser_id` for it (taking the tab lease) and returns the fence the
 /// admission captured.
-#[cfg(all(test, any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    test,
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
 pub(crate) fn admitted_act_fence_for_test(browser_id: &str) -> (ControllerId, ActFence) {
     use crate::browser::model::{BrowserAutomationAction, BrowserAutomationRequest};
     const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
     with_state_for_test(|state| {
         let now = Instant::now();
         let id = ControllerId::generate();
-        let pairing = state.request_pairing(id, "fence-test", SECRET, now).expect("pairing request");
-        state.resolve(pairing, ApprovalResolution::ApproveOnce, now).expect("pairing approved");
+        let pairing = state
+            .request_pairing(id, "fence-test", SECRET, now)
+            .expect("pairing request");
+        state
+            .resolve(pairing, ApprovalResolution::ApproveOnce, now)
+            .expect("pairing approved");
         let grant = state
             .request_origin_grant(id, "https://fixture.test", &[GrantScope::Interact], now)
             .expect("grant request");
-        state.resolve(grant, ApprovalResolution::ApproveOnce, now).expect("grant approved");
+        state
+            .resolve(grant, ApprovalResolution::ApproveOnce, now)
+            .expect("grant approved");
         let principal = state.authenticate(&id.to_string(), SECRET).expect("paired");
         let request = BrowserCliRequest::Act {
             request: BrowserAutomationRequest {
                 postcondition: None,
                 browser_id: browser_id.into(),
                 generation: 1,
-                action: BrowserAutomationAction::Click { reference: "d1.1".into() },
+                action: BrowserAutomationAction::Click {
+                    reference: "d1.1".into(),
+                },
             },
         };
         let classification = classify_cli(&request).expect("act classifies");
         let authorization = {
-            let ctx = PolicyContext { controllers: &*state, platform: Platform::current() };
-            authorize(&Caller::Principal(principal.clone()), &classification, &ctx).expect("act authorized")
+            let ctx = PolicyContext {
+                controllers: &*state,
+                platform: Platform::current(),
+            };
+            authorize(&Caller::Principal(principal.clone()), &classification, &ctx)
+                .expect("act authorized")
         };
-        let tab = TabFacts { browser_id, url: "https://fixture.test/form" };
-        state.enforce(&principal, &authorization, Some(tab), now).expect("act admitted");
-        let fence = act_fence(state, &principal, &authorization, Some(browser_id)).expect("an act is fenced");
+        let tab = TabFacts {
+            browser_id,
+            url: "https://fixture.test/form",
+        };
+        state
+            .enforce(&principal, &authorization, Some(tab), now)
+            .expect("act admitted");
+        let fence = act_fence(state, &principal, &authorization, Some(browser_id))
+            .expect("an act is fenced");
         (id, fence)
     })
 }
@@ -995,8 +1257,20 @@ mod tests {
             browser_id: "b1".into(),
             action: crate::ipc::browser_cli::BrowserVaultCliAction::ListForPage,
         };
-        assert!(token_only_admission(&AgentSettings { require_pairing: false }, &request).is_none());
-        assert!(token_only_admission(&AgentSettings { require_pairing: true }, &request).is_none());
+        assert!(token_only_admission(
+            &AgentSettings {
+                require_pairing: false
+            },
+            &request
+        )
+        .is_none());
+        assert!(token_only_admission(
+            &AgentSettings {
+                require_pairing: true
+            },
+            &request
+        )
+        .is_none());
     }
 
     #[test]
@@ -1008,9 +1282,15 @@ mod tests {
         // Controller B does not hold the lease: refused, and A's lease survives.
         assert!(matches!(
             reclaim_for_help(&mut state, Some(b), "tab", now),
-            Err(AuthorityError::Forbidden { tool: Some(ToolId::RequestHelp), .. })
+            Err(AuthorityError::Forbidden {
+                tool: Some(ToolId::RequestHelp),
+                ..
+            })
         ));
-        assert_eq!(state.lease_holder("tab", now).map(|(holder, _)| holder), Some(a));
+        assert_eq!(
+            state.lease_holder("tab", now).map(|(holder, _)| holder),
+            Some(a)
+        );
         // A controller with no lease at all is refused too.
         assert!(reclaim_for_help(&mut state, Some(a), "untouched", now).is_err());
         // The holder hands the tab back.
@@ -1033,8 +1313,10 @@ mod tests {
         state.lease_for_test(a, "tab-a", now).unwrap();
         state.lease_for_test(other, "tab-other", now).unwrap();
         for tab in ["tab-a", "tab-other"] {
-            let dir = std::env::temp_dir()
-                .join(format!("ferryx-revoke-staging-{}-{tab}", uuid::Uuid::new_v4()));
+            let dir = std::env::temp_dir().join(format!(
+                "ferryx-revoke-staging-{}-{tab}",
+                uuid::Uuid::new_v4()
+            ));
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("upload");
             std::fs::write(&path, b"x").unwrap();
@@ -1045,8 +1327,15 @@ mod tests {
         for browser_id in &leased {
             crate::browser::agent::page::cleanup_upload_staging(browser_id);
         }
-        assert_eq!(leased, vec!["tab-a".to_string()], "only the revoked controller's tabs");
-        assert_eq!(crate::browser::agent::page::staged_count_for_test("tab-a"), 0);
+        assert_eq!(
+            leased,
+            vec!["tab-a".to_string()],
+            "only the revoked controller's tabs"
+        );
+        assert_eq!(
+            crate::browser::agent::page::staged_count_for_test("tab-a"),
+            0
+        );
         assert_eq!(
             crate::browser::agent::page::staged_count_for_test("tab-other"),
             1,
@@ -1075,9 +1364,15 @@ mod tests {
         let mut state = AuthorityState::default();
         let id = ControllerId::generate();
         let pairing = state.request_pairing(id, "qa", SECRET, now).unwrap();
-        state.resolve(pairing, ApprovalResolution::ApproveOnce, now).unwrap();
-        let grant = state.request_origin_grant(id, GRANTED, &[GrantScope::Read], now).unwrap();
-        state.resolve(grant, ApprovalResolution::ApproveOnce, now).unwrap();
+        state
+            .resolve(pairing, ApprovalResolution::ApproveOnce, now)
+            .unwrap();
+        let grant = state
+            .request_origin_grant(id, GRANTED, &[GrantScope::Read], now)
+            .unwrap();
+        state
+            .resolve(grant, ApprovalResolution::ApproveOnce, now)
+            .unwrap();
         (state, id)
     }
 
@@ -1126,8 +1421,14 @@ mod tests {
     fn identify_shows_only_a_tab_the_controller_may_list() {
         let (state, id) = granted_state(Instant::now());
         let granted = summary("granted", GRANTED);
-        assert_eq!(visible_identified(&state, &id, Some(granted.clone())), Some(granted));
-        assert_eq!(visible_identified(&state, &id, Some(summary("other", "https://other.test/"))), None);
+        assert_eq!(
+            visible_identified(&state, &id, Some(granted.clone())),
+            Some(granted)
+        );
+        assert_eq!(
+            visible_identified(&state, &id, Some(summary("other", "https://other.test/"))),
+            None
+        );
         assert_eq!(visible_identified(&state, &id, None), None);
     }
 
@@ -1141,29 +1442,55 @@ mod tests {
             download("d-unowned", None),
         ];
         let visible = visible_downloads(&state, &id, downloads, tab_url);
-        assert_eq!(visible.iter().map(|record| record.id.as_str()).collect::<Vec<_>>(), ["d-granted"]);
+        assert_eq!(
+            visible
+                .iter()
+                .map(|record| record.id.as_str())
+                .collect::<Vec<_>>(),
+            ["d-granted"]
+        );
     }
 
     #[test]
     fn a_controller_cancels_only_a_download_it_may_see() {
         let (state, id) = granted_state(Instant::now());
-        assert!(may_cancel_download(&state, &id, Some(&download("d1", Some("granted"))), tab_url).is_ok());
-        for record in [Some(download("d2", Some("other"))), Some(download("d3", None)), None] {
+        assert!(
+            may_cancel_download(&state, &id, Some(&download("d1", Some("granted"))), tab_url)
+                .is_ok()
+        );
+        for record in [
+            Some(download("d2", Some("other"))),
+            Some(download("d3", None)),
+            None,
+        ] {
             let error = may_cancel_download(&state, &id, record.as_ref(), tab_url).unwrap_err();
-            assert_eq!(error.code(), super::super::protocol::BROWSER_FORBIDDEN, "{record:?}");
+            assert_eq!(
+                error.code(),
+                super::super::protocol::BROWSER_FORBIDDEN,
+                "{record:?}"
+            );
         }
     }
 
     #[test]
     fn a_tab_close_by_index_is_rewritten_to_the_tab_admission_resolved() {
-        let by_index = BrowserCliRequest::TabClose { browser_id: None, index: Some(2) };
+        let by_index = BrowserCliRequest::TabClose {
+            browser_id: None,
+            index: Some(2),
+        };
         assert_eq!(
             with_resolved_tab(by_index.clone(), Some("b2".into())),
-            BrowserCliRequest::TabClose { browser_id: Some("b2".into()), index: None }
+            BrowserCliRequest::TabClose {
+                browser_id: Some("b2".into()),
+                index: None
+            }
         );
         // Out of range at admission: the dispatcher reports it.
         assert_eq!(with_resolved_tab(by_index.clone(), None), by_index);
-        let by_id = BrowserCliRequest::TabClose { browser_id: Some("b1".into()), index: None };
+        let by_id = BrowserCliRequest::TabClose {
+            browser_id: Some("b1".into()),
+            index: None,
+        };
         assert_eq!(with_resolved_tab(by_id.clone(), Some("b2".into())), by_id);
     }
 
@@ -1172,41 +1499,78 @@ mod tests {
         use crate::browser::model::{BrowserAutomationAction, BrowserAutomationRequest};
         let now = Instant::now();
         let (mut state, id) = granted_state(now);
-        let grant = state.request_origin_grant(id, GRANTED, &[GrantScope::Interact], now).unwrap();
-        state.resolve(grant, ApprovalResolution::ApproveOnce, now).unwrap();
+        let grant = state
+            .request_origin_grant(id, GRANTED, &[GrantScope::Interact], now)
+            .unwrap();
+        state
+            .resolve(grant, ApprovalResolution::ApproveOnce, now)
+            .unwrap();
         let principal = state.authenticate(&id.to_string(), SECRET).unwrap();
         let request = BrowserCliRequest::Act {
             request: BrowserAutomationRequest {
                 postcondition: None,
                 browser_id: "granted".into(),
                 generation: 1,
-                action: BrowserAutomationAction::Click { reference: "d1.1".into() },
+                action: BrowserAutomationAction::Click {
+                    reference: "d1.1".into(),
+                },
             },
         };
         let classification = classify_cli(&request).unwrap();
         let authorization = {
-            let ctx = PolicyContext { controllers: &state, platform: Platform::current() };
+            let ctx = PolicyContext {
+                controllers: &state,
+                platform: Platform::current(),
+            };
             authorize(&Caller::Principal(principal.clone()), &classification, &ctx).unwrap()
         };
-        state.enforce(&principal, &authorization, Some(TabFacts { browser_id: "granted", url: GRANTED }), now).unwrap();
+        state
+            .enforce(
+                &principal,
+                &authorization,
+                Some(TabFacts {
+                    browser_id: "granted",
+                    url: GRANTED,
+                }),
+                now,
+            )
+            .unwrap();
         let fence = act_fence(&state, &principal, &authorization, Some("granted")).unwrap();
         assert_eq!(check_fence(&state, &fence, "granted", now), Ok(()));
         // The lease is per tab.
-        assert_eq!(check_fence(&state, &fence, "other", now).unwrap_err().code(), super::super::protocol::BROWSER_FORBIDDEN);
+        assert_eq!(
+            check_fence(&state, &fence, "other", now)
+                .unwrap_err()
+                .code(),
+            super::super::protocol::BROWSER_FORBIDDEN
+        );
         // The user reclaimed the tab.
         state.reclaim("granted");
-        assert_eq!(check_fence(&state, &fence, "granted", now).unwrap_err().code(), super::super::protocol::BROWSER_FORBIDDEN);
+        assert_eq!(
+            check_fence(&state, &fence, "granted", now)
+                .unwrap_err()
+                .code(),
+            super::super::protocol::BROWSER_FORBIDDEN
+        );
         // The controller was revoked.
         state.revoke(&id, now);
         assert_eq!(
-            check_fence(&state, &fence, "granted", now).unwrap_err().code(),
+            check_fence(&state, &fence, "granted", now)
+                .unwrap_err()
+                .code(),
             super::super::protocol::BROWSER_CONTROLLER_REVOKED
         );
         // Read-only tools take no lease and get no fence.
-        let snapshot = classify_cli(&BrowserCliRequest::Snapshot { browser_id: "granted".into() }).unwrap();
+        let snapshot = classify_cli(&BrowserCliRequest::Snapshot {
+            browser_id: "granted".into(),
+        })
+        .unwrap();
         let (state, id) = granted_state(now);
         let principal = state.authenticate(&id.to_string(), SECRET).unwrap();
-        let ctx = PolicyContext { controllers: &state, platform: Platform::current() };
+        let ctx = PolicyContext {
+            controllers: &state,
+            platform: Platform::current(),
+        };
         let read = authorize(&Caller::Principal(principal.clone()), &snapshot, &ctx).unwrap();
         assert_eq!(act_fence(&state, &principal, &read, Some("granted")), None);
     }
@@ -1220,7 +1584,10 @@ mod tests {
     fn a_corrupt_registry_is_moved_aside_and_the_registry_starts_empty() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("agent-authority.json");
-        assert_eq!(load_registry_file(&path).unwrap().registry, PersistedRegistry::default());
+        assert_eq!(
+            load_registry_file(&path).unwrap().registry,
+            PersistedRegistry::default()
+        );
         std::fs::write(&path, b"{not json").unwrap();
         let file = load_registry_file(&path).unwrap();
         assert_eq!(file.registry, PersistedRegistry::default());
@@ -1230,7 +1597,10 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .filter(|kept| {
-                kept.file_name().unwrap().to_string_lossy().starts_with("agent-authority.json.corrupt-")
+                kept.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("agent-authority.json.corrupt-")
             })
             .collect();
         assert_eq!(kept.len(), 1);
@@ -1242,12 +1612,25 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("browser").join("agent-authority.json");
         let written = parking_lot::Mutex::new(0);
-        let newer = PersistedFile { settings: AgentSettings { require_pairing: false }, ..PersistedFile::default() };
-        let older = PersistedFile { settings: AgentSettings { require_pairing: true }, ..PersistedFile::default() };
+        let newer = PersistedFile {
+            settings: AgentSettings {
+                require_pairing: false,
+            },
+            ..PersistedFile::default()
+        };
+        let older = PersistedFile {
+            settings: AgentSettings {
+                require_pairing: true,
+            },
+            ..PersistedFile::default()
+        };
         write_registry_file(&path, 2, &written, &newer).unwrap();
         write_registry_file(&path, 1, &written, &older).unwrap();
         let on_disk = load_registry_file(&path).unwrap();
-        assert!(!on_disk.settings.require_pairing, "snapshot 2 stays on disk");
+        assert!(
+            !on_disk.settings.require_pairing,
+            "snapshot 2 stays on disk"
+        );
         assert_eq!(*written.lock(), 2);
         write_registry_file(&path, 3, &written, &older).unwrap();
         assert!(load_registry_file(&path).unwrap().settings.require_pairing);
@@ -1260,23 +1643,40 @@ mod tests {
         assert!(old.settings.require_pairing);
         let old: PersistedFile = serde_json::from_str(r#"{"settings":{}}"#).expect("no field");
         assert!(old.settings.require_pairing);
-        let off: PersistedFile = serde_json::from_str(r#"{"settings":{"requirePairing":false}}"#).expect("off");
+        let off: PersistedFile =
+            serde_json::from_str(r#"{"settings":{"requirePairing":false}}"#).expect("off");
         assert!(!off.settings.require_pairing);
     }
 
     #[test]
     fn token_only_requests_go_to_the_policy_while_pairing_is_required() {
-        let on = AgentSettings { require_pairing: true };
+        let on = AgentSettings {
+            require_pairing: true,
+        };
         assert!(token_only_admission(&on, &BrowserCliRequest::List).is_none());
-        let attach = BrowserCliRequest::RemoteAttach { protocol_version: None };
+        let attach = BrowserCliRequest::RemoteAttach {
+            protocol_version: None,
+        };
         assert!(matches!(
             token_only_admission(&on, &attach),
-            Some(Admission::Allowed(Admitted { listing: None, fence: None, resolved_tab: None, controller: None }))
+            Some(Admission::Allowed(Admitted {
+                listing: None,
+                fence: None,
+                resolved_tab: None,
+                controller: None
+            }))
         ));
-        let off = AgentSettings { require_pairing: false };
+        let off = AgentSettings {
+            require_pairing: false,
+        };
         assert!(matches!(
             token_only_admission(&off, &BrowserCliRequest::List),
-            Some(Admission::Allowed(Admitted { listing: None, fence: None, resolved_tab: None, controller: None }))
+            Some(Admission::Allowed(Admitted {
+                listing: None,
+                fence: None,
+                resolved_tab: None,
+                controller: None
+            }))
         ));
     }
 
@@ -1284,9 +1684,17 @@ mod tests {
     fn a_token_only_list_is_refused_with_pairing_required() {
         let classification = classify_cli(&BrowserCliRequest::List).expect("list classifies");
         let state = AuthorityState::default();
-        let ctx = PolicyContext { controllers: &state, platform: Platform::current() };
+        let ctx = PolicyContext {
+            controllers: &state,
+            platform: Platform::current(),
+        };
         let error = authorize(&Caller::TransportOnly, &classification, &ctx).expect_err("refused");
-        assert_eq!(error.code(), super::super::protocol::BROWSER_CONTROLLER_PAIRING_REQUIRED);
-        assert!(error.to_string().contains("ferryx browser controllers pair"));
+        assert_eq!(
+            error.code(),
+            super::super::protocol::BROWSER_CONTROLLER_PAIRING_REQUIRED
+        );
+        assert!(error
+            .to_string()
+            .contains("ferryx browser controllers pair"));
     }
 }

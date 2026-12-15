@@ -93,14 +93,26 @@ impl PairedLanes {
         let host = hosts
             .into_iter()
             .find(|host| host.host_id == host_id)
-            .ok_or_else(|| refusal(PAIRED_HOST_UNREACHABLE, format!("{host_id} is not a paired host")))?;
+            .ok_or_else(|| {
+                refusal(
+                    PAIRED_HOST_UNREACHABLE,
+                    format!("{host_id} is not a paired host"),
+                )
+            })?;
         match unusable(&host) {
-            Some(why) => Err(refusal(PAIRED_HOST_UNREACHABLE, format!("{host_id}: {why}"))),
+            Some(why) => Err(refusal(
+                PAIRED_HOST_UNREACHABLE,
+                format!("{host_id}: {why}"),
+            )),
             None => Ok(host),
         }
     }
 
-    async fn operation(&self, host: &HostView, operation: Operation) -> Result<OperationResult, HostRefusal> {
+    async fn operation(
+        &self,
+        host: &HostView,
+        operation: Operation,
+    ) -> Result<OperationResult, HostRefusal> {
         self.0
             .client
             .paired_host_operation(OperationRequest {
@@ -115,7 +127,11 @@ impl PairedLanes {
 
     /// One agent-control request forwarded to `host`, stamped with the supervisor fence when it
     /// is input.
-    async fn agent_control(&self, host: &str, request: AgentControlOp) -> Result<Value, HostRefusal> {
+    async fn agent_control(
+        &self,
+        host: &str,
+        request: AgentControlOp,
+    ) -> Result<Value, HostRefusal> {
         let (supervisor_fence, supervisor_account) = crate::agent_control::fence::wire(
             crate::agent_control::fence::stamp_for(&request)
                 .map_err(|fence| refusal(fence.code(), fence.message()))?,
@@ -150,8 +166,12 @@ impl PairedLanes {
 
     /// The host project registered for the checkout `repo`, by its host workspace id.
     async fn project_of(&self, host: &HostView, repo: &str) -> Result<String, HostRefusal> {
-        let OperationResult::Projects(projects) = self.operation(host, Operation::Projects).await? else {
-            return Err(refusal("UNEXPECTED_RESULT", "the host answered projects with another result"));
+        let OperationResult::Projects(projects) = self.operation(host, Operation::Projects).await?
+        else {
+            return Err(refusal(
+                "UNEXPECTED_RESULT",
+                "the host answered projects with another result",
+            ));
         };
         projects
             .projects
@@ -164,7 +184,10 @@ impl PairedLanes {
             .ok_or_else(|| {
                 refusal(
                     "PROJECT_NOT_REGISTERED",
-                    format!("the owner has not registered {repo} as a project on {}", host.host_id),
+                    format!(
+                        "the owner has not registered {repo} as a project on {}",
+                        host.host_id
+                    ),
                 )
             })
     }
@@ -172,7 +195,10 @@ impl PairedLanes {
     async fn capabilities(&self, host: &HostView) -> Result<Vec<String>, HostRefusal> {
         match self.operation(host, Operation::Capabilities).await? {
             OperationResult::Capabilities(capabilities) => Ok(capabilities.capabilities),
-            _ => Err(refusal("UNEXPECTED_RESULT", "the host answered capabilities with another result")),
+            _ => Err(refusal(
+                "UNEXPECTED_RESULT",
+                "the host answered capabilities with another result",
+            )),
         }
     }
 
@@ -185,7 +211,8 @@ impl PairedLanes {
         timeout: Duration,
     ) -> Result<CommandRun, HostRefusal> {
         use crate::remote::exec_api::{
-            ExecClientControl, ExecServerControl, ExecStartRequest, EXEC_FRAME_STDERR, EXEC_FRAME_STDOUT,
+            ExecClientControl, ExecServerControl, ExecStartRequest, EXEC_FRAME_STDERR,
+            EXEC_FRAME_STDOUT,
         };
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -218,7 +245,8 @@ impl PairedLanes {
             env: BTreeMap::new(),
             close_stdin: true,
         };
-        let start = serde_json::to_string(&start).map_err(|error| refusal("INVALID_REQUEST", error.to_string()))?;
+        let start = serde_json::to_string(&start)
+            .map_err(|error| refusal("INVALID_REQUEST", error.to_string()))?;
         sink.send(WsMessage::Text(start.into()))
             .await
             .map_err(|error| refusal("EXEC_STREAM_CLOSED", error.to_string()))?;
@@ -240,35 +268,46 @@ impl PairedLanes {
                             }
                         }
                     }
-                    Ok(WsMessage::Text(text)) => match serde_json::from_str::<ExecServerControl>(&text) {
-                        Ok(ExecServerControl::Exit { exit_code, .. }) => {
-                            return Ok(CommandRun {
-                                exit_code,
-                                stdout: String::from_utf8_lossy(&stdout).into_owned(),
-                                stderr: String::from_utf8_lossy(&stderr).into_owned(),
-                            });
+                    Ok(WsMessage::Text(text)) => {
+                        match serde_json::from_str::<ExecServerControl>(&text) {
+                            Ok(ExecServerControl::Exit { exit_code, .. }) => {
+                                return Ok(CommandRun {
+                                    exit_code,
+                                    stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                                    stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                                });
+                            }
+                            Ok(ExecServerControl::Error { code, message }) => {
+                                return Err(HostRefusal::new(code, message));
+                            }
+                            Err(_) => {}
                         }
-                        Ok(ExecServerControl::Error { code, message }) => {
-                            return Err(HostRefusal::new(code, message));
-                        }
-                        Err(_) => {}
-                    },
+                    }
                     Ok(WsMessage::Close(_)) | Err(_) => break,
                     Ok(_) => {}
                 }
             }
-            Err(refusal("EXEC_STREAM_CLOSED", "the host closed the exec stream before the program ended"))
+            Err(refusal(
+                "EXEC_STREAM_CLOSED",
+                "the host closed the exec stream before the program ended",
+            ))
         };
         match tokio::time::timeout(timeout, finished).await {
             Ok(result) => result,
             Err(_) => {
-                let kill = ExecClientControl::Signal { signal: "KILL".to_owned() };
+                let kill = ExecClientControl::Signal {
+                    signal: "KILL".to_owned(),
+                };
                 if let Ok(kill) = serde_json::to_string(&kill) {
                     let _ = sink.send(WsMessage::Text(kill.into())).await;
                 }
                 Err(refusal(
                     "TIMED_OUT",
-                    format!("{program} did not end within {}s on {}", timeout.as_secs(), host.host_id),
+                    format!(
+                        "{program} did not end within {}s on {}",
+                        timeout.as_secs(),
+                        host.host_id
+                    ),
                 ))
             }
         }
@@ -292,7 +331,9 @@ impl PairedLaneHost for PairedLanes {
         .await
         .ok()
         .flatten();
-        if this.is_some_and(|this| this.machine_id == name || this.display_name.eq_ignore_ascii_case(name)) {
+        if this.is_some_and(|this| {
+            this.machine_id == name || this.display_name.eq_ignore_ascii_case(name)
+        }) {
             return Ok(None);
         }
         let hosts = self
@@ -304,33 +345,48 @@ impl PairedLaneHost for PairedLanes {
         let named: Vec<HostView> = hosts
             .into_iter()
             .filter(|host| {
-                host.host_id == name || host.machine_id == name || host.display_label.eq_ignore_ascii_case(name)
+                host.host_id == name
+                    || host.machine_id == name
+                    || host.display_label.eq_ignore_ascii_case(name)
             })
             .collect();
         match named.as_slice() {
-            [] => Err(refusal(PAIRED_HOST_UNREACHABLE, format!("no paired host is named {name}"))),
+            [] => Err(refusal(
+                PAIRED_HOST_UNREACHABLE,
+                format!("no paired host is named {name}"),
+            )),
             [host] => match unusable(host) {
                 Some(why) => Err(refusal(PAIRED_HOST_UNREACHABLE, format!("{name}: {why}"))),
                 None => Ok(Some(host.host_id.clone())),
             },
             _ => Err(refusal(
                 "AMBIGUOUS_HOST",
-                format!("{} paired hosts are named {name}; name one by its machine id", named.len()),
+                format!(
+                    "{} paired hosts are named {name}; name one by its machine id",
+                    named.len()
+                ),
             )),
         }
     }
     async fn reach(&self, host_id: &str) -> HostReach {
         match self.host(host_id).await {
             Ok(_) => HostReach::Reachable,
-            Err(refused) if refused.code == PAIRED_HOST_UNREACHABLE => HostReach::Unreachable(refused.message),
+            Err(refused) if refused.code == PAIRED_HOST_UNREACHABLE => {
+                HostReach::Unreachable(refused.message)
+            }
             Err(refused) => HostReach::Unknown(refused.to_string()),
         }
     }
 
     async fn readings(&self, host_id: &str, _cwd: &str) -> Result<HostReadings, HostRefusal> {
         let host = self.host(host_id).await?;
-        let OperationResult::Resources(sample) = self.operation(&host, Operation::Resources).await? else {
-            return Err(refusal("UNEXPECTED_RESULT", "the host answered resources with another result"));
+        let OperationResult::Resources(sample) =
+            self.operation(&host, Operation::Resources).await?
+        else {
+            return Err(refusal(
+                "UNEXPECTED_RESULT",
+                "the host answered resources with another result",
+            ));
         };
         let live_agent_panes = self
             .agent_control(host_id, AgentControlOp::List)
@@ -375,14 +431,27 @@ impl PairedLaneHost for PairedLanes {
             .await;
         let tree = match created {
             Ok(OperationResult::CreateWorktree(tree)) => tree,
-            Ok(_) => return Err(refusal("UNEXPECTED_RESULT", "the host answered create worktree with another result")),
+            Ok(_) => {
+                return Err(refusal(
+                    "UNEXPECTED_RESULT",
+                    "the host answered create worktree with another result",
+                ))
+            }
             // A lane relaunched after a failed start finds the worktree it already has.
             Err(refused) if refused.code == "WORKTREE_EXISTS" => {
                 let OperationResult::Worktrees(listed) = self
-                    .operation(&host, Operation::Worktrees { workspace_id: workspace_id.clone() })
+                    .operation(
+                        &host,
+                        Operation::Worktrees {
+                            workspace_id: workspace_id.clone(),
+                        },
+                    )
                     .await?
                 else {
-                    return Err(refusal("UNEXPECTED_RESULT", "the host answered worktrees with another result"));
+                    return Err(refusal(
+                        "UNEXPECTED_RESULT",
+                        "the host answered worktrees with another result",
+                    ));
                 };
                 listed
                     .worktrees
@@ -415,7 +484,10 @@ impl PairedLaneHost for PairedLanes {
         {
             return Err(refusal(
                 PAIRED_HOST_CAPABILITY_UNAVAILABLE,
-                format!("{host_id} cannot open an agent pane ({})", crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY),
+                format!(
+                    "{host_id} cannot open an agent pane ({})",
+                    crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY
+                ),
             ));
         }
         let repo = lane
@@ -430,13 +502,17 @@ impl PairedLaneHost for PairedLanes {
             .filter(|agent| !agent.is_empty());
         let candidates: Vec<String> = match &configured {
             Some(agent) => vec![agent.clone()],
-            None => super::LANE_AGENT_ORDER.iter().map(|agent| (*agent).to_owned()).collect(),
+            None => super::LANE_AGENT_ORDER
+                .iter()
+                .map(|agent| (*agent).to_owned())
+                .collect(),
         };
         let mut last = None;
         for agent in candidates {
             let args = match &lane.model {
                 None => Vec::new(),
-                Some(model) => match ferryx_hub::supervisor::lane_launch::model_args(&agent, model) {
+                Some(model) => match ferryx_hub::supervisor::lane_launch::model_args(&agent, model)
+                {
                     Some(args) => args,
                     None => {
                         last = Some(refusal(
@@ -479,13 +555,23 @@ impl PairedLaneHost for PairedLanes {
                 .and_then(Value::as_str)
                 .ok_or_else(|| refusal("LAUNCH_FAILED", "the host's agent spawn named no session"))?
                 .to_owned();
-            let hold = self.settle(host_id, &agent, &session_id, cwd, lane).await.err();
-            return Ok(LaunchedAgent { agent, session_id, hold });
+            let hold = self
+                .settle(host_id, &agent, &session_id, cwd, lane)
+                .await
+                .err();
+            return Ok(LaunchedAgent {
+                agent,
+                session_id,
+                hold,
+            });
         }
         Err(last.unwrap_or_else(|| {
             refusal(
                 AGENT_LAUNCH_UNAVAILABLE,
-                format!("no coding agent of {} is installed on {host_id}", super::LANE_AGENT_ORDER.join(", ")),
+                format!(
+                    "no coding agent of {} is installed on {host_id}",
+                    super::LANE_AGENT_ORDER.join(", ")
+                ),
             )
         }))
     }
@@ -503,10 +589,19 @@ impl PairedLaneHost for PairedLanes {
         if !missing.is_empty() {
             return Err(refusal(
                 PAIRED_HOST_CAPABILITY_UNAVAILABLE,
-                format!("{host_id} cannot run checks: it lacks {}", missing.join(", ")),
+                format!(
+                    "{host_id} cannot run checks: it lacks {}",
+                    missing.join(", ")
+                ),
             ));
         }
-        if self.0.gateway.as_ref().and_then(|gateway| gateway.paired_hosts()).is_none() {
+        if self
+            .0
+            .gateway
+            .as_ref()
+            .and_then(|gateway| gateway.paired_hosts())
+            .is_none()
+        {
             return Err(refusal(
                 PAIRED_HOST_CAPABILITY_UNAVAILABLE,
                 "this hub runs outside the daemon, so it cannot run checks on a paired host",
@@ -554,12 +649,18 @@ impl PairedLaneHost for PairedLanes {
                 )
                 .await?;
             let OperationResult::FileRead(page) = read else {
-                return Err(refusal("UNEXPECTED_RESULT", "the host answered a file read with another result"));
+                return Err(refusal(
+                    "UNEXPECTED_RESULT",
+                    "the host answered a file read with another result",
+                ));
             };
             if page.total_bytes > max_bytes {
                 return Err(refusal(
                     "FILE_TOO_LARGE",
-                    format!("{path} is {} bytes, more than a check reads ({max_bytes})", page.total_bytes),
+                    format!(
+                        "{path} is {} bytes, more than a check reads ({max_bytes})",
+                        page.total_bytes
+                    ),
                 ));
             }
             let data = base64::engine::general_purpose::STANDARD
@@ -620,11 +721,19 @@ impl LanePane for HostPane<'_> {
     async fn view(&self, session_id: &str) -> Result<PaneView, String> {
         let read = self
             .lanes
-            .agent_control(self.host, AgentControlOp::Read { session_id: session_id.to_owned() })
+            .agent_control(
+                self.host,
+                AgentControlOp::Read {
+                    session_id: session_id.to_owned(),
+                },
+            )
             .await
             .map_err(|refused| refused.to_string())?;
         let view = lane_launch::pane_view(&read);
-        *self.revision.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = view.revision.clone();
+        *self
+            .revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = view.revision.clone();
         Ok(view)
     }
 
@@ -714,13 +823,31 @@ mod tests {
 
     #[test]
     fn only_an_online_machine_paired_usable_host_is_asked() {
-        assert_eq!(unusable(&view(true, AuthStatus::Paired, GrantScope::Machine, None)), None);
-        assert!(unusable(&view(false, AuthStatus::Paired, GrantScope::Machine, None)).unwrap().contains("offline"));
-        assert!(unusable(&view(true, AuthStatus::Paired, GrantScope::Machine, Some("revoked")))
-            .unwrap()
-            .contains("revoked"));
+        assert_eq!(
+            unusable(&view(true, AuthStatus::Paired, GrantScope::Machine, None)),
+            None
+        );
+        assert!(
+            unusable(&view(false, AuthStatus::Paired, GrantScope::Machine, None))
+                .unwrap()
+                .contains("offline")
+        );
+        assert!(unusable(&view(
+            true,
+            AuthStatus::Paired,
+            GrantScope::Machine,
+            Some("revoked")
+        ))
+        .unwrap()
+        .contains("revoked"));
         assert!(unusable(&view(true, AuthStatus::Paired, GrantScope::Mirror, None)).is_some());
-        assert!(unusable(&view(true, AuthStatus::NeedsMachineGrant, GrantScope::Machine, None)).is_some());
+        assert!(unusable(&view(
+            true,
+            AuthStatus::NeedsMachineGrant,
+            GrantScope::Machine,
+            None
+        ))
+        .is_some());
     }
 
     #[test]

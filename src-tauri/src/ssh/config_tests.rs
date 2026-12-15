@@ -4,9 +4,8 @@ use super::*;
 fn p10_identity_file_import_preserves_semantic_argv() {
     let key = std::env::temp_dir().join("QA Person's key");
     let key = key.to_str().unwrap();
-    let text = format!(
-        "Host fixture\n IdentityFile \"{key}\" # key comment\n IdentityFile ~/ignored\n"
-    );
+    let text =
+        format!("Host fixture\n IdentityFile \"{key}\" # key comment\n IdentityFile ~/ignored\n");
     let parsed = parse_ssh_config(&text);
     assert_eq!(parsed[0].identity_file.as_deref(), Some(key));
     let imported = import_aliases(&parsed, &[]);
@@ -84,8 +83,7 @@ fn red_parse_extracts_named_aliases_only() {
 
 #[test]
 fn red_malformed_lines_are_skipped() {
-    let text =
-        "Host ok\n  Port not-a-number\n  HostName h\nGARBAGE_LINE_WITHOUT_VALUE\nHost two\n";
+    let text = "Host ok\n  Port not-a-number\n  HostName h\nGARBAGE_LINE_WITHOUT_VALUE\nHost two\n";
     let hosts = parse_ssh_config(text);
     assert_eq!(hosts.len(), 2);
     assert_eq!(hosts[0].port, None);
@@ -136,8 +134,22 @@ fn red_include_depth_and_cycle_guards() {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a.conf");
     let b = dir.path().join("b.conf");
-    std::fs::write(&a, format!("Include {}\nHost host_a\n  HostName a.example\n", b.display())).unwrap();
-    std::fs::write(&b, format!("Include {}\nHost host_b\n  HostName b.example\n", a.display())).unwrap();
+    std::fs::write(
+        &a,
+        format!(
+            "Include {}\nHost host_a\n  HostName a.example\n",
+            b.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &b,
+        format!(
+            "Include {}\nHost host_b\n  HostName b.example\n",
+            a.display()
+        ),
+    )
+    .unwrap();
 
     let hosts = parse_ssh_config(&format!("Include {}\n", a.display()));
     let aliases: Vec<&str> = hosts.iter().map(|h| h.alias.as_str()).collect();
@@ -154,13 +166,24 @@ fn red_include_relative_glob_and_first_wins() {
     let f1 = conf_d.join("01-work.conf");
     let f2 = conf_d.join("02-override.conf");
 
-    std::fs::write(&f1, "Host work\n  HostName work.original.com\n  User workuser\n").unwrap();
-    std::fs::write(&f2, "Host work\n  HostName work.override.com\n  Port 2222\nHost other\n  HostName other.com\n").unwrap();
+    std::fs::write(
+        &f1,
+        "Host work\n  HostName work.original.com\n  User workuser\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &f2,
+        "Host work\n  HostName work.override.com\n  Port 2222\nHost other\n  HostName other.com\n",
+    )
+    .unwrap();
 
     let main = "Host work\n  User mainuser\nInclude conf.d/*.conf\n";
     let hosts = parse_ssh_config_with_dir(main, Some(dir.path()));
 
-    let work = hosts.iter().find(|h| h.alias == "work").expect("work host exists");
+    let work = hosts
+        .iter()
+        .find(|h| h.alias == "work")
+        .expect("work host exists");
     assert_eq!(work.username.as_deref(), Some("mainuser"));
     assert_eq!(work.hostname.as_deref(), Some("work.original.com"));
     assert_eq!(work.port, Some(2222));

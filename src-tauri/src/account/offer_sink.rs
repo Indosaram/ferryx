@@ -56,7 +56,8 @@ fn scope_pairing(scope: AccountGrantScope) -> (DevicePermission, DeviceAccessSco
     }
 }
 
-pub fn open_grant_offer(    attach: &AttachIdentity,
+pub fn open_grant_offer(
+    attach: &AttachIdentity,
     envelope: &AccountGrantOfferEnvelope,
     machine_id: &str,
     enrollment_epoch: &str,
@@ -88,7 +89,11 @@ pub fn open_grant_offer(    attach: &AttachIdentity,
 /// `envelope` ([`crate::remote::account_grants::submission_signing_input`]), checked against
 /// `pinned`, the account key this machine trusts. The seal only hides the offer; anyone who can
 /// reach the attach key can seal one, so only this proves the account issued it.
-pub fn account_signed(pinned: Option<&str>, envelope: &AccountGrantOfferEnvelope, signature: Option<&str>) -> bool {
+pub fn account_signed(
+    pinned: Option<&str>,
+    envelope: &AccountGrantOfferEnvelope,
+    signature: Option<&str>,
+) -> bool {
     let (Some(pinned), Some(signature)) = (pinned, signature) else {
         return false;
     };
@@ -98,7 +103,8 @@ pub fn account_signed(pinned: Option<&str>, envelope: &AccountGrantOfferEnvelope
         envelope: envelope.clone(),
         signature: signature.to_owned(),
     };
-    crate::remote::account_grants::verify_grant_signature(&Some(pinned.to_owned()), &submission).is_ok()
+    crate::remote::account_grants::verify_grant_signature(&Some(pinned.to_owned()), &submission)
+        .is_ok()
 }
 
 /// Applies a sealed grant. `account_vouched` is [`account_signed`]'s verdict on the envelope:
@@ -148,8 +154,8 @@ pub fn apply_envelope_for_this_machine(
     account_signature: Option<&str>,
     now: u64,
 ) -> Result<AccountGrantOfferAck, OfferError> {
-    let record = crate::account::enroll_client::load_enrollment_record()
-        .ok_or(OfferError::NotEnrolled)?;
+    let record =
+        crate::account::enroll_client::load_enrollment_record().ok_or(OfferError::NotEnrolled)?;
     let attach = crate::remote::attach_identity::load_or_generate_canonical_attach_identity()
         .map_err(OfferError::Sealed)?;
     let dir = crate::remote::auth::canonical_remote_dir()
@@ -234,7 +240,14 @@ mod tests {
             &attach,
             "machine-1",
             "2",
-            &envelope(&attach, "machine-1", "2", &token, AccountGrantScope::Machine, now + 600),
+            &envelope(
+                &attach,
+                "machine-1",
+                "2",
+                &token,
+                AccountGrantScope::Machine,
+                now + 600,
+            ),
             false,
             now,
         )
@@ -275,7 +288,14 @@ mod tests {
             &attach,
             "machine-1",
             "1",
-            &envelope(&attach, "machine-1", "1", &token, AccountGrantScope::Mirror, now + 600),
+            &envelope(
+                &attach,
+                "machine-1",
+                "1",
+                &token,
+                AccountGrantScope::Mirror,
+                now + 600,
+            ),
             false,
             now,
         )
@@ -293,31 +313,63 @@ mod tests {
         let manager = auth(dir.path());
         let now = 1_700_000_000;
 
-        let other = envelope(&attach, "machine-2", "1", &"2b".repeat(32), AccountGrantScope::Machine, now + 600);
+        let other = envelope(
+            &attach,
+            "machine-2",
+            "1",
+            &"2b".repeat(32),
+            AccountGrantScope::Machine,
+            now + 600,
+        );
         assert_eq!(
-            apply_grant_offer(&manager, &attach, "machine-1", "1", &other, false, now).expect_err("machine"),
+            apply_grant_offer(&manager, &attach, "machine-1", "1", &other, false, now)
+                .expect_err("machine"),
             OfferError::WrongMachine
         );
 
-        let stale = envelope(&attach, "machine-1", "1", &"3c".repeat(32), AccountGrantScope::Machine, now + 600);
+        let stale = envelope(
+            &attach,
+            "machine-1",
+            "1",
+            &"3c".repeat(32),
+            AccountGrantScope::Machine,
+            now + 600,
+        );
         assert_eq!(
-            apply_grant_offer(&manager, &attach, "machine-1", "9", &stale, false, now).expect_err("epoch"),
+            apply_grant_offer(&manager, &attach, "machine-1", "9", &stale, false, now)
+                .expect_err("epoch"),
             OfferError::WrongEpoch
         );
 
-        let expired = envelope(&attach, "machine-1", "1", &"4d".repeat(32), AccountGrantScope::Machine, now - 1);
+        let expired = envelope(
+            &attach,
+            "machine-1",
+            "1",
+            &"4d".repeat(32),
+            AccountGrantScope::Machine,
+            now - 1,
+        );
         assert_eq!(
-            apply_grant_offer(&manager, &attach, "machine-1", "1", &expired, false, now).expect_err("expired"),
+            apply_grant_offer(&manager, &attach, "machine-1", "1", &expired, false, now)
+                .expect_err("expired"),
             OfferError::Expired
         );
 
-        let mut tampered = envelope(&attach, "machine-1", "1", &"5e".repeat(32), AccountGrantScope::Machine, now + 600);
+        let mut tampered = envelope(
+            &attach,
+            "machine-1",
+            "1",
+            &"5e".repeat(32),
+            AccountGrantScope::Machine,
+            now + 600,
+        );
         let mut bytes = STANDARD.decode(&tampered.sealed).expect("decode");
         let last = bytes.len() - 1;
         bytes[last] ^= 0x01;
         tampered.sealed = STANDARD.encode(bytes);
         assert_eq!(
-            apply_grant_offer(&manager, &attach, "machine-1", "1", &tampered, false, now).expect_err("tampered"),
+            apply_grant_offer(&manager, &attach, "machine-1", "1", &tampered, false, now)
+                .expect_err("tampered"),
             OfferError::Sealed("SEALED_OFFER_DECRYPT_FAILED".into())
         );
     }
@@ -400,30 +452,64 @@ mod tests {
             AccountGrantOfferEnvelope {
                 machine_id: "machine-1".into(),
                 enrollment_epoch: "1".into(),
-                sealed: STANDARD.encode(seal_offer(&attach.public_key, "machine-1", "1", &plaintext).expect("seal")),
+                sealed: STANDARD.encode(
+                    seal_offer(&attach.public_key, "machine-1", "1", &plaintext).expect("seal"),
+                ),
             }
         };
         let machine = "7a".repeat(32);
-        apply_grant_offer(&manager, &attach, "machine-1", "1", &sealed(&machine, AccountGrantScope::Machine), true, now)
-            .expect("apply machine grant");
+        apply_grant_offer(
+            &manager,
+            &attach,
+            "machine-1",
+            "1",
+            &sealed(&machine, AccountGrantScope::Machine),
+            true,
+            now,
+        )
+        .expect("apply machine grant");
         let (_, device) = manager
             .exchange_pairing_code_with_installation(&machine, "Standby", Some("mach-standby"))
             .expect("redeem");
         assert_eq!(device.account_machine_id.as_deref(), Some("mach-standby"));
 
         let mirror = "8b".repeat(32);
-        apply_grant_offer(&manager, &attach, "machine-1", "1", &sealed(&mirror, AccountGrantScope::Mirror), true, now)
-            .expect("apply mirror grant");
-        let (_, device) = manager.exchange_pairing_code(&mirror, "Phone").expect("redeem");
-        assert_eq!(device.account_machine_id, None, "a mirror grant never names a machine");
+        apply_grant_offer(
+            &manager,
+            &attach,
+            "machine-1",
+            "1",
+            &sealed(&mirror, AccountGrantScope::Mirror),
+            true,
+            now,
+        )
+        .expect("apply mirror grant");
+        let (_, device) = manager
+            .exchange_pairing_code(&mirror, "Phone")
+            .expect("redeem");
+        assert_eq!(
+            device.account_machine_id, None,
+            "a mirror grant never names a machine"
+        );
 
         let unverified = "9c".repeat(32);
-        apply_grant_offer(&manager, &attach, "machine-1", "1", &sealed(&unverified, AccountGrantScope::Machine), false, now)
-            .expect("an unverified grant still applies");
+        apply_grant_offer(
+            &manager,
+            &attach,
+            "machine-1",
+            "1",
+            &sealed(&unverified, AccountGrantScope::Machine),
+            false,
+            now,
+        )
+        .expect("an unverified grant still applies");
         let (_, device) = manager
             .exchange_pairing_code_with_installation(&unverified, "Standby", Some("mach-standby"))
             .expect("redeem");
-        assert_eq!(device.account_machine_id, None, "an unverified offer never names a machine");
+        assert_eq!(
+            device.account_machine_id, None,
+            "an unverified offer never names a machine"
+        );
     }
 
     /// F2 MINOR-2: the marker is trusted only when the account's signature over the envelope
@@ -444,19 +530,36 @@ mod tests {
                 envelope: envelope.clone(),
                 signature: String::new(),
             };
-            STANDARD.encode(key.sign(&crate::remote::account_grants::submission_signing_input(&submission)).to_bytes())
+            STANDARD.encode(
+                key.sign(&crate::remote::account_grants::submission_signing_input(
+                    &submission,
+                ))
+                .to_bytes(),
+            )
         };
         let account = SigningKey::from_bytes(&[11u8; 32]);
         let pinned = STANDARD.encode(account.verifying_key().as_bytes());
         let signature = sign(&account, &envelope);
 
         assert!(account_signed(Some(&pinned), &envelope, Some(&signature)));
-        assert!(!account_signed(Some(&pinned), &envelope, None), "an older relay sends no signature");
-        assert!(!account_signed(None, &envelope, Some(&signature)), "no pinned key, nothing vouched");
+        assert!(
+            !account_signed(Some(&pinned), &envelope, None),
+            "an older relay sends no signature"
+        );
+        assert!(
+            !account_signed(None, &envelope, Some(&signature)),
+            "no pinned key, nothing vouched"
+        );
         let relay = SigningKey::from_bytes(&[12u8; 32]);
-        assert!(!account_signed(Some(&pinned), &envelope, Some(&sign(&relay, &envelope))), "another key");
+        assert!(
+            !account_signed(Some(&pinned), &envelope, Some(&sign(&relay, &envelope))),
+            "another key"
+        );
         let mut swapped = envelope.clone();
         swapped.sealed = STANDARD.encode(b"relay-sealed-offer");
-        assert!(!account_signed(Some(&pinned), &swapped, Some(&signature)), "a signature for another envelope");
+        assert!(
+            !account_signed(Some(&pinned), &swapped, Some(&signature)),
+            "a signature for another envelope"
+        );
     }
 }

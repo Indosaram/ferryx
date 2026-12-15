@@ -28,14 +28,25 @@ async fn fixture() -> SqlitePool {
 /// One admitted goal: its lane is `queued`, its goal `ready`.
 async fn admit(pool: &SqlitePool, message_id: &str) -> (String, String) {
     let identity = ensure_identity(pool, OWNER).await.unwrap();
-    let project = create_project(pool, &identity.supervisor_id, "ferryx", "github.com/x/ferryx")
-        .await
-        .unwrap();
-    bind_project_host(pool, &project.project_id, HOST, "/home/owner/code/ferryx/.git")
-        .await
-        .unwrap();
+    let project = create_project(
+        pool,
+        &identity.supervisor_id,
+        "ferryx",
+        "github.com/x/ferryx",
+    )
+    .await
+    .unwrap();
+    bind_project_host(
+        pool,
+        &project.project_id,
+        HOST,
+        "/home/owner/code/ferryx/.git",
+    )
+    .await
+    .unwrap();
     let receipt = admit_request(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &AdmitRequest {
             supervisor_id: identity.supervisor_id.clone(),
             owner_principal: OWNER.into(),
@@ -124,7 +135,11 @@ async fn a_disagreeing_goal_write_is_refused_by_the_trigger() {
 
     // A closed lane is terminal for either verdict.
     let (other_goal, other_lane) = admit(&pool, "m-2").await;
-    for next in [LaneStatus::Working, LaneStatus::DoneClaimed, LaneStatus::VerifiedDone] {
+    for next in [
+        LaneStatus::Working,
+        LaneStatus::DoneClaimed,
+        LaneStatus::VerifiedDone,
+    ] {
         state::transition(&pool, &other_lane, next, Some(GOAL_CONVERGED_REASON))
             .await
             .unwrap();
@@ -148,7 +163,8 @@ async fn a_terminal_goal_transition_settles_lane_and_goal_together() {
     let (goal_id, lane_key) = admit(&pool, "m-1").await;
     to_verifying(&pool, &goal_id).await;
     let completed = transition_goal(
-        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal_id,
         1,
         RunState::Verifying,
@@ -158,7 +174,10 @@ async fn a_terminal_goal_transition_settles_lane_and_goal_together() {
     .await
     .unwrap();
     assert_eq!(completed.run_state, RunState::Completed);
-    assert_eq!(lane_status(&pool, &lane_key).await, LaneStatus::VerifiedDone);
+    assert_eq!(
+        lane_status(&pool, &lane_key).await,
+        LaneStatus::VerifiedDone
+    );
     let history: Vec<(Option<String>, String, Option<String>)> = sqlx::query_as(
         "SELECT from_status, to_status, reason FROM lane_history WHERE lane_key = ? ORDER BY id",
     )
@@ -179,7 +198,8 @@ async fn a_terminal_goal_transition_settles_lane_and_goal_together() {
     // cancelled: an owner stop ends the lane, and the goal follows it.
     let (stopped_goal, stopped_lane) = admit(&pool, "m-2").await;
     let cancelled = transition_goal(
-        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &stopped_goal,
         1,
         RunState::Ready,
@@ -199,7 +219,8 @@ async fn a_terminal_goal_transition_settles_lane_and_goal_together() {
         .await
         .unwrap();
     let refused = transition_goal(
-        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &blocked_goal,
         1,
         RunState::Verifying,
@@ -304,9 +325,14 @@ async fn state_of_goal(pool: &SqlitePool, goal_id: &str) -> String {
 async fn migration_0067_repairs_disagreeing_rows_in_favour_of_the_lane() {
     let pool = pre_0067_pool().await;
     let identity = ensure_identity(&pool, OWNER).await.unwrap();
-    let project = create_project(&pool, &identity.supervisor_id, "ferryx", "github.com/x/ferryx")
-        .await
-        .unwrap();
+    let project = create_project(
+        &pool,
+        &identity.supervisor_id,
+        "ferryx",
+        "github.com/x/ferryx",
+    )
+    .await
+    .unwrap();
     let supervisor_id = identity.supervisor_id.clone();
     let project_id = project.project_id.clone();
 
@@ -327,10 +353,12 @@ async fn migration_0067_repairs_disagreeing_rows_in_favour_of_the_lane() {
     insert_lane(&pool, "lane-f", "verified_done").await;
     let goal_f = insert_goal(&pool, &supervisor_id, &project_id, "lane-f", "running").await;
 
-    sqlx::raw_sql(include_str!("../../../migrations/0067_lane_lifecycle_authority.sql"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/0067_lane_lifecycle_authority.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
 
     assert_eq!(status_of_lane(&pool, "lane-a").await, "verified_done");
     assert_eq!(state_of_goal(&pool, &goal_a).await, "completed");
@@ -381,10 +409,11 @@ async fn migration_0067_repairs_disagreeing_rows_in_favour_of_the_lane() {
     // And the repaired database now refuses a new disagreement.
     insert_lane(&pool, "lane-g", "working").await;
     let goal_g = insert_goal(&pool, &supervisor_id, &project_id, "lane-g", "running").await;
-    let refused = sqlx::query("UPDATE supervisor_goals SET run_state = 'completed' WHERE goal_id = ?")
-        .bind(&goal_g)
-        .execute(&pool)
-        .await
-        .unwrap_err();
+    let refused =
+        sqlx::query("UPDATE supervisor_goals SET run_state = 'completed' WHERE goal_id = ?")
+            .bind(&goal_g)
+            .execute(&pool)
+            .await
+            .unwrap_err();
     assert!(refused.to_string().contains(MISMATCH), "{refused}");
 }

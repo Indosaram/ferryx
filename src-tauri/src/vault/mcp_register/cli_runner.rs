@@ -44,7 +44,9 @@ impl SystemCliRunner {
     /// Creates a runner searching only `dirs` instead of the ambient process `PATH`.
     #[must_use]
     pub fn with_search_dirs(dirs: Vec<PathBuf>) -> Self {
-        Self { search_dirs: Some(dirs) }
+        Self {
+            search_dirs: Some(dirs),
+        }
     }
 
     fn resolve_program(&self, program: &str) -> Option<PathBuf> {
@@ -136,7 +138,9 @@ fn program_candidates(program: &str) -> Vec<String> {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else { return false };
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
     if !meta.is_file() {
         return false;
     }

@@ -5,23 +5,34 @@ use std::time::Duration;
 #[path = "support/private_supervisor.rs"]
 mod supervisor;
 
-type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 async fn next_kind(socket: &mut Socket, kind: &str) -> Value {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let message = socket.next().await.unwrap().unwrap();
-            if !message.is_text() { continue; }
+            if !message.is_text() {
+                continue;
+            }
             let value: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
-            if value["type"] == "inventoryInvalidated" && value["payload"]["error"].is_string() { eprintln!("A12 snapshot failure while awaiting {kind}: {value}"); }
-            if value["type"] == kind { return value; }
+            if value["type"] == "inventoryInvalidated" && value["payload"]["error"].is_string() {
+                eprintln!("A12 snapshot failure while awaiting {kind}: {value}");
+            }
+            if value["type"] == kind {
+                return value;
+            }
         }
-    }).await.expect("expected event before deadline")
+    })
+    .await
+    .expect("expected event before deadline")
 }
 async fn next_complete_inventory(socket: &mut Socket) -> Value {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let message = socket.next().await.unwrap().unwrap();
-            if !message.is_text() { continue; }
+            if !message.is_text() {
+                continue;
+            }
             let value: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
             if value["type"] == "inventoryInvalidated"
                 && value["payload"]["completeness"] == "complete"
@@ -29,13 +40,22 @@ async fn next_complete_inventory(socket: &mut Socket) -> Value {
                 return value;
             }
         }
-    }).await.expect("expected complete inventory before deadline")
+    })
+    .await
+    .expect("expected complete inventory before deadline")
 }
 
 #[tokio::test]
 async fn machine_events_begin_with_authoritative_snapshot() {
-    if supervisor::run("machine_events_begin_with_authoritative_snapshot").await { return; }
-    let _trace = tracing::subscriber::set_default(tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).with_test_writer().finish());
+    if supervisor::run("machine_events_begin_with_authoritative_snapshot").await {
+        return;
+    }
+    let _trace = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_test_writer()
+            .finish(),
+    );
     let (root, owner, project_root, initial_branch) = tokio::task::spawn_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         let project_root = root.path().join("project");
@@ -57,7 +77,14 @@ async fn machine_events_begin_with_authoritative_snapshot() {
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let router = create_remote_router(state.clone());
-    let task = tokio::spawn(async move { axum::serve(listener, router).with_graceful_shutdown(async { let _ = stopped.await; }).await.unwrap(); });
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
     let result = std::panic::AssertUnwindSafe(async {
         let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap();
         let response = client.post(format!("http://{addr}/api/v1/socket-ticket")).bearer_auth("fixture-token")
@@ -203,15 +230,31 @@ async fn machine_events_begin_with_authoritative_snapshot() {
         assert_eq!(events.snapshot_slots.available_permits(), 2);
         eprintln!("A12 unsubscribe while snapshot admission blocked cancels before permit release; watches dropped");
     }).catch_unwind().await;
-    for id in owner.terminal_service().list_sessions() { owner.terminal_service().close_session(&id).await.unwrap(); }
-    state.auth_manager.revoke_device("owner").expect("revoke owner");
-    state.auth_manager.revoke_device("mirror").expect("revoke mirror");
+    for id in owner.terminal_service().list_sessions() {
+        owner.terminal_service().close_session(&id).await.unwrap();
+    }
+    state
+        .auth_manager
+        .revoke_device("owner")
+        .expect("revoke owner");
+    state
+        .auth_manager
+        .revoke_device("mirror")
+        .expect("revoke mirror");
     stop.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(tokio::net::TcpStream::connect(addr).await.is_err());
     assert!(owner.terminal_service().list_sessions().is_empty());
-    drop(owner); drop(state);
-    tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
+    drop(owner);
+    drop(state);
+    tokio::task::spawn_blocking(move || root.close().unwrap())
+        .await
+        .unwrap();
     eprintln!("A12 cleanup: listener joined/refused; all owned PTYs closed; private root removed");
-    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }

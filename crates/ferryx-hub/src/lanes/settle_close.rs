@@ -100,11 +100,13 @@ pub async fn record_close_intent(
 ) -> Result<()> {
     let mut conn = pool.acquire().await?;
     let intent = close_intent_json_for(&mut conn, key, evidence, close_at).await?;
-    sqlx::query("UPDATE lanes SET close_intent_json = ?, claim_objection_until = NULL WHERE key = ?")
-        .bind(intent)
-        .bind(key)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(
+        "UPDATE lanes SET close_intent_json = ?, claim_objection_until = NULL WHERE key = ?",
+    )
+    .bind(intent)
+    .bind(key)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 

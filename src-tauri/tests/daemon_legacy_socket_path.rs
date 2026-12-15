@@ -28,27 +28,36 @@ async fn handshake(socket: &Path) -> TestResult<(BufReader<UnixStream>, u32)> {
     let mut connection = BufReader::new(UnixStream::connect(socket).await?);
     send(
         &mut connection,
-        &DaemonRequest::Handshake { version: DAEMON_PROTOCOL_VERSION, token: None },
+        &DaemonRequest::Handshake {
+            version: DAEMON_PROTOCOL_VERSION,
+            token: None,
+        },
     )
     .await?;
     let mut line = String::new();
     connection.read_line(&mut line).await?;
     match serde_json::from_str::<DaemonResponse>(&line)? {
         DaemonResponse::HandshakeOk { pid, .. } => Ok((connection, pid)),
-        response => Err(format!("unexpected handshake on {}: {response:?}", socket.display()).into()),
+        response => {
+            Err(format!("unexpected handshake on {}: {response:?}", socket.display()).into())
+        }
     }
 }
 
 #[test]
 fn daemon_listens_on_new_and_legacy_socket_paths() -> TestResult<()> {
-    let fixture = tempfile::Builder::new().prefix("fx-legacy-sock-").tempdir_in("/tmp")?;
+    let fixture = tempfile::Builder::new()
+        .prefix("fx-legacy-sock-")
+        .tempdir_in("/tmp")?;
     let root = fixture.path().to_path_buf();
     let runtime = root.join("ferryx-run");
     let legacy = root.join("rorca-run");
     for dir in ["home", "data", "sessions", "tmp"] {
         std::fs::create_dir_all(root.join(dir))?;
     }
-    let executor = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     let _guard = executor.enter();
     let mut child = Command::new(env!("CARGO_BIN_EXE_ferryx"))
         .arg("--daemon")
@@ -81,13 +90,25 @@ fn daemon_listens_on_new_and_legacy_socket_paths() -> TestResult<()> {
 
         let (_new, new_pid) = timeout(DEADLINE, handshake(&new_socket)).await??;
         let (_old, legacy_pid) = timeout(DEADLINE, handshake(&legacy_socket)).await??;
-        assert_eq!(new_pid, child_pid, "the new socket is served by the spawned daemon");
-        assert_eq!(legacy_pid, child_pid, "the legacy socket is served by the same daemon");
+        assert_eq!(
+            new_pid, child_pid,
+            "the new socket is served by the spawned daemon"
+        );
+        assert_eq!(
+            legacy_pid, child_pid,
+            "the legacy socket is served by the same daemon"
+        );
 
         let meta = std::fs::symlink_metadata(&legacy_socket)?;
-        assert!(meta.file_type().is_socket(), "the legacy path is a real socket, not a symlink");
+        assert!(
+            meta.file_type().is_socket(),
+            "the legacy path is a real socket, not a symlink"
+        );
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        assert_eq!(std::fs::metadata(&legacy)?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::metadata(&legacy)?.permissions().mode() & 0o777,
+            0o700
+        );
 
         // A legacy path removed by hand never affects clients of the new path.
         std::fs::remove_file(&legacy_socket)?;

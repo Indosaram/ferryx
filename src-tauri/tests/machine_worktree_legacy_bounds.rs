@@ -1,4 +1,8 @@
-use ferryx_lib::{remote::{server::create_remote_router, state::RemoteGatewayState, auth::DevicePermission}, terminal::TerminalService, worktree::WorkspaceRegistry};
+use ferryx_lib::{
+    remote::{auth::DevicePermission, server::create_remote_router, state::RemoteGatewayState},
+    terminal::TerminalService,
+    worktree::WorkspaceRegistry,
+};
 use futures_util::FutureExt;
 use std::{sync::Arc, time::Duration};
 
@@ -16,24 +20,62 @@ async fn followthrough_service_less_readiness_failure_cleanup() {
 async fn service_less_fixture(inject_readiness_failure: bool) {
     // Injection needs the unix post-checkout hook below; no other platform can arm it.
     #[cfg(not(unix))]
-    assert!(!inject_readiness_failure, "readiness failure injection requires the unix hook");
+    assert!(
+        !inject_readiness_failure,
+        "readiness failure injection requires the unix hook"
+    );
     let (root, state, token) = tokio::task::spawn_blocking(|| {
         let root = tempfile::tempdir().unwrap();
-        let repo = root.path().join("repo"); std::fs::create_dir(&repo).unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
         ferryx_lib::worktree::run_git(&repo, &["init", "--quiet"]).unwrap();
-        ferryx_lib::worktree::run_git(&repo, &["-c", "user.name=A08", "-c", "user.email=a08@example.invalid", "commit", "--allow-empty", "-m", "base"]).unwrap();
-        let registry = WorkspaceRegistry::new(); registry.register("legacy", &repo).unwrap();
-        let state = Arc::new(RemoteGatewayState::new_with_paths(Arc::new(TerminalService::default()), registry, Some(root.path().join("config")), Some(root.path().join("auth"))));
-        let pin = state.auth_manager.create_pairing_code(DevicePermission::Control);
-        let token = state.auth_manager.exchange_pairing_code(&pin, "legacy").unwrap().0;
+        ferryx_lib::worktree::run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=A08",
+                "-c",
+                "user.email=a08@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        )
+        .unwrap();
+        let registry = WorkspaceRegistry::new();
+        registry.register("legacy", &repo).unwrap();
+        let state = Arc::new(RemoteGatewayState::new_with_paths(
+            Arc::new(TerminalService::default()),
+            registry,
+            Some(root.path().join("config")),
+            Some(root.path().join("auth")),
+        ));
+        let pin = state
+            .auth_manager
+            .create_pairing_code(DevicePermission::Control);
+        let token = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "legacy")
+            .unwrap()
+            .0;
         (root, state, token)
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel();
     #[cfg(unix)]
     let auth = state.auth_manager.clone();
-    let gateway = tokio::spawn(async move { axum::serve(listener, create_remote_router(state)).with_graceful_shutdown(async { let _ = stopped.await; }).await.unwrap(); });
+    let gateway = tokio::spawn(async move {
+        axum::serve(listener, create_remote_router(state))
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
     let result = std::panic::AssertUnwindSafe(async {
         let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(45)).build().unwrap();
         let endpoint = format!("http://{address}/api/v1/workspace/worktrees");
@@ -94,8 +136,11 @@ async fn service_less_fixture(inject_readiness_failure: bool) {
             eprintln!("A08 service-less live Git pid={} hook_pid={} revoke_http={status} hook_socket_eof=true direct_git_reaped=true", pids[1], pids[0]);
         }
     }).catch_unwind().await;
-    stop.send(()).unwrap(); gateway.await.unwrap();
-    tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
+    stop.send(()).unwrap();
+    gateway.await.unwrap();
+    tokio::task::spawn_blocking(move || root.close().unwrap())
+        .await
+        .unwrap();
     eprintln!("A08 service-less legacy listener_joined=true private_root_removed=true");
     result.unwrap();
     eprintln!("A08 service-less legacy oversized=413 explicit_HEAD_create=200 delete=204");

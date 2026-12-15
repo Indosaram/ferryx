@@ -44,7 +44,10 @@ async fn connect(runtime: &Path) -> TestResult<Stream> {
     }
     #[cfg(not(unix))]
     {
-        let port = tokio::fs::read_to_string(endpoint(runtime)).await?.trim().parse::<u16>()?;
+        let port = tokio::fs::read_to_string(endpoint(runtime))
+            .await?
+            .trim()
+            .parse::<u16>()?;
         Ok(Stream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?)
     }
 }
@@ -58,18 +61,28 @@ struct OldWire {
 impl OldWire {
     async fn open(runtime: &Path) -> TestResult<Self> {
         let (read, write) = tokio::io::split(connect(runtime).await?);
-        let mut wire = Self { reader: BufReader::new(read), writer: write };
-        let token = tokio::fs::read_to_string(runtime.join("daemon.token")).await.ok();
+        let mut wire = Self {
+            reader: BufReader::new(read),
+            writer: write,
+        };
+        let token = tokio::fs::read_to_string(runtime.join("daemon.token"))
+            .await
+            .ok();
         let reply = wire
             .call(json!({"type":"handshake","version":BUMPED_PROTOCOL,"token":token.map(|t| t.trim().to_string())}))
             .await?;
         assert_eq!(reply["type"], "handshakeOk", "{reply}");
-        assert_eq!(reply["version"], BUMPED_PROTOCOL, "the old owner really is protocol 6");
+        assert_eq!(
+            reply["version"], BUMPED_PROTOCOL,
+            "the old owner really is protocol 6"
+        );
         Ok(wire)
     }
 
     async fn call(&mut self, request: Value) -> TestResult<Value> {
-        self.writer.write_all(format!("{request}\n").as_bytes()).await?;
+        self.writer
+            .write_all(format!("{request}\n").as_bytes())
+            .await?;
         self.writer.flush().await?;
         let mut line = String::new();
         timeout(Duration::from_secs(10), self.reader.read_line(&mut line)).await??;
@@ -95,7 +108,10 @@ fn spawn_old_owner(binary: &Path, root: &Path, runtime: &Path) -> TestResult<Chi
         .env("TMPDIR", root.join("tmp"))
         .env("TMP", root.join("tmp"))
         .env("TEMP", root.join("tmp"))
-        .env("SystemRoot", std::env::var_os("SystemRoot").unwrap_or_default())
+        .env(
+            "SystemRoot",
+            std::env::var_os("SystemRoot").unwrap_or_default(),
+        )
         .current_dir(root.join("home"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -125,7 +141,10 @@ async fn wait_ready(child: &mut Child) -> TestResult<()> {
 fn git_repo(root: &Path) -> TestResult<PathBuf> {
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo)?;
-    let ok = std::process::Command::new("git").args(["init", "-b", "main"]).current_dir(&repo).output()?;
+    let ok = std::process::Command::new("git")
+        .args(["init", "-b", "main"])
+        .current_dir(&repo)
+        .output()?;
     assert!(ok.status.success());
     Ok(repo.canonicalize()?)
 }
@@ -173,11 +192,16 @@ async fn incompatible_old_owner_keeps_its_terminals_and_retires_when_idle() -> T
         .await?;
     assert_eq!(registered["type"], "registerWorkspaceOk", "{registered}");
     let spawned = wire
-        .call(json!({"type":"spawn","clientRequestId":"t9-live","workspaceId":"ws-t9",
-            "worktree":null,"cwd":null,"cols":80,"rows":24}))
+        .call(
+            json!({"type":"spawn","clientRequestId":"t9-live","workspaceId":"ws-t9",
+            "worktree":null,"cwd":null,"cols":80,"rows":24}),
+        )
         .await?;
     assert_eq!(spawned["type"], "spawnOk", "{spawned}");
-    let session_id = spawned["sessionId"].as_str().ok_or("no session id")?.to_string();
+    let session_id = spawned["sessionId"]
+        .as_str()
+        .ok_or("no session id")?
+        .to_string();
 
     // This normal (protocol 5) build connects: pending, never a Shutdown, terminate or spawn. On
     // Unix the client first asks for a control-channel upgrade with a runtime it staged under
@@ -185,25 +209,48 @@ async fn incompatible_old_owner_keeps_its_terminals_and_retires_when_idle() -> T
     // the old owner's own runtime root), so it is the refused path that enters pending. On
     // Windows nothing is staged and pending is entered directly.
     let client = DaemonClient::new_with_socket(endpoint(&runtime));
-    let error = timeout(DEADLINE, client.list_sessions()).await?.unwrap_err();
+    let error = timeout(DEADLINE, client.list_sessions())
+        .await?
+        .unwrap_err();
     assert_eq!(error.code, IpcErrorCode::DaemonUpdatePending, "{error:?}");
     // The client stages only under its private data dir. Linux stages the test executable there;
     // macOS refuses to stage (a test binary has no daemon helper bundle) and Windows never stages,
     // so neither creates a generation anywhere.
     let staged_root = ferryx_lib::daemon::server::daemon_runtime_root().ok_or("no runtime root")?;
-    assert_eq!(staged_root, client_data.join("daemon-runtime"), "staging root is the private one");
+    assert_eq!(
+        staged_root,
+        client_data.join("daemon-runtime"),
+        "staging root is the private one"
+    );
     let staged: Vec<_> = match std::fs::read_dir(&staged_root) {
-        Ok(entries) => entries.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect(),
+        Ok(entries) => entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error.into()),
     };
     let expected_generations = if cfg!(target_os = "linux") { 1 } else { 0 };
-    assert_eq!(staged.len(), expected_generations, "staged generations: {staged:?}");
-    assert!(staged.iter().all(|path| path.starts_with(root.path())), "staged outside the temp dir: {staged:?}");
+    assert_eq!(
+        staged.len(),
+        expected_generations,
+        "staged generations: {staged:?}"
+    );
+    assert!(
+        staged.iter().all(|path| path.starts_with(root.path())),
+        "staged outside the temp dir: {staged:?}"
+    );
     let details = error.details.clone().ok_or("no details")?;
     assert_eq!(details["liveSessions"], 1, "{details}");
-    assert_eq!(details["retireRequested"], true, "RetireWhenIdle was sent on entering pending");
-    assert!(old.try_wait()?.is_none(), "zero Shutdown / terminate: the old owner is alive");
+    assert_eq!(
+        details["retireRequested"], true,
+        "RetireWhenIdle was sent on entering pending"
+    );
+    assert!(
+        old.try_wait()?.is_none(),
+        "zero Shutdown / terminate: the old owner is alive"
+    );
     assert!(
         !runtime.join("starting.json").exists(),
         "zero spawn: no start was admitted while the old owner lives"
@@ -217,14 +264,22 @@ async fn incompatible_old_owner_keeps_its_terminals_and_retires_when_idle() -> T
     assert_eq!(outcome, RestartOutcome::CountChanged { live: Some(1) });
     assert!(old.try_wait()?.is_none(), "count changed: no exit");
     let probe = wire.call(json!({"type":"ping"})).await?;
-    assert_eq!(probe["type"], "pong", "the live terminal's owner still serves: {probe}");
+    assert_eq!(
+        probe["type"], "pong",
+        "the live terminal's owner still serves: {probe}"
+    );
 
     // The last terminal closes: the old owner retires by itself with a marker and exit 0.
-    let closed = wire.call(json!({"type":"close","sessionId":session_id})).await?;
+    let closed = wire
+        .call(json!({"type":"close","sessionId":session_id}))
+        .await?;
     assert_eq!(closed["type"], "closeOk", "{closed}");
     drop(wire);
     let status = timeout(DEADLINE, old.wait()).await??;
-    assert!(status.success(), "RetireWhenIdle exits 0 so the watchdog stops: {status}");
+    assert!(
+        status.success(),
+        "RetireWhenIdle exits 0 so the watchdog stops: {status}"
+    );
     assert!(
         retirement_marker_names_pid(&runtime, old_pid),
         "the retirement marker names the exited old owner"

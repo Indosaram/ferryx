@@ -94,7 +94,12 @@ struct FileStamp {
 
 impl FileStamp {
     fn missing() -> Self {
-        Self { exists: false, len: 0, mtime_ns: None, inode: None }
+        Self {
+            exists: false,
+            len: 0,
+            mtime_ns: None,
+            inode: None,
+        }
     }
 
     fn from_meta(meta: &std::fs::Metadata, path: &Path) -> Self {
@@ -134,8 +139,10 @@ fn file_identity(meta: &std::fs::Metadata, path: &Path) -> Option<(u64, u64)> {
         }
         // SAFETY: the successful call initialized the output buffer.
         let info = unsafe { info.assume_init() };
-        Some((u64::from(info.dwVolumeSerialNumber),
-            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
+        Some((
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        ))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -158,8 +165,8 @@ async fn stat_aligned(paths: &[PathBuf]) -> Option<Vec<Option<FileStamp>>> {
     crate::ipc::run_blocking(move || {
         Ok::<_, crate::ipc::error::IpcError>(paths.iter().map(|path| stat_file(path)).collect())
     })
-        .await
-        .ok()
+    .await
+    .ok()
 }
 
 async fn stat_map(paths: Vec<PathBuf>) -> Option<HashMap<PathBuf, Option<FileStamp>>> {
@@ -476,10 +483,10 @@ impl ReferenceHistoryWatch {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use super::{FileStamp, Registry};
     use super::super::history::{ReferenceHistoryLocation, ReferenceHistoryStream};
     use super::super::types::{ReferenceHistoryEvent, ReferenceTargetRef};
+    use super::*;
+    use super::{FileStamp, Registry};
     use crate::agent_control::events::AgentEventBus;
     use crate::scoped_contracts::{Epoch, TargetRef};
     use serde_json::Value;
@@ -501,7 +508,12 @@ mod tests {
     }
 
     fn stamp(len: u64) -> FileStamp {
-        FileStamp { exists: true, len, mtime_ns: Some(1), inode: Some((1, 1)) }
+        FileStamp {
+            exists: true,
+            len,
+            mtime_ns: Some(1),
+            inode: Some((1, 1)),
+        }
     }
 
     fn changed(path: &Path, len: u64) -> HashMap<PathBuf, Option<FileStamp>> {
@@ -535,7 +547,12 @@ mod tests {
             HistoryWatchAdmit::PairedOwner
         );
         assert_eq!(
-            admit_reference_history_watch(&target("other", "owner", "sess"), "host", "owner", false),
+            admit_reference_history_watch(
+                &target("other", "owner", "sess"),
+                "host",
+                "owner",
+                false
+            ),
             HistoryWatchAdmit::Foreign
         );
         assert_eq!(
@@ -595,7 +612,12 @@ mod tests {
         let now = Instant::now();
         let path = PathBuf::from("/isolated/session.jsonl");
         let watched = target("host", "owner", "live");
-        registry.refresh(watched.clone(), vec![path.clone()], vec![Some(stamp(1))], now);
+        registry.refresh(
+            watched.clone(),
+            vec![path.clone()],
+            vec![Some(stamp(1))],
+            now,
+        );
         let stale = target("host", "owner", "stale");
         registry.refresh(stale.clone(), vec![path.clone()], vec![Some(stamp(1))], now);
 
@@ -606,7 +628,10 @@ mod tests {
             now + ttl,
         );
         let events = registry.observe(now + ttl, &changed(&path, 1));
-        assert!(events.is_empty(), "expiry is silent, and the refreshed target is unchanged");
+        assert!(
+            events.is_empty(),
+            "expiry is silent, and the refreshed target is unchanged"
+        );
         assert!(!registry.contains(&stale));
         assert!(registry.contains(&watched));
 
@@ -655,15 +680,27 @@ mod tests {
         let now = Instant::now();
         let path = PathBuf::from("/isolated/session.jsonl");
         let watched = target("host", "owner", "sess");
-        registry.refresh(watched.clone(), vec![path.clone()], vec![Some(stamp(1))], now);
+        registry.refresh(
+            watched.clone(),
+            vec![path.clone()],
+            vec![Some(stamp(1))],
+            now,
+        );
 
         assert!(registry.observe(now, &changed(&path, 1)).is_empty());
         let first = registry.observe(now, &changed(&path, 2));
         assert_eq!(first.len(), 1);
         let second_inside = registry.observe(now + Duration::from_secs(1), &changed(&path, 3));
-        assert!(second_inside.is_empty(), "a second change inside the window does not emit yet");
+        assert!(
+            second_inside.is_empty(),
+            "a second change inside the window does not emit yet"
+        );
         let second = registry.observe(now + Duration::from_secs(10), &HashMap::new());
-        assert_eq!(second.len(), 1, "the pending change emits once when the window elapses");
+        assert_eq!(
+            second.len(),
+            1,
+            "the pending change emits once when the window elapses"
+        );
         let frame = serde_json::to_string(&second[0]).expect("frame");
         assert_no_path(&frame, &path);
     }
@@ -683,7 +720,10 @@ mod tests {
                 .note_read(HistoryWatchAdmit::Local, watched, vec![path.clone()])
                 .await
         );
-        assert!(watch.manual_tick().await.is_empty(), "registration is not a change");
+        assert!(
+            watch.manual_tick().await.is_empty(),
+            "registration is not a change"
+        );
         assert!(frames.try_recv().is_err());
 
         std::fs::write(&path, b"one\ntwo\n").expect("append");

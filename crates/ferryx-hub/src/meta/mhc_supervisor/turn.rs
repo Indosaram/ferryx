@@ -17,7 +17,9 @@ impl TurnCollector {
     pub(super) fn observe(&mut self, event: &Value) -> Step {
         self.events += 1;
         if self.events > MAX_TURN_EVENTS {
-            return Step::Refuse(SupervisorFault::protocol("the turn exceeded the event limit"));
+            return Step::Refuse(SupervisorFault::protocol(
+                "the turn exceeded the event limit",
+            ));
         }
         match event.get("type").and_then(Value::as_str) {
             Some("message_end") => {
@@ -55,15 +57,18 @@ impl TurnCollector {
                     }
                 }
                 if let Some(pinned) = &self.pinned {
-                    let reported = self.model.as_deref().map(|model| {
-                        match self.provider.as_deref() {
-                            Some(provider) if !provider.is_empty() => format!("{provider}/{model}"),
-                            _ => model.to_owned(),
-                        }
-                    });
-                    if let Err(error) = crate::spend_guard::check_model_pin(
-                        Some(pinned), reported.as_deref(),
-                    ) {
+                    let reported =
+                        self.model
+                            .as_deref()
+                            .map(|model| match self.provider.as_deref() {
+                                Some(provider) if !provider.is_empty() => {
+                                    format!("{provider}/{model}")
+                                }
+                                _ => model.to_owned(),
+                            });
+                    if let Err(error) =
+                        crate::spend_guard::check_model_pin(Some(pinned), reported.as_deref())
+                    {
                         return Step::Refuse(SupervisorFault::provider(&error.to_string()));
                     }
                 }
@@ -94,9 +99,10 @@ impl TurnCollector {
             // discarded rather than attributed to the configured model.
             // Any model change outside the configured chain is a spend refusal, not a retry.
             Some("model_changed") => {
-                let model = event.get("model").and_then(|m| {
-                    m.get("id").and_then(Value::as_str).or_else(|| m.as_str())
-                }).unwrap_or_default();
+                let model = event
+                    .get("model")
+                    .and_then(|m| m.get("id").and_then(Value::as_str).or_else(|| m.as_str()))
+                    .unwrap_or_default();
                 if crate::spend_guard::refuse_model_switch(model).is_err() {
                     return Step::Refuse(SupervisorFault::provider(&format!(
                         "the engine fell back to {model} outside the configured fallback chain; the turn was discarded"

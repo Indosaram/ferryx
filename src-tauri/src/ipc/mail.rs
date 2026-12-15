@@ -27,16 +27,25 @@ pub async fn cmd_mail_call(
     method: String,
     args: serde_json::Value,
 ) -> Result<serde_json::Value, IpcError> {
-    match daemon_client.send_request_one_shot(DaemonRequest::Mail { method, args }).await? {
+    match daemon_client
+        .send_request_one_shot(DaemonRequest::Mail { method, args })
+        .await?
+    {
         DaemonResponse::MailOk { value } => Ok(value),
-        DaemonResponse::Error { message, code: Some(code), details } => {
+        DaemonResponse::Error {
+            message,
+            code: Some(code),
+            details,
+        } => {
             let mut error = IpcError::new(IpcErrorCode::from_code_str(&code), message);
             error.details = details;
             Err(error)
         }
-        DaemonResponse::Error { message, code: None, details } => {
-            Err(codeless_mail_error(&daemon_client, message, details).await)
-        }
+        DaemonResponse::Error {
+            message,
+            code: None,
+            details,
+        } => Err(codeless_mail_error(&daemon_client, message, details).await),
         _ => Err(IpcError::internal("Unexpected daemon mail response")),
     }
 }
@@ -50,10 +59,15 @@ async fn codeless_mail_error(
     message: String,
     details: Option<serde_json::Value>,
 ) -> IpcError {
-    let serves_mail = match daemon_client.send_request_one_shot(DaemonRequest::GetCapabilities).await {
-        Ok(DaemonResponse::CapabilitiesOk { capabilities }) => {
-            Some(capabilities.iter().any(|c| c == crate::daemon::mail_service::MAIL_CAPABILITY))
-        }
+    let serves_mail = match daemon_client
+        .send_request_one_shot(DaemonRequest::GetCapabilities)
+        .await
+    {
+        Ok(DaemonResponse::CapabilitiesOk { capabilities }) => Some(
+            capabilities
+                .iter()
+                .any(|c| c == crate::daemon::mail_service::MAIL_CAPABILITY),
+        ),
         _ => None,
     };
     mail_error_without_code(serves_mail, message, details)
@@ -85,41 +99,113 @@ fn cached_attachment(path: &str) -> Result<std::path::PathBuf, IpcError> {
 /// script: the same list as `ui/src/mail/app/utils/attachmentSafety.ts` (keep them in step).
 const DANGEROUS_EXTENSIONS: &[&str] = &[
     // Windows native executables and installers
-    "exe", "scr", "com", "pif", "msi", "bat", "cmd", "lnk", "gadget", "url", "cpl", "msc", "scf",
+    "exe",
+    "scr",
+    "com",
+    "pif",
+    "msi",
+    "bat",
+    "cmd",
+    "lnk",
+    "gadget",
+    "url",
+    "cpl",
+    "msc",
+    "scf",
     // Windows script hosts
-    "ps1", "ps1xml", "psc1", "vbs", "vbe", "js", "jse", "wsf", "ws", "wsh", "hta", "reg",
+    "ps1",
+    "ps1xml",
+    "psc1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "ws",
+    "wsh",
+    "hta",
+    "reg",
     // macOS native packages and scripts
-    "app", "dmg", "pkg", "command", "workflow", "scpt", "applescript", "terminal",
+    "app",
+    "dmg",
+    "pkg",
+    "command",
+    "workflow",
+    "scpt",
+    "applescript",
+    "terminal",
     // Linux native packages and scripts
-    "deb", "rpm", "appimage", "sh", "bash", "run",
+    "deb",
+    "rpm",
+    "appimage",
+    "sh",
+    "bash",
+    "run",
     // Cross-platform runtimes
-    "jar", "py", "pyw",
+    "jar",
+    "py",
+    "pyw",
     // HTML-style content
-    "html", "htm",
+    "html",
+    "htm",
     // Disk images
-    "iso", "img",
+    "iso",
+    "img",
     // Office macro formats
-    "docm", "dotm", "xlsm", "xltm", "xlam", "pptm", "potm", "ppam", "ppsm",
+    "docm",
+    "dotm",
+    "xlsm",
+    "xltm",
+    "xlam",
+    "pptm",
+    "potm",
+    "ppam",
+    "ppsm",
     // Windows packages and diagnostics
-    "msix", "msixbundle", "appx", "appxbundle", "diagcab", "application", "appref-ms",
-    "library-ms", "settingcontent-ms", "searchconnector-ms", "chm", "hlp", "xll", "one",
-    "onepkg", "vhd", "vhdx", "mht", "mhtml", "svg", "xhtml", "shtml", "xht",
+    "msix",
+    "msixbundle",
+    "appx",
+    "appxbundle",
+    "diagcab",
+    "application",
+    "appref-ms",
+    "library-ms",
+    "settingcontent-ms",
+    "searchconnector-ms",
+    "chm",
+    "hlp",
+    "xll",
+    "one",
+    "onepkg",
+    "vhd",
+    "vhdx",
+    "mht",
+    "mhtml",
+    "svg",
+    "xhtml",
+    "shtml",
+    "xht",
     // Linux desktop launchers
     "desktop",
     // macOS internet / file locations
-    "webloc", "inetloc", "fileloc",
+    "webloc",
+    "inetloc",
+    "fileloc",
 ];
 
 /// The first dangerous extension among every dotted segment of `file_name` (so
 /// `invoice.pdf.exe` and `report.exe.pdf` both match), case-insensitively, with surrounding
 /// whitespace, control characters and Windows' ignored trailing dots stripped.
 fn dangerous_extension(file_name: &str) -> Option<String> {
-    let trimmed = file_name.trim_end_matches(|c: char| c == '.' || c.is_whitespace() || c.is_control());
+    let trimmed =
+        file_name.trim_end_matches(|c: char| c == '.' || c.is_whitespace() || c.is_control());
     trimmed.split('.').skip(1).find_map(|segment| {
         let segment = segment
             .trim_matches(|c: char| c.is_whitespace() || c.is_control())
             .to_ascii_lowercase();
-        DANGEROUS_EXTENSIONS.contains(&segment.as_str()).then_some(segment)
+        DANGEROUS_EXTENSIONS
+            .contains(&segment.as_str())
+            .then_some(segment)
     })
 }
 
@@ -163,7 +249,8 @@ pub async fn cmd_mail_save_attachment<R: tauri::Runtime>(
         let file = cached_attachment(&path)?;
         std::fs::create_dir_all(&downloads)
             .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
-        let target = crate::browser::system::unique_download_path(&downloads, &filename, |p| p.exists());
+        let target =
+            crate::browser::system::unique_download_path(&downloads, &filename, |p| p.exists());
         std::fs::copy(&file, &target)
             .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
         Ok(target.to_string_lossy().into_owned())
@@ -255,7 +342,9 @@ async fn start_mail_watch<R: tauri::Runtime>(
             match outcome {
                 Ok(Some(mut events)) => {
                     if subscribed_before {
-                        let refresh = ferryx_mail::host::MailEvent::AccountsChanged { account_id: String::new() };
+                        let refresh = ferryx_mail::host::MailEvent::AccountsChanged {
+                            account_id: String::new(),
+                        };
                         if let Err(error) = app.emit(MAIL_EVENT, &refresh) {
                             tracing::debug!(%error, "mail refresh event was not emitted");
                         }
@@ -278,9 +367,11 @@ async fn start_mail_watch<R: tauri::Runtime>(
             tokio::time::sleep(resubscribe_delay(failures)).await;
         }
     });
-    first_rx
-        .await
-        .unwrap_or_else(|_| Err(IpcError::internal("mail event forwarder ended before subscribing")))
+    first_rx.await.unwrap_or_else(|_| {
+        Err(IpcError::internal(
+            "mail event forwarder ended before subscribing",
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -311,12 +402,24 @@ mod tests {
             "a1b2_file.fileloc",
             "a1b2_tool.command",
         ] {
-            assert!(dangerous_extension(name).is_some(), "{name} must be blocked");
+            assert!(
+                dangerous_extension(name).is_some(),
+                "{name} must be blocked"
+            );
         }
-        for name in ["a1b2_report.pdf", "a1b2_photo.jpeg", "a1b2_notes.txt", "a1b2_noextension", "a1b2_data.csv"] {
+        for name in [
+            "a1b2_report.pdf",
+            "a1b2_photo.jpeg",
+            "a1b2_notes.txt",
+            "a1b2_noextension",
+            "a1b2_data.csv",
+        ] {
             assert_eq!(dangerous_extension(name), None, "{name} opens normally");
         }
-        assert_eq!(dangerous_extension("a1b2_Invoice.PDF.EXE").as_deref(), Some("exe"));
+        assert_eq!(
+            dangerous_extension("a1b2_Invoice.PDF.EXE").as_deref(),
+            Some("exe")
+        );
     }
 
     #[test]
@@ -330,7 +433,10 @@ mod tests {
             .step_by(2)
             .map(|quoted| quoted.trim_start_matches('.').to_owned())
             .collect();
-        let rust: std::collections::BTreeSet<String> = DANGEROUS_EXTENSIONS.iter().map(|ext| (*ext).to_owned()).collect();
+        let rust: std::collections::BTreeSet<String> = DANGEROUS_EXTENSIONS
+            .iter()
+            .map(|ext| (*ext).to_owned())
+            .collect();
         assert_eq!(rust, ui_extensions, "keep the two attachment lists in step");
     }
 
@@ -341,7 +447,8 @@ mod tests {
         let current = mail_error_without_code(Some(true), "boom".into(), None);
         assert_eq!(current.code.to_string(), "MAIL_FAILED");
         assert!(current.details.is_some());
-        let unknown = mail_error_without_code(None, "boom".into(), Some(serde_json::json!({"x": 1})));
+        let unknown =
+            mail_error_without_code(None, "boom".into(), Some(serde_json::json!({"x": 1})));
         assert_eq!(unknown.code.to_string(), "MAIL_FAILED");
         assert_eq!(unknown.details, Some(serde_json::json!({"x": 1})));
     }
@@ -353,6 +460,9 @@ mod tests {
         assert_eq!(resubscribe_delay(2), std::time::Duration::from_secs(2));
         assert_eq!(resubscribe_delay(5), std::time::Duration::from_secs(16));
         assert_eq!(resubscribe_delay(6), std::time::Duration::from_secs(30));
-        assert_eq!(resubscribe_delay(u32::MAX), std::time::Duration::from_secs(30));
+        assert_eq!(
+            resubscribe_delay(u32::MAX),
+            std::time::Duration::from_secs(30)
+        );
     }
 }

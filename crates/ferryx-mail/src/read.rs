@@ -192,7 +192,9 @@ pub fn ai_excluded_accounts(ctx: &AppCtx) -> Result<Vec<String>> {
 
 /// Whether the assistant (AI features, agents, the hub, OTP lookup) may read `account_id`.
 pub fn assistant_may_read_conn(conn: &rusqlite::Connection, account_id: &str) -> Result<bool> {
-    Ok(!ai_excluded_accounts_conn(conn)?.iter().any(|excluded| excluded == account_id))
+    Ok(!ai_excluded_accounts_conn(conn)?
+        .iter()
+        .any(|excluded| excluded == account_id))
 }
 
 /// [`assistant_may_read_conn`] on the shared connection.
@@ -215,7 +217,8 @@ pub fn require_assistant_may_read(conn: &rusqlite::Connection, account_id: &str)
 /// is still collected, a backfill of years-old mail is not.
 pub const HUB_RECENT_DAYS: i64 = 14;
 
-const INBOX_COLUMNS: &str = "e.id, e.account_id, a.email, e.folder_id, e.uid, e.message_id, e.subject,
+const INBOX_COLUMNS: &str =
+    "e.id, e.account_id, a.email, e.folder_id, e.uid, e.message_id, e.subject,
                     e.from_address, e.from_name, e.date, e.snippet, e.is_read, e.is_starred,
                     e.has_attachments, e.smart_category, e.rowid,
                     strftime('%Y-%m-%dT%H:%M:%SZ', e.created_at)";
@@ -740,7 +743,9 @@ pub fn retain_assistant_readable(result: &mut SearchResult, excluded: &[String])
         return;
     }
     let before = result.emails.len();
-    result.emails.retain(|email| !excluded.iter().any(|e| e == &email.account_id));
+    result
+        .emails
+        .retain(|email| !excluded.iter().any(|e| e == &email.account_id));
     let dropped = (before - result.emails.len()) as i64;
     if dropped > 0 {
         result.total_count = (result.total_count - dropped).max(result.emails.len() as i64);
@@ -748,18 +753,25 @@ pub fn retain_assistant_readable(result: &mut SearchResult, excluded: &[String])
 }
 
 /// [`get_email`] for an agent or the assistant: refused for an account kept from it.
-pub async fn get_email_for_assistant(ctx: Arc<AppCtx>, email_id: &str) -> Result<EmailDetailResponse> {
+pub async fn get_email_for_assistant(
+    ctx: Arc<AppCtx>,
+    email_id: &str,
+) -> Result<EmailDetailResponse> {
     let id = email_id.to_string();
     let check_ctx = Arc::clone(&ctx);
     tokio::task::spawn_blocking(move || {
         check_ctx.with_db(|conn| {
             let account_id: Option<String> = conn
-                .query_row("SELECT account_id FROM emails WHERE id = ?1", [&id], |row| row.get(0))
+                .query_row(
+                    "SELECT account_id FROM emails WHERE id = ?1",
+                    [&id],
+                    |row| row.get(0),
+                )
                 .optional()?;
             let Some(account_id) = account_id else {
-                return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::NotFound(
-                    format!("Email {id} not found"),
-                )));
+                return Err(MailFfiError::Core(
+                    ferryx_mail_core::error::AppError::NotFound(format!("Email {id} not found")),
+                ));
             };
             require_assistant_may_read(conn, &account_id)
         })
@@ -771,7 +783,11 @@ pub async fn get_email_for_assistant(ctx: Arc<AppCtx>, email_id: &str) -> Result
 
 /// Inbox messages of every account the assistant may read, newest first, without bodies: the
 /// agent-facing `AgentListInbox` method.
-pub fn list_inbox_for_assistant(ctx: &AppCtx, limit: i64, offset: i64) -> Result<Vec<InboxMessage>> {
+pub fn list_inbox_for_assistant(
+    ctx: &AppCtx,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<InboxMessage>> {
     list_all_inboxes(ctx, None, false, limit.clamp(1, 200), offset.max(0))
 }
 
@@ -807,7 +823,9 @@ pub mod assistant {
     /// `AgentGetEmail(email_id)`.
     pub async fn get(email_id: String) -> Result<serde_json::Value> {
         let ctx = crate::state::ctx()?;
-        Ok(serde_json::to_value(get_email_for_assistant(ctx, &email_id).await?)?)
+        Ok(serde_json::to_value(
+            get_email_for_assistant(ctx, &email_id).await?,
+        )?)
     }
 }
 
@@ -825,14 +843,21 @@ fn get_email_blocking(ctx: &AppCtx, email_id: &str) -> Result<EmailDetailRespons
 fn get_email_with_connector(
     ctx: &AppCtx,
     email_id: &str,
-    connect: impl FnOnce(&crate::account::AccountAuth) -> Result<ferryx_mail_core::imap_client::ImapClient>,
+    connect: impl FnOnce(
+        &crate::account::AccountAuth,
+    ) -> Result<ferryx_mail_core::imap_client::ImapClient>,
 ) -> Result<EmailDetailResponse> {
     // The database is one connection behind a mutex, so the guard is scoped to
     // each database step and released for the length of the IMAP fetch.
-    let (mut email, attachments, needs_fetch) =
-        ctx.with_db(|conn| Ok(ferryx_mail_core::services::email::get_email_from_db(conn, email_id)?))?;
+    let (mut email, attachments, needs_fetch) = ctx.with_db(|conn| {
+        Ok(ferryx_mail_core::services::email::get_email_from_db(
+            conn, email_id,
+        )?)
+    })?;
     if needs_fetch {
-        let uid = u32::try_from(email.uid).ok().filter(|uid| *uid > 0)
+        let uid = u32::try_from(email.uid)
+            .ok()
+            .filter(|uid| *uid > 0)
             .ok_or(MailFfiError::InvalidArg("email has no valid IMAP UID"))?;
         let (folder_path, epoch) = ctx.with_db(|conn| {
             let (folder_path, epoch): (String, Option<u32>) = conn.query_row(
@@ -840,7 +865,8 @@ fn get_email_with_connector(
                 rusqlite::params![email.folder_id, email.account_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            let epoch = epoch.filter(|epoch| *epoch > 0)
+            let epoch = epoch
+                .filter(|epoch| *epoch > 0)
                 .ok_or(MailFfiError::InvalidArg("mailbox epoch is unavailable"))?;
             Ok((folder_path, epoch))
         })?;
@@ -852,7 +878,9 @@ fn get_email_with_connector(
         let mut client = connect(&resolved)?;
         let fetched = (|| -> Result<_> {
             if client.get_uid_validity(&folder_path)? != epoch {
-                return Err(MailFfiError::Internal("mailbox epoch changed before body fetch".into()));
+                return Err(MailFfiError::Internal(
+                    "mailbox epoch changed before body fetch".into(),
+                ));
             }
             Ok(client.fetch_body_with_mdn_by_uid(&folder_path, uid)?)
         })();
@@ -862,16 +890,26 @@ fn get_email_with_connector(
             .pool
             .get()
             .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-        let transaction = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let transaction =
+            conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM emails e JOIN folders f ON e.folder_id=f.id
              AND e.account_id=f.account_id WHERE e.id=?1 AND e.account_id=?2
              AND e.folder_id=?3 AND e.uid=?4 AND f.path=?5 AND f.uid_validity=?6)",
-            rusqlite::params![email_id, email.account_id, email.folder_id, uid, folder_path, epoch],
+            rusqlite::params![
+                email_id,
+                email.account_id,
+                email.folder_id,
+                uid,
+                folder_path,
+                epoch
+            ],
             |row| row.get(0),
         )?;
         if !current {
-            return Err(MailFfiError::Internal("mailbox identity changed during body fetch".into()));
+            return Err(MailFfiError::Internal(
+                "mailbox identity changed during body fetch".into(),
+            ));
         }
         if let Some(fetched) = fetched {
             ferryx_mail_core::services::email::update_email_body_with_mdn(
@@ -928,13 +966,17 @@ mod tests {
         let pool = ctx.pool.clone();
         let token_server = std::thread::spawn(move || {
             let (socket, _) = listener.accept().unwrap();
-            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
             let mut wire = BufReader::new(socket);
             let mut length = 0;
             loop {
                 let mut line = String::new();
                 assert!(wire.read_line(&mut line).unwrap() > 0);
-                if line == "\r\n" { break; }
+                if line == "\r\n" {
+                    break;
+                }
                 if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                     length = value.trim().parse::<usize>().unwrap();
                 }
@@ -943,7 +985,9 @@ mod tests {
             let (done, received) = mpsc::channel();
             let database_reader = std::thread::spawn(move || {
                 let conn = pool.get().unwrap();
-                let count: i64 = conn.query_row("SELECT COUNT(*) FROM emails", [], |row| row.get(0)).unwrap();
+                let count: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM emails", [], |row| row.get(0))
+                    .unwrap();
                 done.send(count).unwrap();
             });
             let available = received.recv_timeout(Duration::from_secs(2));
@@ -955,12 +999,20 @@ mod tests {
         });
 
         let result = get_email_with_connector(&ctx, "em1", |auth| {
-            assert!(matches!(&auth.auth, crate::account::ImapAuth::OAuth2 { access_token } if access_token == "fresh-token"));
+            assert!(
+                matches!(&auth.auth, crate::account::ImapAuth::OAuth2 { access_token } if access_token == "fresh-token")
+            );
             Err(MailFfiError::InvalidArg("test stops before IMAP"))
         });
 
-        assert!(matches!(result, Err(MailFfiError::InvalidArg("test stops before IMAP"))));
-        assert!(token_server.join().unwrap().is_ok(), "database must be available before the HTTP refresh responds");
+        assert!(matches!(
+            result,
+            Err(MailFfiError::InvalidArg("test stops before IMAP"))
+        ));
+        assert!(
+            token_server.join().unwrap().is_ok(),
+            "database must be available before the HTTP refresh responds"
+        );
     }
 
     #[test]

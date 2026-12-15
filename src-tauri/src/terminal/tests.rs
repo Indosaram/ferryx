@@ -467,9 +467,7 @@ async fn explicit_close_kills_reaps_and_removes_session() {
 #[tokio::test]
 async fn close_session_is_idempotent() {
     let manager = PtyManager::new();
-    let (session_id, _rx) = manager
-        .spawn(test_shell(), 80, 24)
-        .expect("spawn");
+    let (session_id, _rx) = manager.spawn(test_shell(), 80, 24).expect("spawn");
 
     manager
         .close_session(&session_id)
@@ -505,9 +503,7 @@ async fn fast_spawn_close_race_is_safe() {
     let manager = PtyManager::new();
 
     for _ in 0..16 {
-        let (session_id, _rx) = manager
-            .spawn(test_shell(), 80, 24)
-            .expect("spawn");
+        let (session_id, _rx) = manager.spawn(test_shell(), 80, 24).expect("spawn");
         manager.close_session(&session_id).await.expect("close");
         assert!(!manager.has_session(&session_id));
     }
@@ -572,9 +568,7 @@ async fn test_terminal_service_sequence_safe_attach_and_replay() {
     let output_hub = Arc::new(TerminalOutputHub::new(1024));
     let service = TerminalService::new(Arc::clone(&pty_manager), Arc::clone(&output_hub));
 
-    let (session_id, _rx) = pty_manager
-        .spawn(test_shell(), 80, 24)
-        .expect("spawn");
+    let (session_id, _rx) = pty_manager.spawn(test_shell(), 80, 24).expect("spawn");
     let _hub_rx = output_hub.register_session(&session_id);
 
     output_hub.publish(&session_id, b"chunk 1;".to_vec());
@@ -693,7 +687,10 @@ async fn a_wedged_pty_does_not_block_the_async_runtime_thread() {
     let mut seen = Vec::new();
     timeout(Duration::from_secs(5), async {
         while !String::from_utf8_lossy(&seen).contains("T3_READY") {
-            let chunk = rx.recv().await.expect("child output closed before ready marker");
+            let chunk = rx
+                .recv()
+                .await
+                .expect("child output closed before ready marker");
             seen.extend_from_slice(&chunk);
         }
     })
@@ -878,9 +875,7 @@ async fn a_large_local_paste_is_not_rejected() {
         .spawn(cmd, 80, 24)
         .expect("spawn cat child");
 
-    let drain = tokio::spawn(async move {
-        while rx.recv().await.is_some() {}
-    });
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
 
     let large_paste = vec![b'A'; 200_000];
     let op = service
@@ -909,7 +904,9 @@ fn writing_to_an_unknown_session_still_fails_synchronously() {
 fn a_published_gap_records_the_hole_an_attach_must_see() {
     let service = TerminalService::default();
     let _output = service.output_hub().register_session("gapgy");
-    service.output_hub().publish("gapgy", b"before\r\n".to_vec());
+    service
+        .output_hub()
+        .publish("gapgy", b"before\r\n".to_vec());
 
     assert!(service.output_hub().publish_gap("gapgy").is_some());
 
@@ -940,14 +937,21 @@ fn a_published_gap_records_the_hole_an_attach_must_see() {
         .attach_with_sequence("gapgy", None)
         .expect("full replay");
     assert!(full.snapshot.history_incomplete);
-    assert!(full.snapshot.history.windows(9).any(|window| window == b"[Ferryx: "));
+    assert!(full
+        .snapshot
+        .history
+        .windows(9)
+        .any(|window| window == b"[Ferryx: "));
 }
 
 #[test]
 fn a_gap_is_published_for_no_session_the_hub_never_saw() {
     let service = TerminalService::default();
     assert!(
-        service.output_hub().publish_gap("never-registered").is_none(),
+        service
+            .output_hub()
+            .publish_gap("never-registered")
+            .is_none(),
         "an unknown session has no sequence axis to place a gap on"
     );
 }
@@ -973,7 +977,10 @@ fn checkpoint_snapshot_pairs_the_state_with_the_log_offset_it_covers() {
     let (bytes, offset) = service
         .checkpoint_snapshot("checkpointed")
         .expect("a checkpoint after logged output");
-    assert_eq!(offset, 40_007, "the offset is the absolute log position, not a hub byte count");
+    assert_eq!(
+        offset, 40_007,
+        "the offset is the absolute log position, not a hub byte count"
+    );
     let snapshot: crate::terminal::output_hub::SessionHubSnapshot =
         serde_json::from_slice(&bytes).expect("the checkpoint deserializes");
     assert!(snapshot

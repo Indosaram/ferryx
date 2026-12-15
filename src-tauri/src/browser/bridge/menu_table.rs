@@ -36,7 +36,9 @@ pub fn menu_accelerator(
     action_id: &str,
     platform: MenuPlatform,
 ) -> Option<String> {
-    let item = sections.iter().flat_map(|section| &section.items)
+    let item = sections
+        .iter()
+        .flat_map(|section| &section.items)
         .find(|item| item.id == action_id)?;
     let shortcut = item.shortcut.as_deref()?;
     if shortcut.is_empty() {
@@ -78,7 +80,10 @@ mod tests {
             (MenuPlatform::Windows, "Ctrl+Shift+W"),
             (MenuPlatform::Linux, "Ctrl+Shift+W"),
         ] {
-            assert_eq!(menu_accelerator(&sections, "tab.close", platform).as_deref(), Some(expected));
+            assert_eq!(
+                menu_accelerator(&sections, "tab.close", platform).as_deref(),
+                Some(expected)
+            );
         }
         assert!(!sections[0].items[0].enabled);
     }
@@ -88,9 +93,14 @@ mod tests {
         // Given: an unbound command sent by the registry.
         let sections: Vec<MenuSectionSpec> = serde_json::from_str(
             r#"[{"label":"File","items":[{"id":"tab.close","label":"Close"}]}]"#,
-        ).expect("valid unbound fixture");
+        )
+        .expect("valid unbound fixture");
         // When / Then: no platform invents an accelerator.
-        for platform in [MenuPlatform::Macos, MenuPlatform::Windows, MenuPlatform::Linux] {
+        for platform in [
+            MenuPlatform::Macos,
+            MenuPlatform::Windows,
+            MenuPlatform::Linux,
+        ] {
             assert_eq!(menu_accelerator(&sections, "tab.close", platform), None);
             assert_eq!(menu_accelerator(&sections, "missing", platform), None);
         }

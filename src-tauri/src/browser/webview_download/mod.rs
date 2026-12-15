@@ -23,7 +23,11 @@ pub use self::macos::wry_download_delegate;
 /// Whether this OS's engine can pause and resume a download. WebKitGTK 2.x has no pause.
 pub const CAN_PAUSE: bool = cfg!(any(target_os = "windows", target_os = "macos"));
 /// Whether this OS's engine can cancel a download through the hook.
-pub const CAN_CANCEL: bool = cfg!(any(target_os = "windows", target_os = "macos", target_os = "linux"));
+pub const CAN_CANCEL: bool = cfg!(any(
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "linux"
+));
 
 /// Download ids by URL, oldest first, so two downloads of the same URL stay apart.
 #[derive(Debug, Default)]
@@ -32,12 +36,18 @@ pub struct UrlQueue(HashMap<String, VecDeque<String>>);
 impl UrlQueue {
     /// Queues `id` behind the other downloads of `url`.
     pub fn push(&mut self, url: &str, id: &str) {
-        self.0.entry(url.to_string()).or_default().push_back(id.to_string());
+        self.0
+            .entry(url.to_string())
+            .or_default()
+            .push_back(id.to_string());
     }
 
     /// The oldest download of `url` still queued.
     pub fn oldest(&self, url: &str) -> Option<&str> {
-        self.0.get(url).and_then(VecDeque::front).map(String::as_str)
+        self.0
+            .get(url)
+            .and_then(VecDeque::front)
+            .map(String::as_str)
     }
 
     /// Takes the oldest download of `url` off the queue.
@@ -52,7 +62,9 @@ impl UrlQueue {
 
     /// Drops download `id` of `url`, leaving the other downloads of that URL queued.
     pub fn remove(&mut self, url: &str, id: &str) {
-        let Some(ids) = self.0.get_mut(url) else { return };
+        let Some(ids) = self.0.get_mut(url) else {
+            return;
+        };
         ids.retain(|queued| queued != id);
         if ids.is_empty() {
             self.0.remove(url);
@@ -66,7 +78,9 @@ static PENDING: LazyLock<Mutex<UrlQueue>> = LazyLock::new(Mutex::default);
 /// The same URL as wry hands the download handler (parsed and serialized), so the engine's raw
 /// string and the handler's string meet.
 fn key(url: &str) -> String {
-    url::Url::parse(url).map(|url| url.to_string()).unwrap_or_else(|_| url.to_string())
+    url::Url::parse(url)
+        .map(|url| url.to_string())
+        .unwrap_or_else(|_| url.to_string())
 }
 
 /// Marks the registered download `id` for `url` as waiting for its engine control.
@@ -86,7 +100,9 @@ pub fn attach(
     }
     let id = PENDING.lock().pop_oldest(&key(url))?;
     let control = make(&id);
-    registry().attach_control(&id, control, can_pause && CAN_PAUSE).then_some(id)
+    registry()
+        .attach_control(&id, control, can_pause && CAN_PAUSE)
+        .then_some(id)
 }
 
 /// True when the engine stopped download `id` in a state it can resume from (WebView2 reports
@@ -100,10 +116,10 @@ pub fn engine_paused(_id: &str) -> bool {
     false
 }
 
-#[cfg(target_os = "windows")]
-use self::windows::forget;
 #[cfg(target_os = "macos")]
 use self::macos::forget;
+#[cfg(target_os = "windows")]
+use self::windows::forget;
 
 /// WebKitGTK's control holds only a weak reference; nothing to drop.
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -178,7 +194,10 @@ mod tests {
         register("wv-test-done", "https://a.test/done");
         registry().set_committed("wv-test-done");
         assert!(attach("https://a.test/done", true, |_| Arc::new(NoopControl)).is_none());
-        assert_eq!(registry().get("wv-test-done").unwrap().status, DownloadStatus::Completed);
+        assert_eq!(
+            registry().get("wv-test-done").unwrap().status,
+            DownloadStatus::Completed
+        );
         register("wv-test-ended", "https://a.test/ended");
         finished("https://a.test/ended", "wv-test-ended");
         assert!(attach("https://a.test/ended", true, |_| Arc::new(NoopControl)).is_none());

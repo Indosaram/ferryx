@@ -291,7 +291,9 @@ async fn sweep_until_empty(cache: Weak<ReferenceScreenCache>) {
 }
 
 fn sweep(slots: &mut HashMap<String, Slot>, now: Instant) {
-    slots.retain(|_, slot| now.saturating_duration_since(slot.last_read) < REFERENCE_SCREEN_CACHE_TTL);
+    slots.retain(|_, slot| {
+        now.saturating_duration_since(slot.last_read) < REFERENCE_SCREEN_CACHE_TTL
+    });
 }
 
 fn classify_resume(snapshot: AttachmentSnapshot, end: u64) -> Resume {
@@ -301,7 +303,10 @@ fn classify_resume(snapshot: AttachmentSnapshot, end: u64) -> Resume {
     match snapshot.history_start_sequence {
         // Nothing after `end`: the hub still ends where the cached read did.
         None if snapshot.history_end_sequence == Some(end)
-            && snapshot.history_segments.iter().all(|segment| segment.bytes.is_empty()) =>
+            && snapshot
+                .history_segments
+                .iter()
+                .all(|segment| segment.bytes.is_empty()) =>
         {
             Resume::Unchanged
         }
@@ -326,21 +331,23 @@ async fn replay(
     let end_sequence = history.history_end_sequence;
     let segments = history.history_segments;
     crate::ipc::run_blocking(move || {
-        Ok::<_, crate::ipc::error::IpcError>((|| -> Result<Reconstruction, ReferenceScreenReadError> {
-            let reusable = whole && replay_ends_at(&segments, geometry) == geometry;
-            let snapshot = snapshot_reference_screen_segments(
-                &mut mirror,
-                whole.then_some(segments.as_slice()),
-            )
-            .map_err(ReferenceScreenReadError::Replay)?;
-            Ok(Reconstruction {
-                geometry,
-                end_sequence,
-                mirror: reusable.then_some(mirror),
-                snapshot,
-                last_whole_at: None,
-            })
-        })())
+        Ok::<_, crate::ipc::error::IpcError>(
+            (|| -> Result<Reconstruction, ReferenceScreenReadError> {
+                let reusable = whole && replay_ends_at(&segments, geometry) == geometry;
+                let snapshot = snapshot_reference_screen_segments(
+                    &mut mirror,
+                    whole.then_some(segments.as_slice()),
+                )
+                .map_err(ReferenceScreenReadError::Replay)?;
+                Ok(Reconstruction {
+                    geometry,
+                    end_sequence,
+                    mirror: reusable.then_some(mirror),
+                    snapshot,
+                    last_whole_at: None,
+                })
+            })(),
+        )
     })
     .await
     .map_err(|error| ReferenceScreenReadError::Replay(error.message))?
@@ -381,7 +388,9 @@ mod tests {
         }
 
         fn publish(&self, bytes: &[u8]) {
-            self.hub.publish(&self.session_id, bytes.to_vec()).expect("published");
+            self.hub
+                .publish(&self.session_id, bytes.to_vec())
+                .expect("published");
         }
 
         fn resize(&self, cols: u16, rows: u16) {
@@ -451,7 +460,10 @@ mod tests {
 
     /// The read before this change: a fresh mirror replaying the whole retained history.
     async fn uncached(backend: &HubBackend) -> ReferenceScreenSnapshot {
-        let details = backend.describe_session(&backend.session_id).await.expect("details");
+        let details = backend
+            .describe_session(&backend.session_id)
+            .await
+            .expect("details");
         let attachment = backend
             .attach_with_sequence(&backend.session_id, None)
             .await
@@ -480,7 +492,11 @@ mod tests {
             assert_eq!(snapshot, expected);
         }
 
-        assert_eq!(cache.mirrors_built(), 1, "100 unchanged reads built more than one terminal");
+        assert_eq!(
+            cache.mirrors_built(),
+            1,
+            "100 unchanged reads built more than one terminal"
+        );
     }
 
     #[tokio::test]
@@ -488,7 +504,10 @@ mod tests {
         let backend = HubBackend::new(SESSION, 40, 8);
         backend.publish(b"line one\r\nline two\r\n");
         let cache = ReferenceScreenCache::new();
-        assert_eq!(cache.read(&backend, SESSION).await.expect("first"), uncached(&backend).await);
+        assert_eq!(
+            cache.read(&backend, SESSION).await.expect("first"),
+            uncached(&backend).await
+        );
 
         backend.publish(b"\x1b]2;renamed\x07line three\r\n\x1b[2;1H\x1b[2Kreplaced two");
         let incremental = cache.read(&backend, SESSION).await.expect("incremental");
@@ -500,11 +519,18 @@ mod tests {
         backend.publish(b"\x1b[?1049h\x1b[H\x1b[2Jalt screen menu\r\n> pick one");
         let alt = cache.read(&backend, SESSION).await.expect("alt read");
         assert_eq!(alt, uncached(&backend).await);
-        println!("L25_ALT {}", serde_json::json!({ "text": alt.text, "revision": alt.revision, "gap": alt.gap }));
+        println!(
+            "L25_ALT {}",
+            serde_json::json!({ "text": alt.text, "revision": alt.revision, "gap": alt.gap })
+        );
         assert!(alt.text.starts_with("alt screen menu"), "{:?}", alt.text);
         assert!(!alt.text.contains("line three"));
 
-        assert_eq!(cache.mirrors_built(), 1, "new output was replayed from scratch");
+        assert_eq!(
+            cache.mirrors_built(),
+            1,
+            "new output was replayed from scratch"
+        );
     }
 
     #[tokio::test]
@@ -541,8 +567,15 @@ mod tests {
         assert_eq!(cache.sweep_at(now), 1);
         assert_eq!(cache.sweep_at(now + REFERENCE_SCREEN_CACHE_TTL), 0);
 
-        cache.read(&backend, SESSION).await.expect("read after expiry");
-        assert_eq!(cache.mirrors_built(), 2, "an expired reconstruction was reused");
+        cache
+            .read(&backend, SESSION)
+            .await
+            .expect("read after expiry");
+        assert_eq!(
+            cache.mirrors_built(),
+            2,
+            "an expired reconstruction was reused"
+        );
     }
 
     /// A backend that does not resume by sequence, like a legacy-owned session: every attach
@@ -580,7 +613,8 @@ mod tests {
             session_id: &'a str,
             _after_sequence: Option<u64>,
         ) -> BoxFuture<'a, Result<SessionAttachment, String>> {
-            self.attaches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.attaches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.attach_with_sequence(session_id, None)
         }
         /// Echoes the input as pane output, as a terminal does.
@@ -612,17 +646,30 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn whole_history_reads_without_new_output_build_one_terminal() {
         let backend = WholeHistoryBackend::new(50, 10);
-        backend.inner.publish(b"$ cargo build\r\n   Compiling ferryx\r\n> ");
+        backend
+            .inner
+            .publish(b"$ cargo build\r\n   Compiling ferryx\r\n> ");
         let cache = ReferenceScreenCache::new();
         let expected = uncached(&backend.inner).await;
 
         for _ in 0..100 {
-            assert_eq!(cache.read_passive(&backend, SESSION).await.expect("read"), expected);
+            assert_eq!(
+                cache.read_passive(&backend, SESSION).await.expect("read"),
+                expected
+            );
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
 
-        assert_eq!(cache.mirrors_built(), 1, "an unchanged whole history was replayed again");
-        assert_eq!(backend.attaches(), 100, "reads 3 s apart must each ask the backend");
+        assert_eq!(
+            cache.mirrors_built(),
+            1,
+            "an unchanged whole history was replayed again"
+        );
+        assert_eq!(
+            backend.attaches(),
+            100,
+            "reads 3 s apart must each ask the backend"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -632,16 +679,25 @@ mod tests {
         let cache = ReferenceScreenCache::new();
         let expected = uncached(&backend.inner).await;
         cache.read(&backend, SESSION).await.expect("warm read");
-        backend.attaches.store(0, std::sync::atomic::Ordering::SeqCst);
+        backend
+            .attaches
+            .store(0, std::sync::atomic::Ordering::SeqCst);
 
         let started = tokio::time::Instant::now();
         for _ in 0..100 {
-            assert_eq!(cache.read_passive(&backend, SESSION).await.expect("read"), expected);
+            assert_eq!(
+                cache.read_passive(&backend, SESSION).await.expect("read"),
+                expected
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
         assert!(started.elapsed() < WHOLE_HISTORY_THROTTLE);
-        assert_eq!(backend.attaches(), 1, "reads within the throttle asked the backend again");
+        assert_eq!(
+            backend.attaches(),
+            1,
+            "reads within the throttle asked the backend again"
+        );
         assert_eq!(cache.mirrors_built(), 1);
     }
 
@@ -653,18 +709,36 @@ mod tests {
         cache.read_passive(&backend, SESSION).await.expect("first");
         tokio::time::sleep(Duration::from_secs(3)).await;
 
-        backend.inner.publish(b"\x1b]2;renamed\x07line three\r\n\x1b[2;1H\x1b[2Kreplaced two");
-        let changed = cache.read_passive(&backend, SESSION).await.expect("changed");
+        backend
+            .inner
+            .publish(b"\x1b]2;renamed\x07line three\r\n\x1b[2;1H\x1b[2Kreplaced two");
+        let changed = cache
+            .read_passive(&backend, SESSION)
+            .await
+            .expect("changed");
         assert_eq!(changed, uncached(&backend.inner).await);
         assert!(changed.text.contains("replaced two"));
-        assert_eq!(cache.mirrors_built(), 2, "a whole history that ends later is replayed");
+        assert_eq!(
+            cache.mirrors_built(),
+            2,
+            "a whole history that ends later is replayed"
+        );
 
         // Inside the throttle a passive poll gets the memo, even though output arrived...
         backend.inner.publish(b"\r\nline four");
-        assert_eq!(cache.read_passive(&backend, SESSION).await.expect("throttled"), changed);
+        assert_eq!(
+            cache
+                .read_passive(&backend, SESSION)
+                .await
+                .expect("throttled"),
+            changed
+        );
         // ...and once it has passed, the poll catches up.
         tokio::time::sleep(WHOLE_HISTORY_THROTTLE).await;
-        let caught_up = cache.read_passive(&backend, SESSION).await.expect("caught up");
+        let caught_up = cache
+            .read_passive(&backend, SESSION)
+            .await
+            .expect("caught up");
         assert_eq!(caught_up, uncached(&backend.inner).await);
         assert!(caught_up.text.contains("line four"));
 
@@ -681,17 +755,31 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_interactive_read_after_an_input_write_sees_the_new_screen_inside_the_throttle() {
         let backend = WholeHistoryBackend::new(50, 10);
-        backend.inner.publish(b"Approve the command?\r\n> 1. Yes\r\n  2. No\r\n");
+        backend
+            .inner
+            .publish(b"Approve the command?\r\n> 1. Yes\r\n  2. No\r\n");
         let cache = ReferenceScreenCache::new();
         cache.read_passive(&backend, SESSION).await.expect("poll");
-        let before = cache.read_passive(&backend, SESSION).await.expect("whole answer arms the throttle");
-        let before_answer = cache.read(&backend, SESSION).await.expect("fresh read before the keystroke");
+        let before = cache
+            .read_passive(&backend, SESSION)
+            .await
+            .expect("whole answer arms the throttle");
+        let before_answer = cache
+            .read(&backend, SESSION)
+            .await
+            .expect("fresh read before the keystroke");
         assert_eq!(before_answer, before);
 
-        backend.write_input(SESSION, b"\r\nanswered: yes\r\n$ ").await.expect("keystroke");
+        backend
+            .write_input(SESSION, b"\r\nanswered: yes\r\n$ ")
+            .await
+            .expect("keystroke");
         let mut seen = None;
         for poll in 1..=30 {
-            let screen = cache.read(&backend, SESSION).await.expect("poll after the keystroke");
+            let screen = cache
+                .read(&backend, SESSION)
+                .await
+                .expect("poll after the keystroke");
             if screen.text.contains("answered: yes") {
                 seen = Some((poll, screen));
                 break;
@@ -700,11 +788,20 @@ mod tests {
         }
 
         let (poll, after) = seen.expect("the answer flow never saw its own keystroke within 1.5 s");
-        assert_eq!(poll, 1, "the first read after the keystroke was served from the memo");
+        assert_eq!(
+            poll, 1,
+            "the first read after the keystroke was served from the memo"
+        );
         assert_ne!(after, before);
         assert_eq!(after, uncached(&backend.inner).await);
         // A passive poll right after is served the newer screen, not the pre-keystroke one.
-        assert_eq!(cache.read_passive(&backend, SESSION).await.expect("passive poll"), after);
+        assert_eq!(
+            cache
+                .read_passive(&backend, SESSION)
+                .await
+                .expect("passive poll"),
+            after
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -713,21 +810,36 @@ mod tests {
         backend.inner.publish(b"before resize\r\n");
         let cache = ReferenceScreenCache::new();
         cache.read_passive(&backend, SESSION).await.expect("first");
-        cache.read_passive(&backend, SESSION).await.expect("whole answer arms the throttle");
+        cache
+            .read_passive(&backend, SESSION)
+            .await
+            .expect("whole answer arms the throttle");
 
         backend.inner.resize(30, 6);
         backend.inner.publish(b"after resize");
-        let resized = cache.read_passive(&backend, SESSION).await.expect("resized");
+        let resized = cache
+            .read_passive(&backend, SESSION)
+            .await
+            .expect("resized");
 
         assert_eq!(resized, uncached(&backend.inner).await);
         assert_eq!((resized.cols, resized.rows), (30, 6));
-        assert_eq!(cache.mirrors_built(), 2, "a new geometry must not be throttled");
+        assert_eq!(
+            cache.mirrors_built(),
+            2,
+            "a new geometry must not be throttled"
+        );
     }
 
     #[cfg(target_os = "linux")]
     fn process_cpu_ticks() -> u64 {
         let stat = std::fs::read_to_string("/proc/self/stat").expect("stat");
-        let fields: Vec<&str> = stat.rsplit_once(')').expect("comm").1.split_whitespace().collect();
+        let fields: Vec<&str> = stat
+            .rsplit_once(')')
+            .expect("comm")
+            .1
+            .split_whitespace()
+            .collect();
         fields[11].parse::<u64>().expect("utime") + fields[12].parse::<u64>().expect("stime")
     }
 
@@ -757,7 +869,10 @@ mod tests {
         let started = process_cpu_ticks();
         let wall = Instant::now();
         for _ in 0..100 {
-            assert_eq!(cache.read(&backend, SESSION).await.expect("cached read"), expected);
+            assert_eq!(
+                cache.read(&backend, SESSION).await.expect("cached read"),
+                expected
+            );
         }
         let cached_ticks = process_cpu_ticks() - started;
         let cached_wall = wall.elapsed();
@@ -787,7 +902,14 @@ mod tests {
             })
         );
         assert_eq!(cache.mirrors_built(), 1);
-        assert!(cached_seconds < 1.0, "100 cached reads took {cached_seconds}s of CPU");
-        assert!(expected.text.starts_with("Approve the command?"), "{:?}", expected.text);
+        assert!(
+            cached_seconds < 1.0,
+            "100 cached reads took {cached_seconds}s of CPU"
+        );
+        assert!(
+            expected.text.starts_with("Approve the command?"),
+            "{:?}",
+            expected.text
+        );
     }
 }

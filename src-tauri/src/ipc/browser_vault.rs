@@ -93,7 +93,10 @@ impl Vault {
         *self.backend.lock() = keystore.backend();
         let outcome = vault::open_or_migrate(legacy_dir, keystore)?;
         match &outcome.status {
-            vault::MigrationStatus::Migrated { migrated_count, backup_path } => {
+            vault::MigrationStatus::Migrated {
+                migrated_count,
+                backup_path,
+            } => {
                 tracing::info!(
                     migrated_count,
                     backup = %backup_path.display(),
@@ -149,7 +152,9 @@ static VAULT: LazyLock<Arc<Vault>> = LazyLock::new(|| Arc::new(Vault::new()));
 pub(crate) fn vault_error(error: VaultError) -> IpcError {
     let message = error.to_string();
     let code = match error {
-        VaultError::Unavailable(_) | VaultError::Keystore(_) => IpcErrorCode::Custom(VAULT_UNAVAILABLE.into()),
+        VaultError::Unavailable(_) | VaultError::Keystore(_) => {
+            IpcErrorCode::Custom(VAULT_UNAVAILABLE.into())
+        }
         VaultError::Corrupted(_) => IpcErrorCode::Custom(VAULT_CORRUPTED.into()),
         VaultError::NotFound(_) => IpcErrorCode::Custom(VAULT_NOT_FOUND.into()),
         VaultError::PromptExpired => IpcErrorCode::Custom(VAULT_PROMPT_EXPIRED.into()),
@@ -191,7 +196,9 @@ pub(crate) struct AppVault {
 }
 
 pub(crate) fn app_vault<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<AppVault, IpcError> {
-    Ok(AppVault { dir: vault_dir(app)? })
+    Ok(AppVault {
+        dir: vault_dir(app)?,
+    })
 }
 
 impl crate::browser::import::ingest::PasswordVault for AppVault {
@@ -216,9 +223,16 @@ pub struct VaultStatus {
 }
 
 #[tauri::command]
-pub async fn cmd_browser_vault_status<R: tauri::Runtime>(app: AppHandle<R>) -> Result<VaultStatus, IpcError> {
+pub async fn cmd_browser_vault_status<R: tauri::Runtime>(
+    app: AppHandle<R>,
+) -> Result<VaultStatus, IpcError> {
     match with_store(&app, |_, _| Ok(VAULT.backend())).await {
-        Ok(backend) => Ok(VaultStatus { available: true, backend: backend.into(), error: None, error_code: None }),
+        Ok(backend) => Ok(VaultStatus {
+            available: true,
+            backend: backend.into(),
+            error: None,
+            error_code: None,
+        }),
         Err(error) => Ok(VaultStatus {
             available: false,
             backend: VAULT.backend().into(),
@@ -241,7 +255,10 @@ pub async fn cmd_browser_vault_list<R: tauri::Runtime>(
 /// broker's own `reveal` presence check is that confirmation; only the legacy fallback store
 /// still asks through `reauth` here.
 #[tauri::command]
-pub async fn cmd_browser_vault_reveal<R: tauri::Runtime>(app: AppHandle<R>, id: String) -> Result<String, IpcError> {
+pub async fn cmd_browser_vault_reveal<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    id: String,
+) -> Result<String, IpcError> {
     with_store(&app, move |store, _| {
         if !store.is_unified() {
             crate::browser::vault::reauth::confirm_user("reveal a saved password")
@@ -260,11 +277,17 @@ pub async fn cmd_browser_vault_update<R: tauri::Runtime>(
     password: Option<String>,
 ) -> Result<VaultItemSummary, IpcError> {
     let password = password.map(zeroize::Zeroizing::new);
-    with_store(&app, move |store, _| store.update(&id, &username, password.as_deref().map(String::as_str))).await
+    with_store(&app, move |store, _| {
+        store.update(&id, &username, password.as_deref().map(String::as_str))
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn cmd_browser_vault_delete<R: tauri::Runtime>(app: AppHandle<R>, id: String) -> Result<(), IpcError> {
+pub async fn cmd_browser_vault_delete<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    id: String,
+) -> Result<(), IpcError> {
     with_store(&app, move |store, _| store.delete(&id)).await
 }
 
@@ -301,8 +324,12 @@ pub fn generator_options(request: GeneratorRequest) -> PasswordGeneratorOptions 
             _ => PasswordGeneratorMode::Password,
         },
         length: request.length.unwrap_or(defaults.length),
-        include_lowercase: request.include_lowercase.unwrap_or(defaults.include_lowercase),
-        include_uppercase: request.include_uppercase.unwrap_or(defaults.include_uppercase),
+        include_lowercase: request
+            .include_lowercase
+            .unwrap_or(defaults.include_lowercase),
+        include_uppercase: request
+            .include_uppercase
+            .unwrap_or(defaults.include_uppercase),
         include_digits: request.include_digits.unwrap_or(defaults.include_digits),
         include_symbols: request.include_symbols.unwrap_or(defaults.include_symbols),
         avoid_ambiguous: request.avoid_ambiguous.unwrap_or(defaults.avoid_ambiguous),
@@ -314,7 +341,9 @@ pub fn generator_options(request: GeneratorRequest) -> PasswordGeneratorOptions 
 }
 
 #[tauri::command]
-pub async fn cmd_browser_vault_generate(options: Option<GeneratorRequest>) -> Result<GeneratedPassword, IpcError> {
+pub async fn cmd_browser_vault_generate(
+    options: Option<GeneratorRequest>,
+) -> Result<GeneratedPassword, IpcError> {
     let generated = generate_password(&generator_options(options.unwrap_or_default()))
         .map_err(|error| IpcError::new(IpcErrorCode::InvalidArgument, error.to_string()))?;
     Ok(GeneratedPassword {
@@ -349,7 +378,10 @@ pub async fn cmd_browser_vault_fill<R: tauri::Runtime>(
     let state = manager.get_state(&browser_id)?;
     let url = state.url.clone();
     // The tab's current origin, checked here and again inside the page.
-    let script = with_store(&app, move |store, _| fill_for_page(&store.credential(&id)?, &url)).await?;
+    let script = with_store(&app, move |store, _| {
+        fill_for_page(&store.credential(&id)?, &url)
+    })
+    .await?;
     match state.engine {
         BrowserEngine::Chromium => fill_chromium(&browser_id, script.to_string()),
         BrowserEngine::System => {
@@ -375,7 +407,10 @@ pub(crate) fn fill_chromium(browser_id: &str, script: String) -> Result<(), IpcE
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 pub(crate) fn fill_chromium(_browser_id: &str, _script: String) -> Result<(), IpcError> {
-    Err(IpcError::new(IpcErrorCode::UnsupportedCapability, "the Chromium engine is not available here"))
+    Err(IpcError::new(
+        IpcErrorCode::UnsupportedCapability,
+        "the Chromium engine is not available here",
+    ))
 }
 
 #[tauri::command]
@@ -384,10 +419,17 @@ pub async fn cmd_browser_vault_save_pending<R: tauri::Runtime>(
     prompt_id: String,
 ) -> Result<VaultItemSummary, IpcError> {
     let id = prompt_id.clone();
-    let saved = with_store(&app, move |store, prompts| prompts.accept(store, &prompt_id, Instant::now())).await;
+    let saved = with_store(&app, move |store, prompts| {
+        prompts.accept(store, &prompt_id, Instant::now())
+    })
+    .await;
     match &saved {
-        Ok(item) => tracing::info!(prompt_id = %id, item_id = %item.id, "saved a password from a save prompt"),
-        Err(error) => tracing::warn!(prompt_id = %id, code = %error.code, message = %error.message, "could not save a password from a save prompt"),
+        Ok(item) => {
+            tracing::info!(prompt_id = %id, item_id = %item.id, "saved a password from a save prompt")
+        }
+        Err(error) => {
+            tracing::warn!(prompt_id = %id, code = %error.code, message = %error.message, "could not save a password from a save prompt")
+        }
     }
     saved
 }
@@ -397,7 +439,10 @@ pub async fn cmd_browser_vault_dismiss_pending<R: tauri::Runtime>(
     app: AppHandle<R>,
     prompt_id: String,
 ) -> Result<(), IpcError> {
-    with_store(&app, move |_, prompts| prompts.dismiss(&prompt_id, Instant::now())).await
+    with_store(&app, move |_, prompts| {
+        prompts.dismiss(&prompt_id, Instant::now())
+    })
+    .await
 }
 
 /// A login form was submitted in `browser_id` (either engine): bind it to the tab's origin and
@@ -408,7 +453,9 @@ pub(crate) fn handle_form_submitted<R: tauri::Runtime>(
     browser_id: &str,
     raw: &str,
 ) {
-    let Ok(state) = manager.get_state(browser_id) else { return };
+    let Ok(state) = manager.get_state(browser_id) else {
+        return;
+    };
     if state.profile_id.is_private() {
         return;
     }
@@ -421,14 +468,19 @@ pub(crate) fn handle_form_submitted<R: tauri::Runtime>(
     tauri::async_runtime::spawn(async move {
         let id = browser_id.clone();
         let offered: Result<Option<VaultSavePrompt>, IpcError> =
-            with_store(&app, move |store, prompts| prompts.offer(store, &id, login, Instant::now())).await;
+            with_store(&app, move |store, prompts| {
+                prompts.offer(store, &id, login, Instant::now())
+            })
+            .await;
         match offered {
             Ok(Some(prompt)) => {
                 tracing::info!(browser_id = %browser_id, prompt_id = %prompt.prompt_id, update = prompt.update, "offered to save a password");
                 let _ = app.emit(BROWSER_VAULT_SAVE_PROMPT_EVENT, prompt);
             }
             Ok(None) => {}
-            Err(error) => tracing::warn!(browser_id = %browser_id, code = %error.code, "could not offer to save a password"),
+            Err(error) => {
+                tracing::warn!(browser_id = %browser_id, code = %error.code, "could not offer to save a password")
+            }
         }
     });
 }
@@ -455,17 +507,28 @@ mod tests {
         assert_eq!(code(VaultError::Corrupted("x".into())), VAULT_CORRUPTED);
         assert_eq!(code(VaultError::NotFound("x".into())), VAULT_NOT_FOUND);
         assert_eq!(code(VaultError::PromptExpired), VAULT_PROMPT_EXPIRED);
-        assert_eq!(code(VaultError::InvalidArgument("x".into())), "INVALID_ARGUMENT");
+        assert_eq!(
+            code(VaultError::InvalidArgument("x".into())),
+            "INVALID_ARGUMENT"
+        );
     }
 
     #[test]
     fn generator_request_defaults_and_overrides() {
         let defaults = generator_options(GeneratorRequest::default());
         assert_eq!(defaults, PasswordGeneratorOptions::default());
-        let phrase = generator_options(GeneratorRequest { mode: Some("passphrase".into()), word_count: Some(4), ..Default::default() });
+        let phrase = generator_options(GeneratorRequest {
+            mode: Some("passphrase".into()),
+            word_count: Some(4),
+            ..Default::default()
+        });
         assert_eq!(phrase.word_count, 4);
-        assert_eq!(phrase.mode, crate::browser::vault::generator::PasswordGeneratorMode::Passphrase);
-        let request: GeneratorRequest = serde_json::from_str(r#"{"length":32,"includeSymbols":false}"#).unwrap();
+        assert_eq!(
+            phrase.mode,
+            crate::browser::vault::generator::PasswordGeneratorMode::Passphrase
+        );
+        let request: GeneratorRequest =
+            serde_json::from_str(r#"{"length":32,"includeSymbols":false}"#).unwrap();
         let options = generator_options(request);
         assert_eq!((options.length, options.include_symbols), (32, false));
     }
@@ -507,7 +570,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let keystore = BlockingKeyStore { entered: Mutex::new(entered_tx), release: Mutex::new(release_rx) };
+        let keystore = BlockingKeyStore {
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+        };
         let vault = Arc::new(Vault::new());
 
         let opener = {
@@ -528,7 +594,10 @@ mod tests {
                 let _ = done_tx.send((backend, store_open));
             });
         }
-        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), ("blocking", false));
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("blocking", false)
+        );
 
         release_tx.send(()).unwrap();
         opener.join().unwrap().unwrap();
@@ -556,7 +625,11 @@ mod tests {
         };
         let now = Instant::now();
         let store = vault.open_store().unwrap();
-        let first = vault.prompts.offer(&store, "b1", submit("alice"), now).unwrap().unwrap();
+        let first = vault
+            .prompts
+            .offer(&store, "b1", submit("alice"), now)
+            .unwrap()
+            .unwrap();
 
         let saver = {
             let vault = Arc::clone(&vault);
@@ -577,14 +650,24 @@ mod tests {
                 vault.forget_browser("b2");
                 let backend = vault.backend();
                 let store = vault.open_store().unwrap();
-                let other = vault.prompts.offer(&store, "b3", submit("bob"), now).unwrap().unwrap();
+                let other = vault
+                    .prompts
+                    .offer(&store, "b3", submit("bob"), now)
+                    .unwrap()
+                    .unwrap();
                 vault.prompts.dismiss(&other.prompt_id, now).unwrap();
                 let again = vault.prompts.accept(&store, &first.prompt_id, now);
                 vault.forget_browser("b1");
-                let _ = done_tx.send((backend, matches!(again, Err(VaultError::InvalidArgument(_)))));
+                let _ = done_tx.send((
+                    backend,
+                    matches!(again, Err(VaultError::InvalidArgument(_))),
+                ));
             });
         }
-        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), ("unsupported", true));
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("unsupported", true)
+        );
 
         release_tx.send(()).unwrap();
         assert_eq!(saver.join().unwrap().unwrap().username, "alice");

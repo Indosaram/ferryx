@@ -32,11 +32,21 @@ async fn rejection_body_is_not_limited_to_the_upgrade_header_read() {
         let (client, owner) = duplex(1);
         let request = "ws://localhost/terminal".into_client_request().unwrap();
         let (reply, ()) = tokio::time::timeout(TIMEOUT, async {
-            tokio::join!(owner_handshake(client, request, true), write_owner_reply(owner, &wire))
-        }).await.unwrap();
-        let Err(response) = reply.unwrap() else { panic!("owner refused the upgrade"); };
+            tokio::join!(
+                owner_handshake(client, request, true),
+                write_owner_reply(owner, &wire)
+            )
+        })
+        .await
+        .unwrap();
+        let Err(response) = reply.unwrap() else {
+            panic!("owner refused the upgrade");
+        };
         assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(to_bytes(response.into_body(), 1024).await.unwrap().as_ref(), body);
+        assert_eq!(
+            to_bytes(response.into_body(), 1024).await.unwrap().as_ref(),
+            body
+        );
     }
 }
 
@@ -48,12 +58,17 @@ async fn approved_upgrade_retains_the_first_frame_read_with_its_headers() {
     wire.extend_from_slice(b"\x82\x02OK"); // One complete binary frame in the same write.
     let (client, owner) = duplex(1024);
     let (bytes, ()) = tokio::time::timeout(TIMEOUT, async {
-        tokio::join!(async {
-            let Ok(mut socket) = owner_handshake(client, request, false).await.unwrap() else {
-                panic!("expected a validated owner upgrade");
-            };
-            socket.next().await.unwrap().unwrap().into_data()
-        }, write_owner_reply(owner, &wire))
-    }).await.unwrap();
+        tokio::join!(
+            async {
+                let Ok(mut socket) = owner_handshake(client, request, false).await.unwrap() else {
+                    panic!("expected a validated owner upgrade");
+                };
+                socket.next().await.unwrap().unwrap().into_data()
+            },
+            write_owner_reply(owner, &wire)
+        )
+    })
+    .await
+    .unwrap();
     assert_eq!(bytes.as_ref(), b"OK");
 }

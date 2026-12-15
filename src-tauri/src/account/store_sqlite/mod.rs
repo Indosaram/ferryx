@@ -2,8 +2,8 @@ pub mod codec;
 pub mod migration;
 pub mod schema;
 
-use std::path::{Path, PathBuf};
 use rusqlite::Connection;
+use std::path::{Path, PathBuf};
 
 use crate::account::store::{now_secs, AccountStore};
 
@@ -48,7 +48,9 @@ pub fn sqlite_store_path(dir: &Path) -> PathBuf {
 /// timeout only covers other processes. Stores in different directories never wait on each other.
 fn store_write_lock(dir: &Path) -> std::sync::Arc<parking_lot::Mutex<()>> {
     static LOCKS: std::sync::LazyLock<
-        parking_lot::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<parking_lot::Mutex<()>>>>,
+        parking_lot::Mutex<
+            std::collections::HashMap<PathBuf, std::sync::Arc<parking_lot::Mutex<()>>>,
+        >,
     > = std::sync::LazyLock::new(Default::default);
     std::sync::Arc::clone(LOCKS.lock().entry(dir.to_path_buf()).or_default())
 }
@@ -63,8 +65,9 @@ pub fn open_sqlite_connection(dir: &Path) -> Result<Connection, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|error| format!("Failed to set permissions on account store directory: {error}"))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|error| {
+            format!("Failed to set permissions on account store directory: {error}")
+        })?;
     }
 
     // Serialize the one-time initialization window (the rollback-journal to WAL transition plus
@@ -75,14 +78,19 @@ pub fn open_sqlite_connection(dir: &Path) -> Result<Connection, String> {
     let init_lock = schema::lock_initialization(dir)?;
 
     let db_path = sqlite_store_path(dir);
-    let mut conn = Connection::open(&db_path)
-        .map_err(|error| format!("Failed to open sqlite database {}: {error}", db_path.display()))?;
+    let mut conn = Connection::open(&db_path).map_err(|error| {
+        format!(
+            "Failed to open sqlite database {}: {error}",
+            db_path.display()
+        )
+    })?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("Failed to set permissions on sqlite database file: {error}"))?;
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |error| format!("Failed to set permissions on sqlite database file: {error}"),
+        )?;
     }
 
     schema::configure_connection(&conn)?;
@@ -141,7 +149,11 @@ where
 
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|error| E::from(format!("Failed to begin immediate lease transaction: {error}")))?;
+        .map_err(|error| {
+            E::from(format!(
+                "Failed to begin immediate lease transaction: {error}"
+            ))
+        })?;
     let result = lease_fn(&tx)?;
     tx.commit()
         .map_err(|error| E::from(format!("Failed to commit lease transaction: {error}")))?;

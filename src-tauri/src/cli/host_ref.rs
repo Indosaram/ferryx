@@ -46,7 +46,9 @@ pub fn take_host_flag(args: &mut Vec<String>) -> Option<String> {
 /// teaches the inline form instead of silently dropping the host and running here.
 fn inline_host_hint(group: &str) -> Option<&'static str> {
     match group {
-        "file" => Some("`file` names its host inside the path: `ferryx-cli file cp <host>:<path> <path>`"),
+        "file" => {
+            Some("`file` names its host inside the path: `ferryx-cli file cp <host>:<path> <path>`")
+        }
         _ => None,
     }
 }
@@ -128,10 +130,9 @@ mod tests {
 
     #[test]
     fn a_host_before_a_group_is_the_host() {
-        let (host, rest) = split_host_prefix(&argv(&[
-            "ferryx-cli", "air", "agents", "list", "--json",
-        ]))
-        .expect("host prefix");
+        let (host, rest) =
+            split_host_prefix(&argv(&["ferryx-cli", "air", "agents", "list", "--json"]))
+                .expect("host prefix");
         assert_eq!(host, "air");
         assert_eq!(rest, argv(&["ferryx-cli", "agents", "list", "--json"]));
     }
@@ -164,13 +165,26 @@ mod tests {
     #[test]
     fn the_host_flag_is_inserted_before_the_trailing_text() {
         let out = apply_host_prefix(&argv(&[
-            "ferryx-cli", "air", "agents", "send", "s-1", "hello", "world",
+            "ferryx-cli",
+            "air",
+            "agents",
+            "send",
+            "s-1",
+            "hello",
+            "world",
         ]))
         .unwrap();
         assert_eq!(
             out,
             argv(&[
-                "ferryx-cli", "agents", "--host", "air", "send", "s-1", "hello", "world",
+                "ferryx-cli",
+                "agents",
+                "--host",
+                "air",
+                "send",
+                "s-1",
+                "hello",
+                "world",
             ])
         );
     }
@@ -209,10 +223,8 @@ mod tests {
 
     #[test]
     fn a_group_that_cannot_reach_a_host_is_refused() {
-        let refusal = apply_host_prefix(&argv(&[
-            "ferryx-cli", "air", "mcp", "--something",
-        ]))
-        .expect_err("mcp has no host path");
+        let refusal = apply_host_prefix(&argv(&["ferryx-cli", "air", "mcp", "--something"]))
+            .expect_err("mcp has no host path");
         assert_eq!(refusal.code, "TARGET_UNSUPPORTED");
         assert!(refusal.message.contains("mcp"));
         assert!(refusal.message.contains("agents"));
@@ -223,7 +235,10 @@ mod tests {
         let refusal = apply_host_prefix(&argv(&["ferryx-cli", "air", "file", "cp", "a", "b"]))
             .expect_err("a prefix cannot say which side of a copy is remote");
         assert_eq!(refusal.code, "TARGET_UNSUPPORTED");
-        assert!(refusal.message.contains("air"), "the refusal names the host it refused");
+        assert!(
+            refusal.message.contains("air"),
+            "the refusal names the host it refused"
+        );
         assert!(
             refusal.message.contains("<host>:<path>"),
             "the refusal teaches the inline form: {}",
@@ -244,8 +259,7 @@ mod tests {
                     let mut out = out;
                     let taken = take_host_flag(&mut out);
                     assert!(
-                        taken.as_deref() == Some("air")
-                            || out.iter().any(|token| token == "air"),
+                        taken.as_deref() == Some("air") || out.iter().any(|token| token == "air"),
                         "{group} accepted the prefix but lost the host: {out:?}"
                     );
                 }

@@ -85,7 +85,8 @@ pub(super) async fn ws_exec_handler(
         query.ticket.as_deref(),
         query.token.as_deref(),
         EXEC_SOCKET_TARGET,
-    ).await?;
+    )
+    .await?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {
@@ -111,10 +112,7 @@ pub(super) async fn ws_exec_handler(
     }))
 }
 
-async fn send_server_control(
-    tx: &mpsc::Sender<Message>,
-    msg: ExecServerControl,
-) {
+async fn send_server_control(tx: &mpsc::Sender<Message>, msg: ExecServerControl) {
     if let Ok(json) = serde_json::to_string(&msg) {
         let _ = tx.send(Message::Text(json.into())).await;
     }
@@ -143,17 +141,28 @@ fn resolve_exec_cwd(
         (Some(base), Some(rel_or_abs)) => {
             let p = PathBuf::from(rel_or_abs);
             let joined = if p.is_absolute() { p } else { base.join(p) };
-            let canonical_base = std::fs::canonicalize(&base)
-                .map_err(|e| ("INVALID_PATH", format!("Cannot resolve workspace root: {e}")))?;
+            let canonical_base = std::fs::canonicalize(&base).map_err(|e| {
+                (
+                    "INVALID_PATH",
+                    format!("Cannot resolve workspace root: {e}"),
+                )
+            })?;
             let canonical = std::fs::canonicalize(&joined)
                 .map_err(|e| ("INVALID_PATH", format!("Cannot resolve cwd: {e}")))?;
             if !canonical.starts_with(&canonical_base) {
-                return Err(("INVALID_PATH", "CWD escapes registered workspace root".into()));
+                return Err((
+                    "INVALID_PATH",
+                    "CWD escapes registered workspace root".into(),
+                ));
             }
             Ok(canonical)
         }
-        (Some(base), None) => std::fs::canonicalize(&base)
-            .map_err(|e| ("INVALID_PATH", format!("Cannot resolve workspace root: {e}"))),
+        (Some(base), None) => std::fs::canonicalize(&base).map_err(|e| {
+            (
+                "INVALID_PATH",
+                format!("Cannot resolve workspace root: {e}"),
+            )
+        }),
         (None, Some(dir)) => std::fs::canonicalize(dir)
             .map_err(|e| ("INVALID_PATH", format!("Cannot resolve cwd: {e}"))),
         (None, None) => Ok(default_home_or_tmp()),
@@ -467,10 +476,7 @@ mod tests {
         let mirror_pin = fixture
             .state
             .auth_manager
-            .create_scoped_pairing_code(
-                DevicePermission::Control,
-                DeviceAccessScope::Mirror,
-            )
+            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Mirror)
             .unwrap();
         let (mirror_token, _) = fixture
             .state
@@ -484,8 +490,10 @@ mod tests {
         )
         .into_client_request()
         .unwrap();
-        req.headers_mut()
-            .insert("authorization", format!("Bearer {mirror_token}").parse().unwrap());
+        req.headers_mut().insert(
+            "authorization",
+            format!("Bearer {mirror_token}").parse().unwrap(),
+        );
         let Err(WsError::Http(resp)) =
             tokio::time::timeout(DEADLINE, tokio_tungstenite::connect_async(req))
                 .await

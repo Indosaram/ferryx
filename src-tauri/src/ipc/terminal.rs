@@ -207,7 +207,10 @@ static OUTPUT_LISTENERS: Mutex<Option<std::collections::HashSet<String>>> = Mute
 
 #[cfg(feature = "desktop")]
 fn session_wants_output(session_id: &str) -> bool {
-    OUTPUT_LISTENERS.lock().as_ref().is_some_and(|set| set.contains(session_id))
+    OUTPUT_LISTENERS
+        .lock()
+        .as_ref()
+        .is_some_and(|set| set.contains(session_id))
 }
 
 /// The running managed pump's mode and resume cursor, if the session has one.
@@ -250,7 +253,9 @@ pub fn reserve_managed_pump(session_id: &str) -> PumpToken {
     let mut pumps = ACTIVE_PUMPS.lock();
     let mut bindings = PUMP_BINDINGS.lock();
     let token = PumpToken(NEXT_PUMP_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    bindings.get_or_insert_with(HashMap::new).insert(session_id.into(), token);
+    bindings
+        .get_or_insert_with(HashMap::new)
+        .insert(session_id.into(), token);
     if let Some(previous) = pumps.as_mut().and_then(|map| map.remove(session_id)) {
         previous.task.abort();
         previous.stream_task.abort();
@@ -261,7 +266,14 @@ pub fn reserve_managed_pump(session_id: &str) -> PumpToken {
 pub fn stop_managed_pump_token(session_id: &str, token: PumpToken) {
     let mut pumps = ACTIVE_PUMPS.lock();
     let mut bindings = PUMP_BINDINGS.lock();
-    if bindings.as_ref().and_then(|map| map.get(session_id)).copied() != Some(token) { return; }
+    if bindings
+        .as_ref()
+        .and_then(|map| map.get(session_id))
+        .copied()
+        != Some(token)
+    {
+        return;
+    }
     bindings.as_mut().map(|map| map.remove(session_id));
     if let Some(pump) = pumps.as_mut().and_then(|map| map.remove(session_id)) {
         pump.task.abort();
@@ -271,7 +283,9 @@ pub fn stop_managed_pump_token(session_id: &str, token: PumpToken) {
 
 pub fn stop_managed_pump(session_id: &str) {
     let mut guard = ACTIVE_PUMPS.lock();
-    if let Some(bindings) = PUMP_BINDINGS.lock().as_mut() { bindings.remove(session_id); }
+    if let Some(bindings) = PUMP_BINDINGS.lock().as_mut() {
+        bindings.remove(session_id);
+    }
     if let Some(map) = guard.as_mut() {
         if let Some(pump) = map.remove(session_id) {
             pump.task.abort();
@@ -312,7 +326,11 @@ async fn reconcile_managed_pump<R: Runtime>(
         return Ok(());
     }
     let attachment = daemon_client
-        .attach_stream(session_id, if wants_output { resume_after } else { None }, !wants_output)
+        .attach_stream(
+            session_id,
+            if wants_output { resume_after } else { None },
+            !wants_output,
+        )
         .await?;
     let token = reserve_managed_pump(session_id);
     if wants_output {
@@ -333,10 +351,21 @@ async fn reconcile_managed_pump<R: Runtime>(
             );
         } else {
             let mut history = attachment.history.to_vec();
-            flush_terminal_output(session_id, &mut history, attachment.end_sequence, Some(epoch));
+            flush_terminal_output(
+                session_id,
+                &mut history,
+                attachment.end_sequence,
+                Some(epoch),
+            );
         }
     }
-    start_managed_pump_token(session_id.to_owned(), app.clone(), attachment, token, !wants_output);
+    start_managed_pump_token(
+        session_id.to_owned(),
+        app.clone(),
+        attachment,
+        token,
+        !wants_output,
+    );
     Ok(())
 }
 
@@ -372,7 +401,12 @@ pub fn start_managed_pump_token<R: Runtime>(
 ) {
     let mut guard = ACTIVE_PUMPS.lock();
     let bindings = PUMP_BINDINGS.lock();
-    if bindings.as_ref().and_then(|map| map.get(&session_id)).copied() != Some(token) {
+    if bindings
+        .as_ref()
+        .and_then(|map| map.get(&session_id))
+        .copied()
+        != Some(token)
+    {
         attachment.stream_task.abort();
         return;
     }
@@ -479,7 +513,11 @@ pub fn start_managed_pump_token<R: Runtime>(
                                 emit_terminal_replay_gap(
                                     &session_id_clone,
                                     TerminalReplayGapParams {
-                                        requested_after_sequence, available_from_sequence, start_sequence, end_sequence, history: &history,
+                                        requested_after_sequence,
+                                        available_from_sequence,
+                                        start_sequence,
+                                        end_sequence,
+                                        history: &history,
                                     },
                                     Some(&epoch_str),
                                 );
@@ -498,7 +536,11 @@ pub fn start_managed_pump_token<R: Runtime>(
                                 emit_terminal_replay_gap(
                                     &session_id_clone,
                                     TerminalReplayGapParams {
-                                        requested_after_sequence, available_from_sequence, start_sequence: None, end_sequence: None, history: &[],
+                                        requested_after_sequence,
+                                        available_from_sequence,
+                                        start_sequence: None,
+                                        end_sequence: None,
+                                        history: &[],
                                     },
                                     Some(&epoch_str),
                                 );
@@ -511,12 +553,20 @@ pub fn start_managed_pump_token<R: Runtime>(
                                 descriptor,
                                 ..
                             }) => {
-                                let key = crate::terminal::remote_status_key::RemoteStatusKey::from_parts(
-                                    &state, generation, &failure, &replay_gap, &descriptor,
-                                );
+                                let key =
+                                    crate::terminal::remote_status_key::RemoteStatusKey::from_parts(
+                                        &state,
+                                        generation,
+                                        &failure,
+                                        &replay_gap,
+                                        &descriptor,
+                                    );
                                 if remote_status.should_emit(&session_id_clone, key) {
                                     let payload = serde_json::json!({"sessionId":session_id_clone,"state":state,"generation":generation,"failure":failure,"replayGap":replay_gap,"descriptor":descriptor});
-                                    crate::ipc::debug::record_webview_emit("terminal_remote_status", &payload);
+                                    crate::ipc::debug::record_webview_emit(
+                                        "terminal_remote_status",
+                                        &payload,
+                                    );
                                     let _ = app.emit("terminal_remote_status", payload);
                                 }
                             }
@@ -525,7 +575,11 @@ pub fn start_managed_pump_token<R: Runtime>(
                             | Ok(DaemonStreamMessage::DagRunUpdated { .. })
                             | Ok(DaemonStreamMessage::DagInventory { .. })
                             | Ok(DaemonStreamMessage::Mail { .. }) => {}
-                            Ok(DaemonStreamMessage::Exit { exit_code, incarnation, .. }) => {
+                            Ok(DaemonStreamMessage::Exit {
+                                exit_code,
+                                incarnation,
+                                ..
+                            }) => {
                                 flush_terminal_output(
                                     &session_id_clone,
                                     &mut buffer,
@@ -573,7 +627,11 @@ pub fn start_managed_pump_token<R: Runtime>(
                     emit_terminal_replay_gap(
                         &session_id_clone,
                         TerminalReplayGapParams {
-                            requested_after_sequence, available_from_sequence, start_sequence, end_sequence, history: &history,
+                            requested_after_sequence,
+                            available_from_sequence,
+                            start_sequence,
+                            end_sequence,
+                            history: &history,
                         },
                         Some(&epoch_str),
                     );
@@ -592,7 +650,11 @@ pub fn start_managed_pump_token<R: Runtime>(
                     emit_terminal_replay_gap(
                         &session_id_clone,
                         TerminalReplayGapParams {
-                            requested_after_sequence, available_from_sequence, start_sequence: None, end_sequence: None, history: &[],
+                            requested_after_sequence,
+                            available_from_sequence,
+                            start_sequence: None,
+                            end_sequence: None,
+                            history: &[],
                         },
                         Some(&epoch_str),
                     );
@@ -606,7 +668,11 @@ pub fn start_managed_pump_token<R: Runtime>(
                     ..
                 }) => {
                     let key = crate::terminal::remote_status_key::RemoteStatusKey::from_parts(
-                        &state, generation, &failure, &replay_gap, &descriptor,
+                        &state,
+                        generation,
+                        &failure,
+                        &replay_gap,
+                        &descriptor,
                     );
                     if remote_status.should_emit(&session_id_clone, key) {
                         let payload = serde_json::json!({"sessionId":session_id_clone,"state":state,"generation":generation,"failure":failure,"replayGap":replay_gap,"descriptor":descriptor});
@@ -619,7 +685,11 @@ pub fn start_managed_pump_token<R: Runtime>(
                 | Some(DaemonStreamMessage::DagRunUpdated { .. })
                 | Some(DaemonStreamMessage::DagInventory { .. })
                 | Some(DaemonStreamMessage::Mail { .. }) => {}
-                Some(DaemonStreamMessage::Exit { exit_code, incarnation, .. }) => {
+                Some(DaemonStreamMessage::Exit {
+                    exit_code,
+                    incarnation,
+                    ..
+                }) => {
                     flush_terminal_output(
                         &session_id_clone,
                         &mut buffer,
@@ -641,16 +711,16 @@ pub fn start_managed_pump_token<R: Runtime>(
 
         let mut guard = ACTIVE_PUMPS.lock();
         let mut bindings = PUMP_BINDINGS.lock();
-        if bindings.as_ref().and_then(|map| map.get(&session_id_clone)).copied() != Some(token) {
+        if bindings
+            .as_ref()
+            .and_then(|map| map.get(&session_id_clone))
+            .copied()
+            != Some(token)
+        {
             return;
         }
         if !buffer.is_empty() {
-            flush_terminal_output(
-                &session_id_clone,
-                &mut buffer,
-                last_seq.take(),
-                Some(epoch),
-            );
+            flush_terminal_output(&session_id_clone, &mut buffer, last_seq.take(), Some(epoch));
         }
         crate::terminal::metrics::clear_pending_batch_read(&session_id_clone);
         if let Some(map) = bindings.as_mut() {
@@ -659,7 +729,10 @@ pub fn start_managed_pump_token<R: Runtime>(
         drop(bindings);
 
         if let Some(map) = guard.as_mut() {
-            if map.get(&session_id_clone).is_some_and(|pump| pump.token == token) {
+            if map
+                .get(&session_id_clone)
+                .is_some_and(|pump| pump.token == token)
+            {
                 map.remove(&session_id_clone);
             }
         }
@@ -667,7 +740,16 @@ pub fn start_managed_pump_token<R: Runtime>(
         drop(messages);
     });
 
-    map.insert(session_id, PumpHandle { token, task, stream_task, control_only, resume_after });
+    map.insert(
+        session_id,
+        PumpHandle {
+            token,
+            task,
+            stream_task,
+            control_only,
+            resume_after,
+        },
+    );
 }
 
 /// Physical cell size from the native font manager, used by the frontend to derive the initial
@@ -681,9 +763,13 @@ pub struct TerminalCellMetricsResponse {
 
 #[cfg(feature = "native-terminal")]
 fn terminal_cell_metrics_for_scale(scale_factor: f64) -> TerminalCellMetricsResponse {
-    let metrics =
-        crate::native_terminal::renderer::font_manager::derived_cell_metrics_for_scale(scale_factor);
-    TerminalCellMetricsResponse { width_px: metrics.width_px, height_px: metrics.height_px }
+    let metrics = crate::native_terminal::renderer::font_manager::derived_cell_metrics_for_scale(
+        scale_factor,
+    );
+    TerminalCellMetricsResponse {
+        width_px: metrics.width_px,
+        height_px: metrics.height_px,
+    }
 }
 
 #[cfg(all(feature = "desktop", feature = "native-terminal"))]
@@ -869,8 +955,9 @@ fn encode_terminal_output_frame(
         0
     };
 
-    let mut frame =
-        Vec::with_capacity(TERMINAL_OUTPUT_FRAME_FIXED_BYTES + session_id.len() + gap_len + data.len());
+    let mut frame = Vec::with_capacity(
+        TERMINAL_OUTPUT_FRAME_FIXED_BYTES + session_id.len() + gap_len + data.len(),
+    );
     frame.push(version);
     frame.push(flags);
     frame.extend_from_slice(&session_id_len.to_le_bytes());
@@ -962,7 +1049,13 @@ fn emit_terminal_replay_gap(
     gap: TerminalReplayGapParams<'_>,
     daemon_epoch: Option<&str>,
 ) -> bool {
-    let TerminalReplayGapParams { requested_after_sequence, available_from_sequence, start_sequence, end_sequence, history } = gap;
+    let TerminalReplayGapParams {
+        requested_after_sequence,
+        available_from_sequence,
+        start_sequence,
+        end_sequence,
+        history,
+    } = gap;
     let channel = TERMINAL_OUTPUT_CHANNEL.lock().clone();
     if let Some(channel) = channel {
         let epoch_u64 = daemon_epoch.and_then(|s| s.parse::<u64>().ok());
@@ -1066,9 +1159,14 @@ pub(crate) fn infer_worktree_slug(
     })
 }
 
-fn paired_resume_startup(startup: Option<&TerminalStartup>) -> crate::remote::machine_protocol::Startup {
+fn paired_resume_startup(
+    startup: Option<&TerminalStartup>,
+) -> crate::remote::machine_protocol::Startup {
     match startup {
-        Some(TerminalStartup::AgentResume { agent_type, provider_session }) => {
+        Some(TerminalStartup::AgentResume {
+            agent_type,
+            provider_session,
+        }) => {
             // The owning daemon resolves its provider store by ID and proves cwd there; never
             // send a desktop-side transcript path as authority for a remote file.
             let mut provider_session = provider_session.clone();
@@ -1076,7 +1174,8 @@ fn paired_resume_startup(startup: Option<&TerminalStartup>) -> crate::remote::ma
                 provider_session.transcript_path = None;
             }
             crate::remote::machine_protocol::Startup::AgentResume {
-                agent_type: agent_type.clone(), provider_session,
+                agent_type: agent_type.clone(),
+                provider_session,
             }
         }
         Some(TerminalStartup::AgentContinue {
@@ -1128,7 +1227,8 @@ pub(crate) fn resolve_paired_spawn_target(
                 Some(Some(sub)) => Some(sub.as_str()),
                 Some(None) => Some(""),
                 None if (repo_root_str.is_empty()
-                    || (!is_paired_remote_absolute_path(cwd_path) && !cwd_norm.starts_with('/')))
+                    || (!is_paired_remote_absolute_path(cwd_path)
+                        && !cwd_norm.starts_with('/')))
                     && !cwd_norm.split('/').any(|seg| seg == "..") =>
                 {
                     Some(cwd_norm.as_str())
@@ -1255,8 +1355,7 @@ pub(crate) fn strip_paired_remote_prefix(
     if target_root != repo_root_kind || target_segments.len() < repo_segments.len() {
         return None;
     }
-    let case_insensitive =
-        is_windows_remote_path(repo_root) || is_windows_remote_path(target_cwd);
+    let case_insensitive = is_windows_remote_path(repo_root) || is_windows_remote_path(target_cwd);
     let matches_prefix = target_segments
         .iter()
         .zip(repo_segments.iter())
@@ -1351,10 +1450,8 @@ async fn send_paired_create_session(
     host_id: &str,
     generation: crate::scoped_contracts::Epoch,
     request: &crate::remote::machine_protocol::CreateSessionRequest,
-) -> Result<
-    crate::paired_host::client::OperationResponse,
-    crate::paired_host::client::ClientError,
-> {
+) -> Result<crate::paired_host::client::OperationResponse, crate::paired_host::client::ClientError>
+{
     let mut op_resp = daemon_client
         .paired_host_operation(crate::paired_host::client::OperationRequest {
             host_id: host_id.to_owned(),
@@ -1599,8 +1696,8 @@ fn spawn_background_create_reconciler(
         let mut poll_delay_ms = PENDING_CREATE_BACKGROUND_POLL_MS;
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(poll_delay_ms)).await;
-            poll_delay_ms = (poll_delay_ms + poll_delay_ms / 2)
-                .min(PENDING_CREATE_BACKGROUND_MAX_POLL_MS);
+            poll_delay_ms =
+                (poll_delay_ms + poll_delay_ms / 2).min(PENDING_CREATE_BACKGROUND_MAX_POLL_MS);
             if std::time::Instant::now() >= deadline {
                 // Window exhausted: leave the record Pending so a later pass
                 // (or operator action) can still reconcile it.
@@ -2297,7 +2394,10 @@ fn upsert_pending_cleanups(record: CleanupRecord) {
 fn split_stage_deadline(remaining_ms: u64, cap: u64) -> Result<tokio::time::Instant, IpcError> {
     let budget = crate::daemon::protocol::clip_stage_budget(remaining_ms, cap);
     if budget == 0 {
-        return Err(IpcError::new(IpcErrorCode::SpawnAttemptTimeout, "Split attempt budget exhausted"));
+        return Err(IpcError::new(
+            IpcErrorCode::SpawnAttemptTimeout,
+            "Split attempt budget exhausted",
+        ));
     }
     Ok(tokio::time::Instant::now() + Duration::from_millis(budget))
 }
@@ -2315,15 +2415,24 @@ fn inherited_split_cwd(
     }
 }
 
-fn split_wire_epoch(operation: crate::daemon::protocol::SplitOperationResult)
-    -> crate::daemon::protocol::SplitOperationResult<String>
-{
+fn split_wire_epoch(
+    operation: crate::daemon::protocol::SplitOperationResult,
+) -> crate::daemon::protocol::SplitOperationResult<String> {
     use crate::daemon::protocol::SplitOperationResult as R;
     match operation {
         R::Absent { can_create } => R::Absent { can_create },
         R::Pending { cancel_requested } => R::Pending { cancel_requested },
-        R::Created { session_id, daemon_epoch, session, ownership } => R::Created {
-            session_id, daemon_epoch: daemon_epoch.to_string(), session, ownership },
+        R::Created {
+            session_id,
+            daemon_epoch,
+            session,
+            ownership,
+        } => R::Created {
+            session_id,
+            daemon_epoch: daemon_epoch.to_string(),
+            session,
+            ownership,
+        },
         R::Cancelled => R::Cancelled,
         R::Exited => R::Exited,
         R::Failed { error, no_child } => R::Failed { error, no_child },
@@ -2409,7 +2518,11 @@ mod qa_split_producers {
 
     /// Async control read: the file read itself is blocking filesystem I/O, so it runs on the
     /// blocking pool while the watcher keeps its exact 25 ms tick.
-    async fn read_control(dir: &Path, name: &str, channel: &Arc<QaBarrierChannel>) -> Option<Value> {
+    async fn read_control(
+        dir: &Path,
+        name: &str,
+        channel: &Arc<QaBarrierChannel>,
+    ) -> Option<Value> {
         let dir = dir.to_owned();
         let name = name.to_owned();
         let channel = Arc::clone(channel);
@@ -2543,7 +2656,10 @@ mod qa_split_producers {
     /// recorded attempt.
     fn record_bound_attempt(binding: &PaneAttachTuple) {
         let mut guard = lock_recorded_attempt();
-        let owns_binding = match lock_recorded().as_ref().and_then(|record| record.owned_session_id.as_deref()) {
+        let owns_binding = match lock_recorded()
+            .as_ref()
+            .and_then(|record| record.owned_session_id.as_deref())
+        {
             Some(owned) => owned == binding.backend_session_id,
             None => true,
         };
@@ -2645,13 +2761,8 @@ mod qa_split_producers {
             session,
             recorded.as_ref(),
         );
-        qa_barrier::append_receipt_off_runtime(
-            &channel,
-            SPLIT_CREATE,
-            &operation_id,
-            payload,
-        )
-        .await;
+        qa_barrier::append_receipt_off_runtime(&channel, SPLIT_CREATE, &operation_id, payload)
+            .await;
     }
 
     pub enum AttachHold {
@@ -2737,7 +2848,8 @@ mod qa_split_producers {
             return AttachHold::NotApplicable;
         }
 
-        let budget_ms = clip_stage_budget(attempt.remaining_ms, STAGE_ATTACH_OR_LISTENER_MAX_MS).max(1);
+        let budget_ms =
+            clip_stage_budget(attempt.remaining_ms, STAGE_ATTACH_OR_LISTENER_MAX_MS).max(1);
         qa_barrier::write_held_off_runtime(
             &channel,
             &spec,
@@ -2814,9 +2926,7 @@ mod qa_split_producers {
         owned_creation_removed: Option<bool>,
         source_still_present: Option<bool>,
     ) -> bool {
-        cancelled
-            && owned_creation_removed != Some(false)
-            && source_still_present != Some(false)
+        cancelled && owned_creation_removed != Some(false) && source_still_present != Some(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3041,10 +3151,11 @@ mod qa_split_producers {
             .ok_or_else(|| "no QA operation nonce".to_string())?;
         let record = wait_for_recorded_split_within(RETRY_IDENTITY_WAIT_MS)
             .await
-            .ok_or_else(|| "no split operation identity was recorded in this process".to_string())?;
+            .ok_or_else(|| {
+                "no split operation identity was recorded in this process".to_string()
+            })?;
         let previous = lock_recorded_attempt().clone();
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_millis(RETRY_ATTACH_BUDGET_MS);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(RETRY_ATTACH_BUDGET_MS);
 
         if let Err(reason) = retry_fence(command, &record, previous.as_ref()) {
             settle_retry(
@@ -3127,7 +3238,9 @@ mod qa_split_producers {
         // retry that names a different owner is a stale binding, not a retry.
         if let (Some(carried), Some(live)) = (
             &command.incarnation,
-            session.as_ref().and_then(|details| details.incarnation.as_ref()),
+            session
+                .as_ref()
+                .and_then(|details| details.incarnation.as_ref()),
         ) {
             if carried != live {
                 let reason = format!(
@@ -3241,9 +3354,7 @@ mod qa_split_producers {
                 Err(error) => {
                     if !unserviced_reported {
                         unserviced_reported = true;
-                        eprintln!(
-                            "FERRYX_QA_RETRY_UNSERVICED: {error}; the command stays pending"
-                        );
+                        eprintln!("FERRYX_QA_RETRY_UNSERVICED: {error}; the command stays pending");
                     }
                 }
             }
@@ -3303,14 +3414,12 @@ mod qa_split_producers {
         } else {
             base_cols + 1
         };
-        let wave = |request_id: &str, kind: BatchRequestKind, cols: u16, requests: u64| {
-            BatchWave {
-                request_id: request_id.to_string(),
-                kind,
-                cols,
-                rows: base_rows,
-                requests,
-            }
+        let wave = |request_id: &str, kind: BatchRequestKind, cols: u16, requests: u64| BatchWave {
+            request_id: request_id.to_string(),
+            kind,
+            cols,
+            rows: base_rows,
+            requests,
         };
         if !test_conflicts {
             // Two waves on one identity: the second can only be answered from the
@@ -3345,8 +3454,18 @@ mod qa_split_producers {
                 continue;
             }
             waves.push(match index {
-                0 | 1 => wave(&duplicate_id, BatchRequestKind::Duplicate, base_cols, requests),
-                2 => wave(&conflict_id, BatchRequestKind::Conflict, base_cols, requests),
+                0 | 1 => wave(
+                    &duplicate_id,
+                    BatchRequestKind::Duplicate,
+                    base_cols,
+                    requests,
+                ),
+                2 => wave(
+                    &conflict_id,
+                    BatchRequestKind::Conflict,
+                    base_cols,
+                    requests,
+                ),
                 _ => wave(
                     &conflict_id,
                     BatchRequestKind::Conflict,
@@ -3398,7 +3517,10 @@ mod qa_split_producers {
         unsettled_reason: Option<&str>,
     ) -> Value {
         let group = |kind: BatchRequestKind| -> Vec<&BatchOutcome> {
-            outcomes.iter().filter(|outcome| outcome.kind == kind).collect()
+            outcomes
+                .iter()
+                .filter(|outcome| outcome.kind == kind)
+                .collect()
         };
         let session_ids = |list: &[&BatchOutcome]| -> Vec<String> {
             let mut ids: Vec<String> = list
@@ -3538,7 +3660,10 @@ mod qa_split_producers {
             futures.push(async move {
                 let deadline =
                     tokio::time::Instant::now() + Duration::from_millis(BATCH_REQUEST_BUDGET_MS);
-                match daemon_client.create_local_split_until(&variant, deadline).await {
+                match daemon_client
+                    .create_local_split_until(&variant, deadline)
+                    .await
+                {
                     Ok(result) => BatchOutcome {
                         request_id,
                         kind,
@@ -3722,9 +3847,7 @@ mod qa_split_producers {
                 Err(error) => {
                     if !unserviced_reported {
                         unserviced_reported = true;
-                        eprintln!(
-                            "FERRYX_QA_BATCH_UNSERVICED: {error}; the command stays pending"
-                        );
+                        eprintln!("FERRYX_QA_BATCH_UNSERVICED: {error}; the command stays pending");
                     }
                 }
             }
@@ -3752,7 +3875,9 @@ mod qa_split_producers {
         let retry_client = Arc::clone(&daemon_client);
         tauri::async_runtime::spawn(async move { run_retry_watcher(retry_client).await });
         let batch_client = Arc::clone(&daemon_client);
-        tauri::async_runtime::spawn(async move { run_concurrent_batch_watcher(batch_client).await });
+        tauri::async_runtime::spawn(
+            async move { run_concurrent_batch_watcher(batch_client).await },
+        );
         tauri::async_runtime::spawn(async move { run_handover_watcher(daemon_client).await });
     }
 
@@ -3785,7 +3910,8 @@ mod qa_split_producers {
             }
             handled.push(key);
             let duplicate = handled.len() > 1;
-            if let Err(error) = handle_cancel(&daemon_client, &channel, &phase, &issued_at, duplicate).await
+            if let Err(error) =
+                handle_cancel(&daemon_client, &channel, &phase, &issued_at, duplicate).await
             {
                 eprintln!("FERRYX_QA_CANCEL_UNSETTLED: {error}");
             }
@@ -3820,15 +3946,15 @@ mod qa_split_producers {
         duplicate: bool,
     ) -> Result<(), String> {
         let observed_at_ms = now_ms();
-        let dispatch_ms = parse_rfc3339_ms(issued_at).map(|issued| observed_at_ms.saturating_sub(issued));
-        let record = wait_for_recorded_split()
-            .await
-            .ok_or_else(|| "no split operation identity was recorded in this process".to_string())?;
+        let dispatch_ms =
+            parse_rfc3339_ms(issued_at).map(|issued| observed_at_ms.saturating_sub(issued));
+        let record = wait_for_recorded_split().await.ok_or_else(|| {
+            "no split operation identity was recorded in this process".to_string()
+        })?;
         let operation_id = channel
             .operation_id()
             .ok_or_else(|| "no QA operation nonce".to_string())?;
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_millis(DAEMON_CANCEL_BUDGET_MS);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(DAEMON_CANCEL_BUDGET_MS);
         let operation = daemon_client
             .cancel_local_split_until(&record.identity, deadline)
             .await
@@ -3903,7 +4029,8 @@ mod qa_split_producers {
     mod tests {
         use super::*;
         use crate::daemon::protocol::{
-            DaemonSessionDetails, SplitAttachAttempt, SplitIdentity, STAGE_ATTACH_OR_LISTENER_MAX_MS,
+            DaemonSessionDetails, SplitAttachAttempt, SplitIdentity,
+            STAGE_ATTACH_OR_LISTENER_MAX_MS,
         };
 
         fn identity() -> SplitIdentity {
@@ -3927,19 +4054,20 @@ mod qa_split_producers {
         }
 
         fn session_details() -> DaemonSessionDetails {
-            let mut details = DaemonSessionDetails::new(crate::daemon::protocol::DaemonSessionDetailsParams {
-                session_id: "session-1".into(),
-                workspace_id: Some("ws-1".into()),
-                worktree: None,
-                cwd: Some("/repo".into()),
-                cols: 80,
-                rows: 24,
-                running: true,
-                start_sequence: None,
-                end_sequence: None,
-                last_output_age_ms: None,
-                suspended: false,
-            });
+            let mut details =
+                DaemonSessionDetails::new(crate::daemon::protocol::DaemonSessionDetailsParams {
+                    session_id: "session-1".into(),
+                    workspace_id: Some("ws-1".into()),
+                    worktree: None,
+                    cwd: Some("/repo".into()),
+                    cols: 80,
+                    rows: 24,
+                    running: true,
+                    start_sequence: None,
+                    end_sequence: None,
+                    last_output_age_ms: None,
+                    suspended: false,
+                });
             details.incarnation = Some("inc-1".into());
             details
         }
@@ -4061,7 +4189,10 @@ mod qa_split_producers {
             assert_eq!(payload["timerDispatchLatencyMs"], json!(8));
             assert_eq!(payload["cleanupReceipt"]["authoritative"], json!(true));
             assert_eq!(payload["createdIdRequired"], json!(false));
-            assert_eq!(payload["cleanupReceipt"]["ownedCreationRemoved"], json!(true));
+            assert_eq!(
+                payload["cleanupReceipt"]["ownedCreationRemoved"],
+                json!(true)
+            );
             assert_eq!(payload["cleanupReceipt"]["sourceStillPresent"], json!(true));
         }
 
@@ -4093,7 +4224,10 @@ mod qa_split_producers {
         #[test]
         fn rfc3339_controls_are_parsed_to_milliseconds() {
             assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00.000Z"), Some(0));
-            assert_eq!(parse_rfc3339_ms("2000-01-01T00:00:00.000Z"), Some(946_684_800_000));
+            assert_eq!(
+                parse_rfc3339_ms("2000-01-01T00:00:00.000Z"),
+                Some(946_684_800_000)
+            );
             let earlier = parse_rfc3339_ms("2026-10-03T00:00:00.000Z").unwrap();
             let later = parse_rfc3339_ms("2026-10-03T00:00:01.000Z").unwrap();
             assert_eq!(later - earlier, 1_000);
@@ -4338,23 +4472,23 @@ mod qa_split_producers {
                 .iter()
                 .all(|wave| wave.request_id == conflict_waves[0].request_id));
             assert_ne!(duplicate_waves[0].request_id, conflict_waves[0].request_id);
-            assert!(duplicate_waves[0].request_id.starts_with(BATCH_REQUEST_PREFIX));
-            assert!(conflict_waves[0].request_id.starts_with(BATCH_REQUEST_PREFIX));
+            assert!(duplicate_waves[0]
+                .request_id
+                .starts_with(BATCH_REQUEST_PREFIX));
+            assert!(conflict_waves[0]
+                .request_id
+                .starts_with(BATCH_REQUEST_PREFIX));
             // The conflicting wave really carries a different fingerprint, and it
             // runs AFTER the base fingerprint of its own identity is durable.
             assert_eq!(conflict_waves[0].cols, 80);
             assert_eq!(conflict_waves[1].cols, 81);
             let base_index = plan
                 .iter()
-                .position(|wave| {
-                    wave.kind == BatchRequestKind::Conflict && wave.cols == 80
-                })
+                .position(|wave| wave.kind == BatchRequestKind::Conflict && wave.cols == 80)
                 .expect("the base conflict wave exists");
             let conflicting_index = plan
                 .iter()
-                .position(|wave| {
-                    wave.kind == BatchRequestKind::Conflict && wave.cols == 81
-                })
+                .position(|wave| wave.kind == BatchRequestKind::Conflict && wave.cols == 81)
                 .expect("the conflicting wave exists");
             assert!(
                 base_index < conflicting_index,
@@ -4397,14 +4531,15 @@ mod qa_split_producers {
 
         #[test]
         fn concurrent_batch_payload_claims_only_evidence_backed_idempotency() {
-            let settled = |request_id: &str, kind: BatchRequestKind, session_id: Option<&str>| BatchOutcome {
-                request_id: request_id.into(),
-                kind,
-                outcome: "settled",
-                session_id: session_id.map(str::to_string),
-                error_code: None,
-                error_message: None,
-            };
+            let settled =
+                |request_id: &str, kind: BatchRequestKind, session_id: Option<&str>| BatchOutcome {
+                    request_id: request_id.into(),
+                    kind,
+                    outcome: "settled",
+                    session_id: session_id.map(str::to_string),
+                    error_code: None,
+                    error_message: None,
+                };
             let duplicate_id = format!("{BATCH_REQUEST_PREFIX}-duplicate");
             let conflict_id = format!("{BATCH_REQUEST_PREFIX}-conflict");
             let request_ids = vec![duplicate_id.clone(), conflict_id.clone()];
@@ -4412,7 +4547,11 @@ mod qa_split_producers {
 
             // A single request can never prove that a duplicate was answered from
             // an existing record.
-            let single = vec![settled(&duplicate_id, BatchRequestKind::Duplicate, Some("session-1"))];
+            let single = vec![settled(
+                &duplicate_id,
+                BatchRequestKind::Duplicate,
+                Some("session-1"),
+            )];
             let payload = batch_payload(
                 16,
                 true,
@@ -4437,8 +4576,16 @@ mod qa_split_producers {
 
             // Two duplicate requests answered by ONE session id is the evidence.
             let mut outcomes = vec![
-                settled(&duplicate_id, BatchRequestKind::Duplicate, Some("session-1")),
-                settled(&duplicate_id, BatchRequestKind::Duplicate, Some("session-1")),
+                settled(
+                    &duplicate_id,
+                    BatchRequestKind::Duplicate,
+                    Some("session-1"),
+                ),
+                settled(
+                    &duplicate_id,
+                    BatchRequestKind::Duplicate,
+                    Some("session-1"),
+                ),
                 BatchOutcome {
                     request_id: conflict_id.clone(),
                     kind: BatchRequestKind::Conflict,
@@ -4466,16 +4613,26 @@ mod qa_split_producers {
             assert_eq!(payload["duplicateDistinctSessionIds"], json!(["session-1"]));
             assert_eq!(payload["conflictDistinctSessionIds"], json!([]));
             assert_eq!(payload["conflictRejected"], json!(1));
-            assert_eq!(payload["conflictRejectionCodes"], json!(["SpawnRequestConflict"]));
+            assert_eq!(
+                payload["conflictRejectionCodes"],
+                json!(["SpawnRequestConflict"])
+            );
             assert_eq!(payload["closedSessionIds"], json!(["session-1"]));
             assert_eq!(payload["outcomes"][2]["kind"], json!("conflict"));
             assert_eq!(payload["outcomes"][2]["outcome"], json!("rejected"));
-            assert_eq!(payload["outcomes"][2]["errorCode"], json!("SpawnRequestConflict"));
+            assert_eq!(
+                payload["outcomes"][2]["errorCode"],
+                json!("SpawnRequestConflict")
+            );
             assert_eq!(payload["outcomes"][2]["sessionId"], Value::Null);
 
             // A second distinct session is a duplicate creation: the payload must
             // report it instead of claiming idempotency.
-            outcomes.push(settled(&duplicate_id, BatchRequestKind::Duplicate, Some("session-2")));
+            outcomes.push(settled(
+                &duplicate_id,
+                BatchRequestKind::Duplicate,
+                Some("session-2"),
+            ));
             let payload = batch_payload(
                 16,
                 true,
@@ -4573,14 +4730,19 @@ pub async fn cmd_terminal_spawn_operation(
 ) -> Result<crate::daemon::protocol::SplitOperationResponse, IpcError> {
     use crate::daemon::protocol::*;
     match request {
-        SplitOperationRequest::Prepare { request_id, request, remaining_ms } => {
+        SplitOperationRequest::Prepare {
+            request_id,
+            request,
+            remaining_ms,
+        } => {
             let request = *request;
             #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
             eprintln!(
                 "FERRYX_QA_SPLIT_OP_RECEIVED: variant=prepare request_id={request_id} workspace_id={}",
                 request.workspace_id
             );
-            if request_id.trim().is_empty() || request.startup.is_some()
+            if request_id.trim().is_empty()
+                || request.startup.is_some()
                 || crate::ssh::projects::is_remote(&request.workspace_id)
                 || request.workspace_id.starts_with("daemon:")
             {
@@ -4593,18 +4755,26 @@ pub async fn cmd_terminal_spawn_operation(
                     crate::ssh::projects::is_remote(&request.workspace_id),
                     request.workspace_id.starts_with("daemon:")
                 );
-                return Err(IpcError::new(IpcErrorCode::InvalidArgument, "Prepare requires a local shell workspace and request identity"));
+                return Err(IpcError::new(
+                    IpcErrorCode::InvalidArgument,
+                    "Prepare requires a local shell workspace and request identity",
+                ));
             }
             let deadline = split_stage_deadline(remaining_ms, STAGE_CREATE_OR_STATUS_MAX_MS)?;
-            let identity = daemon_client.prepare_local_split_until(&request_id, deadline).await?;
+            let identity = daemon_client
+                .prepare_local_split_until(&request_id, deadline)
+                .await?;
             #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
             qa_split_producers::record_prepared(&identity, &request);
             let inherited = match (&request.cwd, &request.inherit_from_session_id) {
                 (None, Some(parent)) => {
-                    let probe_deadline = deadline.min(tokio::time::Instant::now()
-                        + Duration::from_millis(STAGE_CWD_PROBE_MAX_MS));
+                    let probe_deadline = deadline.min(
+                        tokio::time::Instant::now() + Duration::from_millis(STAGE_CWD_PROBE_MAX_MS),
+                    );
                     inherited_split_cwd(
-                        daemon_client.describe_session_until(parent, &identity, probe_deadline).await,
+                        daemon_client
+                            .describe_session_until(parent, &identity, probe_deadline)
+                            .await,
                     )?
                 }
                 _ => request.cwd.clone(),
@@ -4612,14 +4782,33 @@ pub async fn cmd_terminal_spawn_operation(
             let workspaces = (*registry).clone();
             let workspace = request.workspace_id.clone();
             let worktree = request.worktree.clone();
-            let (repo_root, cwd, default_shell) = tokio::time::timeout_at(deadline, run_blocking(move || {
-                let (manager, root) = workspaces.resolve_terminal_target(&workspace, worktree.as_ref())
-                    .map_err(IpcError::from)?;
-                let cwd = resolve_spawn_cwd(inherited, root, |path| manager.canonical_allowed_path(path).map_err(IpcError::from))?;
-                Ok((manager.repo_root().to_string_lossy().into_owned(), cwd,
-                    qa_pinned_shell()
-                        .or_else(|| crate::terminal::cached_terminal_preferences().default_shell.clone())))
-            })).await.map_err(|_| IpcError::new(IpcErrorCode::SpawnAttemptTimeout, "Split preparation timed out"))??;
+            let (repo_root, cwd, default_shell) = tokio::time::timeout_at(
+                deadline,
+                run_blocking(move || {
+                    let (manager, root) = workspaces
+                        .resolve_terminal_target(&workspace, worktree.as_ref())
+                        .map_err(IpcError::from)?;
+                    let cwd = resolve_spawn_cwd(inherited, root, |path| {
+                        manager.canonical_allowed_path(path).map_err(IpcError::from)
+                    })?;
+                    Ok((
+                        manager.repo_root().to_string_lossy().into_owned(),
+                        cwd,
+                        qa_pinned_shell().or_else(|| {
+                            crate::terminal::cached_terminal_preferences()
+                                .default_shell
+                                .clone()
+                        }),
+                    ))
+                }),
+            )
+            .await
+            .map_err(|_| {
+                IpcError::new(
+                    IpcErrorCode::SpawnAttemptTimeout,
+                    "Split preparation timed out",
+                )
+            })??;
             daemon_client
                 .register_workspace_until(&request.workspace_id, &repo_root, &identity, deadline)
                 .await?;
@@ -4631,34 +4820,61 @@ pub async fn cmd_terminal_spawn_operation(
                 request.workspace_id,
                 cwd.display()
             );
-            Ok(SplitOperationResponse::Prepare { prepared: PreparedLocalSplit {
-                identity, workspace_id: request.workspace_id, worktree: request.worktree,
-                cwd: cwd.to_string_lossy().into_owned(), shell: request.shell.or(default_shell),
-                cols: spawn_dimension(request.cols, DEFAULT_SPAWN_COLS,
-                    crate::terminal::protocol_dto::MAX_RESIZE_COLS),
-                rows: spawn_dimension(request.rows, DEFAULT_SPAWN_ROWS,
-                    crate::terminal::protocol_dto::MAX_RESIZE_ROWS),
-            } })
+            Ok(SplitOperationResponse::Prepare {
+                prepared: PreparedLocalSplit {
+                    identity,
+                    workspace_id: request.workspace_id,
+                    worktree: request.worktree,
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    shell: request.shell.or(default_shell),
+                    cols: spawn_dimension(
+                        request.cols,
+                        DEFAULT_SPAWN_COLS,
+                        crate::terminal::protocol_dto::MAX_RESIZE_COLS,
+                    ),
+                    rows: spawn_dimension(
+                        request.rows,
+                        DEFAULT_SPAWN_ROWS,
+                        crate::terminal::protocol_dto::MAX_RESIZE_ROWS,
+                    ),
+                },
+            })
         }
-        SplitOperationRequest::Status { identity, remaining_ms } => {
+        SplitOperationRequest::Status {
+            identity,
+            remaining_ms,
+        } => {
             #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
             eprintln!(
                 "FERRYX_QA_SPLIT_OP_RECEIVED: variant=status request_id={} origin_epoch={}",
                 identity.request_id, identity.origin_epoch
             );
             let deadline = split_stage_deadline(remaining_ms, STAGE_CREATE_OR_STATUS_MAX_MS)?;
-            Ok(SplitOperationResponse::Status { operation: split_wire_epoch(
-                daemon_client.local_split_status_until(&identity, deadline).await?) })
+            Ok(SplitOperationResponse::Status {
+                operation: split_wire_epoch(
+                    daemon_client
+                        .local_split_status_until(&identity, deadline)
+                        .await?,
+                ),
+            })
         }
-        SplitOperationRequest::Cancel { identity, remaining_ms } => {
+        SplitOperationRequest::Cancel {
+            identity,
+            remaining_ms,
+        } => {
             #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
             eprintln!(
                 "FERRYX_QA_SPLIT_OP_RECEIVED: variant=cancel request_id={} origin_epoch={}",
                 identity.request_id, identity.origin_epoch
             );
             let deadline = split_stage_deadline(remaining_ms, CANCEL_ACK_MAX_MS)?;
-            Ok(SplitOperationResponse::Cancel { operation: split_wire_epoch(
-                daemon_client.cancel_local_split_until(&identity, deadline).await?) })
+            Ok(SplitOperationResponse::Cancel {
+                operation: split_wire_epoch(
+                    daemon_client
+                        .cancel_local_split_until(&identity, deadline)
+                        .await?,
+                ),
+            })
         }
     }
 }
@@ -4682,10 +4898,16 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
                 .unwrap_or("-"),
             request.workspace_id
         );
-        let prepared = request.prepared_local_split.as_ref().ok_or_else(||
-            IpcError::new(IpcErrorCode::InvalidArgument, "Create-only requires preparedLocalSplit"))?;
-        if request.create_only != Some(true) || prepared.workspace_id != request.workspace_id
-            || prepared.worktree != request.worktree || request.startup.is_some()
+        let prepared = request.prepared_local_split.as_ref().ok_or_else(|| {
+            IpcError::new(
+                IpcErrorCode::InvalidArgument,
+                "Create-only requires preparedLocalSplit",
+            )
+        })?;
+        if request.create_only != Some(true)
+            || prepared.workspace_id != request.workspace_id
+            || prepared.worktree != request.worktree
+            || request.startup.is_some()
         {
             #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
             eprintln!(
@@ -4696,11 +4918,18 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
                 prepared.worktree != request.worktree,
                 request.startup.is_some()
             );
-            return Err(IpcError::new(IpcErrorCode::InvalidArgument, "Prepared split identity does not match create request"));
+            return Err(IpcError::new(
+                IpcErrorCode::InvalidArgument,
+                "Prepared split identity does not match create request",
+            ));
         }
-        let deadline = split_stage_deadline(request.remaining_ms.unwrap_or(0),
-            crate::daemon::protocol::STAGE_CREATE_OR_STATUS_MAX_MS)?;
-        let result = daemon_client.create_local_split_until(prepared, deadline).await?;
+        let deadline = split_stage_deadline(
+            request.remaining_ms.unwrap_or(0),
+            crate::daemon::protocol::STAGE_CREATE_OR_STATUS_MAX_MS,
+        )?;
+        let result = daemon_client
+            .create_local_split_until(prepared, deadline)
+            .await?;
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         qa_split_producers::record_and_emit_split_create(
             prepared,
@@ -4727,8 +4956,11 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
         {
             host.mark_pending_startup(&result.session_id);
         }
-        return Ok(SpawnTerminalResponse { session_id: result.session_id,
-            daemon_epoch: result.epoch.to_string(), session: result.session });
+        return Ok(SpawnTerminalResponse {
+            session_id: result.session_id,
+            daemon_epoch: result.epoch.to_string(),
+            session: result.session,
+        });
     }
     let has_worktree = request.worktree.is_some();
     let has_cwd = request.cwd.is_some();
@@ -4737,10 +4969,16 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
         "[cmd_terminal_spawn] request received has_worktree={has_worktree} has_cwd={has_cwd} has_client_request_id={has_client_request_id}"
     );
 
-    let cols = spawn_dimension(request.cols, DEFAULT_SPAWN_COLS,
-        crate::terminal::protocol_dto::MAX_RESIZE_COLS);
-    let rows = spawn_dimension(request.rows, DEFAULT_SPAWN_ROWS,
-        crate::terminal::protocol_dto::MAX_RESIZE_ROWS);
+    let cols = spawn_dimension(
+        request.cols,
+        DEFAULT_SPAWN_COLS,
+        crate::terminal::protocol_dto::MAX_RESIZE_COLS,
+    );
+    let rows = spawn_dimension(
+        request.rows,
+        DEFAULT_SPAWN_ROWS,
+        crate::terminal::protocol_dto::MAX_RESIZE_ROWS,
+    );
     let is_remote_workspace = crate::ssh::projects::is_remote(&request.workspace_id);
     let is_paired_workspace = request.workspace_id.starts_with("daemon:")
         || matches!(request.startup, Some(TerminalStartup::PairedDaemon { .. }));
@@ -4763,9 +5001,23 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
         // Explicit worktree/cwd spawn at the validated remote worktree path,
         // everything else at the registered root; local process CWD is still never inherited.
         daemon_client
-            .spawn_terminal_with_startup(request
+            .spawn_terminal_with_startup(
+                request
                     .client_request_id
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()), request.workspace_id, crate::daemon::session_service::SpawnOptions { worktree: request.worktree.clone(), cwd: request.cwd.clone().map(|p| p.to_string_lossy().to_string()), cols, rows, shell: None }, request.startup.or(Some(TerminalStartup::RemoteSsh { host_store_path })), None)
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                request.workspace_id,
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: request.worktree.clone(),
+                    cwd: request.cwd.clone().map(|p| p.to_string_lossy().to_string()),
+                    cols,
+                    rows,
+                    shell: None,
+                },
+                request
+                    .startup
+                    .or(Some(TerminalStartup::RemoteSsh { host_store_path })),
+                None,
+            )
             .await?
     } else if is_paired_workspace {
         // A paired host spawns only a shell or an agent resume; never drop an agent launch silently.
@@ -4908,10 +5160,15 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
                     remote_workspace_id = current_id.to_owned();
                 }
 
-                let cached_id = projects.projects.iter().find(|p| {
-                    p.metadata.repo_root == cwd_str
-                        && p.metadata.availability == crate::remote::machine_protocol::Availability::Ready
-                }).map(|p| p.remote_workspace_id.clone());
+                let cached_id = projects
+                    .projects
+                    .iter()
+                    .find(|p| {
+                        p.metadata.repo_root == cwd_str
+                            && p.metadata.availability
+                                == crate::remote::machine_protocol::Availability::Ready
+                    })
+                    .map(|p| p.remote_workspace_id.clone());
 
                 if let Some(cached_id) = cached_id {
                     tracing::info!(
@@ -4978,7 +5235,13 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
                             (data.remote_workspace_id, None, None)
                         }
                         Ok(other) => {
-                            if matches!(request.startup, Some(TerminalStartup::AgentResume { .. } | TerminalStartup::AgentContinue { .. })) {
+                            if matches!(
+                                request.startup,
+                                Some(
+                                    TerminalStartup::AgentResume { .. }
+                                        | TerminalStartup::AgentContinue { .. }
+                                )
+                            ) {
                                 return Err(IpcError::internal("Remote resume workspace registration returned an unexpected response"));
                             }
                             tracing::warn!(
@@ -4989,8 +5252,18 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
                             (remote_workspace_id.clone(), None, None)
                         }
                         Err(e) => {
-                            if matches!(request.startup, Some(TerminalStartup::AgentResume { .. } | TerminalStartup::AgentContinue { .. })) {
-                                return Err(map_client_error(&e, Some(&host_id), Some(host.generation)));
+                            if matches!(
+                                request.startup,
+                                Some(
+                                    TerminalStartup::AgentResume { .. }
+                                        | TerminalStartup::AgentContinue { .. }
+                                )
+                            ) {
+                                return Err(map_client_error(
+                                    &e,
+                                    Some(&host_id),
+                                    Some(host.generation),
+                                ));
                             }
                             tracing::warn!(
                                 path = %cwd_path.display(),
@@ -5052,13 +5325,9 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
 
         let mut active_request_id = client_request_id.clone();
 
-        let mut op_resp = send_paired_create_session(
-            &daemon_client,
-            &host_id,
-            host.generation,
-            &create_request,
-        )
-        .await;
+        let mut op_resp =
+            send_paired_create_session(&daemon_client, &host_id, host.generation, &create_request)
+                .await;
 
         if let Err(ref e) = op_resp {
             if should_attempt_paired_workspace_recovery(
@@ -5241,7 +5510,10 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
             Err(e)
                 if matches!(
                     e.code.as_str(),
-                    "TIMEOUT" | "HOST_UNAVAILABLE" | "PAIRED_PROXY_UNAVAILABLE" | "PAIRED_HOST_INVALID_RESPONSE"
+                    "TIMEOUT"
+                        | "HOST_UNAVAILABLE"
+                        | "PAIRED_PROXY_UNAVAILABLE"
+                        | "PAIRED_HOST_INVALID_RESPONSE"
                 ) =>
             {
                 tracing::warn!(
@@ -5343,7 +5615,10 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
         // a field that must hold a millisecond epoch, so no comparison could ever succeed: the pane
         // failed the epoch fence on attach (`SESSION_NOT_FOUND`) and every recovery attempt reported
         // `staleTuple`, which the UI surfaced as the generic "Native terminal identity conflict".
-        let (incarnation, generation) = match daemon_client.describe_session(&proxy_session_id).await {
+        let (incarnation, generation) = match daemon_client
+            .describe_session(&proxy_session_id)
+            .await
+        {
             Ok(details) => (details.incarnation, details.generation),
             Err(error) => {
                 tracing::warn!(
@@ -5435,15 +5710,11 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
         let worktree_for_validation = worktree_manager.clone();
         let worktree_root_for_validation = worktree_root.clone();
         let cwd = match run_blocking(move || {
-            resolve_spawn_cwd(
-                requested_cwd,
-                worktree_root_for_validation,
-                |requested| {
-                    worktree_for_validation
-                        .canonical_allowed_path(requested)
-                        .map_err(IpcError::from)
-                },
-            )
+            resolve_spawn_cwd(requested_cwd, worktree_root_for_validation, |requested| {
+                worktree_for_validation
+                    .canonical_allowed_path(requested)
+                    .map_err(IpcError::from)
+            })
         })
         .await
         {
@@ -5492,7 +5763,19 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
             })
         });
         let spawn_result = match daemon_client
-            .spawn_terminal_with_startup(client_request_id, request.workspace_id, crate::daemon::session_service::SpawnOptions { worktree: request.worktree, cwd: Some(cwd.to_string_lossy().to_string()), cols, rows, shell: effective_shell }, request.startup, request.session_id)
+            .spawn_terminal_with_startup(
+                client_request_id,
+                request.workspace_id,
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: request.worktree,
+                    cwd: Some(cwd.to_string_lossy().to_string()),
+                    cols,
+                    rows,
+                    shell: effective_shell,
+                },
+                request.startup,
+                request.session_id,
+            )
             .await
         {
             Ok(result) => result,
@@ -5516,7 +5799,10 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
         host.mark_pending_startup(&session_id);
     }
     let control_only = managed_pump_control_only(&daemon_client, &session_id).await;
-    let attachment = match daemon_client.attach_stream(&session_id, None, control_only).await {
+    let attachment = match daemon_client
+        .attach_stream(&session_id, None, control_only)
+        .await
+    {
         Ok(attachment) => attachment,
         Err(err) => {
             #[cfg(feature = "native-terminal")]
@@ -5645,11 +5931,19 @@ pub async fn cmd_terminal_attach<R: Runtime>(
 ) -> Result<AttachTerminalResponse, IpcError> {
     if let Some(binding) = attach_tuple {
         if binding.backend_session_id != session_id || binding.incarnation.is_none() {
-            return Err(IpcError::new(IpcErrorCode::InvalidArgument, "Attach binding must identify the exact backend incarnation"));
+            return Err(IpcError::new(
+                IpcErrorCode::InvalidArgument,
+                "Attach binding must identify the exact backend incarnation",
+            ));
         }
-        let remaining = split_attempt.as_ref().map(|attempt| attempt.remaining_ms)
+        let remaining = split_attempt
+            .as_ref()
+            .map(|attempt| attempt.remaining_ms)
             .unwrap_or(crate::daemon::protocol::STAGE_ATTACH_OR_LISTENER_MAX_MS);
-        let deadline = split_stage_deadline(remaining, crate::daemon::protocol::STAGE_ATTACH_OR_LISTENER_MAX_MS)?;
+        let deadline = split_stage_deadline(
+            remaining,
+            crate::daemon::protocol::STAGE_ATTACH_OR_LISTENER_MAX_MS,
+        )?;
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         {
             if let Some(attempt) = split_attempt.as_ref() {
@@ -5670,22 +5964,48 @@ pub async fn cmd_terminal_attach<R: Runtime>(
         let description = if let Some(attempt) = &split_attempt {
             if attempt.frontend_session_id != binding.frontend_session_id
                 || attempt.generation != binding.attempt_generation
-            { return Err(IpcError::spawn_request_conflict("Attach attempt differs from durable pane binding")); }
-            match daemon_client.local_split_status_until(&attempt.identity, deadline).await? {
-                crate::daemon::protocol::SplitOperationResult::Created { session_id: owned, session, .. }
-                    if owned == session_id => *session,
-                _ => return Err(IpcError::new(IpcErrorCode::OperationOutcomeUnknown,
-                    "Attach requires a journal-confirmed creation for this request")),
+            {
+                return Err(IpcError::spawn_request_conflict(
+                    "Attach attempt differs from durable pane binding",
+                ));
+            }
+            match daemon_client
+                .local_split_status_until(&attempt.identity, deadline)
+                .await?
+            {
+                crate::daemon::protocol::SplitOperationResult::Created {
+                    session_id: owned,
+                    session,
+                    ..
+                } if owned == session_id => *session,
+                _ => {
+                    return Err(IpcError::new(
+                        IpcErrorCode::OperationOutcomeUnknown,
+                        "Attach requires a journal-confirmed creation for this request",
+                    ))
+                }
             }
         } else {
-            daemon_client.describe_session_bounded_until(&session_id, deadline).await?
+            daemon_client
+                .describe_session_bounded_until(&session_id, deadline)
+                .await?
         };
         if description.incarnation != binding.incarnation {
-            return Err(IpcError::spawn_request_conflict("Attach incarnation differs from authoritative owner"));
+            return Err(IpcError::spawn_request_conflict(
+                "Attach incarnation differs from authoritative owner",
+            ));
         }
         let control_only = managed_pump_control_only(&daemon_client, &session_id).await;
-        let attachment = daemon_client.attach_until(&session_id,
-            after_sequence.as_deref().and_then(|value| value.parse().ok()), deadline, control_only).await?;
+        let attachment = daemon_client
+            .attach_until(
+                &session_id,
+                after_sequence
+                    .as_deref()
+                    .and_then(|value| value.parse().ok()),
+                deadline,
+                control_only,
+            )
+            .await?;
         let mut authoritative = binding;
         // The served epoch is what this daemon's sequence space is keyed by, so it is what the
         // response reports. A paired binding, however, carries its target's epoch: that is the
@@ -5700,8 +6020,10 @@ pub async fn cmd_terminal_attach<R: Runtime>(
         // different (paired) epoch, which travels in `attach_tuple` instead.
         let served_epoch = attachment.epoch.to_string();
         let response = AttachTerminalResponse {
-            session_id: attachment.session_id.clone(), daemon_epoch: Some(served_epoch),
-            incarnation: description.incarnation, attach_tuple: Some(authoritative),
+            session_id: attachment.session_id.clone(),
+            daemon_epoch: Some(served_epoch),
+            incarnation: description.incarnation,
+            attach_tuple: Some(authoritative),
             history_start_sequence: attachment.start_sequence.map(|value| value.to_string()),
             history_end_sequence: attachment.end_sequence.map(|value| value.to_string()),
             history: STANDARD.encode(&attachment.history),
@@ -5711,7 +6033,13 @@ pub async fn cmd_terminal_attach<R: Runtime>(
             }),
         };
         let token = reserve_managed_pump(&session_id);
-        start_managed_pump_token(session_id.clone(), app.clone(), attachment, token, control_only);
+        start_managed_pump_token(
+            session_id.clone(),
+            app.clone(),
+            attachment,
+            token,
+            control_only,
+        );
         // An output listener registered while this attach was in flight finds the pump here.
         if let Err(error) = reconcile_managed_pump(&app, &daemon_client, &session_id).await {
             tracing::warn!(session_id = %session_id, code = ?error.code, "managed pump mode switch failed after attach");
@@ -5801,7 +6129,9 @@ async fn terminal_attach<R: Runtime>(
                 }
             }
             Ok(None) => {
-                let att = daemon_client.attach_stream(&session_id, after_seq, control_only).await?;
+                let att = daemon_client
+                    .attach_stream(&session_id, after_seq, control_only)
+                    .await?;
                 (att, session_id.clone())
             }
             Err(e)
@@ -5811,29 +6141,37 @@ async fn terminal_attach<R: Runtime>(
                 return Err(map_client_error(&e, None, None));
             }
             Err(_) => {
-                let att = daemon_client.attach_stream(&session_id, after_seq, control_only).await?;
+                let att = daemon_client
+                    .attach_stream(&session_id, after_seq, control_only)
+                    .await?;
                 (att, session_id.clone())
             }
         }
     } else {
-        let att = daemon_client.attach_stream(&session_id, after_seq, control_only).await?;
+        let att = daemon_client
+            .attach_stream(&session_id, after_seq, control_only)
+            .await?;
         (att, session_id.clone())
     };
 
     #[cfg(feature = "native-terminal")]
-    let binding = app.try_state::<crate::native_terminal::surface_host::NativeTerminalSurfaceHostState>()
+    let binding = app
+        .try_state::<crate::native_terminal::surface_host::NativeTerminalSurfaceHostState>()
         .and_then(|state| state.session_attach_tuple(&target_session_id));
     #[cfg(not(feature = "native-terminal"))]
     let binding: Option<crate::daemon::protocol::PaneAttachTuple> = None;
     let Some(mut binding) = binding else {
         attachment.stream_task.abort();
         return Err(IpcError::unsupported_capability(
-            "Attach requires the persisted seven-field pane binding; pass attachTuple"));
+            "Attach requires the persisted seven-field pane binding; pass attachTuple",
+        ));
     };
     let description = daemon_client.describe_session(&target_session_id).await?;
     if description.incarnation.is_none() || description.incarnation != binding.incarnation {
         attachment.stream_task.abort();
-        return Err(IpcError::spawn_request_conflict("Attach binding incarnation cannot be proven"));
+        return Err(IpcError::spawn_request_conflict(
+            "Attach binding incarnation cannot be proven",
+        ));
     }
     binding.daemon_epoch = if crate::terminal::paired_runtime::Runtime::owns(&target_session_id) {
         binding.daemon_epoch
@@ -5858,7 +6196,13 @@ async fn terminal_attach<R: Runtime>(
         stop_managed_pump(&session_id);
     }
     let pump_token = reserve_managed_pump(&target_session_id);
-    start_managed_pump_token(target_session_id.clone(), app.clone(), attachment, pump_token, control_only);
+    start_managed_pump_token(
+        target_session_id.clone(),
+        app.clone(),
+        attachment,
+        pump_token,
+        control_only,
+    );
     if let Err(error) = reconcile_managed_pump(&app, &daemon_client, &target_session_id).await {
         tracing::warn!(session_id = %target_session_id, code = ?error.code, "managed pump mode switch failed after attach");
     }
@@ -6041,13 +6385,17 @@ pub async fn cmd_terminal_write(
     data: String,
 ) -> Result<(), IpcError> {
     #[cfg(feature = "local-split-qa")]
-    let mutation_id = crate::native_terminal::surface_host::record_gui_terminal_input_request(&session_id, &data);
+    let mutation_id =
+        crate::native_terminal::surface_host::record_gui_terminal_input_request(&session_id, &data);
     let result = daemon_client
         .write_terminal(&session_id, data.into_bytes())
         .await;
     #[cfg(feature = "local-split-qa")]
     if result.is_ok() {
-        crate::native_terminal::surface_host::record_gui_terminal_write_delivery(&session_id, &mutation_id);
+        crate::native_terminal::surface_host::record_gui_terminal_write_delivery(
+            &session_id,
+            &mutation_id,
+        );
     }
     result
 }
@@ -6072,13 +6420,17 @@ pub async fn cmd_terminal_remote_write(
     data: String,
 ) -> Result<(), IpcError> {
     #[cfg(feature = "local-split-qa")]
-    let mutation_id = crate::native_terminal::surface_host::record_gui_terminal_input_request(&session_id, &data);
+    let mutation_id =
+        crate::native_terminal::surface_host::record_gui_terminal_input_request(&session_id, &data);
     let result = daemon_client
         .write_terminal_at_generation(&session_id, Some(generation), data.into_bytes())
         .await;
     #[cfg(feature = "local-split-qa")]
     if result.is_ok() {
-        crate::native_terminal::surface_host::record_gui_terminal_write_delivery(&session_id, &mutation_id);
+        crate::native_terminal::surface_host::record_gui_terminal_write_delivery(
+            &session_id,
+            &mutation_id,
+        );
     }
     result
 }
@@ -6198,13 +6550,16 @@ pub async fn cmd_terminal_list(
 ) -> Result<Vec<TerminalSessionSummary>, IpcError> {
     use futures_util::stream::{self, StreamExt};
     if let Some(entries) = daemon_client.list_session_summaries().await? {
-        return Ok(entries.into_iter().map(|entry| TerminalSessionSummary {
-            session_id: entry.session_id,
-            worktree_path: entry.cwd.map(PathBuf::from),
-            running: entry.running,
-            daemon_epoch: entry.daemon_epoch,
-            incarnation: entry.incarnation,
-        }).collect());
+        return Ok(entries
+            .into_iter()
+            .map(|entry| TerminalSessionSummary {
+                session_id: entry.session_id,
+                worktree_path: entry.cwd.map(PathBuf::from),
+                running: entry.running,
+                daemon_epoch: entry.daemon_epoch,
+                incarnation: entry.incarnation,
+            })
+            .collect());
     }
     const DESCRIBE_CONCURRENCY: usize = 8;
     let session_ids = daemon_client.list_sessions().await?;
@@ -6292,13 +6647,20 @@ mod tests {
             provider_session: serde_json::from_value(serde_json::json!({
                 "key": "session_id", "id": "conversation-original", "launcher": "mhc",
                 "transcriptPath": "/desktop/session.jsonl"
-            })).unwrap(),
+            }))
+            .unwrap(),
         };
-        let crate::remote::machine_protocol::Startup::AgentResume { provider_session, .. } = paired_resume_startup(Some(&startup)) else {
+        let crate::remote::machine_protocol::Startup::AgentResume {
+            provider_session, ..
+        } = paired_resume_startup(Some(&startup))
+        else {
             panic!("agent startup must not become a shell");
         };
         assert_eq!(provider_session.id, "conversation-original");
-        assert_eq!(provider_session.launcher, Some(crate::daemon::protocol::AgentLauncher::Mhc));
+        assert_eq!(
+            provider_session.launcher,
+            Some(crate::daemon::protocol::AgentLauncher::Mhc)
+        );
         assert!(provider_session.transcript_path.is_none());
     }
 
@@ -6322,9 +6684,16 @@ mod tests {
         let old = reserve_managed_pump(&session);
         let current = reserve_managed_pump(&session);
         stop_managed_pump_token(&session, old);
-        assert_eq!(PUMP_BINDINGS.lock().as_ref().unwrap().get(&session), Some(&current));
+        assert_eq!(
+            PUMP_BINDINGS.lock().as_ref().unwrap().get(&session),
+            Some(&current)
+        );
         stop_managed_pump_token(&session, current);
-        assert!(!PUMP_BINDINGS.lock().as_ref().unwrap().contains_key(&session));
+        assert!(!PUMP_BINDINGS
+            .lock()
+            .as_ref()
+            .unwrap()
+            .contains_key(&session));
     }
 
     #[test]
@@ -6339,19 +6708,27 @@ mod tests {
         let missing = IpcError::new(IpcErrorCode::SessionNotFound, "Session 'source' not found");
         assert_eq!(inherited_split_cwd(Err(missing)).unwrap(), None);
         let transport = IpcError::new(IpcErrorCode::SpawnAttemptTimeout, "timed out");
-        assert_eq!(inherited_split_cwd(Err(transport)).unwrap_err().code, IpcErrorCode::SpawnAttemptTimeout);
+        assert_eq!(
+            inherited_split_cwd(Err(transport)).unwrap_err().code,
+            IpcErrorCode::SpawnAttemptTimeout
+        );
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn spawn_command_sends_requested_dimensions_to_daemon() {
         use crate::daemon::protocol::{DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION};
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tauri::Manager;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
-        assert!(std::process::Command::new("git").args(["init", "--quiet"]).arg(&repo).status().unwrap().success());
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success());
         let registry = WorkspaceRegistry::new();
         registry.register("geometry-command", &repo).unwrap();
         let socket = root.path().join("geometry.sock");
@@ -6360,58 +6737,88 @@ mod tests {
         let peer = tokio::spawn(async move {
             let mut size_tx = Some(size_tx);
             for _ in 0..2 {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (read, mut write) = stream.into_split();
-            let mut lines = BufReader::new(read).lines();
-            while let Some(line) = lines.next_line().await.unwrap() {
-                let request: DaemonRequest = serde_json::from_str(&line).unwrap();
-                let registered = matches!(&request, DaemonRequest::RegisterWorkspace { .. });
-                let response = match request {
-                    DaemonRequest::Handshake { .. } => DaemonResponse::HandshakeOk {
-                        version: DAEMON_PROTOCOL_VERSION, pid: std::process::id(), epoch: 1,
-                        binary_path: None, binary_mtime_ms: None, daemon_version: None,
-                        capabilities: Vec::new(), admission_time_unix_ms: None,
-                    },
-                    DaemonRequest::RegisterWorkspace { .. } => DaemonResponse::RegisterWorkspaceOk,
-                    DaemonRequest::Spawn { cols, rows, .. } => {
-                        size_tx.take().unwrap().send((cols, rows)).unwrap();
-                        DaemonResponse::Error {
-                            code: Some("INVALID_VALUE".into()),
-                            message: "fixture stops after observing spawn".into(), details: None,
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    let request: DaemonRequest = serde_json::from_str(&line).unwrap();
+                    let registered = matches!(&request, DaemonRequest::RegisterWorkspace { .. });
+                    let response = match request {
+                        DaemonRequest::Handshake { .. } => DaemonResponse::HandshakeOk {
+                            version: DAEMON_PROTOCOL_VERSION,
+                            pid: std::process::id(),
+                            epoch: 1,
+                            binary_path: None,
+                            binary_mtime_ms: None,
+                            daemon_version: None,
+                            capabilities: Vec::new(),
+                            admission_time_unix_ms: None,
+                        },
+                        DaemonRequest::RegisterWorkspace { .. } => {
+                            DaemonResponse::RegisterWorkspaceOk
                         }
+                        DaemonRequest::Spawn { cols, rows, .. } => {
+                            size_tx.take().unwrap().send((cols, rows)).unwrap();
+                            DaemonResponse::Error {
+                                code: Some("INVALID_VALUE".into()),
+                                message: "fixture stops after observing spawn".into(),
+                                details: None,
+                            }
+                        }
+                        other => panic!("unexpected geometry command request: {other:?}"),
+                    };
+                    write
+                        .write_all(
+                            format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    if registered || size_tx.is_none() {
+                        break;
                     }
-                    other => panic!("unexpected geometry command request: {other:?}"),
-                };
-                write.write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes()).await.unwrap();
-                if registered || size_tx.is_none() { break; }
-            }
+                }
             }
         });
         let app = tauri::test::mock_builder()
             .manage(Arc::new(DaemonClient::new_with_socket(socket)))
             .manage(registry)
-            .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
         let request = serde_json::from_value(serde_json::json!({
             "workspaceId": "geometry-command", "worktree": null,
             "cols": 132, "rows": 40, "shell": "/bin/sh",
-        })).unwrap();
+        }))
+        .unwrap();
         let outcome = tokio::time::timeout(Duration::from_secs(10), async {
-            let response = cmd_terminal_spawn(app.handle().clone(), app.state(), app.state(), request).await;
+            let response =
+                cmd_terminal_spawn(app.handle().clone(), app.state(), app.state(), request).await;
             let size = size_rx.await.unwrap();
             (response, size)
-        }).await;
+        })
+        .await;
         peer.abort();
         let _ = peer.await;
         let (response, size) = outcome.expect("spawn command reaches private daemon");
-        assert!(response.is_err(), "fixture deliberately refuses after observing spawn");
+        assert!(
+            response.is_err(),
+            "fixture deliberately refuses after observing spawn"
+        );
         assert_eq!(size, (132, 40));
     }
 
     fn spawn_size_from_wire(json: serde_json::Value) -> (u16, u16) {
         let request: SpawnTerminalRequest = serde_json::from_value(json).unwrap();
         (
-            spawn_dimension(request.cols, DEFAULT_SPAWN_COLS, crate::terminal::protocol_dto::MAX_RESIZE_COLS),
-            spawn_dimension(request.rows, DEFAULT_SPAWN_ROWS, crate::terminal::protocol_dto::MAX_RESIZE_ROWS),
+            spawn_dimension(
+                request.cols,
+                DEFAULT_SPAWN_COLS,
+                crate::terminal::protocol_dto::MAX_RESIZE_COLS,
+            ),
+            spawn_dimension(
+                request.rows,
+                DEFAULT_SPAWN_ROWS,
+                crate::terminal::protocol_dto::MAX_RESIZE_ROWS,
+            ),
         )
     }
 
@@ -6426,11 +6833,19 @@ mod tests {
         };
         assert_eq!(spawn_size_from_wire(with(132.into(), 40.into())), (132, 40));
         assert_eq!(spawn_size_from_wire(base.clone()), (80, 24));
-        assert_eq!(spawn_size_from_wire(with(serde_json::Value::Null, serde_json::Value::Null)), (80, 24));
+        assert_eq!(
+            spawn_size_from_wire(with(serde_json::Value::Null, serde_json::Value::Null)),
+            (80, 24)
+        );
         assert_eq!(spawn_size_from_wire(with(0.into(), 0.into())), (80, 24));
-        assert_eq!(spawn_size_from_wire(with(1001.into(), 1001.into())), (80, 24));
+        assert_eq!(
+            spawn_size_from_wire(with(1001.into(), 1001.into())),
+            (80, 24)
+        );
         assert_eq!(spawn_size_from_wire(with(1000.into(), 1.into())), (1000, 1));
-        assert!(serde_json::from_value::<SpawnTerminalRequest>(with((-1).into(), 40.into())).is_err());
+        assert!(
+            serde_json::from_value::<SpawnTerminalRequest>(with((-1).into(), 40.into())).is_err()
+        );
     }
 
     #[cfg(unix)]
@@ -6449,7 +6864,8 @@ mod tests {
                 bytes.extend_from_slice(&chunk);
             }
             bytes
-        }).await;
+        })
+        .await;
         if manager.has_session(&session_id) {
             manager.close_session(&session_id).await.unwrap();
         }
@@ -6465,7 +6881,10 @@ mod tests {
         let expected =
             crate::native_terminal::renderer::font_manager::derived_cell_metrics_for_scale(2.0);
         let response = terminal_cell_metrics_for_scale(2.0);
-        assert_eq!((response.width_px, response.height_px), (expected.width_px, expected.height_px));
+        assert_eq!(
+            (response.width_px, response.height_px),
+            (expected.width_px, expected.height_px)
+        );
         assert!(response.width_px > 0 && response.height_px > 0);
         let json = serde_json::to_value(response).unwrap();
         assert_eq!(json["widthPx"], expected.width_px);
@@ -6474,7 +6893,10 @@ mod tests {
 
     #[tokio::test]
     async fn owner_identity_terminal_list_preserves_owner_and_unknown_legacy() {
-        use crate::daemon::protocol::{DaemonRequest, DaemonResponse, DaemonSessionDetails, SessionSummaryEntry, DAEMON_PROTOCOL_VERSION, LIST_SESSION_SUMMARIES_CAPABILITY};
+        use crate::daemon::protocol::{
+            DaemonRequest, DaemonResponse, DaemonSessionDetails, SessionSummaryEntry,
+            DAEMON_PROTOCOL_VERSION, LIST_SESSION_SUMMARIES_CAPABILITY,
+        };
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         for batched in [false, true] {
             let root = tempfile::tempdir().unwrap();
@@ -6488,7 +6910,11 @@ mod tests {
                 // The daemon publishes daemon.token beside its port, and a client bound to this
                 // endpoint presents the token found beside it (read_transport_token_for). This fake
                 // daemon does not check it, but without one the client refuses the pair as stale.
-                std::fs::write(path.with_file_name("daemon.token"), "fixture-transport-token").unwrap();
+                std::fs::write(
+                    path.with_file_name("daemon.token"),
+                    "fixture-transport-token",
+                )
+                .unwrap();
                 listener
             };
             let peer = tokio::spawn(async move {
@@ -6496,68 +6922,127 @@ mod tests {
                 let (read, mut write) = stream.into_split();
                 let mut lines = BufReader::new(read).lines();
                 for step in 0..if batched { 2 } else { 4 } {
-                    let request: DaemonRequest = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-                    let mut details = DaemonSessionDetails::new(crate::daemon::protocol::DaemonSessionDetailsParams {
-                        session_id: "owned".into(),
-                        workspace_id: None,
-                        worktree: None,
-                        cwd: None,
-                        cols: 80,
-                        rows: 24,
-                        running: true,
-                        start_sequence: None,
-                        end_sequence: None,
-                        last_output_age_ms: None,
-                        suspended: false,
-                    });
+                    let request: DaemonRequest =
+                        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    let mut details = DaemonSessionDetails::new(
+                        crate::daemon::protocol::DaemonSessionDetailsParams {
+                            session_id: "owned".into(),
+                            workspace_id: None,
+                            worktree: None,
+                            cwd: None,
+                            cols: 80,
+                            rows: 24,
+                            running: true,
+                            start_sequence: None,
+                            end_sequence: None,
+                            last_output_age_ms: None,
+                            suspended: false,
+                        },
+                    );
                     details.incarnation = Some("owner-incarnation".into());
                     let response = match (step, request) {
                         (0, DaemonRequest::Handshake { .. }) => DaemonResponse::HandshakeOk {
-                            version: DAEMON_PROTOCOL_VERSION, pid: std::process::id(), epoch: 41,
-                            binary_path: None, binary_mtime_ms: None, daemon_version: None,
-                            capabilities: if batched { vec![LIST_SESSION_SUMMARIES_CAPABILITY.into()] } else { Vec::new() }, admission_time_unix_ms: None,
+                            version: DAEMON_PROTOCOL_VERSION,
+                            pid: std::process::id(),
+                            epoch: 41,
+                            binary_path: None,
+                            binary_mtime_ms: None,
+                            daemon_version: None,
+                            capabilities: if batched {
+                                vec![LIST_SESSION_SUMMARIES_CAPABILITY.into()]
+                            } else {
+                                Vec::new()
+                            },
+                            admission_time_unix_ms: None,
                         },
-                        (1, DaemonRequest::ListSessionSummaries) if batched => DaemonResponse::ListSessionSummariesOk {
-                            epoch: 41, sessions: vec![
-                                SessionSummaryEntry {
-                                    session_id: "owned".into(), cwd: Some("/workspace".into()), running: true,
-                                    daemon_epoch: Some("9007199254740993".into()), incarnation: Some("owner-incarnation".into()),
-                                },
-                                SessionSummaryEntry {
-                                    session_id: "legacy".into(), cwd: None, running: false,
-                                    daemon_epoch: None, incarnation: Some("legacy-incarnation".into()),
-                                },
-                            ],
-                        },
+                        (1, DaemonRequest::ListSessionSummaries) if batched => {
+                            DaemonResponse::ListSessionSummariesOk {
+                                epoch: 41,
+                                sessions: vec![
+                                    SessionSummaryEntry {
+                                        session_id: "owned".into(),
+                                        cwd: Some("/workspace".into()),
+                                        running: true,
+                                        daemon_epoch: Some("9007199254740993".into()),
+                                        incarnation: Some("owner-incarnation".into()),
+                                    },
+                                    SessionSummaryEntry {
+                                        session_id: "legacy".into(),
+                                        cwd: None,
+                                        running: false,
+                                        daemon_epoch: None,
+                                        incarnation: Some("legacy-incarnation".into()),
+                                    },
+                                ],
+                            }
+                        }
                         (1, DaemonRequest::ListSessions) => DaemonResponse::ListSessionsOk {
-                            epoch: 41, sessions: vec!["owned".into(), "legacy".into()],
+                            epoch: 41,
+                            sessions: vec!["owned".into(), "legacy".into()],
                         },
-                        (2, DaemonRequest::DescribeSession { session_id }) if session_id == "owned" =>
-                            DaemonResponse::DescribeSessionOk { session: details,
-                                daemon_epoch: Some("9007199254740993".into()) },
-                        (3, DaemonRequest::DescribeSession { session_id }) if session_id == "legacy" => {
+                        (2, DaemonRequest::DescribeSession { session_id })
+                            if session_id == "owned" =>
+                        {
+                            DaemonResponse::DescribeSessionOk {
+                                session: details,
+                                daemon_epoch: Some("9007199254740993".into()),
+                            }
+                        }
+                        (3, DaemonRequest::DescribeSession { session_id })
+                            if session_id == "legacy" =>
+                        {
                             details.session_id = session_id;
                             details.incarnation = Some("legacy-incarnation".into());
-                            DaemonResponse::DescribeSessionOk { session: details, daemon_epoch: None }
+                            DaemonResponse::DescribeSessionOk {
+                                session: details,
+                                daemon_epoch: None,
+                            }
                         }
                         other => panic!("unexpected exchange: {other:?}"),
                     };
-                    write.write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes()).await.unwrap();
+                    write
+                        .write_all(
+                            format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes(),
+                        )
+                        .await
+                        .unwrap();
                 }
             });
-            let app = tauri::test::mock_builder().manage(Arc::new(DaemonClient::new_with_socket(path)))
-                .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
-            let summaries = tokio::time::timeout(Duration::from_secs(10),
-                cmd_terminal_list(app.state::<Arc<DaemonClient>>())).await.unwrap().unwrap();
-            assert_eq!(summaries[0].daemon_epoch.as_deref(), Some("9007199254740993"));
-            assert_eq!(summaries[0].incarnation.as_deref(), Some("owner-incarnation"));
+            let app = tauri::test::mock_builder()
+                .manage(Arc::new(DaemonClient::new_with_socket(path)))
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap();
+            let summaries = tokio::time::timeout(
+                Duration::from_secs(10),
+                cmd_terminal_list(app.state::<Arc<DaemonClient>>()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                summaries[0].daemon_epoch.as_deref(),
+                Some("9007199254740993")
+            );
+            assert_eq!(
+                summaries[0].incarnation.as_deref(),
+                Some("owner-incarnation")
+            );
             assert_eq!(summaries[1].daemon_epoch, None);
-            assert_eq!(summaries[1].incarnation.as_deref(), Some("legacy-incarnation"));
-            assert_eq!(serde_json::to_value(&summaries).unwrap()[0]["daemonEpoch"], "9007199254740993");
+            assert_eq!(
+                summaries[1].incarnation.as_deref(),
+                Some("legacy-incarnation")
+            );
+            assert_eq!(
+                serde_json::to_value(&summaries).unwrap()[0]["daemonEpoch"],
+                "9007199254740993"
+            );
             assert_eq!(summaries[0].session_id, "owned");
             assert!(summaries[0].running);
             if batched {
-                assert_eq!(summaries[0].worktree_path, Some(PathBuf::from("/workspace")));
+                assert_eq!(
+                    summaries[0].worktree_path,
+                    Some(PathBuf::from("/workspace"))
+                );
                 assert!(!summaries[1].running);
                 assert_eq!(summaries[1].worktree_path, None);
             }
@@ -6605,7 +7090,10 @@ mod tests {
         for (i, entry) in entries.iter().enumerate() {
             assert_eq!(entry.index, i);
             assert!(entry.session_id.is_none());
-            let err = entry.error.as_deref().expect("each invalid entry reports its own error");
+            let err = entry
+                .error
+                .as_deref()
+                .expect("each invalid entry reports its own error");
             if i % 2 == 0 {
                 assert_eq!(err, "Create-only requires preparedLocalSplit");
             } else {
@@ -6623,25 +7111,61 @@ mod tests {
         let old = reserve_managed_pump(&session);
         let current = reserve_managed_pump(&session);
         let app = tauri::test::mock_builder()
-            .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
         let (sender, messages) = tokio::sync::mpsc::channel(1);
         let stream_task = tokio::spawn(std::future::pending::<()>());
         let closed = sender.closed();
         tokio::pin!(closed);
-        start_managed_pump_token(session.clone(), app.handle().clone(), DaemonAttachment {
-            session_id: session.clone(), epoch: 1, start_sequence: None, end_sequence: None,
-            gap: None, history: bytes::Bytes::new(), history_segments: Vec::new(),
-            pty_cols: None, pty_rows: None, remote_generation: None, messages, stream_task,
-        }, current, true);
+        start_managed_pump_token(
+            session.clone(),
+            app.handle().clone(),
+            DaemonAttachment {
+                session_id: session.clone(),
+                epoch: 1,
+                start_sequence: None,
+                end_sequence: None,
+                gap: None,
+                history: bytes::Bytes::new(),
+                history_segments: Vec::new(),
+                pty_cols: None,
+                pty_rows: None,
+                remote_generation: None,
+                messages,
+                stream_task,
+            },
+            current,
+            true,
+        );
         stop_managed_pump_token(&session, old);
-        assert_eq!(PUMP_BINDINGS.lock().as_ref().unwrap().get(&session), Some(&current));
-        assert_eq!(ACTIVE_PUMPS.lock().as_ref().unwrap().get(&session).unwrap().token, current);
+        assert_eq!(
+            PUMP_BINDINGS.lock().as_ref().unwrap().get(&session),
+            Some(&current)
+        );
+        assert_eq!(
+            ACTIVE_PUMPS
+                .lock()
+                .as_ref()
+                .unwrap()
+                .get(&session)
+                .unwrap()
+                .token,
+            current
+        );
         assert!(
-            ACTIVE_PUMPS.lock().as_ref().unwrap().get(&session).unwrap().control_only,
+            ACTIVE_PUMPS
+                .lock()
+                .as_ref()
+                .unwrap()
+                .get(&session)
+                .unwrap()
+                .control_only,
             "a stale teardown must leave the current pump's control-only mode intact"
         );
         stop_managed_pump_token(&session, current);
-        tokio::time::timeout(Duration::from_secs(1), closed).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), closed)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -6650,19 +7174,43 @@ mod tests {
         let old = reserve_managed_pump(&session);
         let current = reserve_managed_pump(&session);
         let app = tauri::test::mock_builder()
-            .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
         let (sender, messages) = tokio::sync::mpsc::channel(1);
         let stream_task = tokio::spawn(std::future::pending::<()>());
         let closed = sender.closed();
         tokio::pin!(closed);
-        start_managed_pump_token(session.clone(), app.handle().clone(), DaemonAttachment {
-            session_id: session.clone(), epoch: 1, start_sequence: None, end_sequence: None,
-            gap: None, history: bytes::Bytes::new(), history_segments: Vec::new(),
-            pty_cols: None, pty_rows: None, remote_generation: None, messages, stream_task,
-        }, old, true);
-        tokio::time::timeout(Duration::from_secs(1), closed).await.unwrap();
-        assert_eq!(PUMP_BINDINGS.lock().as_ref().unwrap().get(&session), Some(&current));
-        assert!(!ACTIVE_PUMPS.lock().as_ref().is_some_and(|map| map.contains_key(&session)));
+        start_managed_pump_token(
+            session.clone(),
+            app.handle().clone(),
+            DaemonAttachment {
+                session_id: session.clone(),
+                epoch: 1,
+                start_sequence: None,
+                end_sequence: None,
+                gap: None,
+                history: bytes::Bytes::new(),
+                history_segments: Vec::new(),
+                pty_cols: None,
+                pty_rows: None,
+                remote_generation: None,
+                messages,
+                stream_task,
+            },
+            old,
+            true,
+        );
+        tokio::time::timeout(Duration::from_secs(1), closed)
+            .await
+            .unwrap();
+        assert_eq!(
+            PUMP_BINDINGS.lock().as_ref().unwrap().get(&session),
+            Some(&current)
+        );
+        assert!(!ACTIVE_PUMPS
+            .lock()
+            .as_ref()
+            .is_some_and(|map| map.contains_key(&session)));
         stop_managed_pump_token(&session, current);
     }
 
@@ -6685,7 +7233,11 @@ mod tests {
             // The daemon publishes daemon.token beside its port, and a client bound to this
             // endpoint presents the token found beside it (read_transport_token_for). This fake
             // daemon does not check it, but without one the client refuses the pair as stale.
-            std::fs::write(path.with_file_name("daemon.token"), "fixture-transport-token").unwrap();
+            std::fs::write(
+                path.with_file_name("daemon.token"),
+                "fixture-transport-token",
+            )
+            .unwrap();
             listener
         };
 
@@ -6717,19 +7269,21 @@ mod tests {
                     (1, crate::daemon::protocol::DaemonRequest::DescribeSession { session_id })
                         if session_id == session_for_peer =>
                     {
-                        let mut details = crate::daemon::protocol::DaemonSessionDetails::new(crate::daemon::protocol::DaemonSessionDetailsParams {
-                            session_id: session_for_peer.clone(),
-                            workspace_id: None,
-                            worktree: None,
-                            cwd: None,
-                            cols: 80,
-                            rows: 24,
-                            running: true,
-                            start_sequence: None,
-                            end_sequence: None,
-                            last_output_age_ms: None,
-                            suspended: false,
-                        });
+                        let mut details = crate::daemon::protocol::DaemonSessionDetails::new(
+                            crate::daemon::protocol::DaemonSessionDetailsParams {
+                                session_id: session_for_peer.clone(),
+                                workspace_id: None,
+                                worktree: None,
+                                cwd: None,
+                                cols: 80,
+                                rows: 24,
+                                running: true,
+                                start_sequence: None,
+                                end_sequence: None,
+                                last_output_age_ms: None,
+                                suspended: false,
+                            },
+                        );
                         details.incarnation = Some("daemon-incarnation-mismatch".into());
                         crate::daemon::protocol::DaemonResponse::DescribeSessionOk {
                             session: details,
@@ -6803,18 +7357,28 @@ mod tests {
         assert_eq!(err.code, IpcErrorCode::SpawnRequestConflict);
 
         assert_eq!(
-            PUMP_BINDINGS.lock().as_ref().and_then(|m| m.get(&session)).copied(),
+            PUMP_BINDINGS
+                .lock()
+                .as_ref()
+                .and_then(|m| m.get(&session))
+                .copied(),
             Some(initial_token),
             "existing pump binding must remain active on attach failure"
         );
         assert_eq!(
-            ACTIVE_PUMPS.lock().as_ref().and_then(|m| m.get(&session)).map(|p| p.token),
+            ACTIVE_PUMPS
+                .lock()
+                .as_ref()
+                .and_then(|m| m.get(&session))
+                .map(|p| p.token),
             Some(initial_token),
             "existing pump in ACTIVE_PUMPS must not be aborted on attach failure"
         );
 
         stop_managed_pump_token(&session, initial_token);
-        tokio::time::timeout(Duration::from_secs(1), closed).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), closed)
+            .await
+            .unwrap();
         peer.await.unwrap();
     }
 
@@ -6852,10 +7416,17 @@ mod tests {
         );
 
         assert_eq!(
-            PUMP_BINDINGS.lock().as_ref().and_then(|m| m.get(&session)).copied(),
+            PUMP_BINDINGS
+                .lock()
+                .as_ref()
+                .and_then(|m| m.get(&session))
+                .copied(),
             Some(token)
         );
-        assert!(ACTIVE_PUMPS.lock().as_ref().is_some_and(|m| m.contains_key(&session)));
+        assert!(ACTIVE_PUMPS
+            .lock()
+            .as_ref()
+            .is_some_and(|m| m.contains_key(&session)));
 
         sender
             .send(DaemonStreamMessage::Exit {
@@ -6866,7 +7437,9 @@ mod tests {
             .await
             .unwrap();
 
-        tokio::time::timeout(Duration::from_secs(1), closed).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), closed)
+            .await
+            .unwrap();
 
         assert!(
             !PUMP_BINDINGS
@@ -6937,7 +7510,10 @@ mod tests {
             .expect("exit lifecycle event")
             .expect("lifecycle channel open");
         assert_eq!(exited.state, TerminalLifecycleState::Exited);
-        assert_eq!(exited.incarnation.as_deref(), Some("incarnation-under-test"));
+        assert_eq!(
+            exited.incarnation.as_deref(),
+            Some("incarnation-under-test")
+        );
         assert_eq!(exited.daemon_epoch.as_deref(), Some("7"));
     }
 
@@ -6958,7 +7534,11 @@ mod tests {
             // The daemon publishes daemon.token beside its port, and a client bound to this
             // endpoint presents the token found beside it (read_transport_token_for). This fake
             // daemon does not check it, but without one the client refuses the pair as stale.
-            std::fs::write(path.with_file_name("daemon.token"), "fixture-transport-token").unwrap();
+            std::fs::write(
+                path.with_file_name("daemon.token"),
+                "fixture-transport-token",
+            )
+            .unwrap();
             listener
         };
         let client = Arc::new(DaemonClient::new_with_socket(path));
@@ -6981,11 +7561,21 @@ mod tests {
             // When the real IPC entry point attempts the reconnect attachment.
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(120),
-                cmd_terminal_attach(app.handle().clone(), app.state::<Arc<DaemonClient>>(),
-                    "qa-existing-session".into(), None, None, None),
-            ).await;
+                cmd_terminal_attach(
+                    app.handle().clone(),
+                    app.state::<Arc<DaemonClient>>(),
+                    "qa-existing-session".into(),
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .await;
             // Then the command itself must settle, not this test's safety bound.
-            assert!(result.is_ok(), "reconnect attach exceeded its bounded-error contract");
+            assert!(
+                result.is_ok(),
+                "reconnect attach exceeded its bounded-error contract"
+            );
             let error = result.unwrap().expect_err("attachment must fail");
             assert_eq!(error.code, IpcErrorCode::Timeout);
             assert_eq!(error.details.unwrap()["phase"], "attach");
@@ -7152,14 +7742,9 @@ mod tests {
             end_sequence: 500,
         };
 
-        let frame = encode_terminal_output_frame(
-            session_id,
-            history,
-            sequence,
-            daemon_epoch,
-            Some(gap),
-        )
-        .expect("frame should encode");
+        let frame =
+            encode_terminal_output_frame(session_id, history, sequence, daemon_epoch, Some(gap))
+                .expect("frame should encode");
 
         // Version 2
         assert_eq!(frame[0], 2);
@@ -7212,9 +7797,8 @@ mod tests {
         let sequence = Some(123u64);
         let daemon_epoch = Some(456u64);
 
-        let frame =
-            encode_terminal_output_frame(session_id, data, sequence, daemon_epoch, None)
-                .expect("frame should encode");
+        let frame = encode_terminal_output_frame(session_id, data, sequence, daemon_epoch, None)
+            .expect("frame should encode");
 
         // Version 1
         assert_eq!(frame[0], 1);
@@ -7239,7 +7823,10 @@ mod tests {
 
     #[test]
     fn relative_and_absent_cwds_fall_back_to_the_worktree_root() {
-        assert_eq!(select_requested_cwd(Some(PathBuf::from("relative/path"))), None);
+        assert_eq!(
+            select_requested_cwd(Some(PathBuf::from("relative/path"))),
+            None
+        );
         assert_eq!(
             select_requested_cwd(Some(PathBuf::from("/ferryx-absent-cwd-for-test"))),
             None
@@ -7251,12 +7838,16 @@ mod tests {
     #[test]
     fn session_cwd_text_accepts_posix_and_windows_absolute_paths() {
         assert!(is_plausible_session_cwd_text("/home/indo/project"));
-        assert!(is_plausible_session_cwd_text("C:\\Users\\sook\\work\\steam"));
+        assert!(is_plausible_session_cwd_text(
+            "C:\\Users\\sook\\work\\steam"
+        ));
         assert!(is_plausible_session_cwd_text("C:/Users/sook/work/steam"));
         assert!(is_plausible_session_cwd_text("\\\\host\\share"));
         assert!(!is_plausible_session_cwd_text(""));
         assert!(!is_plausible_session_cwd_text("relative/path"));
-        assert!(!is_plausible_session_cwd_text("cwd|rtd info error: No such file or directory"));
+        assert!(!is_plausible_session_cwd_text(
+            "cwd|rtd info error: No such file or directory"
+        ));
         assert!(!is_plausible_session_cwd_text("/tmp/with\nnewline"));
     }
 
@@ -7265,7 +7856,9 @@ mod tests {
         let root = PathBuf::from("/repo");
         let mut canonicalized = false;
         let resolved = resolve_spawn_cwd(
-            Some(PathBuf::from("cwd|rtd info error: No such file or directory")),
+            Some(PathBuf::from(
+                "cwd|rtd info error: No such file or directory",
+            )),
             root.clone(),
             |_| {
                 canonicalized = true;
@@ -7273,7 +7866,10 @@ mod tests {
             },
         );
         assert_eq!(resolved, Ok(root));
-        assert!(!canonicalized, "a discarded cwd must not reach canonicalization");
+        assert!(
+            !canonicalized,
+            "a discarded cwd must not reach canonicalization"
+        );
     }
 
     #[test]
@@ -7282,7 +7878,8 @@ mod tests {
         let inside = root.path().join("sub");
         std::fs::create_dir_all(&inside).expect("create sub dir");
         let canonical = std::fs::canonicalize(&inside).expect("canonicalize");
-        let resolved = resolve_spawn_cwd(Some(inside), canonical.clone(), |_| Ok(canonical.clone()));
+        let resolved =
+            resolve_spawn_cwd(Some(inside), canonical.clone(), |_| Ok(canonical.clone()));
         assert_eq!(resolved, Ok(canonical));
     }
 
@@ -7311,11 +7908,29 @@ mod tests {
         let external_unc = PathBuf::from(r"\\server\share\repo");
 
         // Common paths: no pre-flight Operation::Projects WAN RTT.
-        assert!(!paired_spawn_needs_preflight_projects(&repo_root, None, None));
-        assert!(!paired_spawn_needs_preflight_projects(&repo_root, Some(&repo_root), None));
-        assert!(!paired_spawn_needs_preflight_projects(&repo_root, Some(&subdir), None));
-        assert!(!paired_spawn_needs_preflight_projects(&repo_root, Some(&relative), None));
-        assert!(!paired_spawn_needs_preflight_projects(&repo_root, None, Some("feat-a")));
+        assert!(!paired_spawn_needs_preflight_projects(
+            &repo_root, None, None
+        ));
+        assert!(!paired_spawn_needs_preflight_projects(
+            &repo_root,
+            Some(&repo_root),
+            None
+        ));
+        assert!(!paired_spawn_needs_preflight_projects(
+            &repo_root,
+            Some(&subdir),
+            None
+        ));
+        assert!(!paired_spawn_needs_preflight_projects(
+            &repo_root,
+            Some(&relative),
+            None
+        ));
+        assert!(!paired_spawn_needs_preflight_projects(
+            &repo_root,
+            None,
+            Some("feat-a")
+        ));
         assert!(!paired_spawn_needs_preflight_projects(
             &repo_root,
             Some(&managed_wt),
@@ -7358,15 +7973,21 @@ mod tests {
             "NOT_FOUND",
         ] {
             assert!(
-                should_attempt_paired_workspace_recovery(false, &repo_root, &repo_root, false, code),
+                should_attempt_paired_workspace_recovery(
+                    false, &repo_root, &repo_root, false, code
+                ),
                 "expected lazy recovery for {code}"
             );
             assert!(
-                !should_attempt_paired_workspace_recovery(true, &repo_root, &repo_root, false, code),
+                !should_attempt_paired_workspace_recovery(
+                    true, &repo_root, &repo_root, false, code
+                ),
                 "must not refetch projects when already fetched for {code}"
             );
             assert!(
-                !should_attempt_paired_workspace_recovery(false, &repo_root, &repo_root, true, code),
+                !should_attempt_paired_workspace_recovery(
+                    false, &repo_root, &repo_root, true, code
+                ),
                 "must not recover on ambiguous error {code}"
             );
             assert!(
@@ -7393,7 +8014,9 @@ mod tests {
             "CAPACITY_EXCEEDED",
         ] {
             assert!(
-                !should_attempt_paired_workspace_recovery(false, &repo_root, &repo_root, false, code),
+                !should_attempt_paired_workspace_recovery(
+                    false, &repo_root, &repo_root, false, code
+                ),
                 "unexpected lazy recovery for {code}"
             );
         }
@@ -7436,10 +8059,7 @@ mod tests {
             Some(None)
         );
         assert_eq!(
-            strip_paired_remote_prefix(
-                r"C:\Users\sook\ferryx\src-tauri",
-                r"C:\Users\sook\ferryx"
-            ),
+            strip_paired_remote_prefix(r"C:\Users\sook\ferryx\src-tauri", r"C:\Users\sook\ferryx"),
             Some(Some("src-tauri".to_string()))
         );
         assert_eq!(
@@ -7469,10 +8089,7 @@ mod tests {
             None
         );
         assert_eq!(
-            strip_paired_remote_prefix(
-                r"D:\Users\sook\ferryx\src-tauri",
-                r"C:\Users\sook\ferryx"
-            ),
+            strip_paired_remote_prefix(r"D:\Users\sook\ferryx\src-tauri", r"C:\Users\sook\ferryx"),
             None
         );
 
@@ -7498,10 +8115,7 @@ mod tests {
             Some(Some("src-tauri".to_string()))
         );
         assert_eq!(
-            strip_paired_remote_prefix(
-                r"\\server\share\ferryx-other",
-                r"\\server\share\ferryx"
-            ),
+            strip_paired_remote_prefix(r"\\server\share\ferryx-other", r"\\server\share\ferryx"),
             None
         );
 

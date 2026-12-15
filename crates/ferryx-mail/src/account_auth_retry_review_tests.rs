@@ -48,7 +48,8 @@ fn seed_oauth2_account(
     .unwrap();
 
     store_encrypted_credential(conn, key, account_id, "oauth2_access_token", access_token).unwrap();
-    store_encrypted_credential(conn, key, account_id, "oauth2_refresh_token", refresh_token).unwrap();
+    store_encrypted_credential(conn, key, account_id, "oauth2_refresh_token", refresh_token)
+        .unwrap();
 }
 
 fn spawn_mock_token_server(
@@ -72,7 +73,9 @@ fn spawn_mock_token_server(
                 Err(e) => panic!("accept error: {e}"),
             }
         };
-        let Some(socket) = socket else { return; };
+        let Some(socket) = socket else {
+            return;
+        };
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -185,7 +188,9 @@ fn oauth2_authentication_failed_triggers_refresh_and_retry_once() {
 #[test]
 fn oauth2_authentication_failed_does_not_retry_more_than_once_if_retry_still_fails() {
     let (conn, key) = setup_test_db();
-    let token_payload = r#"{"access_token":"still-bad-token","refresh_token":"valid-refresh","expires_in":3600}"#.to_string();
+    let token_payload =
+        r#"{"access_token":"still-bad-token","refresh_token":"valid-refresh","expires_in":3600}"#
+            .to_string();
     let (token_url, token_worker) = spawn_mock_token_server("200 OK", token_payload);
 
     seed_oauth2_account(
@@ -226,7 +231,9 @@ fn oauth2_authentication_failed_does_not_retry_more_than_once_if_retry_still_fai
 #[test]
 fn oauth2_authentication_failed_aborts_when_token_refresh_fails() {
     let (conn, key) = setup_test_db();
-    let error_payload = r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#.to_string();
+    let error_payload =
+        r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#
+            .to_string();
     let (token_url, token_worker) = spawn_mock_token_server("400 Bad Request", error_payload);
 
     seed_oauth2_account(
@@ -276,7 +283,7 @@ fn password_account_authentication_failed_is_not_retried() {
          username, created_at, updated_at)
          VALUES ('acc-password', 'user@example.com', 'User', 'password',
          'imap.example.com', 993, 'tls', 'smtp.example.com', 587, 'starttls',
-         'user@example.com', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');"
+         'user@example.com', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
     )
     .unwrap();
     store_encrypted_credential(&conn, &key, "acc-password", "password", "secret").unwrap();

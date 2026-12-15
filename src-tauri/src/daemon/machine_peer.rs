@@ -12,8 +12,14 @@ impl LegacyPeer {
         token: &str,
         body: &[u8],
     ) -> Result<(u16, Vec<u8>), String> {
-        self.machine_http("DELETE", &["api", "v1", "sessions", id], token, body, 64 * 1024)
-            .await
+        self.machine_http(
+            "DELETE",
+            &["api", "v1", "sessions", id],
+            token,
+            body,
+            64 * 1024,
+        )
+        .await
     }
 
     /// The predecessor's own machine inventory, read through its gateway with the caller's
@@ -28,7 +34,10 @@ impl LegacyPeer {
             .await?;
         if status != 200 {
             // Callers match the bare code; the answer that caused it goes to the log.
-            tracing::warn!(status, "peer machine sessions request was not answered with 200");
+            tracing::warn!(
+                status,
+                "peer machine sessions request was not answered with 200"
+            );
             return Err("HOST_UNAVAILABLE".into());
         }
         serde_json::from_slice(&bytes).map_err(|error| {

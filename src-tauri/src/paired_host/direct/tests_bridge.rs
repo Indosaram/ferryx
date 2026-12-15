@@ -34,8 +34,10 @@ async fn test_punch_and_quic_pinned_echo_bridge() {
         let nonce_a = [1u8; 32];
         let nonce_b = [2u8; 32];
 
-        let punch_a = execute_nonce_punch(&sock_a, addr_b, nonce_a, nonce_b, Duration::from_secs(3));
-        let punch_b = execute_nonce_punch(&sock_b, addr_a, nonce_b, nonce_a, Duration::from_secs(3));
+        let punch_a =
+            execute_nonce_punch(&sock_a, addr_b, nonce_a, nonce_b, Duration::from_secs(3));
+        let punch_b =
+            execute_nonce_punch(&sock_b, addr_a, nonce_b, nonce_a, Duration::from_secs(3));
 
         let (res_a, res_b) = tokio::join!(punch_a, punch_b);
         res_a.expect("punch a failed");
@@ -65,9 +67,7 @@ async fn test_punch_and_quic_pinned_echo_bridge() {
                 .accept()
                 .await
                 .ok_or_else(|| "server endpoint closed".to_string())?;
-            incoming
-                .await
-                .map_err(|e| format!("server incoming: {e}"))
+            incoming.await.map_err(|e| format!("server incoming: {e}"))
         };
 
         let (conn_b, conn_a) = tokio::try_join!(connect_fut, accept_fut).expect("quic handshake");
@@ -89,10 +89,7 @@ async fn test_punch_and_quic_pinned_echo_bridge() {
             .write_all(test_payload)
             .await
             .expect("write payload");
-        client_stream
-            .shutdown()
-            .await
-            .expect("client half close");
+        client_stream.shutdown().await.expect("client half close");
 
         let mut received = Vec::new();
         client_stream

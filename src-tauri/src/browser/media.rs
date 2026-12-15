@@ -72,8 +72,12 @@ impl BrowserMediaState {
             playing: false,
             muted: false,
             has_media: false,
-            session_id: String::new(), position_ms: 0, duration_ms: 0,
-            can_seek: false, can_previous: false, can_next: false,
+            session_id: String::new(),
+            position_ms: 0,
+            duration_ms: 0,
+            can_seek: false,
+            can_previous: false,
+            can_next: false,
         }
     }
 }
@@ -240,7 +244,8 @@ impl MediaEventThrottle {
     }
 }
 
-static THROTTLES: LazyLock<Mutex<HashMap<String, MediaEventThrottle>>> = LazyLock::new(Default::default);
+static THROTTLES: LazyLock<Mutex<HashMap<String, MediaEventThrottle>>> =
+    LazyLock::new(Default::default);
 
 /// Emits `browser_media_state` for `state` when it is a change and within the rate limit.
 /// Returns whether it was emitted.
@@ -296,10 +301,21 @@ pub enum MediaControlAction {
 }
 
 impl MediaControlAction {
-    pub const ALL: [Self; 8] = [Self::Play, Self::Pause, Self::Toggle, Self::Mute, Self::Unmute, Self::Seek, Self::Previous, Self::Next];
+    pub const ALL: [Self; 8] = [
+        Self::Play,
+        Self::Pause,
+        Self::Toggle,
+        Self::Mute,
+        Self::Unmute,
+        Self::Seek,
+        Self::Previous,
+        Self::Next,
+    ];
 
     pub fn parse(raw: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|action| action.as_str() == raw.trim())
+        Self::ALL
+            .into_iter()
+            .find(|action| action.as_str() == raw.trim())
     }
 
     pub fn as_str(self) -> &'static str {
@@ -350,13 +366,21 @@ pub fn clamp_seek_position(position_ms: u64) -> u64 {
 
 pub fn browser_media_control_script_at(action: MediaControlAction, position_ms: u64) -> String {
     let position_ms = clamp_seek_position(position_ms);
-    if matches!(action, MediaControlAction::Seek | MediaControlAction::Previous | MediaControlAction::Next) {
+    if matches!(
+        action,
+        MediaControlAction::Seek | MediaControlAction::Previous | MediaControlAction::Next
+    ) {
         let action_name = action.as_str();
-        let session_action = match action { MediaControlAction::Seek => "seekto", MediaControlAction::Previous => "previoustrack", _ => "nexttrack" };
+        let session_action = match action {
+            MediaControlAction::Seek => "seekto",
+            MediaControlAction::Previous => "previoustrack",
+            _ => "nexttrack",
+        };
         // The bridge owns the dispatch: a page's own media-session handler wins, and only a seek
         // falls back to the dominant element's currentTime. Capabilities come from the same
         // bridge, so a button is only ever drawn for an action the page can actually take.
-        return format!(r#"(() => {{
+        return format!(
+            r#"(() => {{
           const bridge = window.__ferryxMediaSessionBridge;
           try {{
             const applied = typeof bridge?.dispatch === 'function'
@@ -365,7 +389,8 @@ pub fn browser_media_control_script_at(action: MediaControlAction, position_ms: 
             if (!applied) return JSON.stringify({{ action: '{action_name}', applied: false, reason: 'unsupported-action' }});
             return JSON.stringify({{ action: '{action_name}', applied: true }});
           }} catch (_) {{ return JSON.stringify({{ action: '{action_name}', applied: false, reason: 'media-action-failed' }}); }}
-        }})()"#);
+        }})()"#
+        );
     }
     // Only this action's branch is emitted: the script never carries the other controls.
     let branch = match action {
@@ -417,12 +442,23 @@ pub fn browser_media_snapshot_script() -> String {
 
 pub fn media_reporter_script(post: &str) -> String {
     let reporter = ferryx_browser_engine_protocol::media_reporter_script("null");
-    let function = reporter.strip_suffix("(null)").or_else(|| reporter.strip_suffix("(null);")).unwrap_or(&reporter);
-    format!("({})({}, {})", include_str!("media_session_bridge.js"), post, function)
+    let function = reporter
+        .strip_suffix("(null)")
+        .or_else(|| reporter.strip_suffix("(null);"))
+        .unwrap_or(&reporter);
+    format!(
+        "({})({}, {})",
+        include_str!("media_session_bridge.js"),
+        post,
+        function
+    )
 }
 
 /// How often a Chromium engine tab is polled for its media state.
-#[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    feature = "desktop",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
 const ENGINE_POLL_INTERVAL: Duration = Duration::from_millis(1000);
 
 /// Keeps `browser_media_state` flowing for Chromium engine tabs, which have no page-world push
@@ -436,7 +472,10 @@ pub fn install_engine_media_poller<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     manager: std::sync::Arc<crate::browser::manager::BrowserManager>,
 ) {
-    #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    #[cfg(all(
+        feature = "desktop",
+        any(target_os = "windows", target_os = "macos", target_os = "linux")
+    ))]
     tauri::async_runtime::spawn(run_engine_poll(
         ENGINE_POLL_INTERVAL,
         crate::browser::cef_engine::wait_for_tabs,
@@ -446,15 +485,24 @@ pub fn install_engine_media_poller<R: tauri::Runtime>(
             async move { poll_engine_tabs(&app, &manager).await }
         },
     ));
-    #[cfg(not(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux"))))]
+    #[cfg(not(all(
+        feature = "desktop",
+        any(target_os = "windows", target_os = "macos", target_os = "linux")
+    )))]
     let _ = (app, manager);
 }
 
 /// The poll loop: parks in `wait_for_tabs` whenever no engine tab is open (before every round,
 /// so it parks again once the last tab closes), else runs `poll_open_tabs` once per `interval`.
-#[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-async fn run_engine_poll<W, WaitFut, P, PollFut>(interval: Duration, mut wait_for_tabs: W, mut poll_open_tabs: P)
-where
+#[cfg(all(
+    feature = "desktop",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
+async fn run_engine_poll<W, WaitFut, P, PollFut>(
+    interval: Duration,
+    mut wait_for_tabs: W,
+    mut poll_open_tabs: P,
+) where
     W: FnMut() -> WaitFut,
     WaitFut: std::future::Future<Output = ()>,
     P: FnMut() -> PollFut,
@@ -470,7 +518,10 @@ where
 }
 
 /// One poll round: a snapshot of every open engine tab, published through the throttle.
-#[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    feature = "desktop",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
 async fn poll_engine_tabs<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     manager: &crate::browser::manager::BrowserManager,
@@ -494,8 +545,13 @@ async fn poll_engine_tabs<R: tauri::Runtime>(
 /// One Chromium engine tab's media snapshot. Deliberately NOT the agent's `Runtime.evaluate`
 /// params: those claim a user gesture, and a once-a-second poll must never hand the page a
 /// fresh transient activation it could spend on autoplay or a popup.
-#[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-async fn engine_media_snapshot(browser_id: &str) -> Result<BrowserMediaState, crate::browser::BrowserError> {
+#[cfg(all(
+    feature = "desktop",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
+async fn engine_media_snapshot(
+    browser_id: &str,
+) -> Result<BrowserMediaState, crate::browser::BrowserError> {
     let result = crate::browser::cef_engine::devtools(
         browser_id,
         "Runtime.evaluate",
@@ -542,8 +598,12 @@ mod tests {
             playing,
             muted: false,
             has_media: !title.is_empty(),
-            session_id: String::new(), position_ms: 0, duration_ms: 0,
-            can_seek: false, can_previous: false, can_next: false,
+            session_id: String::new(),
+            position_ms: 0,
+            duration_ms: 0,
+            can_seek: false,
+            can_previous: false,
+            can_next: false,
         }
     }
 
@@ -558,8 +618,12 @@ mod tests {
             playing: true,
             muted: false,
             has_media: true,
-            session_id: String::new(), position_ms: 0, duration_ms: 0,
-            can_seek: false, can_previous: false, can_next: false,
+            session_id: String::new(),
+            position_ms: 0,
+            duration_ms: 0,
+            can_seek: false,
+            can_previous: false,
+            can_next: false,
         })
         .expect("serialize");
         assert_eq!(
@@ -617,11 +681,9 @@ mod tests {
         assert!(parsed.artist.chars().count() <= MAX_ARTIST_CHARS);
         assert!(parsed.album.chars().count() <= MAX_ALBUM_CHARS);
         // Nothing is playing without media, whatever the report claims.
-        let idle = parse_media_envelope(
-            &report(json!({ "playing": true, "hasMedia": false })),
-            "b1",
-        )
-        .expect("parse");
+        let idle =
+            parse_media_envelope(&report(json!({ "playing": true, "hasMedia": false })), "b1")
+                .expect("parse");
         assert!(!idle.playing);
         assert!(!idle.muted);
     }
@@ -636,13 +698,16 @@ mod tests {
             ("file:///etc/passwd", false),
             ("", false),
         ] {
-            let parsed = parse_media_envelope(&report(json!({ "artworkUrl": raw })), "b1")
-                .expect("parse");
+            let parsed =
+                parse_media_envelope(&report(json!({ "artworkUrl": raw })), "b1").expect("parse");
             assert_eq!(parsed.artwork_url.is_empty(), !kept, "{raw}");
         }
-        let long = format!("https://cdn.example.com/{}", "a".repeat(MAX_ARTWORK_CHARS * 2));
-        let parsed = parse_media_envelope(&report(json!({ "artworkUrl": long })), "b1")
-            .expect("parse");
+        let long = format!(
+            "https://cdn.example.com/{}",
+            "a".repeat(MAX_ARTWORK_CHARS * 2)
+        );
+        let parsed =
+            parse_media_envelope(&report(json!({ "artworkUrl": long })), "b1").expect("parse");
         assert!(parsed.artwork_url.len() <= MAX_ARTWORK_CHARS);
     }
 
@@ -692,8 +757,14 @@ mod tests {
         for action in MediaControlAction::ALL {
             assert_eq!(MediaControlAction::parse(action.as_str()), Some(action));
         }
-        assert_eq!(MediaControlAction::parse("play"), Some(MediaControlAction::Play));
-        assert_eq!(MediaControlAction::parse("  mute "), Some(MediaControlAction::Mute));
+        assert_eq!(
+            MediaControlAction::parse("play"),
+            Some(MediaControlAction::Play)
+        );
+        assert_eq!(
+            MediaControlAction::parse("  mute "),
+            Some(MediaControlAction::Mute)
+        );
         for raw in ["", "eval", "play;alert(1)", "PLAY"] {
             assert_eq!(MediaControlAction::parse(raw), None, "{raw}");
         }
@@ -714,7 +785,16 @@ mod tests {
         for action in MediaControlAction::ALL {
             let script = browser_media_control_script(action);
             assert!(script.contains("applied: true"));
-            if matches!(action, MediaControlAction::Play | MediaControlAction::Pause | MediaControlAction::Toggle | MediaControlAction::Mute | MediaControlAction::Unmute) { assert!(script.contains("hasMedia: true")); }
+            if matches!(
+                action,
+                MediaControlAction::Play
+                    | MediaControlAction::Pause
+                    | MediaControlAction::Toggle
+                    | MediaControlAction::Mute
+                    | MediaControlAction::Unmute
+            ) {
+                assert!(script.contains("hasMedia: true"));
+            }
         }
     }
 
@@ -815,10 +895,19 @@ mod tests {
     }
 
     /// A local tab set, so these tests never see the process-wide engine tabs of other tests.
-    #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    type TestTabs = std::sync::Arc<(parking_lot::Mutex<std::collections::HashMap<String, ()>>, tokio::sync::Notify)>;
+    #[cfg(all(
+        feature = "desktop",
+        any(target_os = "windows", target_os = "macos", target_os = "linux")
+    ))]
+    type TestTabs = std::sync::Arc<(
+        parking_lot::Mutex<std::collections::HashMap<String, ()>>,
+        tokio::sync::Notify,
+    )>;
 
-    #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    #[cfg(all(
+        feature = "desktop",
+        any(target_os = "windows", target_os = "macos", target_os = "linux")
+    ))]
     #[test]
     fn tab_wait_is_pending_while_empty_and_parks_again_after_the_last_tab_closes() {
         use crate::browser::cef_engine::{insert_and_wake, wait_until_any};
@@ -829,14 +918,24 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
 
         let mut first = Box::pin(wait_until_any(set, opened));
-        assert!(first.as_mut().poll(&mut cx).is_pending(), "no tab: the wait parks");
+        assert!(
+            first.as_mut().poll(&mut cx).is_pending(),
+            "no tab: the wait parks"
+        );
         insert_and_wake(set, opened, "tab-a", ());
-        assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(()), "the first tab wakes it");
+        assert_eq!(
+            first.as_mut().poll(&mut cx),
+            Poll::Ready(()),
+            "the first tab wakes it"
+        );
         drop(first);
 
         // A second insert with no waiter leaves a stored permit behind.
         insert_and_wake(set, opened, "tab-b", ());
-        assert_eq!(Box::pin(wait_until_any(set, opened)).as_mut().poll(&mut cx), Poll::Ready(()));
+        assert_eq!(
+            Box::pin(wait_until_any(set, opened)).as_mut().poll(&mut cx),
+            Poll::Ready(())
+        );
         set.lock().clear();
         let mut again = Box::pin(wait_until_any(set, opened));
         assert!(
@@ -847,7 +946,10 @@ mod tests {
         assert_eq!(again.as_mut().poll(&mut cx), Poll::Ready(()));
     }
 
-    #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    #[cfg(all(
+        feature = "desktop",
+        any(target_os = "windows", target_os = "macos", target_os = "linux")
+    ))]
     #[tokio::test(start_paused = true)]
     async fn engine_poll_runs_only_while_an_engine_tab_is_open() {
         use crate::browser::cef_engine::{insert_and_wake, wait_until_any};
@@ -868,7 +970,10 @@ mod tests {
         // Paused clock: time only jumps once every task is idle, so an elapsed timeout means
         // the loop was parked for that whole virtual minute.
         let idle = Duration::from_secs(60);
-        assert!(tokio::time::timeout(idle, polled.recv()).await.is_err(), "no tab: no poll");
+        assert!(
+            tokio::time::timeout(idle, polled.recv()).await.is_err(),
+            "no tab: no poll"
+        );
 
         insert_and_wake(&tabs.0, &tabs.1, "tab", ());
         for _ in 0..3 {

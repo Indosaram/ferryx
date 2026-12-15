@@ -34,7 +34,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 use tokio::time::Instant;
 
-const USAGE: &str = "usage: pty_handover_input_probe --socket <path> --session <id> --marker <alnum> \
+const USAGE: &str =
+    "usage: pty_handover_input_probe --socket <path> --session <id> --marker <alnum> \
 [--count N] [--interval-ms MS] [--ready-after N] [--write-timeout-ms MS] [--deadline-ms MS]";
 
 struct Options {
@@ -49,7 +50,8 @@ struct Options {
 }
 
 fn take<'a>(iter: &mut std::slice::Iter<'a, String>, flag: &str) -> Result<&'a String, String> {
-    iter.next().ok_or_else(|| format!("missing value for {flag}"))
+    iter.next()
+        .ok_or_else(|| format!("missing value for {flag}"))
 }
 
 fn number<T>(text: &str, flag: &str, min: T, max: T) -> Result<T, String>
@@ -86,22 +88,36 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--write-timeout-ms" => {
                 write_timeout_ms = number(take(&mut iter, flag)?, flag, 1, 600_000)?;
             }
-            "--deadline-ms" => deadline_ms = Some(number(take(&mut iter, flag)?, flag, 1, 3_600_000)?),
+            "--deadline-ms" => {
+                deadline_ms = Some(number(take(&mut iter, flag)?, flag, 1, 3_600_000)?)
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
     let socket = socket.ok_or("--socket is required")?;
     if !socket.is_absolute() {
-        return Err(format!("--socket must be absolute, got {}", socket.display()));
+        return Err(format!(
+            "--socket must be absolute, got {}",
+            socket.display()
+        ));
     }
-    let session = session.filter(|value| !value.is_empty()).ok_or("--session is required")?;
+    let session = session
+        .filter(|value| !value.is_empty())
+        .ok_or("--session is required")?;
     let marker = marker.ok_or("--marker is required")?;
     // The marker travels through a shell `read` in the fixture, so it stays plain alphanumeric.
-    if marker.is_empty() || marker.len() > 64 || !marker.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-        return Err(format!("--marker must be 1..=64 ASCII alphanumerics, got {marker:?}"));
+    if marker.is_empty()
+        || marker.len() > 64
+        || !marker.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        return Err(format!(
+            "--marker must be 1..=64 ASCII alphanumerics, got {marker:?}"
+        ));
     }
     if ready_after >= count {
-        return Err(format!("--ready-after ({ready_after}) must be below --count ({count})"));
+        return Err(format!(
+            "--ready-after ({ready_after}) must be below --count ({count})"
+        ));
     }
     let deadline_ms = deadline_ms.unwrap_or(u64::from(count) * interval_ms + write_timeout_ms);
     Ok(Options {
@@ -202,7 +218,11 @@ async fn run(options: Options) -> std::io::Result<bool> {
                     .and_then(Value::as_bool)
                     == Some(false);
                 receipt["result"] = json!("error");
-                receipt["delivery"] = json!(if reported_not_written { "reportedNotWritten" } else { "unknown" });
+                receipt["delivery"] = json!(if reported_not_written {
+                    "reportedNotWritten"
+                } else {
+                    "unknown"
+                });
                 receipt["error"] = serde_json::to_value(&error).unwrap_or_else(|serialize_error| {
                     json!({ "serializeError": serialize_error.to_string(), "display": error.to_string() })
                 });

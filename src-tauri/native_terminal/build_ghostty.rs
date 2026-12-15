@@ -179,11 +179,18 @@ pub fn compute_link_lib_stem(filename: &str) -> Result<String, String> {
 /// Zig emits a `.lib` static archive for Windows GNU too, whereas rustc's default
 /// GNU search adds `lib`/`.a`. Verbatim lookup preserves static archive bundling.
 pub fn static_link_spec(cargo_target: &str, artifact: &Path) -> Result<String, String> {
-    let filename = artifact.file_name().and_then(|name| name.to_str())
-        .ok_or_else(|| format!("Invalid static library artifact path: {}", artifact.display()))?;
+    let filename = artifact
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            format!(
+                "Invalid static library artifact path: {}",
+                artifact.display()
+            )
+        })?;
     let stem = compute_link_lib_stem(filename)?;
-    let windows_gnu = cargo_target.ends_with("-windows-gnu")
-        || cargo_target.ends_with("-windows-gnullvm");
+    let windows_gnu =
+        cargo_target.ends_with("-windows-gnu") || cargo_target.ends_with("-windows-gnullvm");
     if windows_gnu && filename.ends_with(".lib") {
         Ok(format!("static:+verbatim={filename}"))
     } else {
@@ -241,7 +248,9 @@ pub fn build_ghostty_vt_with_target_and_env(
     // target fully determine the artifact, so it is built once per host and reused. The
     // exclusive lock makes concurrent builds wait for the first one instead of duplicating it.
     let cache_entry = artifact_cache_entry(&submodule_dir, &resolved_sha, &zig_version, zig_target);
-    let _cache_lock = cache_entry.as_ref().and_then(|entry| lock_cache_entry(entry));
+    let _cache_lock = cache_entry
+        .as_ref()
+        .and_then(|entry| lock_cache_entry(entry));
     let cache_entry = cache_entry.filter(|_| _cache_lock.is_some());
     if let Some(entry) = &cache_entry {
         if entry.join(ARTIFACT_CACHE_COMPLETE_MARKER).is_file() {
@@ -571,7 +580,10 @@ pub fn build_ghostty_vt() -> Result<GhosttyBuildConfig, String> {
         "cargo:rustc-link-search=native={}",
         config.lib_dir.display()
     );
-    println!("cargo:rustc-link-lib={}", static_link_spec(&config.target, &config.static_lib_path)?);
+    println!(
+        "cargo:rustc-link-lib={}",
+        static_link_spec(&config.target, &config.static_lib_path)?
+    );
     println!("cargo:include={}", config.include_dir.display());
     println!("cargo:ghostty_lib_dir={}", config.lib_dir.display());
     println!("cargo:ghostty_include_dir={}", config.include_dir.display());

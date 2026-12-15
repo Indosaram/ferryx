@@ -149,10 +149,14 @@ fn request(fixture: &Fixture, message_id: &str, body: &str) -> AdmitRequest {
 }
 
 async fn admit(fixture: &Fixture, message_id: &str) -> AdmissionReceipt {
-    admit_request(&fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request(fixture, message_id, BODY))
-        .await
-        .unwrap()
-        .receipt
+    admit_request(
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request(fixture, message_id, BODY),
+    )
+    .await
+    .unwrap()
+    .receipt
 }
 
 fn started(run_id: &str, session: &str) -> Receipt {
@@ -361,13 +365,21 @@ async fn an_old_schema_upgrades_keeping_every_row_and_scheduling_nothing() {
 async fn a_replayed_admission_key_returns_the_same_receipt() {
     let fixture = fixture().await;
     let pool = &fixture.pool;
-    let first = admit_request(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request(&fixture, "msg-1", BODY))
-        .await
-        .unwrap();
+    let first = admit_request(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request(&fixture, "msg-1", BODY),
+    )
+    .await
+    .unwrap();
     assert!(!first.duplicate);
-    let replay = admit_request(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request(&fixture, "msg-1", BODY))
-        .await
-        .unwrap();
+    let replay = admit_request(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request(&fixture, "msg-1", BODY),
+    )
+    .await
+    .unwrap();
     assert!(replay.duplicate);
     assert_eq!(replay.receipt, first.receipt);
     assert_eq!(admission_rows(pool).await, [1; 7]);
@@ -416,7 +428,13 @@ async fn a_replayed_admission_key_returns_the_same_receipt() {
 
     let mut other_adapter = request(&fixture, "msg-1", BODY);
     other_adapter.source_adapter = ChannelProvider::Desktop;
-    let distinct = admit_request(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &other_adapter).await.unwrap();
+    let distinct = admit_request(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &other_adapter,
+    )
+    .await
+    .unwrap();
     assert!(!distinct.duplicate, "the key is adapter plus message id");
     assert_ne!(distinct.receipt.goal_id, receipt.goal_id);
 
@@ -433,7 +451,8 @@ async fn a_changed_body_under_the_same_key_conflicts_without_new_work() {
     let pool = &fixture.pool;
     let first = admit(&fixture, "msg-1").await;
     let error = admit_request(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &request(&fixture, "msg-1", "Use DONE instead of READY."),
     )
     .await
@@ -453,7 +472,14 @@ async fn a_stale_revision_is_a_revision_conflict_and_changes_nothing() {
     let pool = &fixture.pool;
     let admitted = admit(&fixture, "msg-1").await;
     let goal_id = admitted.goal_id.as_str();
-    let revised = revise_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1).await.unwrap();
+    let revised = revise_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        1,
+    )
+    .await
+    .unwrap();
     assert_eq!(revised.revision, 2);
     assert_eq!(
         ready_intents(pool).await,
@@ -462,16 +488,43 @@ async fn a_stale_revision_is_a_revision_conflict_and_changes_nothing() {
     );
 
     let stale = [
-        transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1, RunState::Ready, RunState::Paused, None)
-            .await
-            .map(|_| ()),
-        revise_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1).await.map(|_| ()),
-        enqueue_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1, "Use DONE")
-            .await
-            .map(|_| ()),
-        claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &admitted.dispatch_request_id, 1, 1)
-            .await
-            .map(|_| ()),
+        transition_goal(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            goal_id,
+            1,
+            RunState::Ready,
+            RunState::Paused,
+            None,
+        )
+        .await
+        .map(|_| ()),
+        revise_goal(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            goal_id,
+            1,
+        )
+        .await
+        .map(|_| ()),
+        enqueue_dispatch(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            goal_id,
+            1,
+            "Use DONE",
+        )
+        .await
+        .map(|_| ()),
+        claim_dispatch(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &admitted.dispatch_request_id,
+            1,
+            1,
+        )
+        .await
+        .map(|_| ()),
     ];
     for outcome in stale {
         let error = outcome.unwrap_err();
@@ -489,29 +542,60 @@ async fn a_stale_revision_is_a_revision_conflict_and_changes_nothing() {
     assert_eq!((goal.run_state, goal.revision), (RunState::Ready, 2));
     assert_eq!(ready_intents(pool).await, 0);
 
-    let old = claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &admitted.dispatch_request_id, 2, 1)
-        .await
-        .unwrap_err();
+    let old = claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &admitted.dispatch_request_id,
+        2,
+        1,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(old.code(), "NOT_CLAIMABLE", "{old}");
-    let corrected = enqueue_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 2, "Use DONE instead of READY.")
-        .await
-        .unwrap();
+    let corrected = enqueue_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        2,
+        "Use DONE instead of READY.",
+    )
+    .await
+    .unwrap();
     assert_eq!((corrected.goal_revision, corrected.ordinal), (2, 1));
     assert!(matches!(
-        enqueue_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 2, "again").await,
+        enqueue_dispatch(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            goal_id,
+            2,
+            "again"
+        )
+        .await,
         Err(SupervisorError::DispatchPending { .. })
     ));
-    let claimed = claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &corrected.request_id, 2, 1)
-        .await
-        .unwrap();
+    let claimed = claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &corrected.request_id,
+        2,
+        1,
+    )
+    .await
+    .unwrap();
     assert_eq!(claimed.state, DispatchState::Claimed);
     assert_eq!(
         goal_of(pool, goal_id).await.unwrap().unwrap().run_state,
         RunState::Dispatching
     );
-    let second = claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &corrected.request_id, 2, 1)
-        .await
-        .unwrap_err();
+    let second = claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &corrected.request_id,
+        2,
+        1,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(second.code(), "NOT_CLAIMABLE", "a second claimer loses");
 }
 
@@ -529,9 +613,13 @@ async fn a_failed_admission_rolls_back_every_row_and_leaves_no_ready_intent() {
     .await
     .unwrap();
     for _ in 0..2 {
-        let error = admit_request(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request(&fixture, "msg-1", BODY))
-            .await
-            .unwrap_err();
+        let error = admit_request(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &request(&fixture, "msg-1", BODY),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, SupervisorError::Sql(_)), "{error}");
         assert!(
             error.to_string().contains("injected interruption"),
@@ -544,9 +632,13 @@ async fn a_failed_admission_rolls_back_every_row_and_leaves_no_ready_intent() {
         .execute(pool)
         .await
         .unwrap();
-    let admitted = admit_request(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request(&fixture, "msg-1", BODY))
-        .await
-        .unwrap();
+    let admitted = admit_request(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request(&fixture, "msg-1", BODY),
+    )
+    .await
+    .unwrap();
     assert!(
         !admitted.duplicate,
         "the rolled-back attempts left no dedupe row"
@@ -564,7 +656,14 @@ async fn concurrent_admissions_of_one_request_write_exactly_one_row() {
         .map(|_| {
             let pool = fixture.pool.clone();
             let race = race.clone();
-            tokio::spawn(async move { admit_request(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &race).await })
+            tokio::spawn(async move {
+                admit_request(
+                    &pool,
+                    &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                    &race,
+                )
+                .await
+            })
         })
         .collect();
     let mut admissions = Vec::new();
@@ -590,7 +689,15 @@ async fn concurrent_admissions_of_one_request_write_exactly_one_row() {
         .map(|_| {
             let pool = fixture.pool.clone();
             let goal_id = goal_id.clone();
-            tokio::spawn(async move { revise_goal(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal_id, 1).await })
+            tokio::spawn(async move {
+                revise_goal(
+                    &pool,
+                    &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                    &goal_id,
+                    1,
+                )
+                .await
+            })
         })
         .collect();
     let mut outcomes = Vec::new();
@@ -681,14 +788,29 @@ async fn unknown_vocabulary_and_malformed_input_are_refused() {
         (unmapped, "NOT_FOUND"),
         (intruder, "CROSS_OWNER"),
     ] {
-        let error = admit_request(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &bad).await.unwrap_err();
+        let error = admit_request(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &bad,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.code(), code, "{error}");
     }
     assert_eq!(admission_rows(pool).await, [1; 7]);
 
     let goal_id = admitted.goal_id.as_str();
     assert!(matches!(
-        transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1, RunState::Ready, RunState::Completed, None).await,
+        transition_goal(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            goal_id,
+            1,
+            RunState::Ready,
+            RunState::Completed,
+            None
+        )
+        .await,
         Err(SupervisorError::IllegalTransition {
             from: RunState::Ready,
             to: RunState::Completed,
@@ -696,11 +818,21 @@ async fn unknown_vocabulary_and_malformed_input_are_refused() {
         })
     ));
     assert!(matches!(
-        transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1, RunState::Ready, RunState::Dispatching, None).await,
+        transition_goal(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            goal_id,
+            1,
+            RunState::Ready,
+            RunState::Dispatching,
+            None
+        )
+        .await,
         Err(SupervisorError::Invalid(_))
     ));
     let cancelled = transition_goal(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         1,
         RunState::Ready,
@@ -716,11 +848,28 @@ async fn unknown_vocabulary_and_malformed_input_are_refused() {
         "cancelling supersedes the unsent intent"
     );
     assert!(matches!(
-        transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 2, RunState::Cancelled, RunState::Ready, None).await,
+        transition_goal(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            goal_id,
+            2,
+            RunState::Cancelled,
+            RunState::Ready,
+            None
+        )
+        .await,
         Err(SupervisorError::IllegalTransition { .. })
     ));
     assert_eq!(
-        revise_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 2).await.unwrap_err().code(),
+        revise_goal(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            goal_id,
+            2
+        )
+        .await
+        .unwrap_err()
+        .code(),
         "GOAL_CLOSED"
     );
 }
@@ -733,30 +882,60 @@ async fn waits_refuse_self_cycles_and_cross_owner_links_and_wake_once() {
     let b = admit(&fixture, "msg-b").await.goal_id;
     let c = admit(&fixture, "msg-c").await.goal_id;
 
-    let self_wait = add_wait(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &a, &WaitTarget::ChildGoal(a.clone()))
-        .await
-        .unwrap_err();
+    let self_wait = add_wait(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &a,
+        &WaitTarget::ChildGoal(a.clone()),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(self_wait, SupervisorError::SelfWait(_)));
-    let a_on_b = add_wait(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &a, &WaitTarget::ChildGoal(b.clone()))
-        .await
-        .unwrap();
-    let a_on_c = add_wait(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &a, &WaitTarget::ChildGoal(c.clone()))
-        .await
-        .unwrap();
-    add_wait(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &b, &WaitTarget::ChildGoal(c.clone()))
-        .await
-        .unwrap();
-    let cycle = add_wait(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &c, &WaitTarget::ChildGoal(a.clone()))
-        .await
-        .unwrap_err();
+    let a_on_b = add_wait(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &a,
+        &WaitTarget::ChildGoal(b.clone()),
+    )
+    .await
+    .unwrap();
+    let a_on_c = add_wait(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &a,
+        &WaitTarget::ChildGoal(c.clone()),
+    )
+    .await
+    .unwrap();
+    add_wait(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &b,
+        &WaitTarget::ChildGoal(c.clone()),
+    )
+    .await
+    .unwrap();
+    let cycle = add_wait(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &c,
+        &WaitTarget::ChildGoal(a.clone()),
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(cycle, SupervisorError::WaitCycle { .. }),
         "{cycle}"
     );
     assert_eq!(cycle.code(), "WAIT_CYCLE");
-    let event_wait = add_wait(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &c, &WaitTarget::ExternalEvent("ci:main".into()))
-        .await
-        .unwrap();
+    let event_wait = add_wait(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &c,
+        &WaitTarget::ExternalEvent("ci:main".into()),
+    )
+    .await
+    .unwrap();
     assert_eq!(event_wait.kind, WaitKind::ExternalEvent);
 
     let stranger = ensure_identity(pool, STRANGER).await.unwrap();
@@ -781,25 +960,43 @@ async fn waits_refuse_self_cycles_and_cross_owner_links_and_wake_once() {
     theirs.supervisor_id = stranger.supervisor_id.clone();
     theirs.owner_principal = STRANGER.into();
     theirs.project_id = theirs_project.project_id.clone();
-    let d = admit_request(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &theirs).await.unwrap().receipt.goal_id;
-    let cross = add_wait(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &a, &WaitTarget::ChildGoal(d.clone()))
-        .await
-        .unwrap_err();
+    let d = admit_request(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &theirs,
+    )
+    .await
+    .unwrap()
+    .receipt
+    .goal_id;
+    let cross = add_wait(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &a,
+        &WaitTarget::ChildGoal(d.clone()),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(cross.code(), "CROSS_OWNER", "{cross}");
     let mut borrowed_project = theirs.clone();
     borrowed_project.source_message_id = "msg-e".into();
     borrowed_project.project_id = fixture.project.project_id.clone();
     assert_eq!(
-        admit_request(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &borrowed_project)
-            .await
-            .unwrap_err()
-            .code(),
+        admit_request(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &borrowed_project
+        )
+        .await
+        .unwrap_err()
+        .code(),
         "CROSS_OWNER"
     );
     assert_eq!(waits_of(pool, &a).await.unwrap().len(), 2);
 
     let satisfied = record_wait_event(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &a_on_b.wait_id,
         "evt-1",
         WaitOutcome::Satisfied,
@@ -810,20 +1007,41 @@ async fn waits_refuse_self_cycles_and_cross_owner_links_and_wake_once() {
     assert!(satisfied.inserted);
     assert_eq!(satisfied.wait.state, WaitState::Satisfied);
     assert!(satisfied.wake.is_none(), "a's other wait is still pending");
-    let replay = record_wait_event(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &a_on_b.wait_id, "evt-1", WaitOutcome::Satisfied, &[])
-        .await
-        .unwrap();
+    let replay = record_wait_event(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &a_on_b.wait_id,
+        "evt-1",
+        WaitOutcome::Satisfied,
+        &[],
+    )
+    .await
+    .unwrap();
     assert!(!replay.inserted);
     assert!(replay.wake.is_none());
-    let progress = record_wait_event(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &a_on_c.wait_id, "evt-2", WaitOutcome::Progress, &[])
-        .await
-        .unwrap();
+    let progress = record_wait_event(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &a_on_c.wait_id,
+        "evt-2",
+        WaitOutcome::Progress,
+        &[],
+    )
+    .await
+    .unwrap();
     assert!(progress.inserted);
     assert_eq!(progress.wait.state, WaitState::Pending);
     assert!(progress.wake.is_none());
-    let failed = record_wait_event(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &a_on_c.wait_id, "evt-3", WaitOutcome::Failed, &[])
-        .await
-        .unwrap();
+    let failed = record_wait_event(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &a_on_c.wait_id,
+        "evt-3",
+        WaitOutcome::Failed,
+        &[],
+    )
+    .await
+    .unwrap();
     assert_eq!(failed.wait.state, WaitState::Failed);
     let wake = failed.wake.expect("a failed dependency wakes its parent");
     assert_eq!(wake.cause, WakeCause::DependencyFailed);
@@ -846,12 +1064,26 @@ async fn waits_refuse_self_cycles_and_cross_owner_links_and_wake_once() {
     );
     assert!(pending_wakes(pool, due, 10).await.unwrap().is_empty());
 
-    let report = enqueue_wake(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &b, WakeCause::Report, "report-1", Utc::now())
-        .await
-        .unwrap();
-    let again = enqueue_wake(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &b, WakeCause::Report, "report-1", Utc::now())
-        .await
-        .unwrap();
+    let report = enqueue_wake(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &b,
+        WakeCause::Report,
+        "report-1",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let again = enqueue_wake(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &b,
+        WakeCause::Report,
+        "report-1",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
     assert_eq!(report, again, "a replayed wake collapses onto its row");
 }
 
@@ -864,13 +1096,28 @@ async fn dispatch_receipts_keep_accepted_started_settled_and_uncertain_apart() {
     let request_id = admitted.dispatch_request_id.as_str();
 
     assert!(matches!(
-        record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), request_id, 1, &Receipt::Accepted).await,
+        record_receipt(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            request_id,
+            1,
+            &Receipt::Accepted
+        )
+        .await,
         Err(SupervisorError::ReceiptOutOfOrder {
             from: DispatchState::Ready,
             ..
         })
     ));
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), request_id, 1, 1).await.unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        request_id,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
 
     attach_session(pool, goal_id, 1, "pane-7").await.unwrap();
     attach_session(pool, goal_id, 1, "pane-7").await.unwrap();
@@ -881,7 +1128,14 @@ async fn dispatch_receipts_keep_accepted_started_settled_and_uncertain_apart() {
     let early_settle = settled("run-1", "pane-7");
     assert!(
         matches!(
-            record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), request_id, 1, &early_settle).await,
+            record_receipt(
+                pool,
+                &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                request_id,
+                1,
+                &early_settle
+            )
+            .await,
             Err(SupervisorError::ReceiptOutOfOrder {
                 from: DispatchState::Claimed,
                 ..
@@ -890,50 +1144,105 @@ async fn dispatch_receipts_keep_accepted_started_settled_and_uncertain_apart() {
         "a claim that was never accepted or started cannot settle"
     );
 
-    let accepted = record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), request_id, 1, &Receipt::Accepted)
-        .await
-        .unwrap();
+    let accepted = record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        request_id,
+        1,
+        &Receipt::Accepted,
+    )
+    .await
+    .unwrap();
     assert_eq!(accepted.state, DispatchState::Accepted);
     assert!(accepted.accepted_at.is_some());
     assert_eq!(accepted.started_at, None, "acceptance is not a start");
-    let repeated = record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), request_id, 1, &Receipt::Accepted)
-        .await
-        .unwrap();
+    let repeated = record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        request_id,
+        1,
+        &Receipt::Accepted,
+    )
+    .await
+    .unwrap();
     assert_eq!(repeated, accepted);
-    let other_session = record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), request_id, 1, &started("run-1", "pane-8"))
-        .await
-        .unwrap_err();
+    let other_session = record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        request_id,
+        1,
+        &started("run-1", "pane-8"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(other_session.code(), "SESSION_MISMATCH", "{other_session}");
     assert_eq!(
-        transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1, RunState::Dispatching, RunState::Running, None)
-            .await
-            .unwrap_err()
-            .code(),
+        transition_goal(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            goal_id,
+            1,
+            RunState::Dispatching,
+            RunState::Running,
+            None
+        )
+        .await
+        .unwrap_err()
+        .code(),
         "NO_LIVE_RUN",
         "acceptance alone is not a running worker"
     );
 
-    let start = record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), request_id, 1, &started("run-1", "pane-7"))
-        .await
-        .unwrap();
+    let start = record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        request_id,
+        1,
+        &started("run-1", "pane-7"),
+    )
+    .await
+    .unwrap();
     assert_eq!(start.state, DispatchState::Started);
     assert_eq!(start.run_id.as_deref(), Some("run-1"));
     assert_eq!(start.provider_session_id.as_deref(), Some("pane-7"));
     assert_eq!(start.accepted_at, accepted.accepted_at);
-    let repeated_start = record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), request_id, 1, &started("run-1", "pane-7"))
-        .await
-        .unwrap();
+    let repeated_start = record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        request_id,
+        1,
+        &started("run-1", "pane-7"),
+    )
+    .await
+    .unwrap();
     assert_eq!(repeated_start, start);
     let binding = execution_binding_of(pool, goal_id).await.unwrap().unwrap();
     assert_eq!(binding.run_id.as_deref(), Some("run-1"));
     assert_eq!(binding.provider_session_id.as_deref(), Some("pane-7"));
-    let running = transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1, RunState::Dispatching, RunState::Running, None)
-        .await
-        .unwrap();
-    assert_eq!((running.run_state, running.revision), (RunState::Running, 1));
-    let wrong_run = record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), request_id, 1, &settled("run-2", "pane-7"))
-        .await
-        .unwrap_err();
+    let running = transition_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        1,
+        RunState::Dispatching,
+        RunState::Running,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (running.run_state, running.revision),
+        (RunState::Running, 1)
+    );
+    let wrong_run = record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        request_id,
+        1,
+        &settled("run-2", "pane-7"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(wrong_run.code(), "RUN_MISMATCH", "{wrong_run}");
 
     let advanced = advance_generation(pool, goal_id, 1, Some("pane-9"))
@@ -941,9 +1250,15 @@ async fn dispatch_receipts_keep_accepted_started_settled_and_uncertain_apart() {
         .unwrap();
     assert_eq!((advanced.generation, advanced.run_id), (2, None));
     for generation in [1, 2] {
-        let stale = record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), request_id, generation, &early_settle)
-            .await
-            .unwrap_err();
+        let stale = record_receipt(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            request_id,
+            generation,
+            &early_settle,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(stale.code(), "STALE_GENERATION", "{stale}");
     }
     assert_eq!(
@@ -968,7 +1283,8 @@ async fn an_owner_pause_fences_stale_run_state_writes_and_blocks_dispatch() {
     let admitted = admit(&fixture, "msg-1").await;
     let goal_id = admitted.goal_id.as_str();
     let paused = transition_goal(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         1,
         RunState::Ready,
@@ -990,14 +1306,23 @@ async fn an_owner_pause_fences_stale_run_state_writes_and_blocks_dispatch() {
         (RunState::Paused, RunState::Ready),
         (RunState::Dispatching, RunState::Running),
     ] {
-        let error = transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1, from, to, None)
-            .await
-            .unwrap_err();
+        let error = transition_goal(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            goal_id,
+            1,
+            from,
+            to,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.code(), "REVISION_CONFLICT", "{from} -> {to}: {error}");
     }
     // The current revision but a stale state.
     let stale_state = transition_goal(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         2,
         RunState::Ready,
@@ -1018,38 +1343,78 @@ async fn an_owner_pause_fences_stale_run_state_writes_and_blocks_dispatch() {
         "{stale_state}"
     );
     assert_eq!(stale_state.code(), "REVISION_CONFLICT");
-    let stale_claim = claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &admitted.dispatch_request_id, 1, 1)
-        .await
-        .unwrap_err();
+    let stale_claim = claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &admitted.dispatch_request_id,
+        1,
+        1,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(stale_claim.code(), "REVISION_CONFLICT", "{stale_claim}");
-    let superseded = claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &admitted.dispatch_request_id, 2, 1)
-        .await
-        .unwrap_err();
+    let superseded = claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &admitted.dispatch_request_id,
+        2,
+        1,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(superseded.code(), "NOT_CLAIMABLE", "{superseded}");
     let goal = goal_of(pool, goal_id).await.unwrap().unwrap();
     assert_eq!((goal.run_state, goal.revision), (RunState::Paused, 2));
 
     // No worker was ever started, so resuming cannot claim a running one.
-    let no_run = transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 2, RunState::Paused, RunState::Running, None)
-        .await
-        .unwrap_err();
+    let no_run = transition_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        2,
+        RunState::Paused,
+        RunState::Running,
+        None,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(no_run.code(), "NO_LIVE_RUN", "{no_run}");
 
-    let resumed = transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 2, RunState::Paused, RunState::Ready, None)
-        .await
-        .unwrap();
+    let resumed = transition_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        2,
+        RunState::Paused,
+        RunState::Ready,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!((resumed.run_state, resumed.revision), (RunState::Ready, 2));
     assert!(
         ready_dispatches(pool, 10).await.unwrap().is_empty(),
         "the pre-pause intent stays superseded after resuming"
     );
-    let fresh = enqueue_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 2, "Continue after the pause.")
-        .await
-        .unwrap();
+    let fresh = enqueue_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        2,
+        "Continue after the pause.",
+    )
+    .await
+    .unwrap();
     assert_eq!(fresh.goal_revision, 2);
-    let claimed = claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &fresh.request_id, 2, 1)
-        .await
-        .unwrap();
+    let claimed = claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &fresh.request_id,
+        2,
+        1,
+    )
+    .await
+    .unwrap();
     assert_eq!(claimed.state, DispatchState::Claimed);
 }
 
@@ -1065,9 +1430,18 @@ async fn concurrent_run_state_writes_at_one_revision_have_one_winner() {
         .map(|to| {
             let pool = fixture.pool.clone();
             let goal_id = goal_id.clone();
-            tokio::spawn(
-                async move { transition_goal(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal_id, 1, RunState::Ready, to, None).await },
-            )
+            tokio::spawn(async move {
+                transition_goal(
+                    &pool,
+                    &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                    &goal_id,
+                    1,
+                    RunState::Ready,
+                    to,
+                    None,
+                )
+                .await
+            })
         })
         .collect();
     let mut outcomes = Vec::new();
@@ -1095,7 +1469,18 @@ async fn concurrent_run_state_writes_at_one_revision_have_one_winner() {
         .map(|to| {
             let pool = fixture.pool.clone();
             let goal_id = goal_id.clone();
-            tokio::spawn(async move { transition_goal(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal_id, 2, held, to, None).await })
+            tokio::spawn(async move {
+                transition_goal(
+                    &pool,
+                    &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                    &goal_id,
+                    2,
+                    held,
+                    to,
+                    None,
+                )
+                .await
+            })
         })
         .collect();
     let mut outcomes = Vec::new();
@@ -1126,10 +1511,19 @@ async fn an_uncertain_dispatch_reconciles_to_the_run_that_happened() {
     let admitted = admit(&fixture, "msg-1").await;
     let goal_id = admitted.goal_id.as_str();
     let request_id = admitted.dispatch_request_id.as_str();
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), request_id, 1, 1).await.unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        request_id,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
     attach_session(pool, goal_id, 1, "pane-7").await.unwrap();
     let uncertain = record_receipt(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         request_id,
         1,
         &Receipt::Uncertain {
@@ -1141,7 +1535,8 @@ async fn an_uncertain_dispatch_reconciles_to_the_run_that_happened() {
     assert_eq!(uncertain.state, DispatchState::Uncertain);
     assert_eq!(uncertain.started_at, None);
     transition_goal(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         1,
         RunState::Dispatching,
@@ -1152,16 +1547,33 @@ async fn an_uncertain_dispatch_reconciles_to_the_run_that_happened() {
     .unwrap();
 
     // A late receipt must name this dispatch's generation and the bound session.
-    let wrong_session = record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), request_id, 1, &started("run-1", "pane-8"))
-        .await
-        .unwrap_err();
+    let wrong_session = record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        request_id,
+        1,
+        &started("run-1", "pane-8"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(wrong_session.code(), "SESSION_MISMATCH", "{wrong_session}");
-    let wrong_generation = record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), request_id, 2, &started("run-1", "pane-7"))
-        .await
-        .unwrap_err();
-    assert_eq!(wrong_generation.code(), "STALE_GENERATION", "{wrong_generation}");
+    let wrong_generation = record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        request_id,
+        2,
+        &started("run-1", "pane-7"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        wrong_generation.code(),
+        "STALE_GENERATION",
+        "{wrong_generation}"
+    );
     let not_yet = transition_goal(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         1,
         RunState::DeliveryUncertain,
@@ -1172,9 +1584,15 @@ async fn an_uncertain_dispatch_reconciles_to_the_run_that_happened() {
     .unwrap_err();
     assert_eq!(not_yet.code(), "NO_LIVE_RUN", "{not_yet}");
 
-    let reconciled = record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), request_id, 1, &started("run-1", "pane-7"))
-        .await
-        .unwrap();
+    let reconciled = record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        request_id,
+        1,
+        &started("run-1", "pane-7"),
+    )
+    .await
+    .unwrap();
     assert_eq!(reconciled.state, DispatchState::Started);
     assert_eq!(reconciled.run_id.as_deref(), Some("run-1"));
     assert_eq!(reconciled.provider_session_id.as_deref(), Some("pane-7"));
@@ -1183,7 +1601,8 @@ async fn an_uncertain_dispatch_reconciles_to_the_run_that_happened() {
     assert_eq!(reconciled.uncertain_code.as_deref(), Some("SEND_TIMEOUT"));
     assert_eq!(reconciled.uncertain_at, uncertain.uncertain_at);
     transition_goal(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         1,
         RunState::DeliveryUncertain,
@@ -1192,12 +1611,23 @@ async fn an_uncertain_dispatch_reconciles_to_the_run_that_happened() {
     )
     .await
     .unwrap();
-    let done = record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), request_id, 1, &settled("run-1", "pane-7"))
-        .await
-        .unwrap();
+    let done = record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        request_id,
+        1,
+        &settled("run-1", "pane-7"),
+    )
+    .await
+    .unwrap();
     assert_eq!(done.state, DispatchState::Settled);
     assert_eq!(done.started_at, reconciled.started_at);
-    let facts: (Option<String>, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+    let facts: (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
         "SELECT accepted_at, started_at, settled_at, uncertain_at FROM supervisor_dispatches
          WHERE request_id = ?",
     )
@@ -1209,14 +1639,21 @@ async fn an_uncertain_dispatch_reconciles_to_the_run_that_happened() {
 
     // An uncertain dispatch whose start was never seen can still settle on its run.
     let other = admit(&fixture, "msg-2").await;
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &other.dispatch_request_id, 1, 1)
-        .await
-        .unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &other.dispatch_request_id,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
     attach_session(pool, &other.goal_id, 1, "pane-8")
         .await
         .unwrap();
     record_receipt(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &other.dispatch_request_id,
         1,
         &Receipt::Uncertain {
@@ -1225,15 +1662,31 @@ async fn an_uncertain_dispatch_reconciles_to_the_run_that_happened() {
     )
     .await
     .unwrap();
-    let direct = record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &other.dispatch_request_id, 1, &settled("run-9", "pane-8"))
-        .await
-        .unwrap();
+    let direct = record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &other.dispatch_request_id,
+        1,
+        &settled("run-9", "pane-8"),
+    )
+    .await
+    .unwrap();
     assert_eq!(direct.state, DispatchState::Settled);
     assert_eq!(direct.run_id.as_deref(), Some("run-9"));
-    assert_eq!(direct.started_at, None, "a start that was never observed is not invented");
+    assert_eq!(
+        direct.started_at, None,
+        "a start that was never observed is not invented"
+    );
     assert_eq!(direct.uncertain_code.as_deref(), Some("TURN_NOT_OBSERVED"));
     assert!(matches!(
-        record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &other.dispatch_request_id, 1, &started("run-9", "pane-8")).await,
+        record_receipt(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &other.dispatch_request_id,
+            1,
+            &started("run-9", "pane-8")
+        )
+        .await,
         Err(SupervisorError::ReceiptOutOfOrder { .. })
     ));
     assert_eq!(ready_intents(pool).await, 0, "reconciliation never resends");
@@ -1298,10 +1751,19 @@ async fn a_late_reconcile_of_an_older_dispatch_leaves_the_newer_run_live() {
     let admitted = admit(&fixture, "msg-1").await;
     let goal_id = admitted.goal_id.as_str();
     let r1 = admitted.dispatch_request_id.as_str();
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1, 1, 1).await.unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        r1,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
     attach_session(pool, goal_id, 1, "S1").await.unwrap();
     record_receipt(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         r1,
         1,
         &Receipt::Uncertain {
@@ -1311,7 +1773,8 @@ async fn a_late_reconcile_of_an_older_dispatch_leaves_the_newer_run_live() {
     .await
     .unwrap();
     transition_goal(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         1,
         RunState::Dispatching,
@@ -1321,7 +1784,8 @@ async fn a_late_reconcile_of_an_older_dispatch_leaves_the_newer_run_live() {
     .await
     .unwrap();
     let unresolved = transition_goal(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         1,
         RunState::DeliveryUncertain,
@@ -1332,7 +1796,8 @@ async fn a_late_reconcile_of_an_older_dispatch_leaves_the_newer_run_live() {
     .unwrap_err();
     assert_eq!(unresolved.code(), "DISPATCH_IN_FLIGHT", "{unresolved}");
     resolve_uncertain_delivery(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         1,
         RunState::DeliveryUncertain,
@@ -1340,19 +1805,44 @@ async fn a_late_reconcile_of_an_older_dispatch_leaves_the_newer_run_live() {
     )
     .await
     .unwrap();
-    let r2 = enqueue_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1, "Resend the instruction.")
-        .await
-        .unwrap();
+    let r2 = enqueue_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        1,
+        "Resend the instruction.",
+    )
+    .await
+    .unwrap();
     assert_eq!((r2.goal_revision, r2.ordinal), (1, 2));
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &r2.request_id, 1, 1).await.unwrap();
-    confirm_claim_before_transmit(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &r2.request_id)
-        .await
-        .unwrap();
-    record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &r2.request_id, 1, &started("run-b", "S1"))
-        .await
-        .unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &r2.request_id,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
+    confirm_claim_before_transmit(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &r2.request_id,
+    )
+    .await
+    .unwrap();
+    record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &r2.request_id,
+        1,
+        &started("run-b", "S1"),
+    )
+    .await
+    .unwrap();
     transition_goal(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         1,
         RunState::Dispatching,
@@ -1365,23 +1855,50 @@ async fn a_late_reconcile_of_an_older_dispatch_leaves_the_newer_run_live() {
 
     // The first send did run after all, and its receipts arrive late. Its start comes through
     // the dispatcher's atomic start, which keeps the evidence and refuses the start itself.
-    let error = record_start(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1, 1, "run-a", "S1").await.unwrap_err();
+    let error = record_start(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        r1,
+        1,
+        "run-a",
+        "S1",
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), "RECEIPT_OUT_OF_ORDER", "{error}");
-    let error = record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1, 1, &settled("run-a", "S1"))
-        .await
-        .unwrap_err();
+    let error = record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        r1,
+        1,
+        &settled("run-a", "S1"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), "RECEIPT_OUT_OF_ORDER", "{error}");
-    let evidence: (String, Option<String>, Option<String>, Option<String>, Option<String>) =
-        sqlx::query_as(
-            "SELECT state, run_id, provider_session_id, started_at, settled_at
+    let evidence: (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT state, run_id, provider_session_id, started_at, settled_at
              FROM supervisor_dispatches WHERE request_id = ?",
-        )
-        .bind(r1)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert_eq!(evidence.0, "uncertain", "the older dispatch never becomes live");
-    assert_eq!(evidence.1.as_deref(), Some("run-a"), "its run is kept as evidence");
+    )
+    .bind(r1)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        evidence.0, "uncertain",
+        "the older dispatch never becomes live"
+    );
+    assert_eq!(
+        evidence.1.as_deref(),
+        Some("run-a"),
+        "its run is kept as evidence"
+    );
     assert_eq!(evidence.2.as_deref(), Some("S1"));
     assert!(evidence.3.is_some() && evidence.4.is_some());
     let binding = execution_binding_of(pool, goal_id).await.unwrap().unwrap();
@@ -1389,9 +1906,15 @@ async fn a_late_reconcile_of_an_older_dispatch_leaves_the_newer_run_live() {
     assert!(live(pool, goal_id).await, "run-b keeps the live-run marker");
 
     // The newer run settles normally and ends the live run.
-    record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &r2.request_id, 1, &settled("run-b", "S1"))
-        .await
-        .unwrap();
+    record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &r2.request_id,
+        1,
+        &settled("run-b", "S1"),
+    )
+    .await
+    .unwrap();
     let binding = execution_binding_of(pool, goal_id).await.unwrap().unwrap();
     assert_eq!(binding.run_id, None);
     assert!(!live(pool, goal_id).await);
@@ -1405,12 +1928,27 @@ async fn a_live_run_resumes_to_running_and_refuses_ready_and_new_claims() {
     let goal_id = admitted.goal_id.as_str();
     let r1 = admitted.dispatch_request_id.as_str();
     attach_session(pool, goal_id, 1, "S1").await.unwrap();
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1, 1, 1).await.unwrap();
-    record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1, 1, &started("run-a", "S1"))
-        .await
-        .unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        r1,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
+    record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        r1,
+        1,
+        &started("run-a", "S1"),
+    )
+    .await
+    .unwrap();
     transition_goal(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         1,
         RunState::Dispatching,
@@ -1420,7 +1958,8 @@ async fn a_live_run_resumes_to_running_and_refuses_ready_and_new_claims() {
     .await
     .unwrap();
     let paused = transition_goal(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         1,
         RunState::Running,
@@ -1430,27 +1969,53 @@ async fn a_live_run_resumes_to_running_and_refuses_ready_and_new_claims() {
     .await
     .unwrap();
     assert_eq!(paused.revision, 2);
-    let to_ready = transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 2, RunState::Paused, RunState::Ready, None)
-        .await
-        .unwrap_err();
+    let to_ready = transition_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        2,
+        RunState::Paused,
+        RunState::Ready,
+        None,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(to_ready.code(), "DISPATCH_IN_FLIGHT", "{to_ready}");
     let goal = goal_of(pool, goal_id).await.unwrap().unwrap();
     assert_eq!((goal.run_state, goal.revision), (RunState::Paused, 2));
-    let resumed = transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 2, RunState::Paused, RunState::Running, None)
-        .await
-        .unwrap();
-    assert_eq!((resumed.run_state, resumed.revision), (RunState::Running, 2));
+    let resumed = transition_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        2,
+        RunState::Paused,
+        RunState::Running,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (resumed.run_state, resumed.revision),
+        (RunState::Running, 2)
+    );
 
     // A late start for an owner-resolved uncertain dispatch, with no newer dispatch sent,
     // makes it the live run even though the goal is ready: no new claim, resume to running.
     let other = admit(&fixture, "msg-2").await;
     let other_goal = other.goal_id.as_str();
     attach_session(pool, other_goal, 1, "S2").await.unwrap();
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &other.dispatch_request_id, 1, 1)
-        .await
-        .unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &other.dispatch_request_id,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
     record_receipt(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &other.dispatch_request_id,
         1,
         &Receipt::Uncertain {
@@ -1460,7 +2025,8 @@ async fn a_live_run_resumes_to_running_and_refuses_ready_and_new_claims() {
     .await
     .unwrap();
     transition_goal(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         other_goal,
         1,
         RunState::Dispatching,
@@ -1470,7 +2036,8 @@ async fn a_live_run_resumes_to_running_and_refuses_ready_and_new_claims() {
     .await
     .unwrap();
     let ready = resolve_uncertain_delivery(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         other_goal,
         1,
         RunState::DeliveryUncertain,
@@ -1479,25 +2046,51 @@ async fn a_live_run_resumes_to_running_and_refuses_ready_and_new_claims() {
     .await
     .unwrap();
     assert_eq!((ready.run_state, ready.revision), (RunState::Ready, 1));
-    let next = enqueue_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), other_goal, 1, "Next step.")
-        .await
-        .unwrap();
+    let next = enqueue_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        other_goal,
+        1,
+        "Next step.",
+    )
+    .await
+    .unwrap();
     assert_eq!(ready_dispatches(pool, 10).await.unwrap().len(), 1);
-    let late = record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &other.dispatch_request_id, 1, &started("run-c", "S2"))
-        .await
-        .unwrap();
+    let late = record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &other.dispatch_request_id,
+        1,
+        &started("run-c", "S2"),
+    )
+    .await
+    .unwrap();
     assert_eq!(late.state, DispatchState::Started);
     assert!(late.owner_resolved_at.is_some());
     assert!(live(pool, other_goal).await);
-    let busy = claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &next.request_id, 1, 1)
-        .await
-        .unwrap_err();
+    let busy = claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &next.request_id,
+        1,
+        1,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(busy.code(), "DISPATCH_IN_FLIGHT", "{busy}");
     assert_eq!(dispatch_state(pool, &next.request_id).await, "ready");
     assert!(ready_dispatches(pool, 10).await.unwrap().is_empty());
-    let running = transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), other_goal, 1, RunState::Ready, RunState::Running, None)
-        .await
-        .unwrap();
+    let running = transition_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        other_goal,
+        1,
+        RunState::Ready,
+        RunState::Running,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(running.run_state, RunState::Running);
 }
 
@@ -1509,10 +2102,19 @@ async fn a_dispatch_claimed_before_an_owner_hold_is_released_before_transmit() {
     let goal_id = admitted.goal_id.as_str();
     let r1 = admitted.dispatch_request_id.as_str();
     // Claimed, and the owner's hold lands before the dispatcher's last check.
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1, 1, 1).await.unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        r1,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
 
     let paused = transition_goal(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         1,
         RunState::Dispatching,
@@ -1527,20 +2129,37 @@ async fn a_dispatch_claimed_before_an_owner_hold_is_released_before_transmit() {
         "claimed",
         "the hold leaves a claim alone: it may be in flight"
     );
-    let released = confirm_claim_before_transmit(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1).await.unwrap_err();
+    let released = confirm_claim_before_transmit(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        r1,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(released.code(), "SUPERSEDED", "{released}");
     assert_eq!(dispatch_state(pool, r1).await, "released");
     let goal = goal_of(pool, goal_id).await.unwrap().unwrap();
     assert_eq!((goal.run_state, goal.revision), (RunState::Paused, 2));
     assert_eq!(
-        confirm_claim_before_transmit(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1)
-            .await
-            .unwrap_err()
-            .code(),
+        confirm_claim_before_transmit(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            r1
+        )
+        .await
+        .unwrap_err()
+        .code(),
         "NOT_CLAIMABLE"
     );
     assert!(matches!(
-        record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1, 1, &Receipt::Accepted).await,
+        record_receipt(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            r1,
+            1,
+            &Receipt::Accepted
+        )
+        .await,
         Err(SupervisorError::ReceiptOutOfOrder {
             from: DispatchState::Released,
             ..
@@ -1550,24 +2169,59 @@ async fn a_dispatch_claimed_before_an_owner_hold_is_released_before_transmit() {
     // A correction during the claim releases it and hands the goal back to ready.
     let corrected = admit(&fixture, "msg-2").await;
     let corrected_goal = corrected.goal_id.as_str();
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &corrected.dispatch_request_id, 1, 1)
-        .await
-        .unwrap();
-    revise_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), corrected_goal, 1).await.unwrap();
-    let released = confirm_claim_before_transmit(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &corrected.dispatch_request_id)
-        .await
-        .unwrap_err();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &corrected.dispatch_request_id,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
+    revise_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        corrected_goal,
+        1,
+    )
+    .await
+    .unwrap();
+    let released = confirm_claim_before_transmit(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &corrected.dispatch_request_id,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(released.code(), "SUPERSEDED", "{released}");
     let goal = goal_of(pool, corrected_goal).await.unwrap().unwrap();
     assert_eq!((goal.run_state, goal.revision), (RunState::Ready, 2));
-    let fresh = enqueue_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), corrected_goal, 2, "Corrected instruction.")
-        .await
-        .unwrap();
-    let claimed = claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &fresh.request_id, 2, 1).await.unwrap();
+    let fresh = enqueue_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        corrected_goal,
+        2,
+        "Corrected instruction.",
+    )
+    .await
+    .unwrap();
+    let claimed = claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &fresh.request_id,
+        2,
+        1,
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        confirm_claim_before_transmit(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &fresh.request_id)
-            .await
-            .unwrap(),
+        confirm_claim_before_transmit(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &fresh.request_id
+        )
+        .await
+        .unwrap(),
         claimed,
         "an unchanged claim is confirmed as is"
     );
@@ -1575,15 +2229,25 @@ async fn a_dispatch_claimed_before_an_owner_hold_is_released_before_transmit() {
     // A generation change during the claim releases it too.
     let rebound = admit(&fixture, "msg-3").await;
     let rebound_goal = rebound.goal_id.as_str();
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &rebound.dispatch_request_id, 1, 1)
-        .await
-        .unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &rebound.dispatch_request_id,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
     advance_generation(pool, rebound_goal, 1, Some("S9"))
         .await
         .unwrap();
-    let released = confirm_claim_before_transmit(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &rebound.dispatch_request_id)
-        .await
-        .unwrap_err();
+    let released = confirm_claim_before_transmit(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &rebound.dispatch_request_id,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(released.code(), "SUPERSEDED", "{released}");
     let goal = goal_of(pool, rebound_goal).await.unwrap().unwrap();
     assert_eq!((goal.run_state, goal.revision), (RunState::Ready, 1));
@@ -1599,13 +2263,34 @@ async fn scenario_a_an_accepted_dispatch_blocks_every_path_to_a_second_send() {
     let goal_id = admitted.goal_id.as_str();
     let r1 = admitted.dispatch_request_id.as_str();
     attach_session(pool, goal_id, 1, "S1").await.unwrap();
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1, 1, 1).await.unwrap();
-    confirm_claim_before_transmit(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1).await.unwrap();
-    record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1, 1, &Receipt::Accepted)
-        .await
-        .unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        r1,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
+    confirm_claim_before_transmit(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        r1,
+    )
+    .await
+    .unwrap();
+    record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        r1,
+        1,
+        &Receipt::Accepted,
+    )
+    .await
+    .unwrap();
     transition_goal(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         1,
         RunState::Dispatching,
@@ -1614,9 +2299,17 @@ async fn scenario_a_an_accepted_dispatch_blocks_every_path_to_a_second_send() {
     )
     .await
     .unwrap();
-    let to_ready = transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1, RunState::Degraded, RunState::Ready, None)
-        .await
-        .unwrap_err();
+    let to_ready = transition_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        1,
+        RunState::Degraded,
+        RunState::Ready,
+        None,
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(
             &to_ready,
@@ -1624,10 +2317,24 @@ async fn scenario_a_an_accepted_dispatch_blocks_every_path_to_a_second_send() {
         ),
         "{to_ready}"
     );
-    let r2 = enqueue_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1, "Second instruction.")
-        .await
-        .unwrap();
-    assert!(claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &r2.request_id, 1, 1).await.is_err());
+    let r2 = enqueue_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        1,
+        "Second instruction.",
+    )
+    .await
+    .unwrap();
+    assert!(claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &r2.request_id,
+        1,
+        1
+    )
+    .await
+    .is_err());
     assert!(ready_dispatches(pool, 10).await.unwrap().is_empty());
     let forced = sqlx::query(
         "UPDATE supervisor_dispatches SET state = 'claimed', claimed_at = 't' WHERE request_id = ?",
@@ -1642,23 +2349,67 @@ async fn scenario_a_an_accepted_dispatch_blocks_every_path_to_a_second_send() {
     assert_eq!(dispatch_state(pool, &r2.request_id).await, "ready");
 
     // The accepted dispatch really starts: it becomes the live run.
-    record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1, 1, &started("run-c", "S1"))
-        .await
-        .unwrap();
+    record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        r1,
+        1,
+        &started("run-c", "S1"),
+    )
+    .await
+    .unwrap();
     assert!(live(pool, goal_id).await);
-    transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1, RunState::Degraded, RunState::Running, None)
-        .await
-        .unwrap();
-    record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1, 1, &settled("run-c", "S1"))
-        .await
-        .unwrap();
-    transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1, RunState::Running, RunState::Verifying, None)
-        .await
-        .unwrap();
-    transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1, RunState::Verifying, RunState::Ready, None)
-        .await
-        .unwrap();
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &r2.request_id, 1, 1).await.unwrap();
+    transition_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        1,
+        RunState::Degraded,
+        RunState::Running,
+        None,
+    )
+    .await
+    .unwrap();
+    record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        r1,
+        1,
+        &settled("run-c", "S1"),
+    )
+    .await
+    .unwrap();
+    transition_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        1,
+        RunState::Running,
+        RunState::Verifying,
+        None,
+    )
+    .await
+    .unwrap();
+    transition_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        1,
+        RunState::Verifying,
+        RunState::Ready,
+        None,
+    )
+    .await
+    .unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &r2.request_id,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
 }
 
 /// Review scenario B: a claim left unconfirmed across a pause blocks the resume until the
@@ -1671,40 +2422,114 @@ async fn scenario_b_a_stale_confirm_never_reopens_a_goal_with_a_newer_claim() {
     let admitted = admit(&fixture, "msg-1").await;
     let goal_id = admitted.goal_id.as_str();
     let r1 = admitted.dispatch_request_id.as_str();
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1, 1, 1).await.unwrap();
-    transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1, RunState::Dispatching, RunState::Paused, None)
-        .await
-        .unwrap();
-    let blocked = transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 2, RunState::Paused, RunState::Ready, None)
-        .await
-        .unwrap_err();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        r1,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
+    transition_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        1,
+        RunState::Dispatching,
+        RunState::Paused,
+        None,
+    )
+    .await
+    .unwrap();
+    let blocked = transition_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        2,
+        RunState::Paused,
+        RunState::Ready,
+        None,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(blocked.code(), "DISPATCH_IN_FLIGHT", "{blocked}");
-    let released = confirm_claim_before_transmit(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1).await.unwrap_err();
+    let released = confirm_claim_before_transmit(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        r1,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(released.code(), "SUPERSEDED");
     assert_eq!(dispatch_state(pool, r1).await, "released");
-    transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 2, RunState::Paused, RunState::Ready, None)
-        .await
-        .unwrap();
-    let r2 = enqueue_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 2, "After the pause.")
-        .await
-        .unwrap();
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &r2.request_id, 2, 1).await.unwrap();
-    confirm_claim_before_transmit(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &r2.request_id)
-        .await
-        .unwrap();
+    transition_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        2,
+        RunState::Paused,
+        RunState::Ready,
+        None,
+    )
+    .await
+    .unwrap();
+    let r2 = enqueue_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        2,
+        "After the pause.",
+    )
+    .await
+    .unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &r2.request_id,
+        2,
+        1,
+    )
+    .await
+    .unwrap();
+    confirm_claim_before_transmit(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &r2.request_id,
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        confirm_claim_before_transmit(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1)
-            .await
-            .unwrap_err()
-            .code(),
+        confirm_claim_before_transmit(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            r1
+        )
+        .await
+        .unwrap_err()
+        .code(),
         "NOT_CLAIMABLE"
     );
     let goal = goal_of(pool, goal_id).await.unwrap().unwrap();
     assert_eq!((goal.run_state, goal.revision), (RunState::Dispatching, 2));
-    let r3 = enqueue_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 2, "A third instruction.")
-        .await
-        .unwrap();
-    assert!(claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &r3.request_id, 2, 1).await.is_err());
+    let r3 = enqueue_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        2,
+        "A third instruction.",
+    )
+    .await
+    .unwrap();
+    assert!(claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &r3.request_id,
+        2,
+        1
+    )
+    .await
+    .is_err());
     assert!(ready_dispatches(pool, 10).await.unwrap().is_empty());
 
     // Across a generation change the old claim is not in flight on the new generation, so a
@@ -1712,22 +2537,66 @@ async fn scenario_b_a_stale_confirm_never_reopens_a_goal_with_a_newer_claim() {
     let other = admit(&fixture, "msg-2").await;
     let other_goal = other.goal_id.as_str();
     let q1 = other.dispatch_request_id.as_str();
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), q1, 1, 1).await.unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        q1,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
     advance_generation(pool, other_goal, 1, Some("S9"))
         .await
         .unwrap();
-    transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), other_goal, 1, RunState::Dispatching, RunState::Paused, None)
-        .await
-        .unwrap();
-    transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), other_goal, 2, RunState::Paused, RunState::Ready, None)
-        .await
-        .unwrap();
-    let q2 = enqueue_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), other_goal, 2, "On the new session.")
-        .await
-        .unwrap();
+    transition_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        other_goal,
+        1,
+        RunState::Dispatching,
+        RunState::Paused,
+        None,
+    )
+    .await
+    .unwrap();
+    transition_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        other_goal,
+        2,
+        RunState::Paused,
+        RunState::Ready,
+        None,
+    )
+    .await
+    .unwrap();
+    let q2 = enqueue_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        other_goal,
+        2,
+        "On the new session.",
+    )
+    .await
+    .unwrap();
     assert_eq!(q2.generation, 2);
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &q2.request_id, 2, 2).await.unwrap();
-    let stale = confirm_claim_before_transmit(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), q1).await.unwrap_err();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &q2.request_id,
+        2,
+        2,
+    )
+    .await
+    .unwrap();
+    let stale = confirm_claim_before_transmit(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        q1,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(stale.code(), "SUPERSEDED");
     let goal = goal_of(pool, other_goal).await.unwrap().unwrap();
     assert_eq!(
@@ -1735,9 +2604,13 @@ async fn scenario_b_a_stale_confirm_never_reopens_a_goal_with_a_newer_claim() {
         RunState::Dispatching,
         "the newer claim keeps the goal dispatching"
     );
-    confirm_claim_before_transmit(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &q2.request_id)
-        .await
-        .unwrap();
+    confirm_claim_before_transmit(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &q2.request_id,
+    )
+    .await
+    .unwrap();
 }
 
 /// Review scenario C: a resend released before transmission does not fence the original
@@ -1750,10 +2623,25 @@ async fn scenario_c_a_released_claim_does_not_hide_the_run_that_really_started()
     let goal_id = admitted.goal_id.as_str();
     let r1 = admitted.dispatch_request_id.as_str();
     attach_session(pool, goal_id, 1, "S1").await.unwrap();
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1, 1, 1).await.unwrap();
-    confirm_claim_before_transmit(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1).await.unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        r1,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
+    confirm_claim_before_transmit(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        r1,
+    )
+    .await
+    .unwrap();
     record_receipt(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         r1,
         1,
         &Receipt::Uncertain {
@@ -1763,7 +2651,8 @@ async fn scenario_c_a_released_claim_does_not_hide_the_run_that_really_started()
     .await
     .unwrap();
     transition_goal(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         1,
         RunState::Dispatching,
@@ -1772,38 +2661,109 @@ async fn scenario_c_a_released_claim_does_not_hide_the_run_that_really_started()
     )
     .await
     .unwrap();
-    resolve_uncertain_delivery(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1, RunState::DeliveryUncertain, None)
-        .await
-        .unwrap();
-    let r2 = enqueue_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1, "Resend.").await.unwrap();
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &r2.request_id, 1, 1).await.unwrap();
-    transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1, RunState::Dispatching, RunState::Paused, None)
-        .await
-        .unwrap();
-    let released = confirm_claim_before_transmit(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &r2.request_id)
-        .await
-        .unwrap_err();
+    resolve_uncertain_delivery(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        1,
+        RunState::DeliveryUncertain,
+        None,
+    )
+    .await
+    .unwrap();
+    let r2 = enqueue_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        1,
+        "Resend.",
+    )
+    .await
+    .unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &r2.request_id,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
+    transition_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        1,
+        RunState::Dispatching,
+        RunState::Paused,
+        None,
+    )
+    .await
+    .unwrap();
+    let released = confirm_claim_before_transmit(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &r2.request_id,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(released.code(), "SUPERSEDED");
     assert_eq!(dispatch_state(pool, &r2.request_id).await, "released");
 
-    let late = record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1, 1, &started("run-a", "S1"))
-        .await
-        .unwrap();
+    let late = record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        r1,
+        1,
+        &started("run-a", "S1"),
+    )
+    .await
+    .unwrap();
     assert_eq!(late.state, DispatchState::Started);
     assert!(live(pool, goal_id).await);
     let binding = execution_binding_of(pool, goal_id).await.unwrap().unwrap();
     assert_eq!(binding.run_id.as_deref(), Some("run-a"));
-    let to_ready = transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 2, RunState::Paused, RunState::Ready, None)
-        .await
-        .unwrap_err();
+    let to_ready = transition_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        2,
+        RunState::Paused,
+        RunState::Ready,
+        None,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(to_ready.code(), "DISPATCH_IN_FLIGHT", "{to_ready}");
-    transition_goal(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 2, RunState::Paused, RunState::Running, None)
-        .await
-        .unwrap();
-    let r3 = enqueue_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 2, "A third instruction.")
-        .await
-        .unwrap();
-    assert!(claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &r3.request_id, 2, 1).await.is_err());
+    transition_goal(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        2,
+        RunState::Paused,
+        RunState::Running,
+        None,
+    )
+    .await
+    .unwrap();
+    let r3 = enqueue_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        2,
+        "A third instruction.",
+    )
+    .await
+    .unwrap();
+    assert!(claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &r3.request_id,
+        2,
+        1
+    )
+    .await
+    .is_err());
     assert!(ready_dispatches(pool, 10).await.unwrap().is_empty());
 }
 
@@ -1814,9 +2774,22 @@ async fn a_restart_treats_an_unconfirmed_claim_as_uncertain() {
     let admitted = admit(&fixture, "msg-1").await;
     let goal_id = admitted.goal_id.as_str();
     let r1 = admitted.dispatch_request_id.as_str();
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1, 1, 1).await.unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        r1,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
 
-    let changed = reconcile_claims_after_restart(pool, &crate::supervisor::SupervisorRuntime::of_test_thread()).await.unwrap();
+    let changed = reconcile_claims_after_restart(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+    )
+    .await
+    .unwrap();
     assert_eq!(changed.len(), 1);
     assert_eq!(changed[0].request_id, r1);
     assert_eq!(changed[0].state, DispatchState::Uncertain);
@@ -1826,18 +2799,32 @@ async fn a_restart_treats_an_unconfirmed_claim_as_uncertain() {
     );
     assert!(changed[0].is_in_flight());
     let goal = goal_of(pool, goal_id).await.unwrap().unwrap();
-    assert_eq!((goal.run_state, goal.revision), (RunState::DeliveryUncertain, 1));
-    assert!(reconcile_claims_after_restart(pool, &crate::supervisor::SupervisorRuntime::of_test_thread()).await.unwrap().is_empty());
     assert_eq!(
-        confirm_claim_before_transmit(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), r1)
-            .await
-            .unwrap_err()
-            .code(),
+        (goal.run_state, goal.revision),
+        (RunState::DeliveryUncertain, 1)
+    );
+    assert!(reconcile_claims_after_restart(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread()
+    )
+    .await
+    .unwrap()
+    .is_empty());
+    assert_eq!(
+        confirm_claim_before_transmit(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            r1
+        )
+        .await
+        .unwrap_err()
+        .code(),
         "NOT_CLAIMABLE",
         "an unconfirmed claim is never transmitted after a restart"
     );
     let unresolved = transition_goal(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         1,
         RunState::DeliveryUncertain,
@@ -1849,7 +2836,8 @@ async fn a_restart_treats_an_unconfirmed_claim_as_uncertain() {
     assert_eq!(unresolved.code(), "DISPATCH_IN_FLIGHT");
 
     let ready = resolve_uncertain_delivery(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         1,
         RunState::DeliveryUncertain,
@@ -1866,9 +2854,29 @@ async fn a_restart_treats_an_unconfirmed_claim_as_uncertain() {
     .await
     .unwrap();
     assert!(resolved.is_some());
-    assert_eq!(dispatch_state(pool, r1).await, "uncertain", "its row is kept");
-    let resend = enqueue_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), goal_id, 1, "Resend.").await.unwrap();
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &resend.request_id, 1, 1).await.unwrap();
+    assert_eq!(
+        dispatch_state(pool, r1).await,
+        "uncertain",
+        "its row is kept"
+    );
+    let resend = enqueue_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        1,
+        "Resend.",
+    )
+    .await
+    .unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &resend.request_id,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
 }
 
 /// Exploration bounds: dispatches per goal and steps per ordering.
@@ -2069,7 +3077,8 @@ async fn apply_step(
             let receipt = settled(&run(index), WALK_SESSION);
             let outcome = record_receipt(pool, &rt, &rows[index].request_id, 1, &receipt).await;
             if !refused(outcome, path) && state == RunState::Running {
-                let moved = transition_goal(pool, &rt, goal_id, rev, state, RunState::Verifying, None);
+                let moved =
+                    transition_goal(pool, &rt, goal_id, rev, state, RunState::Verifying, None);
                 refused(moved.await, path);
             }
         }
@@ -2078,8 +3087,7 @@ async fn apply_step(
                 code: "SEND_TIMEOUT".into(),
             };
             let outcome = record_receipt(pool, &rt, &rows[index].request_id, 1, &receipt).await;
-            if !refused(outcome, path)
-                && matches!(state, RunState::Dispatching | RunState::Running)
+            if !refused(outcome, path) && matches!(state, RunState::Dispatching | RunState::Running)
             {
                 let to = RunState::DeliveryUncertain;
                 refused(
@@ -2175,7 +3183,8 @@ async fn walk(fixture: &Fixture, walk_id: usize, path: &[Step]) -> WalkState {
     };
     assert_delivery_invariant(pool, &goal_id, &state, path).await;
     transition_goal(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal_id,
         goal.revision,
         goal.run_state,
@@ -2217,9 +3226,7 @@ async fn every_bounded_event_ordering_keeps_at_most_one_dispatch_in_flight() {
 
     // The exploration reached the orderings the reviews found.
     let any_row = |wanted: &dyn Fn(&WalkRow) -> bool| {
-        reached
-            .iter()
-            .any(|state| state.rows.iter().any(wanted))
+        reached.iter().any(|state| state.rows.iter().any(wanted))
     };
     assert!(
         any_row(&|row: &WalkRow| row.state == "released"),
@@ -2326,7 +3333,13 @@ async fn pre_telegram_hub() -> Fixture {
     }
     let mut bound = request(&fixture, "bound-1", BODY);
     bound.channel_binding_id = Some(binding_id.into());
-    admit_request(&fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &bound).await.unwrap();
+    admit_request(
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &bound,
+    )
+    .await
+    .unwrap();
     // A counter above the highest id: a copy-rebuild would lower it to the max id.
     sqlx::query("UPDATE sqlite_sequence SET seq = 41 WHERE name = 'supervisor_requests'")
         .execute(&fixture.pool)
@@ -2371,14 +3384,19 @@ async fn telegram_and_system_adapters_widen_keeping_every_row_id_and_sequence() 
     }
     let counts_after = row_counts(pool).await;
     for (table, rows) in &counts_before {
-        assert_eq!(counts_after.get(table), Some(rows), "{table} lost or gained rows");
+        assert_eq!(
+            counts_after.get(table),
+            Some(rows),
+            "{table} lost or gained rows"
+        );
     }
     assert_eq!(counts_after.get("kakao_room_reads"), Some(&0));
     assert_eq!(sequences(pool).await, sequences_before);
-    let violations: Vec<(String,)> = sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
-        .fetch_all(pool)
-        .await
-        .unwrap();
+    let violations: Vec<(String,)> =
+        sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
+            .fetch_all(pool)
+            .await
+            .unwrap();
     assert!(violations.is_empty(), "{violations:?}");
     assert_eq!(
         count(
@@ -2513,7 +3531,11 @@ async fn a_row_the_widened_checks_still_refuse_fails_0074_without_losing_it() {
 
     assert!(crate::storage::migrate(pool).await.is_err());
 
-    assert_eq!(row_counts(pool).await, before, "a failed 0074 changes nothing");
+    assert_eq!(
+        row_counts(pool).await,
+        before,
+        "a failed 0074 changes nothing"
+    );
     assert_eq!(
         count(
             pool,

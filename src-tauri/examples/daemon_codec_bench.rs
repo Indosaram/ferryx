@@ -88,9 +88,14 @@ fn benchmark_size(size: usize) -> [Measurement; 4] {
     let mut json_frame = to_string(&message).expect("encode reference frame");
     json_frame.push('\n');
     let binary_frame = binary_encode(&message);
-    for decoded in [from_str(json_frame.trim()).expect("decode reference frame"), binary_decode(&binary_frame)] {
+    for decoded in [
+        from_str(json_frame.trim()).expect("decode reference frame"),
+        binary_decode(&binary_frame),
+    ] {
         match decoded {
-            DaemonStreamMessage::Output { data, sequence: 42, .. } => assert_eq!(data.as_ref(), payload.as_slice()),
+            DaemonStreamMessage::Output {
+                data, sequence: 42, ..
+            } => assert_eq!(data.as_ref(), payload.as_slice()),
             other => panic!("unexpected decoded frame: {other:?}"),
         }
     }

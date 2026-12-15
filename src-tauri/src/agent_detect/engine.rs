@@ -3,9 +3,7 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-use super::manifest::{
-    load_manifest_from_str, matcher_needs_lower, CompiledManifest, RuleState,
-};
+use super::manifest::{load_manifest_from_str, matcher_needs_lower, CompiledManifest, RuleState};
 use super::region::{Region, RegionView, ScreenInput};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

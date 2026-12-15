@@ -224,7 +224,9 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn run_test_hook(hook: &'static std::thread::LocalKey<std::cell::RefCell<Option<Box<dyn FnMut()>>>>) {
+fn run_test_hook(
+    hook: &'static std::thread::LocalKey<std::cell::RefCell<Option<Box<dyn FnMut()>>>>,
+) {
     hook.with(|hook| {
         if let Some(hook) = hook.borrow_mut().as_mut() {
             hook();
@@ -250,10 +252,16 @@ impl WriterLock {
             // Free, or held by a process that is gone: either way the lock is taken by one CAS that
             // also names this process, so two waiters can never both take over a dead holder.
             let take = !held
-                || (started.elapsed() >= WRITER_LOCK_STEAL_AFTER && lock_holder_is_gone(lock_owner(current)));
+                || (started.elapsed() >= WRITER_LOCK_STEAL_AFTER
+                    && lock_holder_is_gone(lock_owner(current)));
             if take {
                 let locked = (current & !HEADER_WRITER_LOCK_OWNER) | HEADER_WRITER_LOCK | me;
-                match flags.compare_exchange_weak(current, locked, Ordering::Acquire, Ordering::Relaxed) {
+                match flags.compare_exchange_weak(
+                    current,
+                    locked,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                ) {
                     Ok(_) => break,
                     Err(actual) => {
                         current = actual;
@@ -286,10 +294,10 @@ impl WriterLock {
 
 impl Drop for WriterLock {
     fn drop(&mut self) {
-        self.0
-            .header()
-            .flags
-            .fetch_and(!(HEADER_WRITER_LOCK | HEADER_WRITER_LOCK_OWNER), Ordering::Release);
+        self.0.header().flags.fetch_and(
+            !(HEADER_WRITER_LOCK | HEADER_WRITER_LOCK_OWNER),
+            Ordering::Release,
+        );
     }
 }
 
@@ -324,7 +332,10 @@ fn process_is_gone(pid: u32) -> bool {
 fn process_is_zombie(pid: libc::pid_t) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
-        .and_then(|stat| stat.rsplit_once(')').map(|(_, rest)| rest.trim_start().starts_with(['Z', 'X'])))
+        .and_then(|stat| {
+            stat.rsplit_once(')')
+                .map(|(_, rest)| rest.trim_start().starts_with(['Z', 'X']))
+        })
         .unwrap_or(false)
 }
 
@@ -344,7 +355,14 @@ fn process_is_zombie(pid: libc::pid_t) -> bool {
     let mut len: libc::size_t = KINFO_PROC_SIZE;
     // SAFETY: `record` holds one kinfo_proc; the kernel writes at most `len` bytes.
     let read = unsafe {
-        libc::sysctl(mib.as_mut_ptr(), 4, record.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            4,
+            record.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
     };
     read == 0 && len == KINFO_PROC_SIZE && record[P_STAT] == SZOMB
 }
@@ -647,7 +665,11 @@ impl Region {
         // SAFETY: both ranges lie inside the data area; see the seqlock note for the race.
         unsafe {
             std::ptr::copy_nonoverlapping(self.data().add(phys), out.as_mut_ptr(), first);
-            std::ptr::copy_nonoverlapping(self.data(), out.as_mut_ptr().add(first), out.len() - first);
+            std::ptr::copy_nonoverlapping(
+                self.data(),
+                out.as_mut_ptr().add(first),
+                out.len() - first,
+            );
         }
     }
 
@@ -818,7 +840,10 @@ impl RawLogReader {
             // empty at the tail.
             let write_offset = published.max(tail);
             if cursor > write_offset {
-                return Err(RawLogError::CursorAhead { cursor, write_offset });
+                return Err(RawLogError::CursorAhead {
+                    cursor,
+                    write_offset,
+                });
             }
             let start = cursor.max(tail);
             let end = write_offset.min(start.saturating_add(want as u64));
@@ -904,7 +929,10 @@ impl RawLogReader {
             .then(|| RawLogGap {
                 reason: GapReason::SequenceEvicted,
                 lost: 0,
-                resume_offset: batch.records.first().map_or(batch.next_cursor, |r| r.offset),
+                resume_offset: batch
+                    .records
+                    .first()
+                    .map_or(batch.next_cursor, |r| r.offset),
                 requested_after_seq: Some(after_seq),
                 available_from_seq: Some(first),
             });
@@ -1087,7 +1115,9 @@ impl RawLog {
         self.h()
             .writer_role
             .compare_exchange(0, role as u32, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|current| WriterRole::from_raw(current).map_or_else(|e| e, RawLogError::RoleHeld))?;
+            .map_err(|current| {
+                WriterRole::from_raw(current).map_or_else(|e| e, RawLogError::RoleHeld)
+            })?;
         Ok(self.start_writing())
     }
 
@@ -1108,8 +1138,15 @@ impl RawLog {
         let _lock = self.lock_writer();
         self.h()
             .writer_role
-            .compare_exchange(expected as u32, role as u32, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|current| WriterRole::from_raw(current).map_or_else(|e| e, RawLogError::RoleHeld))?;
+            .compare_exchange(
+                expected as u32,
+                role as u32,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map_err(|current| {
+                WriterRole::from_raw(current).map_or_else(|e| e, RawLogError::RoleHeld)
+            })?;
         let epoch = self.start_writing();
         self.fence_stale_slot(stale_slot_payload)?;
         Ok(epoch)
@@ -1157,7 +1194,9 @@ impl RawLog {
     fn write_padding(&mut self, phys: usize, size: usize) {
         let end = phys + size;
         if end > self.initialised {
-            self.shared.region.zero_at(self.initialised, end - self.initialised);
+            self.shared
+                .region
+                .zero_at(self.initialised, end - self.initialised);
             self.initialised = end;
         }
         let padding = RawHeader {
@@ -1166,7 +1205,9 @@ impl RawLog {
             flags: RECORD_PADDING,
         };
         self.shared.region.write_at(phys, &padding.encode());
-        self.shared.region.zero_at(phys + RECORD_HEADER_LEN, padding.len);
+        self.shared
+            .region
+            .zero_at(phys + RECORD_HEADER_LEN, padding.len);
     }
 
     fn start_writing(&mut self) -> u64 {
@@ -1189,7 +1230,8 @@ impl RawLog {
         self.check()?;
         let h = self.shared.region.header();
         h.writer_pid.store(0, Ordering::Release);
-        h.writer_role.store(WriterRole::None as u32, Ordering::Release);
+        h.writer_role
+            .store(WriterRole::None as u32, Ordering::Release);
         self.grant = None;
         Ok(())
     }
@@ -1218,7 +1260,10 @@ impl RawLog {
         self.check()?;
         let next = self.next_seq();
         if seq < next && !self.is_empty() {
-            return Err(RawLogError::SequenceRegressed { requested: seq, next });
+            return Err(RawLogError::SequenceRegressed {
+                requested: seq,
+                next,
+            });
         }
         self.h().next_seq.store(seq, Ordering::Release);
         Ok(())
@@ -1228,9 +1273,13 @@ impl RawLog {
         let _lock = self.lock_writer();
         self.check()?;
         if on {
-            self.h().flags.fetch_or(HEADER_READ_IN_PROGRESS, Ordering::AcqRel);
+            self.h()
+                .flags
+                .fetch_or(HEADER_READ_IN_PROGRESS, Ordering::AcqRel);
         } else {
-            self.h().flags.fetch_and(!HEADER_READ_IN_PROGRESS, Ordering::AcqRel);
+            self.h()
+                .flags
+                .fetch_and(!HEADER_READ_IN_PROGRESS, Ordering::AcqRel);
         }
         Ok(())
     }
@@ -1242,9 +1291,11 @@ impl RawLog {
     pub fn set_checkpoint_floor(&self, offset: u64) {
         let h = self.h();
         h.checkpoint_floor.store(offset, Ordering::SeqCst);
-        h.flags.fetch_and(!HEADER_LOST_SINCE_CHECKPOINT, Ordering::SeqCst);
+        h.flags
+            .fetch_and(!HEADER_LOST_SINCE_CHECKPOINT, Ordering::SeqCst);
         if h.tail_offset.load(Ordering::SeqCst) > offset {
-            h.flags.fetch_or(HEADER_LOST_SINCE_CHECKPOINT, Ordering::SeqCst);
+            h.flags
+                .fetch_or(HEADER_LOST_SINCE_CHECKPOINT, Ordering::SeqCst);
         }
     }
 
@@ -1254,7 +1305,8 @@ impl RawLog {
         let h = self.h();
         h.tail_offset.store(tail, Ordering::SeqCst);
         if tail > h.checkpoint_floor.load(Ordering::SeqCst) {
-            h.flags.fetch_or(HEADER_LOST_SINCE_CHECKPOINT, Ordering::SeqCst);
+            h.flags
+                .fetch_or(HEADER_LOST_SINCE_CHECKPOINT, Ordering::SeqCst);
         }
         fence(Ordering::Release);
     }
@@ -1311,7 +1363,10 @@ impl RawLog {
         let (from, to) = if (lap_start / ring as u64) % 2 == 1 {
             (tail.max(lap_start), write_offset)
         } else {
-            (tail.max(lap_start.saturating_sub(ring as u64)), lap_start.min(write_offset))
+            (
+                tail.max(lap_start.saturating_sub(ring as u64)),
+                lap_start.min(write_offset),
+            )
         };
         if from < to {
             let src = (from % ring as u64) as usize;
@@ -1375,7 +1430,11 @@ impl RawLog {
     /// so a PTY read can land directly in the ring. Nothing is visible to readers until
     /// [`RecordSlot::commit`]; dropping the slot publishes nothing (records evicted to make room
     /// stay evicted).
-    pub fn begin_record(&mut self, meta: &RecordMeta, max_len: usize) -> Result<RecordSlot<'_>, RawLogError> {
+    pub fn begin_record(
+        &mut self,
+        meta: &RecordMeta,
+        max_len: usize,
+    ) -> Result<RecordSlot<'_>, RawLogError> {
         let _lock = self.lock_writer();
         self.check()?;
         let next = self.next_seq();
@@ -1390,7 +1449,10 @@ impl RawLog {
         let size = record_size(meta_len + max_len);
         let max = self.capacity();
         if size > max || max_len > u32::MAX as usize {
-            return Err(RawLogError::RecordTooLarge { len: max_len, capacity: max });
+            return Err(RawLogError::RecordTooLarge {
+                len: max_len,
+                capacity: max,
+            });
         }
         let write_offset = self.h().write_offset.load(Ordering::Relaxed);
         let mut capacity = self.ring_capacity();
@@ -1422,11 +1484,13 @@ impl RawLog {
         let phys = (write_offset % capacity as u64) as usize;
         let to_end = capacity - phys;
         let (evicted_records, evicted_payload_bytes, start) = if size <= to_end {
-            let (records, bytes) = self.evict_to((write_offset + size as u64).saturating_sub(capacity as u64))?;
+            let (records, bytes) =
+                self.evict_to((write_offset + size as u64).saturating_sub(capacity as u64))?;
             (records, bytes, write_offset)
         } else if to_end + size <= capacity {
             let start = write_offset + to_end as u64;
-            let (records, bytes) = self.evict_to((start + size as u64).saturating_sub(capacity as u64))?;
+            let (records, bytes) =
+                self.evict_to((start + size as u64).saturating_sub(capacity as u64))?;
             let padding = RawHeader {
                 seq: 0,
                 len: to_end - RECORD_HEADER_LEN,
@@ -1434,7 +1498,9 @@ impl RawLog {
             };
             self.shared.region.write_at(phys, &padding.encode());
             // Readers copy whole windows, padding included: leave no uninitialised byte in one.
-            self.shared.region.zero_at(phys + RECORD_HEADER_LEN, padding.len);
+            self.shared
+                .region
+                .zero_at(phys + RECORD_HEADER_LEN, padding.len);
             (records, bytes, start)
         } else {
             // Padding plus the record would overlap themselves: drop everything and restart at the
@@ -1453,7 +1519,9 @@ impl RawLog {
         let phys = (start % capacity as u64) as usize;
         let slot_end = phys + size;
         if slot_end > self.initialised {
-            self.shared.region.zero_at(self.initialised, slot_end - self.initialised);
+            self.shared
+                .region
+                .zero_at(self.initialised, slot_end - self.initialised);
             self.initialised = slot_end;
         }
         Ok(RecordSlot {
@@ -1516,13 +1584,19 @@ impl RecordSlot<'_> {
         // SAFETY: the slot lies inside the data area (no wrap, reserved by `begin_record`) and is
         // above `write_offset`, so no reader parses it; `&mut self` keeps it unique in-process.
         // `begin_record` raised `initialised` past the slot end, so every byte is initialised.
-        unsafe { std::slice::from_raw_parts_mut(self.log.shared.region.data().add(phys), self.max_len) }
+        unsafe {
+            std::slice::from_raw_parts_mut(self.log.shared.region.data().add(phys), self.max_len)
+        }
     }
 
     /// Publishes the first `len` payload bytes. Refuses (and publishes nothing) when the writer was
     /// fenced since the slot was reserved.
     pub fn commit(self, len: usize) -> Result<Appended, RawLogError> {
-        assert!(len <= self.max_len, "commit {len} > reserved {}", self.max_len);
+        assert!(
+            len <= self.max_len,
+            "commit {len} > reserved {}",
+            self.max_len
+        );
         let log = self.log;
         // The epoch check and every store it guards run under the writer lock: a take-over bumps
         // the epoch under the same lock, so a fenced writer cannot write the header over a record
@@ -1546,8 +1620,7 @@ impl RecordSlot<'_> {
         let end = self.start + size as u64;
         let h = region.header();
         h.next_seq.fetch_max(self.seq + 1, Ordering::AcqRel);
-        if h
-            .write_offset
+        if h.write_offset
             .compare_exchange(self.reserved_at, end, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
@@ -1573,8 +1646,16 @@ impl RecordSlot<'_> {
     /// dies between the two stores leaves `next_seq` behind, which the next writer repairs from the
     /// last published record ([`crate::bytelog::ByteLog::take_over`]).
     pub fn commit_through(self, len: usize, next_seq: u64) -> Result<Appended, RawLogError> {
-        assert!(len <= self.max_len, "commit {len} > reserved {}", self.max_len);
-        assert!(next_seq > self.seq, "next_seq {next_seq} must pass the record's seq {}", self.seq);
+        assert!(
+            len <= self.max_len,
+            "commit {len} > reserved {}",
+            self.max_len
+        );
+        assert!(
+            next_seq > self.seq,
+            "next_seq {next_seq} must pass the record's seq {}",
+            self.seq
+        );
         let log = self.log;
         // As in `commit`: check and stores under the writer lock, then a compare-and-swap from the
         // reservation, so neither a fenced writer nor one racing a take-over can move
@@ -1594,8 +1675,7 @@ impl RecordSlot<'_> {
         region.write_at(phys + RECORD_HEADER_LEN, &self.meta_bytes[..self.meta_len]);
         let end = self.start + record_size(self.meta_len + len) as u64;
         let h = region.header();
-        if h
-            .write_offset
+        if h.write_offset
             .compare_exchange(self.reserved_at, end, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
@@ -1650,7 +1730,11 @@ impl<'a> Iterator for Records<'a> {
             }
             let phys = (offset % log.ring_capacity() as u64) as usize;
             // SAFETY: the writer holds `&RawLog`, so these published bytes cannot change.
-            let body = unsafe { log.shared.region.slice(phys + RECORD_HEADER_LEN, size - RECORD_HEADER_LEN) };
+            let body = unsafe {
+                log.shared
+                    .region
+                    .slice(phys + RECORD_HEADER_LEN, size - RECORD_HEADER_LEN)
+            };
             let meta = meta_len(header.flags);
             let (read_timestamp, replay_gap) = header.meta(body);
             return Some(RecordRef {
@@ -1682,7 +1766,8 @@ pub(crate) mod shm {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn anonymous_object() -> io::Result<OwnedFd> {
         // SAFETY: a valid C string; the returned fd is owned by us.
-        let fd = check(unsafe { libc::memfd_create(c"ferryx-rawlog".as_ptr(), libc::MFD_CLOEXEC) })?;
+        let fd =
+            check(unsafe { libc::memfd_create(c"ferryx-rawlog".as_ptr(), libc::MFD_CLOEXEC) })?;
         // SAFETY: `fd` is a fresh descriptor nobody else owns.
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
@@ -1728,7 +1813,10 @@ pub(crate) mod shm {
             check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
             return Ok(fd);
         }
-        Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free shm name"))
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "no free shm name",
+        ))
     }
 
     pub(crate) fn create(len: usize) -> io::Result<OwnedFd> {
@@ -1761,7 +1849,10 @@ pub(crate) mod shm {
         if ptr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        Ok((NonNull::new(ptr.cast()).expect("mmap never returns null on success"), len))
+        Ok((
+            NonNull::new(ptr.cast()).expect("mmap never returns null on success"),
+            len,
+        ))
     }
 }
 
@@ -1770,7 +1861,9 @@ mod tests {
     use super::*;
 
     fn payload(seq: u64, len: usize) -> Vec<u8> {
-        (0..len).map(|i| (seq.wrapping_mul(31).wrapping_add(i as u64)) as u8).collect()
+        (0..len)
+            .map(|i| (seq.wrapping_mul(31).wrapping_add(i as u64)) as u8)
+            .collect()
     }
 
     fn plain() -> RecordMeta {
@@ -1805,11 +1898,24 @@ mod tests {
         // A single record of exactly the budget still fits.
         let mut log = RawLog::heap(heap_capacity_for_payload(512 * 1024));
         assert_eq!(log.capacity(), HEAP_CAPACITY);
-        let meta = RecordMeta { read_timestamp: Some(1), replay_gap: Some(SeqGap { requested_after: 1, available_from: 2 }), seq: None };
+        let meta = RecordMeta {
+            read_timestamp: Some(1),
+            replay_gap: Some(SeqGap {
+                requested_after: 1,
+                available_from: 2,
+            }),
+            seq: None,
+        };
         log.append(&plain(), b"x").unwrap();
         log.append(&meta, &payload(2, 512 * 1024)).unwrap();
-        assert_eq!(log.records().unwrap().last().unwrap().bytes, payload(2, 512 * 1024));
-        assert_eq!(heap_capacity_for_payload(usize::MAX), heap_capacity_for_payload(MAX_HEAP_PAYLOAD));
+        assert_eq!(
+            log.records().unwrap().last().unwrap().bytes,
+            payload(2, 512 * 1024)
+        );
+        assert_eq!(
+            heap_capacity_for_payload(usize::MAX),
+            heap_capacity_for_payload(MAX_HEAP_PAYLOAD)
+        );
     }
 
     fn wraparound_at(min_capacity: usize) {
@@ -1821,10 +1927,16 @@ mod tests {
         for round in 0..400u64 {
             let len = 100 + (round as usize * 37) % 900;
             let before = log.write_offset();
-            let appended = log.append(&plain(), &payload(round + 1, len)).expect("append");
+            let appended = log
+                .append(&plain(), &payload(round + 1, len))
+                .expect("append");
             if appended.offset != before {
                 padded += 1;
-                assert_eq!(appended.offset % capacity, 0, "a padded record starts at the ring start");
+                assert_eq!(
+                    appended.offset % capacity,
+                    0,
+                    "a padded record starts at the ring start"
+                );
             }
             assert_eq!(log.write_offset(), appended.end);
             assert!(
@@ -1841,7 +1953,10 @@ mod tests {
             }
             cursor = batch.next_cursor;
         }
-        assert!(padded > 10, "the run wrapped through padding records ({padded})");
+        assert!(
+            padded > 10,
+            "the run wrapped through padding records ({padded})"
+        );
         assert_eq!(expected_seq, 401);
         assert_eq!(log.next_seq(), 401);
         let borrowed: Vec<_> = log.records().expect("writer").map(|r| r.seq).collect();
@@ -1895,9 +2010,15 @@ mod tests {
     #[test]
     fn rawlog_payload_slot_is_zeroed_on_the_first_lap() {
         // Leave stale bytes on the heap so an unzeroed ring would likely reuse them.
-        drop(std::hint::black_box(vec![0xABu8; HEADER_LEN + MIN_CAPACITY]));
+        drop(std::hint::black_box(vec![
+            0xABu8;
+            HEADER_LEN + MIN_CAPACITY
+        ]));
         let mut log = RawLog::heap(MIN_CAPACITY);
-        let with_meta = RecordMeta { read_timestamp: Some(1), ..plain() };
+        let with_meta = RecordMeta {
+            read_timestamp: Some(1),
+            ..plain()
+        };
         {
             let mut slot = log.begin_record(&with_meta, 1024).unwrap();
             assert!(slot.payload_mut().iter().all(|b| *b == 0));
@@ -1914,15 +2035,27 @@ mod tests {
         let meta = RecordMeta {
             seq: Some(7),
             read_timestamp: Some(1234),
-            replay_gap: Some(SeqGap { requested_after: 3, available_from: 5 }),
+            replay_gap: Some(SeqGap {
+                requested_after: 3,
+                available_from: 5,
+            }),
         };
         log.append(&meta, b"abc").unwrap();
         let record = &log.read(0, usize::MAX).unwrap().records[0];
-        assert_eq!((record.seq, record.read_timestamp, record.replay_gap), (7, Some(1234), meta.replay_gap));
+        assert_eq!(
+            (record.seq, record.read_timestamp, record.replay_gap),
+            (7, Some(1234), meta.replay_gap)
+        );
         assert_eq!(record.bytes, b"abc");
         assert_eq!(log.next_seq(), 8);
         assert!(matches!(
-            log.append(&RecordMeta { seq: Some(6), ..plain() }, b"x"),
+            log.append(
+                &RecordMeta {
+                    seq: Some(6),
+                    ..plain()
+                },
+                b"x"
+            ),
             Err(RawLogError::SequenceRegressed { .. })
         ));
     }
@@ -1947,12 +2080,17 @@ mod tests {
         assert!(log.tail_offset() > floor);
         assert!(log.lost_since_checkpoint());
         let resumed = log.resume_from_checkpoint(usize::MAX).unwrap();
-        let gap = resumed.gap.expect("explicit gap after overwrite above the floor");
+        let gap = resumed
+            .gap
+            .expect("explicit gap after overwrite above the floor");
         assert_eq!(gap.reason, GapReason::LostSinceCheckpoint);
         assert_eq!(gap.resume_offset, resumed.records[0].offset);
 
         log.set_checkpoint_floor(log.write_offset());
-        assert!(!log.lost_since_checkpoint(), "a newer checkpoint clears the flag");
+        assert!(
+            !log.lost_since_checkpoint(),
+            "a newer checkpoint clears the flag"
+        );
     }
 
     #[test]
@@ -1964,7 +2102,10 @@ mod tests {
         let persisted_after_seq = 6;
         let batch = log.read_after_seq(persisted_after_seq).unwrap();
         assert_eq!(batch.gap, None);
-        assert_eq!(batch.records.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![7, 8, 9, 10]);
+        assert_eq!(
+            batch.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            vec![7, 8, 9, 10]
+        );
         assert!(batch.records.iter().all(|r| r.bytes == payload(r.seq, 50)));
         assert!(log.read_after_seq(10).unwrap().records.is_empty());
         assert_eq!(log.read_after_seq(10).unwrap().gap, None);
@@ -2026,13 +2167,24 @@ mod tests {
                         }
                         for record in &batch.records {
                             if gap_pending {
-                                assert!(record.seq > last + 1 || last == 0, "gap must skip sequences");
+                                assert!(
+                                    record.seq > last + 1 || last == 0,
+                                    "gap must skip sequences"
+                                );
                                 gap_pending = false;
                             } else {
-                                assert_eq!(record.seq, last + 1, "records are contiguous without a gap");
+                                assert_eq!(
+                                    record.seq,
+                                    last + 1,
+                                    "records are contiguous without a gap"
+                                );
                             }
                             assert_eq!(record.bytes.len(), 1 + (record.seq as usize * 7) % 48);
-                            assert_eq!(record.bytes, payload(record.seq, record.bytes.len()), "torn record");
+                            assert_eq!(
+                                record.bytes,
+                                payload(record.seq, record.bytes.len()),
+                                "torn record"
+                            );
                             last = record.seq;
                             verified += 1;
                         }
@@ -2083,7 +2235,8 @@ mod tests {
     fn rawlog_shm_ring_grows_only_for_uncheckpointed_output_and_keeps_every_such_record() {
         use std::os::fd::AsFd;
         let mut log = RawLog::create_shm(SHM_CAPACITY).unwrap();
-        let peer = RawLog::open_shm(log.shm_fd().unwrap().as_fd().try_clone_to_owned().unwrap()).unwrap();
+        let peer =
+            RawLog::open_shm(log.shm_fd().unwrap().as_fd().try_clone_to_owned().unwrap()).unwrap();
         log.claim_writer(WriterRole::Keeper).unwrap();
         assert_eq!(log.ring_capacity(), SHM_INITIAL_CAPACITY);
         assert_eq!(peer.ring_capacity(), SHM_INITIAL_CAPACITY);
@@ -2104,20 +2257,35 @@ mod tests {
             if grew || seq % 97 == 0 {
                 for reader in [&*log, &*peer] {
                     let batch = reader.resume_from_checkpoint(usize::MAX).unwrap();
-                    assert_eq!(batch.gap, None, "seq {seq}: nothing above the floor was lost");
+                    assert_eq!(
+                        batch.gap, None,
+                        "seq {seq}: nothing above the floor was lost"
+                    );
                     assert_eq!(
                         batch.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
                         (oldest..=seq).collect::<Vec<_>>(),
                         "seq {seq}: ring {}",
                         reader.ring_capacity()
                     );
-                    assert!(batch.records.iter().all(|r| r.bytes == payload(r.seq, r.bytes.len())), "seq {seq}");
+                    assert!(
+                        batch
+                            .records
+                            .iter()
+                            .all(|r| r.bytes == payload(r.seq, r.bytes.len())),
+                        "seq {seq}"
+                    );
                 }
             }
         }
         assert!(!log.lost_since_checkpoint());
-        assert!(rings.len() >= 4, "the widening window forced several growths: {rings:?}");
-        assert!(rings.windows(2).all(|pair| pair[1] == pair[0] * 2), "{rings:?}");
+        assert!(
+            rings.len() >= 4,
+            "the widening window forced several growths: {rings:?}"
+        );
+        assert!(
+            rings.windows(2).all(|pair| pair[1] == pair[0] * 2),
+            "{rings:?}"
+        );
         assert!(
             *rings.last().unwrap() < SHM_CAPACITY,
             "the ring settled at the checkpoint window, not the capacity: {rings:?}"
@@ -2130,7 +2298,10 @@ mod tests {
         while !log.lost_since_checkpoint() {
             seq += 1;
             log.append(&plain(), &payload(seq, 4000)).unwrap();
-            assert!(log.lost_since_checkpoint() || log.read(0, 0).unwrap().gap.is_none(), "seq {seq}");
+            assert!(
+                log.lost_since_checkpoint() || log.read(0, 0).unwrap().gap.is_none(),
+                "seq {seq}"
+            );
         }
         assert_eq!(log.ring_capacity(), SHM_CAPACITY);
         assert!(seq as usize * 4000 > SHM_CAPACITY - SHM_CAPACITY / 64);
@@ -2167,7 +2338,11 @@ mod tests {
                 let batch = reader.read(cursor, 16 * 1024).unwrap();
                 for record in &batch.records {
                     assert!(record.seq > last, "round {round}: records stay ordered");
-                    assert_eq!(record.bytes, payload(record.seq, record.bytes.len()), "round {round}: torn record");
+                    assert_eq!(
+                        record.bytes,
+                        payload(record.seq, record.bytes.len()),
+                        "round {round}: torn record"
+                    );
                     last = record.seq;
                     verified += 1;
                 }
@@ -2186,14 +2361,31 @@ mod tests {
     fn rawlog_writer_role_handoff_and_epoch_fence() {
         use std::os::fd::AsFd;
         let mut keeper = RawLog::create_shm(SHM_CAPACITY).unwrap();
-        let mut daemon = RawLog::open_shm(keeper.shm_fd().unwrap().as_fd().try_clone_to_owned().unwrap()).unwrap();
+        let mut daemon = RawLog::open_shm(
+            keeper
+                .shm_fd()
+                .unwrap()
+                .as_fd()
+                .try_clone_to_owned()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(daemon.capacity(), SHM_CAPACITY);
-        assert!(matches!(daemon.append(&plain(), b"x"), Err(RawLogError::NotWriter)));
+        assert!(matches!(
+            daemon.append(&plain(), b"x"),
+            Err(RawLogError::NotWriter)
+        ));
 
         let first = daemon.claim_writer(WriterRole::Daemon).unwrap();
-        assert!(matches!(keeper.claim_writer(WriterRole::Keeper), Err(RawLogError::RoleHeld(WriterRole::Daemon))));
+        assert!(matches!(
+            keeper.claim_writer(WriterRole::Keeper),
+            Err(RawLogError::RoleHeld(WriterRole::Daemon))
+        ));
         daemon.append(&plain(), b"daemon").unwrap();
-        assert_eq!(keeper.writer().unwrap(), (WriterRole::Daemon, std::process::id()));
+        assert_eq!(
+            keeper.writer().unwrap(),
+            (WriterRole::Daemon, std::process::id())
+        );
 
         daemon.release_writer().unwrap();
         let second = keeper.claim_writer(WriterRole::Keeper).unwrap();
@@ -2201,30 +2393,59 @@ mod tests {
         keeper.append(&plain(), b"keeper").unwrap();
 
         // A writer fenced while holding a reserved slot publishes nothing.
-        let mut stale = RawLog::open_shm(keeper.shm_fd().unwrap().as_fd().try_clone_to_owned().unwrap()).unwrap();
-        stale.take_over_writer(WriterRole::Keeper, WriterRole::Keeper, 0).unwrap();
+        let mut stale = RawLog::open_shm(
+            keeper
+                .shm_fd()
+                .unwrap()
+                .as_fd()
+                .try_clone_to_owned()
+                .unwrap(),
+        )
+        .unwrap();
+        stale
+            .take_over_writer(WriterRole::Keeper, WriterRole::Keeper, 0)
+            .unwrap();
         let before = stale.write_offset();
         {
             let mut slot = stale.begin_record(&plain(), 4).unwrap();
             slot.payload_mut().copy_from_slice(b"late");
-            keeper.take_over_writer(WriterRole::Keeper, WriterRole::Keeper, 4).unwrap();
+            keeper
+                .take_over_writer(WriterRole::Keeper, WriterRole::Keeper, 4)
+                .unwrap();
             assert!(matches!(slot.commit(4), Err(RawLogError::Fenced { .. })));
         }
         // Only the take-over's fence padding moved the write offset; the stale record is not in it.
-        assert_eq!(keeper.write_offset(), before + record_size(MAX_META_LEN + 4) as u64);
+        assert_eq!(
+            keeper.write_offset(),
+            before + record_size(MAX_META_LEN + 4) as u64
+        );
 
         // A takeover (proved-dead writer) fences the old handle.
-        let third = daemon.take_over_writer(WriterRole::Keeper, WriterRole::Daemon, 0).unwrap();
+        let third = daemon
+            .take_over_writer(WriterRole::Keeper, WriterRole::Daemon, 0)
+            .unwrap();
         assert!(third > second);
-        assert!(matches!(keeper.append(&plain(), b"stale"), Err(RawLogError::Fenced { .. })));
+        assert!(matches!(
+            keeper.append(&plain(), b"stale"),
+            Err(RawLogError::Fenced { .. })
+        ));
         assert!(!keeper.is_current_writer());
         daemon.set_read_in_progress(true).unwrap();
         assert!(keeper.read_in_progress());
         daemon.set_read_in_progress(false).unwrap();
 
         let records = keeper.read(0, usize::MAX).unwrap().records;
-        assert_eq!(records.iter().map(|r| r.bytes.as_slice()).collect::<Vec<_>>(), vec![&b"daemon"[..], b"keeper"]);
-        assert_eq!(records.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| r.bytes.as_slice())
+                .collect::<Vec<_>>(),
+            vec![&b"daemon"[..], b"keeper"]
+        );
+        assert_eq!(
+            records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
     }
 
     #[cfg(unix)]
@@ -2234,7 +2455,13 @@ mod tests {
         let fd = log.shm_fd().unwrap().as_raw_fd();
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
-            .args(["--exact", "rawlog::tests::rawlog_child_process_entry", "--ignored", "--nocapture", "--test-threads=1"])
+            .args([
+                "--exact",
+                "rawlog::tests::rawlog_child_process_entry",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env("FERRYX_RAWLOG_CHILD", mode)
             .env("FERRYX_RAWLOG_FD", fd.to_string());
         // SAFETY: only fcntl between fork and exec, which is async-signal-safe.
@@ -2262,7 +2489,11 @@ mod tests {
         // SAFETY: the parent passed us this inherited descriptor.
         let mut log = RawLog::open_shm(unsafe { OwnedFd::from_raw_fd(fd) }).unwrap();
         let existing = log.read(0, usize::MAX).unwrap().records;
-        assert_eq!(existing.len(), 3, "the parent's records are visible through our own mapping");
+        assert_eq!(
+            existing.len(),
+            3,
+            "the parent's records are visible through our own mapping"
+        );
         assert!(existing.iter().all(|r| r.bytes == payload(r.seq, 200)));
         log.claim_writer(WriterRole::Daemon).unwrap();
         for seq in 4..=10 {
@@ -2302,7 +2533,10 @@ mod tests {
         let status = spawn_child(&log, "map");
         assert!(status.success(), "child failed: {status:?}");
         let records = log.read(0, usize::MAX).unwrap().records;
-        assert_eq!(records.iter().map(|r| r.seq).collect::<Vec<_>>(), (1..=10).collect::<Vec<_>>());
+        assert_eq!(
+            records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            (1..=10).collect::<Vec<_>>()
+        );
         assert!(records.iter().all(|r| r.bytes == payload(r.seq, 200)));
         assert_eq!(log.writer().unwrap().0, WriterRole::None);
     }
@@ -2313,19 +2547,38 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         let mut log = parent_log();
         let status = spawn_child(&log, "crash");
-        assert_eq!(status.signal(), Some(libc::SIGKILL), "child should die by SIGKILL: {status:?}");
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGKILL),
+            "child should die by SIGKILL: {status:?}"
+        );
         let (role, pid) = log.writer().unwrap();
-        assert_eq!(role, WriterRole::Daemon, "the dead writer still names the role");
+        assert_eq!(
+            role,
+            WriterRole::Daemon,
+            "the dead writer still names the role"
+        );
         assert_ne!(pid, std::process::id());
 
         let batch = log.read(0, usize::MAX).unwrap();
         assert_eq!(batch.gap, None);
-        assert_eq!(batch.records.iter().map(|r| r.seq).collect::<Vec<_>>(), (1..=10).collect::<Vec<_>>());
-        assert!(batch.records.iter().all(|r| r.bytes == payload(r.seq, 200)), "unpublished bytes leaked");
+        assert_eq!(
+            batch.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            (1..=10).collect::<Vec<_>>()
+        );
+        assert!(
+            batch.records.iter().all(|r| r.bytes == payload(r.seq, 200)),
+            "unpublished bytes leaked"
+        );
         assert_eq!(batch.next_cursor, log.write_offset());
-        assert_eq!(log.next_seq(), 11, "the unpublished record did not consume a sequence");
+        assert_eq!(
+            log.next_seq(),
+            11,
+            "the unpublished record did not consume a sequence"
+        );
 
-        log.take_over_writer(WriterRole::Daemon, WriterRole::Keeper, 0).unwrap();
+        log.take_over_writer(WriterRole::Daemon, WriterRole::Keeper, 0)
+            .unwrap();
         log.append(&plain(), &payload(11, 200)).unwrap();
         let after = log.read(batch.next_cursor, usize::MAX).unwrap();
         assert_eq!(after.gap, None);
@@ -2346,27 +2599,59 @@ mod tests {
             let mut keeper = RawLog::create_shm(MIN_CAPACITY).unwrap();
             keeper.claim_writer(WriterRole::Keeper).unwrap();
             if fill > RECORD_HEADER_LEN {
-                keeper.append(&plain(), &vec![b'k'; fill - RECORD_HEADER_LEN]).unwrap();
+                keeper
+                    .append(&plain(), &vec![b'k'; fill - RECORD_HEADER_LEN])
+                    .unwrap();
             }
             keeper.release_writer().unwrap();
-            let mut daemon = RawLog::open_shm(keeper.shm_fd().unwrap().as_fd().try_clone_to_owned().unwrap()).unwrap();
+            let mut daemon = RawLog::open_shm(
+                keeper
+                    .shm_fd()
+                    .unwrap()
+                    .as_fd()
+                    .try_clone_to_owned()
+                    .unwrap(),
+            )
+            .unwrap();
             daemon.claim_writer(WriterRole::Daemon).unwrap();
             daemon.append(&plain(), b"daemon").unwrap();
             let next_seq_before = keeper.next_seq();
             let mut slot = daemon.begin_record(&plain(), SLOT).unwrap();
 
-            keeper.take_over_writer(WriterRole::Daemon, WriterRole::Keeper, SLOT).unwrap();
+            keeper
+                .take_over_writer(WriterRole::Daemon, WriterRole::Keeper, SLOT)
+                .unwrap();
             keeper.append(&plain(), b"after-1").unwrap();
             keeper.append(&plain(), b"after-2").unwrap();
             slot.payload_mut().fill(0xEE);
-            assert!(matches!(slot.commit(SLOT), Err(RawLogError::Fenced { .. })), "fill {fill}");
+            assert!(
+                matches!(slot.commit(SLOT), Err(RawLogError::Fenced { .. })),
+                "fill {fill}"
+            );
             keeper.append(&plain(), b"after-3").unwrap();
 
             let records = keeper.read(0, usize::MAX).unwrap().records;
-            let tail: Vec<&[u8]> = records.iter().rev().take(4).rev().map(|r| r.bytes.as_slice()).collect();
-            assert_eq!(tail, vec![&b"daemon"[..], b"after-1", b"after-2", b"after-3"], "fill {fill}");
-            assert!(records.iter().all(|r| !r.bytes.contains(&0xEE)), "fill {fill}: late copy leaked");
-            assert_eq!(keeper.next_seq(), next_seq_before + 3, "fill {fill}: the stale slot took no sequence");
+            let tail: Vec<&[u8]> = records
+                .iter()
+                .rev()
+                .take(4)
+                .rev()
+                .map(|r| r.bytes.as_slice())
+                .collect();
+            assert_eq!(
+                tail,
+                vec![&b"daemon"[..], b"after-1", b"after-2", b"after-3"],
+                "fill {fill}"
+            );
+            assert!(
+                records.iter().all(|r| !r.bytes.contains(&0xEE)),
+                "fill {fill}: late copy leaked"
+            );
+            assert_eq!(
+                keeper.next_seq(),
+                next_seq_before + 3,
+                "fill {fill}: the stale slot took no sequence"
+            );
         }
     }
 
@@ -2381,14 +2666,30 @@ mod tests {
         keeper.claim_writer(WriterRole::Keeper).unwrap();
         keeper.set_next_seq(0).unwrap();
         keeper.release_writer().unwrap();
-        let mut daemon = RawLog::open_shm(keeper.shm_fd().unwrap().as_fd().try_clone_to_owned().unwrap()).unwrap();
+        let mut daemon = RawLog::open_shm(
+            keeper
+                .shm_fd()
+                .unwrap()
+                .as_fd()
+                .try_clone_to_owned()
+                .unwrap(),
+        )
+        .unwrap();
         daemon.claim_writer(WriterRole::Daemon).unwrap();
-        let meta = RecordMeta { seq: Some(0), ..RecordMeta::default() };
+        let meta = RecordMeta {
+            seq: Some(0),
+            ..RecordMeta::default()
+        };
         let mut slot = daemon.begin_record(&meta, 4).unwrap();
         slot.payload_mut().copy_from_slice(b"late");
-        keeper.take_over_writer(WriterRole::Daemon, WriterRole::Keeper, 4).unwrap();
+        keeper
+            .take_over_writer(WriterRole::Daemon, WriterRole::Keeper, 4)
+            .unwrap();
         let fenced_end = keeper.write_offset();
-        assert!(matches!(slot.commit_through(4, 4), Err(RawLogError::Fenced { .. })));
+        assert!(matches!(
+            slot.commit_through(4, 4),
+            Err(RawLogError::Fenced { .. })
+        ));
         assert_eq!(keeper.write_offset(), fenced_end);
         assert_eq!(keeper.next_seq(), 0);
         assert!(keeper.read(0, usize::MAX).unwrap().records.is_empty());
@@ -2403,11 +2704,24 @@ mod tests {
         log.claim_writer(WriterRole::Daemon).unwrap();
         log.h().flags.fetch_or(HEADER_WRITER_LOCK, Ordering::SeqCst);
         let started = std::time::Instant::now();
-        log.take_over_writer(WriterRole::Daemon, WriterRole::Keeper, 64).unwrap();
+        log.take_over_writer(WriterRole::Daemon, WriterRole::Keeper, 64)
+            .unwrap();
         assert!(started.elapsed() >= WRITER_LOCK_STEAL_AFTER);
-        assert_eq!(log.h().flags.load(Ordering::SeqCst) & HEADER_WRITER_LOCK, 0, "released after the step");
+        assert_eq!(
+            log.h().flags.load(Ordering::SeqCst) & HEADER_WRITER_LOCK,
+            0,
+            "released after the step"
+        );
         log.append(&plain(), b"alive").unwrap();
-        assert_eq!(log.read(0, usize::MAX).unwrap().records.last().unwrap().bytes, b"alive");
+        assert_eq!(
+            log.read(0, usize::MAX)
+                .unwrap()
+                .records
+                .last()
+                .unwrap()
+                .bytes,
+            b"alive"
+        );
     }
 
     /// F2 M3: a writer stalled inside `commit`, after its epoch check and before its first store,
@@ -2426,7 +2740,14 @@ mod tests {
             TookOver,
         }
         let keeper = RawLog::create_shm(MIN_CAPACITY).unwrap();
-        let share = || keeper.shm_fd().unwrap().as_fd().try_clone_to_owned().unwrap();
+        let share = || {
+            keeper
+                .shm_fd()
+                .unwrap()
+                .as_fd()
+                .try_clone_to_owned()
+                .unwrap()
+        };
         let (daemon_fd, taker_fd) = (share(), share());
         let (events_tx, events) = mpsc::channel::<Event>();
         let (go_tx, go) = mpsc::channel::<()>();
@@ -2456,7 +2777,9 @@ mod tests {
                     let _ = waiting_tx.send(Event::TakeOverWaiting);
                 }));
             });
-            keeper.take_over_writer(WriterRole::Daemon, WriterRole::Keeper, 4).unwrap();
+            keeper
+                .take_over_writer(WriterRole::Daemon, WriterRole::Keeper, 4)
+                .unwrap();
             let _ = events_tx.send(Event::TookOver);
             keeper
         });
@@ -2468,15 +2791,24 @@ mod tests {
         let mut keeper = taker.join().unwrap();
         keeper.append(&plain(), b"after").unwrap();
 
-        let records = keeper.read(0, usize::MAX).expect("the published window parses").records;
+        let records = keeper
+            .read(0, usize::MAX)
+            .expect("the published window parses")
+            .records;
         let bytes: Vec<&[u8]> = records.iter().map(|r| r.bytes.as_slice()).collect();
         assert!(
             matches!(first, Event::TakeOverWaiting),
             "the take-over took the lock from a live writer ({first:?}); records {bytes:?}"
         );
-        assert_eq!(committed.expect("the stalled commit finished before the take-over"), 2);
+        assert_eq!(
+            committed.expect("the stalled commit finished before the take-over"),
+            2
+        );
         assert_eq!(bytes, vec![&b"daemon"[..], b"late", b"after"]);
-        assert_eq!(records.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(
+            records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
     }
 
     /// A writer killed inside its critical section leaves the lock naming its pid. Once that
@@ -2492,19 +2824,41 @@ mod tests {
         // Waits for the exit but leaves the child unreaped, so it stays a zombie.
         let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
         assert_eq!(
-            unsafe { libc::waitid(libc::P_PID, zombie_pid, info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT) },
+            unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    zombie_pid,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            },
             0
         );
         for dead in [reaped_pid, zombie_pid] {
             let mut log = RawLog::create_shm(MIN_CAPACITY).unwrap();
             log.claim_writer(WriterRole::Daemon).unwrap();
-            log.h().flags.fetch_or(HEADER_WRITER_LOCK | lock_owner_bits(dead), Ordering::SeqCst);
+            log.h()
+                .flags
+                .fetch_or(HEADER_WRITER_LOCK | lock_owner_bits(dead), Ordering::SeqCst);
             assert_eq!(lock_owner(log.h().flags.load(Ordering::SeqCst)), dead);
-            log.take_over_writer(WriterRole::Daemon, WriterRole::Keeper, 64).unwrap();
+            log.take_over_writer(WriterRole::Daemon, WriterRole::Keeper, 64)
+                .unwrap();
             let flags = log.h().flags.load(Ordering::SeqCst);
-            assert_eq!(flags & (HEADER_WRITER_LOCK | HEADER_WRITER_LOCK_OWNER), 0, "released after the step");
+            assert_eq!(
+                flags & (HEADER_WRITER_LOCK | HEADER_WRITER_LOCK_OWNER),
+                0,
+                "released after the step"
+            );
             log.append(&plain(), b"alive").unwrap();
-            assert_eq!(log.read(0, usize::MAX).unwrap().records.last().unwrap().bytes, b"alive");
+            assert_eq!(
+                log.read(0, usize::MAX)
+                    .unwrap()
+                    .records
+                    .last()
+                    .unwrap()
+                    .bytes,
+                b"alive"
+            );
         }
         let mut zombie = zombie;
         zombie.wait().unwrap();
@@ -2512,11 +2866,29 @@ mod tests {
 
     #[test]
     fn rawlog_lock_owner_round_trips_every_pid_linux_and_macos_hand_out() {
-        for pid in [1, 99_999, 0x1f_ffff, 0x20_0000, (1 << 22) - 1, (1 << 23) - 1] {
+        for pid in [
+            1,
+            99_999,
+            0x1f_ffff,
+            0x20_0000,
+            (1 << 22) - 1,
+            (1 << 23) - 1,
+        ] {
             let bits = lock_owner_bits(pid);
-            assert_eq!(bits & !HEADER_WRITER_LOCK_OWNER, 0, "pid {pid} stays inside the owner bits");
-            assert_eq!(lock_owner(bits | HEADER_WRITER_LOCK | RING_SHIFT_MASK | 0b11), pid);
+            assert_eq!(
+                bits & !HEADER_WRITER_LOCK_OWNER,
+                0,
+                "pid {pid} stays inside the owner bits"
+            );
+            assert_eq!(
+                lock_owner(bits | HEADER_WRITER_LOCK | RING_SHIFT_MASK | 0b11),
+                pid
+            );
         }
-        assert_eq!(lock_owner_bits(1 << 23), 0, "an unrepresentable pid is recorded as unknown");
+        assert_eq!(
+            lock_owner_bits(1 << 23),
+            0,
+            "an unrepresentable pid is recorded as unknown"
+        );
     }
 }

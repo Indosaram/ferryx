@@ -117,7 +117,14 @@ pub fn ensure_direct<C>(
         }
         retire_if_owner(routes, &attempt.host_id, token);
     });
-    workers.insert(host_id, Worker { token, generation, handle: task.abort_handle() });
+    workers.insert(
+        host_id,
+        Worker {
+            token,
+            generation,
+            handle: task.abort_handle(),
+        },
+    );
 }
 
 pub fn is_running(host_id: &str, generation: u64) -> bool {
@@ -131,7 +138,10 @@ pub fn is_running(host_id: &str, generation: u64) -> bool {
 /// A worker for a newer generation is left untouched.
 pub fn stop_direct(routes: &DirectRoutes, host_id: &str, generation: u64) {
     let mut workers = WORKERS.lock();
-    if workers.get(host_id).is_some_and(|w| w.generation > generation) {
+    if workers
+        .get(host_id)
+        .is_some_and(|w| w.generation > generation)
+    {
         return;
     }
     if let Some(worker) = workers.remove(host_id) {
@@ -161,7 +171,11 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
                 routes.mark_disconnected(host_id, epoch, Instant::now());
             }
             Ok(Err(DirectConnectError::Unsupported)) => {
-                log_attempt_failure(host_id, &DirectConnectError::Unsupported, failures.saturating_add(1));
+                log_attempt_failure(
+                    host_id,
+                    &DirectConnectError::Unsupported,
+                    failures.saturating_add(1),
+                );
                 routes.fail(host_id, epoch, Instant::now());
                 failures = failures.max(6);
             }
@@ -170,7 +184,11 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
                 routes.fail(host_id, epoch, Instant::now());
             }
             Err(_) => {
-                log_attempt_failure(host_id, &transport("whole negotiation timed out"), failures.saturating_add(1));
+                log_attempt_failure(
+                    host_id,
+                    &transport("whole negotiation timed out"),
+                    failures.saturating_add(1),
+                );
                 routes.fail(host_id, epoch, Instant::now());
             }
         }
@@ -251,9 +269,15 @@ async fn negotiate(
     check_answer(&envelope.offer, &answer, &attempt.host_key)
         .map_err(|_| DirectConnectError::Untrusted)?;
     let peer: SocketAddrV4 = answer.answer.public_endpoint;
-    execute_nonce_punch(&socket, peer, punch_nonce, answer.answer.punch_nonce, PUNCH_BUDGET)
-        .await
-        .map_err(transport)?;
+    execute_nonce_punch(
+        &socket,
+        peer,
+        punch_nonce,
+        answer.answer.punch_nonce,
+        PUNCH_BUDGET,
+    )
+    .await
+    .map_err(transport)?;
 
     let endpoint = create_quic_endpoint(
         socket.into_std().map_err(transport)?,
@@ -269,7 +293,9 @@ async fn negotiate(
         .map_err(transport)?;
 
     // Loopback only: the adapter must never be reachable from the network.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(transport)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(transport)?;
     let origin = format!("http://{}", listener.local_addr().map_err(transport)?);
     let bridge = bridge_tcp_listener_to_quic(listener, conn.clone());
     let mux = DatagramMux::new();

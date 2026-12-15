@@ -108,21 +108,35 @@ async fn fixture() -> Fixture {
     service.set_reachability_sink(Arc::new(move |entry| {
         let _ = tx.send(entry);
     }));
-    Fixture { root, service, host, mode, script, hits, events, task }
+    Fixture {
+        root,
+        service,
+        host,
+        mode,
+        script,
+        hits,
+        events,
+        task,
+    }
 }
 
 impl Fixture {
     async fn force(&mut self, state: ReachabilityState) {
-        assert!(self
-            .service
-            .record_reachability(self.host.host_id.clone(), self.host.generation, state, None)
-            .await);
+        assert!(
+            self.service
+                .record_reachability(self.host.host_id.clone(), self.host.generation, state, None)
+                .await
+        );
         while self.events.try_recv().is_ok() {}
     }
     async fn probe(&self) -> ReachabilityState {
         tokio::time::timeout(
             Duration::from_secs(20),
-            MachineClient::new().probe(&self.service, self.host.host_id.clone(), self.host.generation),
+            MachineClient::new().probe(
+                &self.service,
+                self.host.host_id.clone(),
+                self.host.generation,
+            ),
         )
         .await
         .expect("probe bounded")
@@ -158,14 +172,19 @@ impl Fixture {
 async fn probe_adopts_an_origin_the_host_publishes_later() {
     let f = fixture().await;
     assert!(
-        f.service.list().await.unwrap()[0].published_origins.is_empty(),
+        f.service.list().await.unwrap()[0]
+            .published_origins
+            .is_empty(),
         "the fixture host advertises nothing at pairing time"
     );
     f.mode.store(PUBLISHING, Ordering::SeqCst);
     assert_eq!(f.probe().await, ReachabilityState::Online);
     let listed = f.service.list().await.unwrap().remove(0);
     assert_eq!(listed.published_origins.len(), 1);
-    assert_eq!(listed.published_origins[0].origin, "http://100.101.102.103:43821");
+    assert_eq!(
+        listed.published_origins[0].origin,
+        "http://100.101.102.103:43821"
+    );
     // The attached path now builds a direct candidate from that origin, relay appended last.
     let candidates = super::super::path_select::candidates_for_published(
         &listed.published_origins,
@@ -221,7 +240,10 @@ async fn an_origin_published_for_an_old_generation_is_refused() {
             }],
         )
         .await;
-    assert!(refused.is_err(), "a publication from a dead generation must not land");
+    assert!(
+        refused.is_err(),
+        "a publication from a dead generation must not land"
+    );
     let after = f.service.list().await.unwrap().remove(0);
     assert_eq!(after.published_origins, carried);
     f.finish().await;
@@ -256,7 +278,10 @@ async fn a_valid_capabilities_reads_online_with_one_event() {
     assert_eq!(event.state, ReachabilityState::Online);
     assert!(f.events.try_recv().is_err(), "exactly one event");
     assert_eq!(f.probe().await, ReachabilityState::Online);
-    assert!(f.events.try_recv().is_err(), "a repeated Online emits nothing");
+    assert!(
+        f.events.try_recv().is_err(),
+        "a repeated Online emits nothing"
+    );
     assert!(f.service.list().await.unwrap()[0].online);
     f.finish().await;
 }
@@ -268,8 +293,14 @@ async fn b_relay_404_without_machine_error_reads_offline() {
     assert_eq!(f.probe().await, ReachabilityState::Offline);
     let entry = f.entry().await;
     assert_eq!(entry.state, ReachabilityState::Offline);
-    assert_eq!(entry.last_error, None, "no control channel is plain offline, not an error");
-    assert_eq!(f.events.try_recv().unwrap().state, ReachabilityState::Offline);
+    assert_eq!(
+        entry.last_error, None,
+        "no control channel is plain offline, not an error"
+    );
+    assert_eq!(
+        f.events.try_recv().unwrap().state,
+        ReachabilityState::Offline
+    );
     assert!(!f.service.list().await.unwrap()[0].online);
     f.finish().await;
 }
@@ -280,8 +311,14 @@ async fn c_relay_502_reads_offline() {
     f.mode.store(BAD_GATEWAY, Ordering::SeqCst);
     assert_eq!(f.probe().await, ReachabilityState::Offline);
     let entry = f.entry().await;
-    assert_eq!((entry.state, entry.last_error), (ReachabilityState::Offline, None));
-    assert_eq!(f.events.try_recv().unwrap().state, ReachabilityState::Offline);
+    assert_eq!(
+        (entry.state, entry.last_error),
+        (ReachabilityState::Offline, None)
+    );
+    assert_eq!(
+        f.events.try_recv().unwrap().state,
+        ReachabilityState::Offline
+    );
     f.finish().await;
 }
 
@@ -291,10 +328,20 @@ async fn d_relay_401_revokes_and_leaves_reachability_unchanged() {
     f.mode.store(REJECTED, Ordering::SeqCst);
     f.serve(&[]);
     assert_eq!(f.probe().await, ReachabilityState::Checking);
-    assert_eq!(f.hits.load(Ordering::SeqCst), 2, "the 401 is confirmed by one re-check");
-    assert!(f.events.try_recv().is_err(), "a rejected credential publishes no reachability");
+    assert_eq!(
+        f.hits.load(Ordering::SeqCst),
+        2,
+        "the 401 is confirmed by one re-check"
+    );
+    assert!(
+        f.events.try_recv().is_err(),
+        "a rejected credential publishes no reachability"
+    );
     let rows = f.service.list().await.unwrap();
-    assert_eq!(rows[0].auth_status, super::super::inventory::AuthStatus::Revoked);
+    assert_eq!(
+        rows[0].auth_status,
+        super::super::inventory::AuthStatus::Revoked
+    );
     assert!(!rows[0].online);
     f.finish().await;
 }
@@ -305,7 +352,10 @@ async fn d_relay_401_then_recheck_200_keeps_the_pairing_online() {
     f.serve(&[REJECTED, OK]);
     assert_eq!(f.probe().await, ReachabilityState::Online);
     assert_eq!(f.hits.load(Ordering::SeqCst), 2);
-    assert_eq!(f.auth_status().await, super::super::inventory::AuthStatus::Paired);
+    assert_eq!(
+        f.auth_status().await,
+        super::super::inventory::AuthStatus::Paired
+    );
     assert_eq!(f.entry().await.state, ReachabilityState::Online);
     assert!(f.service.list().await.unwrap()[0].online);
     f.finish().await;
@@ -317,9 +367,15 @@ async fn d_relay_401_then_recheck_502_keeps_the_pairing_and_reads_offline() {
     f.serve(&[REJECTED, BAD_GATEWAY]);
     assert_eq!(f.probe().await, ReachabilityState::Offline);
     assert_eq!(f.hits.load(Ordering::SeqCst), 2);
-    assert_eq!(f.auth_status().await, super::super::inventory::AuthStatus::Paired);
+    assert_eq!(
+        f.auth_status().await,
+        super::super::inventory::AuthStatus::Paired
+    );
     let entry = f.entry().await;
-    assert_eq!((entry.state, entry.last_error), (ReachabilityState::Offline, None));
+    assert_eq!(
+        (entry.state, entry.last_error),
+        (ReachabilityState::Offline, None)
+    );
     f.finish().await;
 }
 
@@ -328,8 +384,15 @@ async fn d_relay_401_then_recheck_409_machine_offline_keeps_the_pairing() {
     let f = fixture().await;
     f.serve(&[REJECTED, MACHINE_OFFLINE]);
     assert_eq!(f.probe().await, ReachabilityState::Offline);
-    assert_eq!(f.auth_status().await, super::super::inventory::AuthStatus::Paired);
-    assert_eq!(f.entry().await.last_error, None, "MACHINE_OFFLINE is plain offline");
+    assert_eq!(
+        f.auth_status().await,
+        super::super::inventory::AuthStatus::Paired
+    );
+    assert_eq!(
+        f.entry().await.last_error,
+        None,
+        "MACHINE_OFFLINE is plain offline"
+    );
     f.finish().await;
 }
 
@@ -339,9 +402,16 @@ async fn relay_409_machine_offline_reads_offline_without_an_error() {
     f.mode.store(MACHINE_OFFLINE, Ordering::SeqCst);
     f.serve(&[]);
     assert_eq!(f.probe().await, ReachabilityState::Offline);
-    assert_eq!(f.hits.load(Ordering::SeqCst), 1, "only a rejection triggers a re-check");
+    assert_eq!(
+        f.hits.load(Ordering::SeqCst),
+        1,
+        "only a rejection triggers a re-check"
+    );
     let entry = f.entry().await;
-    assert_eq!((entry.state, entry.last_error), (ReachabilityState::Offline, None));
+    assert_eq!(
+        (entry.state, entry.last_error),
+        (ReachabilityState::Offline, None)
+    );
     f.finish().await;
 }
 
@@ -352,11 +422,19 @@ async fn confirm_and_revoke_skips_the_revoke_when_the_recheck_succeeds() {
     let f = fixture().await;
     f.serve(&[OK]);
     let state = MachineClient::new()
-        .confirm_and_revoke(&f.service, f.host.host_id.clone(), f.host.generation, "UNAUTHORIZED")
+        .confirm_and_revoke(
+            &f.service,
+            f.host.host_id.clone(),
+            f.host.generation,
+            "UNAUTHORIZED",
+        )
         .await;
     assert_eq!(state, ReachabilityState::Online);
     assert_eq!(f.hits.load(Ordering::SeqCst), 1);
-    assert_eq!(f.auth_status().await, super::super::inventory::AuthStatus::Paired);
+    assert_eq!(
+        f.auth_status().await,
+        super::super::inventory::AuthStatus::Paired
+    );
     f.finish().await;
 }
 
@@ -365,11 +443,19 @@ async fn confirm_and_revoke_revokes_when_the_recheck_answers_401() {
     let f = fixture().await;
     f.serve(&[REJECTED]);
     let state = MachineClient::new()
-        .confirm_and_revoke(&f.service, f.host.host_id.clone(), f.host.generation, "UNAUTHORIZED")
+        .confirm_and_revoke(
+            &f.service,
+            f.host.host_id.clone(),
+            f.host.generation,
+            "UNAUTHORIZED",
+        )
         .await;
     assert_eq!(state, ReachabilityState::Checking);
     assert_eq!(f.hits.load(Ordering::SeqCst), 1);
-    assert_eq!(f.auth_status().await, super::super::inventory::AuthStatus::Revoked);
+    assert_eq!(
+        f.auth_status().await,
+        super::super::inventory::AuthStatus::Revoked
+    );
     f.finish().await;
 }
 
@@ -378,10 +464,18 @@ async fn confirm_and_revoke_skips_the_revoke_when_the_recheck_is_unreachable() {
     let f = fixture().await;
     f.serve(&[NO_CONTROL_CHANNEL]);
     let state = MachineClient::new()
-        .confirm_and_revoke(&f.service, f.host.host_id.clone(), f.host.generation, "UNAUTHORIZED")
+        .confirm_and_revoke(
+            &f.service,
+            f.host.host_id.clone(),
+            f.host.generation,
+            "UNAUTHORIZED",
+        )
         .await;
     assert_eq!(state, ReachabilityState::Offline);
-    assert_eq!(f.auth_status().await, super::super::inventory::AuthStatus::Paired);
+    assert_eq!(
+        f.auth_status().await,
+        super::super::inventory::AuthStatus::Paired
+    );
     f.finish().await;
 }
 
@@ -401,7 +495,10 @@ async fn e_operation_success_records_online() {
         .await
         .unwrap();
     assert_eq!(f.entry().await.state, ReachabilityState::Online);
-    assert_eq!(f.events.try_recv().unwrap().state, ReachabilityState::Online);
+    assert_eq!(
+        f.events.try_recv().unwrap().state,
+        ReachabilityState::Online
+    );
     // And an operation that cannot reach the host records Offline before erroring.
     f.mode.store(BAD_GATEWAY, Ordering::SeqCst);
     let error = MachineClient::new()
@@ -466,7 +563,10 @@ const NEVER: Duration = Duration::from_secs(3600);
 async fn f_probe_loop_flips_offline_to_online_when_the_relay_answers() {
     let mut f = fixture().await;
     f.mode.store(BAD_GATEWAY, Ordering::SeqCst);
-    let cadence = ProbeCadence { watched: Duration::from_millis(50), idle: NEVER };
+    let cadence = ProbeCadence {
+        watched: Duration::from_millis(50),
+        idle: NEVER,
+    };
     let (wake, _routes, alive, probe_loop) = spawn_loop(&f, cadence, true);
     // The sink was subscribed in fixture() before the loop started.
     let offline = tokio::time::timeout(Duration::from_secs(2), f.events.recv())
@@ -494,7 +594,11 @@ async fn probe_loop_without_watchers_stays_quiet_for_four_minutes() {
     tokio::time::pause();
     let (wake, _routes, alive, probe_loop) = spawn_loop(&f, PROBE_CADENCE, false);
     tokio::time::sleep(Duration::from_secs(4 * 60)).await;
-    assert_eq!(f.hits.load(Ordering::SeqCst), 0, "no probe without a watcher");
+    assert_eq!(
+        f.hits.load(Ordering::SeqCst),
+        0,
+        "no probe without a watcher"
+    );
     assert!(f.events.try_recv().is_err());
     tokio::time::resume();
     stop_loop(&wake, &alive, probe_loop).await;
@@ -507,7 +611,10 @@ async fn probe_loop_without_watchers_stays_quiet_for_four_minutes() {
 async fn probe_loop_without_watchers_probes_at_the_idle_cadence() {
     let mut f = fixture().await;
     f.force(ReachabilityState::Offline).await;
-    let cadence = ProbeCadence { watched: NEVER, idle: Duration::from_millis(100) };
+    let cadence = ProbeCadence {
+        watched: NEVER,
+        idle: Duration::from_millis(100),
+    };
     let (wake, _routes, alive, probe_loop) = spawn_loop(&f, cadence, false);
     let online = tokio::time::timeout(Duration::from_secs(5), f.events.recv())
         .await
@@ -524,7 +631,10 @@ async fn probe_loop_without_watchers_probes_at_the_idle_cadence() {
 async fn probe_loop_probes_within_a_second_of_a_wake() {
     let mut f = fixture().await;
     f.force(ReachabilityState::Offline).await;
-    let cadence = ProbeCadence { watched: NEVER, idle: NEVER };
+    let cadence = ProbeCadence {
+        watched: NEVER,
+        idle: NEVER,
+    };
     let (wake, _routes, alive, probe_loop) = spawn_loop(&f, cadence, false);
     wake.notify_one();
     let online = tokio::time::timeout(Duration::from_secs(1), f.events.recv())
@@ -543,18 +653,32 @@ async fn probe_loop_probes_when_a_direct_route_comes_up() {
     let mut f = fixture().await;
     f.force(ReachabilityState::Offline).await;
     f.serve(&[]);
-    let cadence = ProbeCadence { watched: NEVER, idle: NEVER };
+    let cadence = ProbeCadence {
+        watched: NEVER,
+        idle: NEVER,
+    };
     let (wake, routes, alive, probe_loop) = spawn_loop(&f, cadence, false);
     let host = "route-wake-host";
-    let epoch = routes.begin_attempt(host, std::time::Instant::now()).unwrap();
+    let epoch = routes
+        .begin_attempt(host, std::time::Instant::now())
+        .unwrap();
     // Attempting alone is not a route change: the next event below must come from Direct.
-    assert!(routes.publish(host, epoch, "http://127.0.0.1:9".into(), DirectGuard::default()));
+    assert!(routes.publish(
+        host,
+        epoch,
+        "http://127.0.0.1:9".into(),
+        DirectGuard::default()
+    ));
     let online = tokio::time::timeout(Duration::from_secs(1), f.events.recv())
         .await
         .expect("a direct route change probes within 1s")
         .unwrap();
     assert_eq!(online.state, ReachabilityState::Online);
-    assert_eq!(f.hits.load(Ordering::SeqCst), 1, "exactly one pass for one route change");
+    assert_eq!(
+        f.hits.load(Ordering::SeqCst),
+        1,
+        "exactly one pass for one route change"
+    );
     stop_loop(&wake, &alive, probe_loop).await;
     f.finish().await;
 }
@@ -579,18 +703,28 @@ fn probe_loop_skips_hosts_without_a_machine_grant() {
         unavailable_reason: None,
         published_origins: Vec::new(),
     };
-    assert!(is_probe_target(&host(AuthStatus::Paired, GrantScope::Machine)));
+    assert!(is_probe_target(&host(
+        AuthStatus::Paired,
+        GrantScope::Machine
+    )));
     assert!(
         !is_probe_target(&host(AuthStatus::Paired, GrantScope::Mirror)),
         "a paired host without a machine grant is never probed"
     );
-    assert!(!is_probe_target(&host(AuthStatus::Revoked, GrantScope::Machine)));
+    assert!(!is_probe_target(&host(
+        AuthStatus::Revoked,
+        GrantScope::Machine
+    )));
 }
 
 #[cfg(unix)]
 pub(crate) async fn fake_daemon(
     capabilities: Vec<&'static str>,
-) -> (tempfile::TempDir, crate::daemon::client::DaemonClient, tokio::task::JoinHandle<()>) {
+) -> (
+    tempfile::TempDir,
+    crate::daemon::client::DaemonClient,
+    tokio::task::JoinHandle<()>,
+) {
     use crate::daemon::protocol::{DaemonRequest, DAEMON_PROTOCOL_VERSION};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let root = tempfile::tempdir().unwrap();
@@ -615,10 +749,16 @@ pub(crate) async fn fake_daemon(
                             "type": "pairedHostReachabilityListOk",
                             "entries": [{"hostId":"https://relay.example/host/a","generation":"2","state":"offline","checkedAtMs":5,"lastError":null}]
                         }),
-                        Ok(DaemonRequest::PairedHostPlatformList) if caps.contains(&super::super::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY) => json!({
-                            "type": "pairedHostPlatformListOk",
-                            "entries": [{"hostId":"https://relay.example/host/a","generation":"2","platform":"linux","updatedAtMs":5}]
-                        }),
+                        Ok(DaemonRequest::PairedHostPlatformList)
+                            if caps.contains(
+                                &super::super::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY,
+                            ) =>
+                        {
+                            json!({
+                                "type": "pairedHostPlatformListOk",
+                                "entries": [{"hostId":"https://relay.example/host/a","generation":"2","platform":"linux","updatedAtMs":5}]
+                            })
+                        }
                         Ok(DaemonRequest::PairedHostRouteList) => json!({
                             "type": "pairedHostRouteListOk",
                             "entries": [{"hostId":"https://relay.example/host/a","state":"direct"}]
@@ -634,7 +774,11 @@ pub(crate) async fn fake_daemon(
             });
         }
     });
-    (root, crate::daemon::client::DaemonClient::new_with_socket(socket), task)
+    (
+        root,
+        crate::daemon::client::DaemonClient::new_with_socket(socket),
+        task,
+    )
 }
 
 #[cfg(unix)]
@@ -648,7 +792,10 @@ async fn g_daemon_without_the_capability_reports_unsupported() {
     .await
     .expect("bounded")
     .unwrap();
-    assert_eq!(serde_json::to_value(&view).unwrap(), json!({"supported": false, "entries": []}));
+    assert_eq!(
+        serde_json::to_value(&view).unwrap(),
+        json!({"supported": false, "entries": []})
+    );
     task.abort();
 }
 
@@ -682,11 +829,17 @@ async fn g_daemon_without_the_route_capability_reports_unsupported() {
         super::super::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY,
     ])
     .await;
-    let view = tokio::time::timeout(Duration::from_secs(10), crate::ipc::paired_host::route_list_view(&client))
-        .await
-        .expect("bounded")
-        .unwrap();
-    assert_eq!(serde_json::to_value(&view).unwrap(), json!({"supported": false, "entries": []}));
+    let view = tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::ipc::paired_host::route_list_view(&client),
+    )
+    .await
+    .expect("bounded")
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&view).unwrap(),
+        json!({"supported": false, "entries": []})
+    );
     task.abort();
 }
 
@@ -698,10 +851,13 @@ async fn g_daemon_with_the_route_capability_returns_routes_in_the_ui_shape() {
         super::super::route_view::PAIRED_HOST_ROUTE_CAPABILITY,
     ])
     .await;
-    let view = tokio::time::timeout(Duration::from_secs(10), crate::ipc::paired_host::route_list_view(&client))
-        .await
-        .expect("bounded")
-        .unwrap();
+    let view = tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::ipc::paired_host::route_list_view(&client),
+    )
+    .await
+    .expect("bounded")
+    .unwrap();
     assert_eq!(
         serde_json::to_value(&view).unwrap(),
         json!({"supported": true, "entries": [{"hostId":"https://relay.example/host/a","state":"direct"}]})
@@ -758,7 +914,9 @@ fn compat_old_and_new_host_view_wire_shapes_parse_both_ways() {
     assert!(!legacy.online);
     // The new request round-trips, and the reachability event payload never collides with
     // the inventory event the old GUI listens for.
-    let request = serde_json::to_value(crate::daemon::protocol::DaemonRequest::PairedHostReachabilityList).unwrap();
+    let request =
+        serde_json::to_value(crate::daemon::protocol::DaemonRequest::PairedHostReachabilityList)
+            .unwrap();
     assert_eq!(request, json!({"type": "pairedHostReachabilityList"}));
     assert_ne!(
         super::super::reachability::PAIRED_HOST_REACHABILITY_CHANGED_EVENT,
@@ -773,7 +931,10 @@ async fn verify12_wake_storm_is_coalesced_and_quiesces() {
     use super::super::direct_route::DirectGuard;
     let mut f = fixture().await;
     f.serve(&[]);
-    let cadence = ProbeCadence { watched: NEVER, idle: NEVER };
+    let cadence = ProbeCadence {
+        watched: NEVER,
+        idle: NEVER,
+    };
     let (wake, routes, alive, probe_loop) = spawn_loop(&f, cadence, false);
     let started = tokio::time::Instant::now();
     let mut flap = 0usize;
@@ -782,8 +943,15 @@ async fn verify12_wake_storm_is_coalesced_and_quiesces() {
         if flap % 5 == 0 {
             // A fresh host each time: begin_attempt is refused while a host sits in backoff.
             let host = format!("storm-{flap}");
-            let epoch = routes.begin_attempt(&host, std::time::Instant::now()).unwrap();
-            assert!(routes.publish(&host, epoch, "http://127.0.0.1:9".into(), DirectGuard::default()));
+            let epoch = routes
+                .begin_attempt(&host, std::time::Instant::now())
+                .unwrap();
+            assert!(routes.publish(
+                &host,
+                epoch,
+                "http://127.0.0.1:9".into(),
+                DirectGuard::default()
+            ));
             routes.mark_disconnected(&host, epoch, std::time::Instant::now());
         }
         flap += 1;
@@ -793,7 +961,10 @@ async fn verify12_wake_storm_is_coalesced_and_quiesces() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let after_storm = f.hits.load(Ordering::SeqCst);
     let elapsed = started.elapsed();
-    assert!(after_storm >= 2, "wakes during a storm still probe: {after_storm}");
+    assert!(
+        after_storm >= 2,
+        "wakes during a storm still probe: {after_storm}"
+    );
     let bound = (elapsed.as_millis() / WAKE_PROBE_GAP.as_millis()) as usize + 1;
     assert!(
         after_storm <= bound,
@@ -802,7 +973,11 @@ async fn verify12_wake_storm_is_coalesced_and_quiesces() {
     // No self-feedback: a probe pass alone must not wake the loop again.
     while f.events.try_recv().is_ok() {}
     tokio::time::sleep(Duration::from_millis(2500)).await;
-    assert_eq!(f.hits.load(Ordering::SeqCst), after_storm, "the loop probes with nobody waking it");
+    assert_eq!(
+        f.hits.load(Ordering::SeqCst),
+        after_storm,
+        "the loop probes with nobody waking it"
+    );
     stop_loop(&wake, &alive, probe_loop).await;
     f.finish().await;
 }

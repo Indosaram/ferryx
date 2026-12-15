@@ -506,7 +506,9 @@ pub(super) async fn project_of_mentions(
         .filter(|(_, host_id, git_common_dir)| {
             let root = canonical_path(&admission::checkout_root(git_common_dir));
             host_id == &session.host_id
-                && root.as_deref().zip(cwd.as_deref())
+                && root
+                    .as_deref()
+                    .zip(cwd.as_deref())
                     .is_some_and(|(root, cwd)| admission::within(root, cwd))
         })
         .map(|(project_id, _, _)| project_id)
@@ -573,7 +575,10 @@ pub(super) async fn project_of_names_or_disk(
     title: &str,
 ) -> Result<Option<String>, AdmissionError> {
     // A name several registered projects carry is ambiguous: ask, never fall back to disk.
-    match projects_named(pool, supervisor_id, owner_text, title).await?.as_slice() {
+    match projects_named(pool, supervisor_id, owner_text, title)
+        .await?
+        .as_slice()
+    {
         [only] => return Ok(Some(only.clone())),
         [] => {}
         _ => return Ok(None),
@@ -642,16 +647,21 @@ pub(crate) async fn project_options(
     let registered = registered
         .iter()
         .filter(|(_, name, repo_identity, _)| !any_named || registered_named(name, repo_identity))
-        .map(|(project_id, name, _, git_common_dir)| super::questions::QuestionOption {
-            id: project_id.clone(),
-            name: name.clone(),
-            path: git_common_dir.as_deref().map(admission::checkout_root),
-        });
+        .map(
+            |(project_id, name, _, git_common_dir)| super::questions::QuestionOption {
+                id: project_id.clone(),
+                name: name.clone(),
+                path: git_common_dir.as_deref().map(admission::checkout_root),
+            },
+        );
     let discovered = discovered
         .iter()
         .filter(|candidate| !any_named || names_word(&candidate.name, &named))
         .map(discovery::question_option);
-    Ok(registered.chain(discovered).take(MAX_PROJECT_OPTIONS).collect())
+    Ok(registered
+        .chain(discovered)
+        .take(MAX_PROJECT_OPTIONS)
+        .collect())
 }
 
 /// The options of a host question: every host the project is mapped on.

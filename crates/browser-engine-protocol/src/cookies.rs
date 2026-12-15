@@ -60,7 +60,10 @@ impl StagedCookie {
     /// The cookie as one line, or `None` when a field cannot be written.
     pub fn to_line(&self) -> Option<String> {
         let fields = [&self.domain, &self.name, &self.value, &self.path];
-        if !fields.iter().all(|field| representable(field)) || self.domain.is_empty() || self.name.is_empty() {
+        if !fields.iter().all(|field| representable(field))
+            || self.domain.is_empty()
+            || self.name.is_empty()
+        {
             return None;
         }
         Some(format!(
@@ -78,7 +81,8 @@ impl StagedCookie {
 
     pub fn parse(line: &str) -> Option<Self> {
         let parts: Vec<&str> = line.trim_end_matches(['\r', '\n']).split('\t').collect();
-        let [domain, name, value, path, expires, secure, http_only, same_site] = parts.as_slice() else {
+        let [domain, name, value, path, expires, secure, http_only, same_site] = parts.as_slice()
+        else {
             return None;
         };
         if domain.is_empty() || name.is_empty() {
@@ -93,8 +97,16 @@ impl StagedCookie {
             domain: domain.to_string(),
             name: name.to_string(),
             value: value.to_string(),
-            path: if path.starts_with('/') { path.to_string() } else { "/".to_string() },
-            expires_unix: if expires.is_empty() { None } else { Some(expires.parse().ok()?) },
+            path: if path.starts_with('/') {
+                path.to_string()
+            } else {
+                "/".to_string()
+            },
+            expires_unix: if expires.is_empty() {
+                None
+            } else {
+                Some(expires.parse().ok()?)
+            },
             secure: flag(secure)?,
             http_only: flag(http_only)?,
             same_site: SameSite::parse(same_site)?,
@@ -104,7 +116,11 @@ impl StagedCookie {
     /// The URL the engine sets the cookie for: its host over https when secure.
     pub fn url(&self) -> String {
         let scheme = if self.secure { "https" } else { "http" };
-        format!("{scheme}://{}{}", self.domain.trim_start_matches('.'), self.path)
+        format!(
+            "{scheme}://{}{}",
+            self.domain.trim_start_matches('.'),
+            self.path
+        )
     }
 }
 
@@ -127,7 +143,11 @@ mod tests {
 
     #[test]
     fn a_cookie_survives_a_round_trip() {
-        let session = StagedCookie { expires_unix: None, same_site: SameSite::Unspecified, ..cookie() };
+        let session = StagedCookie {
+            expires_unix: None,
+            same_site: SameSite::Unspecified,
+            ..cookie()
+        };
         for c in [cookie(), session] {
             assert_eq!(StagedCookie::parse(&c.to_line().unwrap()), Some(c));
         }
@@ -135,14 +155,33 @@ mod tests {
 
     #[test]
     fn a_tab_or_line_break_in_a_field_is_not_written() {
-        assert_eq!(StagedCookie { value: "a\tb".into(), ..cookie() }.to_line(), None);
-        assert_eq!(StagedCookie { name: "a\nb".into(), ..cookie() }.to_line(), None);
+        assert_eq!(
+            StagedCookie {
+                value: "a\tb".into(),
+                ..cookie()
+            }
+            .to_line(),
+            None
+        );
+        assert_eq!(
+            StagedCookie {
+                name: "a\nb".into(),
+                ..cookie()
+            }
+            .to_line(),
+            None
+        );
     }
 
     #[test]
     fn url_uses_the_host_and_the_scheme_the_cookie_needs() {
         assert_eq!(cookie().url(), "https://example.com/app");
-        let plain = StagedCookie { secure: false, domain: "a.test".into(), path: "/".into(), ..cookie() };
+        let plain = StagedCookie {
+            secure: false,
+            domain: "a.test".into(),
+            path: "/".into(),
+            ..cookie()
+        };
         assert_eq!(plain.url(), "http://a.test/");
     }
 }

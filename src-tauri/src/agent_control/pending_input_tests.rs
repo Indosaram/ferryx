@@ -21,8 +21,14 @@ fn card(prompt_id: &str, revision: &str) -> NewPendingInput {
         screen_revision: revision.into(),
         question: "Run the migration?".into(),
         options: vec![
-            PendingInputOption { key: "0".into(), label: "Yes".into() },
-            PendingInputOption { key: "1".into(), label: "No".into() },
+            PendingInputOption {
+                key: "0".into(),
+                label: "Yes".into(),
+            },
+            PendingInputOption {
+                key: "1".into(),
+                label: "No".into(),
+            },
         ],
         kind: "approval".into(),
         needs_confirmation: true,
@@ -59,8 +65,14 @@ fn opening_the_same_card_twice_keeps_one_row_and_the_first_open_time() {
     // A second read of the same pane sees the same card at a newer screen revision.
     let second = open(&journal, card("p1", "v1-bbb"), at + 5).unwrap();
 
-    assert_eq!(first.opened_at, second.opened_at, "the open is recorded once");
-    assert_eq!(second.screen_revision, "v1-bbb", "the newest read is the answerable screen");
+    assert_eq!(
+        first.opened_at, second.opened_at,
+        "the open is recorded once"
+    );
+    assert_eq!(
+        second.screen_revision, "v1-bbb",
+        "the newest read is the answerable screen"
+    );
     assert_eq!(journal.open_pending_inputs().unwrap().len(), 1);
     // Two reads of the same daemon's journal, one row: the id is the key, not the read.
     let reopened = journal_in(&dir);
@@ -74,11 +86,17 @@ fn the_same_answer_replayed_returns_the_stored_receipt_and_delivers_nothing() {
     let at = clock();
     open(&journal, card("p1", "v1-aaa"), at).unwrap();
 
-    assert_eq!(claim(&journal, "p1", "s1", "r1", &yes(), at).unwrap(), Claim::Claimed);
+    assert_eq!(
+        claim(&journal, "p1", "s1", "r1", &yes(), at).unwrap(),
+        Claim::Claimed
+    );
     record(
         &journal,
         "p1",
-        DeliveryOutcome::Accepted { request_id: "r1".into(), receipt: receipt("r1") },
+        DeliveryOutcome::Accepted {
+            request_id: "r1".into(),
+            receipt: receipt("r1"),
+        },
         at + 1,
     )
     .unwrap();
@@ -93,7 +111,10 @@ fn the_same_answer_replayed_returns_the_stored_receipt_and_delivers_nothing() {
         Some("r1"),
         "the replay did not overwrite the attempt that produced the receipt"
     );
-    assert!(journal.open_pending_inputs().unwrap().is_empty(), "a settled card is closed");
+    assert!(
+        journal.open_pending_inputs().unwrap().is_empty(),
+        "a settled card is closed"
+    );
 }
 
 #[test]
@@ -106,12 +127,18 @@ fn a_different_answer_to_the_same_prompt_is_refused() {
     record(
         &journal,
         "p1",
-        DeliveryOutcome::Accepted { request_id: "r1".into(), receipt: receipt("r1") },
+        DeliveryOutcome::Accepted {
+            request_id: "r1".into(),
+            receipt: receipt("r1"),
+        },
         at + 1,
     )
     .unwrap();
 
-    assert_eq!(claim(&journal, "p1", "s1", "r2", &no(), at + 2).unwrap(), Claim::AlreadyAnswered);
+    assert_eq!(
+        claim(&journal, "p1", "s1", "r2", &no(), at + 2).unwrap(),
+        Claim::AlreadyAnswered
+    );
     // The refusal changed nothing: the first answer is still the delivered one.
     let stored = get(&journal, "p1").unwrap().unwrap();
     assert_eq!(stored.attempt.unwrap().answer.unwrap(), yes());
@@ -124,10 +151,19 @@ fn a_second_caller_cannot_claim_an_attempt_that_is_still_in_flight() {
     let at = clock();
     open(&journal, card("p1", "v1-aaa"), at).unwrap();
 
-    assert_eq!(claim(&journal, "p1", "s1", "r1", &yes(), at).unwrap(), Claim::Claimed);
-    assert_eq!(claim(&journal, "p1", "s1", "r2", &yes(), at + 1).unwrap(), Claim::InFlight);
+    assert_eq!(
+        claim(&journal, "p1", "s1", "r1", &yes(), at).unwrap(),
+        Claim::Claimed
+    );
+    assert_eq!(
+        claim(&journal, "p1", "s1", "r2", &yes(), at + 1).unwrap(),
+        Claim::InFlight
+    );
     // The same caller retrying its own attempt is idempotent, not a second claim.
-    assert_eq!(claim(&journal, "p1", "s1", "r1", &yes(), at + 2).unwrap(), Claim::Claimed);
+    assert_eq!(
+        claim(&journal, "p1", "s1", "r1", &yes(), at + 2).unwrap(),
+        Claim::Claimed
+    );
 
     let stored = get(&journal, "p1").unwrap().unwrap();
     assert_eq!(stored.attempt.unwrap().request_id, "r1");
@@ -143,19 +179,31 @@ fn a_refusal_before_any_byte_leaves_the_card_pending_and_answerable() {
     record(
         &journal,
         "p1",
-        DeliveryOutcome::NotTyped { request_id: "r1".into(), code: "CONTROL_CONFLICT".into() },
+        DeliveryOutcome::NotTyped {
+            request_id: "r1".into(),
+            code: "CONTROL_CONFLICT".into(),
+        },
         at + 1,
     )
     .unwrap();
 
     let stored = get(&journal, "p1").unwrap().unwrap();
-    assert!(stored.is_open(), "nothing was typed, so the question is still being asked");
+    assert!(
+        stored.is_open(),
+        "nothing was typed, so the question is still being asked"
+    );
     assert!(stored.attempt.is_none(), "the failed attempt is cleared");
     assert_eq!(stored.last_refusal.as_deref(), Some("CONTROL_CONFLICT"));
-    assert!(!stored.is_in_crash_window(), "a typed-nothing refusal is not the crash window");
+    assert!(
+        !stored.is_in_crash_window(),
+        "a typed-nothing refusal is not the crash window"
+    );
 
     // Someone else may now answer, including with a different answer.
-    assert_eq!(claim(&journal, "p1", "s1", "r9", &no(), at + 2).unwrap(), Claim::Claimed);
+    assert_eq!(
+        claim(&journal, "p1", "s1", "r9", &no(), at + 2).unwrap(),
+        Claim::Claimed
+    );
 }
 
 #[test]
@@ -166,21 +214,37 @@ fn a_crash_between_commit_and_delivery_is_ambiguous_and_not_replayed_after_resta
         let journal = journal_in(&dir);
         open(&journal, card("p1", "v1-aaa"), at).unwrap();
         // The intent is committed and the process dies before any receipt is written.
-        assert_eq!(claim(&journal, "p1", "s1", "r1", &yes(), at).unwrap(), Claim::Claimed);
+        assert_eq!(
+            claim(&journal, "p1", "s1", "r1", &yes(), at).unwrap(),
+            Claim::Claimed
+        );
     }
 
     // A new process opens the same journal: nothing in memory survived, only the file.
     let restarted = journal_in(&dir);
     let stored = get(&restarted, "p1").unwrap().unwrap();
     assert!(stored.is_in_crash_window(), "claimed with no outcome");
-    assert_eq!(stored.screen_revision, "v1-aaa", "the stored screen revision survives a restart");
+    assert_eq!(
+        stored.screen_revision, "v1-aaa",
+        "the stored screen revision survives a restart"
+    );
 
-    assert_eq!(restarted.open_pending_inputs().unwrap().len(), 1, "ambiguous card remains visible");
-    assert_eq!(claim(&restarted, "p1", "s1", "r2", &yes(), at + 1).unwrap(), Claim::InFlight);
+    assert_eq!(
+        restarted.open_pending_inputs().unwrap().len(),
+        1,
+        "ambiguous card remains visible"
+    );
+    assert_eq!(
+        claim(&restarted, "p1", "s1", "r2", &yes(), at + 1).unwrap(),
+        Claim::InFlight
+    );
     assert!(get(&restarted, "p1").unwrap().unwrap().resolution.is_none());
     dismiss_ambiguous(&restarted, "p1", at + 2).unwrap();
     assert!(get(&restarted, "p1").unwrap().unwrap().resolution.is_some());
-    assert_eq!(claim(&restarted, "p1", "s1", "r3", &yes(), at + 3).unwrap(), Claim::AlreadyAnswered);
+    assert_eq!(
+        claim(&restarted, "p1", "s1", "r3", &yes(), at + 3).unwrap(),
+        Claim::AlreadyAnswered
+    );
 }
 
 #[test]
@@ -190,8 +254,15 @@ fn an_unknown_outcome_is_not_re_sent_by_the_restart_path() {
     let at = clock();
     open(&journal, card("p1", "v1-aaa"), at).unwrap();
     claim(&journal, "p1", "s1", "r1", &yes(), at).unwrap();
-    record(&journal, "p1", DeliveryOutcome::OutcomeUnknown { request_id: "r1".into() }, at + 1)
-        .unwrap();
+    record(
+        &journal,
+        "p1",
+        DeliveryOutcome::OutcomeUnknown {
+            request_id: "r1".into(),
+        },
+        at + 1,
+    )
+    .unwrap();
 
     assert!(
         journal.open_pending_inputs().unwrap().len() == 1,
@@ -199,7 +270,10 @@ fn an_unknown_outcome_is_not_re_sent_by_the_restart_path() {
     );
     // A fresh answer is not a retry: the attempt's one write right is spent and its bytes may have
     // landed, so claiming again is refused until a person settles the ambiguity.
-    assert_eq!(claim(&journal, "p1", "s1", "r2", &yes(), at + 2).unwrap(), Claim::InFlight);
+    assert_eq!(
+        claim(&journal, "p1", "s1", "r2", &yes(), at + 2).unwrap(),
+        Claim::InFlight
+    );
     dismiss_ambiguous(&journal, "p1", at + 3).unwrap();
     assert!(get(&journal, "p1").unwrap().unwrap().resolution.is_some());
 }
@@ -210,13 +284,19 @@ fn dismissing_a_non_ambiguous_prompt_changes_nothing() {
     let journal = journal_in(&dir);
     let at = clock();
     open(&journal, card("p1", "v1-aaa"), at).unwrap();
-    assert_eq!(dismiss_ambiguous(&journal, "p1", at + 1).unwrap_err(), "PROMPT_NOT_AMBIGUOUS");
+    assert_eq!(
+        dismiss_ambiguous(&journal, "p1", at + 1).unwrap_err(),
+        "PROMPT_NOT_AMBIGUOUS"
+    );
     assert_eq!(
         dismiss_ambiguous(&journal, "missing", at + 2).unwrap_err(),
         "PROMPT_NOT_FOUND"
     );
     assert!(get(&journal, "p1").unwrap().unwrap().resolution.is_none());
-    assert_eq!(claim(&journal, "p1", "s1", "r1", &yes(), at + 2).unwrap(), Claim::Claimed);
+    assert_eq!(
+        claim(&journal, "p1", "s1", "r1", &yes(), at + 2).unwrap(),
+        Claim::Claimed
+    );
 }
 
 #[test]
@@ -228,7 +308,10 @@ fn a_changed_screen_does_not_resolve_an_ambiguous_attempt_as_gone() {
     claim(&journal, "p1", "s1", "r1", &yes(), at).unwrap();
 
     let reconciled = reconcile(&journal, Some(card("p2", "v1-bbb")), "s1", at + 1).unwrap();
-    assert_eq!(reconciled.as_ref().map(|input| input.prompt_id.as_str()), Some("p2"));
+    assert_eq!(
+        reconciled.as_ref().map(|input| input.prompt_id.as_str()),
+        Some("p2")
+    );
     let ambiguous = get(&journal, "p1").unwrap().unwrap();
     assert!(ambiguous.is_open());
     assert!(ambiguous.is_in_crash_window());
@@ -258,12 +341,21 @@ fn stale_screen_identity_cannot_dismiss_an_ambiguous_attempt() {
     let stale_screen_revision = "v1-aaa";
     assert_ne!(current.screen_revision, stale_screen_revision);
     assert_eq!(
-        dismiss_ambiguous_for_screen(&journal, "p1", "s1", stale_screen_revision, at + 2).unwrap_err(),
+        dismiss_ambiguous_for_screen(&journal, "p1", "s1", stale_screen_revision, at + 2)
+            .unwrap_err(),
         "PROMPT_CONFLICT"
     );
     assert!(get(&journal, "p1").unwrap().unwrap().resolution.is_none());
     dismiss_ambiguous_for_screen(&journal, "p1", "s1", "v1-bbb", at + 3).unwrap();
-    assert_eq!(get(&journal, "p1").unwrap().unwrap().resolution.unwrap().outcome, "dismissedAmbiguous");
+    assert_eq!(
+        get(&journal, "p1")
+            .unwrap()
+            .unwrap()
+            .resolution
+            .unwrap()
+            .outcome,
+        "dismissedAmbiguous"
+    );
 }
 
 #[test]
@@ -275,7 +367,9 @@ fn ambiguous_open_card_is_found_for_its_session_after_screen_revision_changes() 
     claim(&journal, "p1", "s1", "r1", &yes(), at).unwrap();
     reconcile(&journal, Some(card("p2", "rev-new")), "s1", at + 1).unwrap();
 
-    let unresolved = unresolved_ambiguous_for_session(&journal, "s1").unwrap().unwrap();
+    let unresolved = unresolved_ambiguous_for_session(&journal, "s1")
+        .unwrap()
+        .unwrap();
     assert_eq!(unresolved.prompt_id, "p1");
     assert_eq!(unresolved.screen_revision, "rev-old");
     assert!(unresolved.is_in_crash_window());
@@ -289,7 +383,9 @@ fn the_open_card_is_found_by_session_and_screen_revision() {
     open(&journal, card("p1", "v1-aaa"), at).unwrap();
 
     assert!(open_for_screen(&journal, "s1", "v1-aaa").unwrap().is_some());
-    assert!(open_for_screen(&journal, "s1", "v1-other").unwrap().is_none());
+    assert!(open_for_screen(&journal, "s1", "v1-other")
+        .unwrap()
+        .is_none());
     assert!(open_for_screen(&journal, "s2", "v1-aaa").unwrap().is_none());
 
     resolve_gone(&journal, "p1", at + 1).unwrap();
@@ -320,7 +416,10 @@ fn a_card_is_bound_to_one_session() {
 fn an_id_this_journal_never_recorded_is_reported_as_unrecorded() {
     let dir = tempfile::tempdir().unwrap();
     let journal = journal_in(&dir);
-    assert_eq!(claim(&journal, "nobody", "s1", "r1", &yes(), clock()).unwrap(), Claim::Unrecorded);
+    assert_eq!(
+        claim(&journal, "nobody", "s1", "r1", &yes(), clock()).unwrap(),
+        Claim::Unrecorded
+    );
 }
 
 #[test]
@@ -328,8 +427,11 @@ fn a_journal_written_before_step_55_reads_as_an_empty_pending_table() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("machine-operations.v1.json");
     // Exactly what a daemon before this change wrote: no `schema`, no `pendingInputs`.
-    std::fs::write(&path, br#"{"version":1,"records":{},"sessions":{},"session_revision":0}"#)
-        .unwrap();
+    std::fs::write(
+        &path,
+        br#"{"version":1,"records":{},"sessions":{},"session_revision":0}"#,
+    )
+    .unwrap();
 
     let journal = Journal::open(path.clone());
     assert!(journal.pending_input("p1").unwrap().is_none());
@@ -363,7 +465,10 @@ fn delivery_admission_stamps_a_new_attempt_once() {
         Claim::Claimed
     );
     let stored = get(&journal, "p1").unwrap().unwrap();
-    assert!(stored.is_in_crash_window(), "the written-before state is durable");
+    assert!(
+        stored.is_in_crash_window(),
+        "the written-before state is durable"
+    );
     let attempt = stored.attempt.expect("the attempt is stamped");
     assert_eq!(attempt.request_id, "r1");
     assert_eq!(attempt.answer_digest, answer_digest(&yes()));
@@ -408,7 +513,10 @@ fn an_in_flight_attempt_never_grants_write_admission_again_under_the_same_id() {
     );
     let attempt = get(&journal, "p1").unwrap().unwrap().attempt.unwrap();
     assert_eq!(attempt.request_id, "r1", "the original stamp is untouched");
-    assert_eq!(attempt.claimed_at, at, "a refused admission does not re-stamp");
+    assert_eq!(
+        attempt.claimed_at, at,
+        "a refused admission does not re-stamp"
+    );
 }
 
 #[test]
@@ -418,8 +526,15 @@ fn an_ambiguous_outcome_never_grants_write_admission_again_under_the_same_id() {
     let at = clock();
     open(&journal, card("p1", "v1-aaa"), at).unwrap();
     claim_for_delivery(&journal, "p1", "s1", "r1", &yes(), at).unwrap();
-    record(&journal, "p1", DeliveryOutcome::OutcomeUnknown { request_id: "r1".into() }, at + 1)
-        .unwrap();
+    record(
+        &journal,
+        "p1",
+        DeliveryOutcome::OutcomeUnknown {
+            request_id: "r1".into(),
+        },
+        at + 1,
+    )
+    .unwrap();
 
     assert_eq!(
         claim_for_delivery(&journal, "p1", "s1", "r1", &yes(), at + 2).unwrap(),
@@ -428,7 +543,10 @@ fn an_ambiguous_outcome_never_grants_write_admission_again_under_the_same_id() {
     let stored = get(&journal, "p1").unwrap().unwrap();
     assert!(stored.is_open(), "an ambiguous card is never auto-resolved");
     assert_eq!(
-        stored.attempt.as_ref().and_then(|attempt| attempt.outcome.as_deref()),
+        stored
+            .attempt
+            .as_ref()
+            .and_then(|attempt| attempt.outcome.as_deref()),
         Some("outcomeUnknown")
     );
 }
@@ -443,7 +561,10 @@ fn delivery_admission_replays_an_accepted_receipt_and_refuses_a_different_answer
     record(
         &journal,
         "p1",
-        DeliveryOutcome::Accepted { request_id: "r1".into(), receipt: receipt("r1") },
+        DeliveryOutcome::Accepted {
+            request_id: "r1".into(),
+            receipt: receipt("r1"),
+        },
         at + 1,
     )
     .unwrap();
@@ -462,7 +583,10 @@ fn delivery_admission_replays_an_accepted_receipt_and_refuses_a_different_answer
     let reopened = journal_in(&dir);
     let stored = get(&reopened, "p1").unwrap().unwrap();
     assert_eq!(
-        stored.resolution.as_ref().and_then(|resolution| resolution.receipt.clone()),
+        stored
+            .resolution
+            .as_ref()
+            .and_then(|resolution| resolution.receipt.clone()),
         Some(receipt("r1")),
         "the receipt survives a restart"
     );
@@ -498,7 +622,12 @@ fn a_conflicting_answer_during_a_pending_delivery_is_refused_and_not_adopted() {
         "the same request id cannot swap the answer it is delivering mid-delivery"
     );
     assert_eq!(
-        get(&journal, "p1").unwrap().unwrap().attempt.unwrap().answer,
+        get(&journal, "p1")
+            .unwrap()
+            .unwrap()
+            .attempt
+            .unwrap()
+            .answer,
         Some(yes())
     );
 }
@@ -513,7 +642,10 @@ fn a_late_accepted_outcome_cannot_overwrite_another_outstanding_request() {
     record(
         &journal,
         "p1",
-        DeliveryOutcome::NotTyped { request_id: "r1".into(), code: "CONTROL_CONFLICT".into() },
+        DeliveryOutcome::NotTyped {
+            request_id: "r1".into(),
+            code: "CONTROL_CONFLICT".into(),
+        },
         at + 1,
     )
     .unwrap();
@@ -525,12 +657,18 @@ fn a_late_accepted_outcome_cannot_overwrite_another_outstanding_request() {
     record(
         &journal,
         "p1",
-        DeliveryOutcome::Accepted { request_id: "r1".into(), receipt: receipt("r1") },
+        DeliveryOutcome::Accepted {
+            request_id: "r1".into(),
+            receipt: receipt("r1"),
+        },
         at + 3,
     )
     .unwrap();
     let stored = get(&journal, "p1").unwrap().unwrap();
-    assert!(stored.is_open(), "the outstanding delivery is still outstanding");
+    assert!(
+        stored.is_open(),
+        "the outstanding delivery is still outstanding"
+    );
     assert!(stored.resolution.is_none());
     assert_eq!(stored.attempt.unwrap().request_id, "r2");
 }
@@ -545,7 +683,10 @@ fn a_late_accepted_outcome_for_a_settled_card_cannot_reopen_or_repair_it() {
     record(
         &journal,
         "p1",
-        DeliveryOutcome::Accepted { request_id: "r1".into(), receipt: receipt("r1") },
+        DeliveryOutcome::Accepted {
+            request_id: "r1".into(),
+            receipt: receipt("r1"),
+        },
         at + 1,
     )
     .unwrap();
@@ -554,14 +695,20 @@ fn a_late_accepted_outcome_for_a_settled_card_cannot_reopen_or_repair_it() {
     record(
         &journal,
         "p1",
-        DeliveryOutcome::Accepted { request_id: "r9".into(), receipt: receipt("r9") },
+        DeliveryOutcome::Accepted {
+            request_id: "r9".into(),
+            receipt: receipt("r9"),
+        },
         at + 2,
     )
     .unwrap();
     record(
         &journal,
         "p1",
-        DeliveryOutcome::Accepted { request_id: "r1".into(), receipt: receipt("r1") },
+        DeliveryOutcome::Accepted {
+            request_id: "r1".into(),
+            receipt: receipt("r1"),
+        },
         at + 3,
     )
     .unwrap();
@@ -591,12 +738,18 @@ fn a_late_accepted_outcome_cannot_settle_a_card_the_pane_dropped() {
     record(
         &journal,
         "p1",
-        DeliveryOutcome::Accepted { request_id: "r1".into(), receipt: receipt("r1") },
+        DeliveryOutcome::Accepted {
+            request_id: "r1".into(),
+            receipt: receipt("r1"),
+        },
         at + 2,
     )
     .unwrap();
     let resolution = get(&journal, "p1").unwrap().unwrap().resolution.unwrap();
-    assert_eq!(resolution.outcome, "gone", "a gone card is not retroactively accepted");
+    assert_eq!(
+        resolution.outcome, "gone",
+        "a gone card is not retroactively accepted"
+    );
     assert!(resolution.receipt.is_none());
 }
 
@@ -637,7 +790,10 @@ fn a_late_not_typed_refusal_cannot_clear_a_settled_attempt() {
     record(
         &journal,
         "p1",
-        DeliveryOutcome::Accepted { request_id: "r1".into(), receipt: receipt("r1") },
+        DeliveryOutcome::Accepted {
+            request_id: "r1".into(),
+            receipt: receipt("r1"),
+        },
         at + 1,
     )
     .unwrap();
@@ -645,14 +801,23 @@ fn a_late_not_typed_refusal_cannot_clear_a_settled_attempt() {
     record(
         &journal,
         "p1",
-        DeliveryOutcome::NotTyped { request_id: "r1".into(), code: "SCREEN_MOVED".into() },
+        DeliveryOutcome::NotTyped {
+            request_id: "r1".into(),
+            code: "SCREEN_MOVED".into(),
+        },
         at + 2,
     )
     .unwrap();
     let stored = get(&journal, "p1").unwrap().unwrap();
-    assert!(stored.last_refusal.is_none(), "a settled card gains no new refusal");
+    assert!(
+        stored.last_refusal.is_none(),
+        "a settled card gains no new refusal"
+    );
     assert_eq!(
-        stored.attempt.expect("the digest its receipt certifies survives").request_id,
+        stored
+            .attempt
+            .expect("the digest its receipt certifies survives")
+            .request_id,
         "r1"
     );
     assert_eq!(
@@ -672,21 +837,37 @@ fn a_late_ambiguous_report_cannot_unsettle_an_accepted_receipt() {
     record(
         &journal,
         "p1",
-        DeliveryOutcome::Accepted { request_id: "r1".into(), receipt: receipt("r1") },
+        DeliveryOutcome::Accepted {
+            request_id: "r1".into(),
+            receipt: receipt("r1"),
+        },
         at + 1,
     )
     .unwrap();
 
-    record(&journal, "p1", DeliveryOutcome::OutcomeUnknown { request_id: "r1".into() }, at + 2)
-        .unwrap();
+    record(
+        &journal,
+        "p1",
+        DeliveryOutcome::OutcomeUnknown {
+            request_id: "r1".into(),
+        },
+        at + 2,
+    )
+    .unwrap();
     let stored = get(&journal, "p1").unwrap().unwrap();
     assert_eq!(
-        stored.resolution.as_ref().and_then(|resolution| resolution.receipt.clone()),
+        stored
+            .resolution
+            .as_ref()
+            .and_then(|resolution| resolution.receipt.clone()),
         Some(receipt("r1")),
         "a settled receipt stays settled"
     );
     assert_eq!(
-        stored.attempt.as_ref().and_then(|attempt| attempt.outcome.as_deref()),
+        stored
+            .attempt
+            .as_ref()
+            .and_then(|attempt| attempt.outcome.as_deref()),
         Some("accepted")
     );
     assert!(!stored.is_in_crash_window());
@@ -704,7 +885,10 @@ fn the_relaxed_claim_still_finishes_the_attempt_it_already_holds() {
     let at = clock();
     open(&journal, card("p1", "v1-aaa"), at).unwrap();
 
-    assert_eq!(claim(&journal, "p1", "s1", "r1", &yes(), at).unwrap(), Claim::Claimed);
+    assert_eq!(
+        claim(&journal, "p1", "s1", "r1", &yes(), at).unwrap(),
+        Claim::Claimed
+    );
     assert_eq!(
         claim(&journal, "p1", "s1", "r1", &yes(), at + 1).unwrap(),
         Claim::Claimed,
@@ -715,7 +899,15 @@ fn the_relaxed_claim_still_finishes_the_attempt_it_already_holds() {
         Claim::InFlight,
         "even the held id cannot swap the answer that attempt is delivering"
     );
-    assert_eq!(get(&journal, "p1").unwrap().unwrap().attempt.unwrap().answer, Some(yes()));
+    assert_eq!(
+        get(&journal, "p1")
+            .unwrap()
+            .unwrap()
+            .attempt
+            .unwrap()
+            .answer,
+        Some(yes())
+    );
     // The narrower admission refuses the same shape, which is the whole point of having both.
     assert_eq!(
         claim_for_delivery(&journal, "p1", "s1", "r1", &yes(), at + 3).unwrap(),
@@ -736,7 +928,15 @@ fn the_relaxed_claim_also_refuses_a_conflicting_answer_mid_delivery() {
         Claim::InFlight,
         "the relaxed entry point refuses a conflicting answer while an attempt is outstanding"
     );
-    assert_eq!(get(&journal, "p1").unwrap().unwrap().attempt.unwrap().answer, Some(yes()));
+    assert_eq!(
+        get(&journal, "p1")
+            .unwrap()
+            .unwrap()
+            .attempt
+            .unwrap()
+            .answer,
+        Some(yes())
+    );
 }
 
 #[test]
@@ -749,7 +949,10 @@ fn a_not_typed_refusal_still_frees_the_next_claim_for_either_entry_point() {
     record(
         &journal,
         "p1",
-        DeliveryOutcome::NotTyped { request_id: "r1".into(), code: "SCREEN_MOVED".into() },
+        DeliveryOutcome::NotTyped {
+            request_id: "r1".into(),
+            code: "SCREEN_MOVED".into(),
+        },
         at + 1,
     )
     .unwrap();
@@ -762,11 +965,17 @@ fn a_not_typed_refusal_still_frees_the_next_claim_for_either_entry_point() {
     record(
         &journal,
         "p1",
-        DeliveryOutcome::NotTyped { request_id: "r2".into(), code: "SCREEN_MOVED".into() },
+        DeliveryOutcome::NotTyped {
+            request_id: "r2".into(),
+            code: "SCREEN_MOVED".into(),
+        },
         at + 3,
     )
     .unwrap();
-    assert_eq!(claim(&journal, "p1", "s1", "r3", &yes(), at + 4).unwrap(), Claim::Claimed);
+    assert_eq!(
+        claim(&journal, "p1", "s1", "r3", &yes(), at + 4).unwrap(),
+        Claim::Claimed
+    );
 }
 
 fn owned(journal: &Journal, prompt_id: &str, session_id: &str) -> Option<PendingInput> {
@@ -777,7 +986,10 @@ fn owned(journal: &Journal, prompt_id: &str, session_id: &str) -> Option<Pending
 }
 
 fn card_in(session_id: &str, prompt_id: &str, revision: &str) -> NewPendingInput {
-    NewPendingInput { session_id: session_id.into(), ..card(prompt_id, revision) }
+    NewPendingInput {
+        session_id: session_id.into(),
+        ..card(prompt_id, revision)
+    }
 }
 
 #[test]
@@ -787,11 +999,22 @@ fn a_duplicate_dismissal_keeps_the_moment_the_person_resolved_the_card() {
     let at = clock();
     open(&journal, card("p1", "v1-aaa"), at).unwrap();
     claim(&journal, "p1", "s1", "r1", &yes(), at).unwrap();
-    record(&journal, "p1", DeliveryOutcome::OutcomeUnknown { request_id: "r1".into() }, at + 1)
-        .unwrap();
+    record(
+        &journal,
+        "p1",
+        DeliveryOutcome::OutcomeUnknown {
+            request_id: "r1".into(),
+        },
+        at + 1,
+    )
+    .unwrap();
 
     dismiss_ambiguous_for_screen(&journal, "p1", "s1", "v1-aaa", at + 2).unwrap();
-    let settled = get(&journal, "p1").unwrap().unwrap().resolution.expect("dismissed");
+    let settled = get(&journal, "p1")
+        .unwrap()
+        .unwrap()
+        .resolution
+        .expect("dismissed");
     assert_eq!(
         settled,
         PendingInputResolution {
@@ -810,7 +1033,10 @@ fn a_duplicate_dismissal_keeps_the_moment_the_person_resolved_the_card() {
         "a delayed duplicate does not move the time the person resolved it"
     );
     assert_eq!(
-        after.attempt.as_ref().and_then(|attempt| attempt.outcome.as_deref()),
+        after
+            .attempt
+            .as_ref()
+            .and_then(|attempt| attempt.outcome.as_deref()),
         Some("outcomeUnknown"),
         "the ambiguity is not rewritten, and the card is not reopened"
     );
@@ -818,7 +1044,14 @@ fn a_duplicate_dismissal_keeps_the_moment_the_person_resolved_the_card() {
 
     // The pane-less entry point applies the same rule to the row it already settled.
     dismiss_ambiguous(&journal, "p1", at + 91).unwrap();
-    assert_eq!(get(&journal, "p1").unwrap().unwrap().resolution.expect("dismissed"), settled);
+    assert_eq!(
+        get(&journal, "p1")
+            .unwrap()
+            .unwrap()
+            .resolution
+            .expect("dismissed"),
+        settled
+    );
 }
 
 #[test]
@@ -829,7 +1062,10 @@ fn two_panes_observing_the_same_public_id_hold_two_independent_cards() {
     let first = open_observed(&journal, card_in("s1", "p1", "v1-aaa"), at).unwrap();
     let second = open_observed(&journal, card_in("s2", "p1", "v1-aaa"), at + 1).unwrap();
 
-    assert_eq!(first.prompt_id, second.prompt_id, "the public id is the card's content hash");
+    assert_eq!(
+        first.prompt_id, second.prompt_id,
+        "the public id is the card's content hash"
+    );
     assert_eq!(first.session_id, "s1");
     assert_eq!(second.session_id, "s2");
     assert_eq!(
@@ -855,7 +1091,10 @@ fn two_panes_observing_the_same_public_id_hold_two_independent_cards() {
         &journal,
         "p1",
         "s1",
-        DeliveryOutcome::Accepted { request_id: "ra".into(), receipt: receipt("ra") },
+        DeliveryOutcome::Accepted {
+            request_id: "ra".into(),
+            receipt: receipt("ra"),
+        },
         at + 4,
     )
     .unwrap();
@@ -863,7 +1102,9 @@ fn two_panes_observing_the_same_public_id_hold_two_independent_cards() {
         &journal,
         "p1",
         "s2",
-        DeliveryOutcome::OutcomeUnknown { request_id: "rb".into() },
+        DeliveryOutcome::OutcomeUnknown {
+            request_id: "rb".into(),
+        },
         at + 5,
     )
     .unwrap();
@@ -885,10 +1126,16 @@ fn two_panes_observing_the_same_public_id_hold_two_independent_cards() {
 
     let own_b = owned(&reopened, "p1", "s2").expect("pane B kept its card");
     assert_eq!(
-        own_b.resolution.as_ref().map(|resolved| resolved.outcome.as_str()),
+        own_b
+            .resolution
+            .as_ref()
+            .map(|resolved| resolved.outcome.as_str()),
         Some("dismissedAmbiguous")
     );
-    assert!(own_b.resolution.unwrap().receipt.is_none(), "B's dismissal settles no receipt");
+    assert!(
+        own_b.resolution.unwrap().receipt.is_none(),
+        "B's dismissal settles no receipt"
+    );
     assert_eq!(own_b.attempt.unwrap().answer, Some(no()));
 
     assert_eq!(
@@ -922,13 +1169,22 @@ fn a_legacy_bare_key_row_serves_its_pane_and_stops_answering_for_the_public_id()
     let legacy = owned(&journal, "p1", "s1").expect("the legacy row still serves its own pane");
     assert_eq!(legacy.opened_at, 100);
     assert_eq!(legacy.screen_revision, "v1-aaa");
-    assert!(journal.pending_input("p1").unwrap().is_some(), "a lone legacy row is unambiguous");
-    assert!(owned(&journal, "p1", "s2").is_none(), "another pane cannot take the legacy row");
+    assert!(
+        journal.pending_input("p1").unwrap().is_some(),
+        "a lone legacy row is unambiguous"
+    );
+    assert!(
+        owned(&journal, "p1", "s2").is_none(),
+        "another pane cannot take the legacy row"
+    );
 
     let at = clock();
     let observed = open_observed(&journal, card_in("s2", "p1", "v1-bbb"), at).unwrap();
     assert_eq!(observed.session_id, "s2");
-    assert_eq!(observed.opened_at, at, "the second pane started its own occurrence");
+    assert_eq!(
+        observed.opened_at, at,
+        "the second pane started its own occurrence"
+    );
     assert_eq!(
         journal.pending_input("p1").unwrap(),
         None,
@@ -939,12 +1195,19 @@ fn a_legacy_bare_key_row_serves_its_pane_and_stops_answering_for_the_public_id()
         Err("PROMPT_CONFLICT".into()),
         "a pane-less open cannot say which pane it means, so it writes no third row"
     );
-    assert_eq!(journal.open_pending_inputs().unwrap().len(), 2, "no phantom card was minted");
+    assert_eq!(
+        journal.open_pending_inputs().unwrap().len(),
+        2,
+        "no phantom card was minted"
+    );
 
     let reopened = journal_in(&dir);
     let own_a = owned(&reopened, "p1", "s1").expect("pane A reads its original row back");
     assert_eq!(own_a.opened_at, 100);
-    assert_eq!(own_a.screen_revision, "v1-aaa", "the legacy row was not migrated or rewritten");
+    assert_eq!(
+        own_a.screen_revision, "v1-aaa",
+        "the legacy row was not migrated or rewritten"
+    );
     let own_b = owned(&reopened, "p1", "s2").expect("pane B reads its own row back");
     assert_eq!(own_b.opened_at, at);
     assert_eq!(own_b.screen_revision, "v1-bbb");

@@ -103,7 +103,11 @@ pub async fn targets(pool: &SqlitePool) -> Result<Vec<PrReadTarget>> {
 /// names: a source that reports a pull request under another key must not be able to write that
 /// lane's row. Failures are counted and named, never returned, so one unreachable lane cannot stop
 /// a sweep.
-pub async fn sync(pool: &SqlitePool, source: &dyn PrSource, asked: &[PrReadTarget]) -> Result<SyncReport> {
+pub async fn sync(
+    pool: &SqlitePool,
+    source: &dyn PrSource,
+    asked: &[PrReadTarget],
+) -> Result<SyncReport> {
     let mut report = SyncReport::default();
     for target in asked {
         report.considered += 1;
@@ -234,7 +238,10 @@ mod tests {
 
     impl FakeSource {
         fn new(answers: Vec<(&'static str, Answer)>) -> Self {
-            Self { answers, observed_at: ANCHOR }
+            Self {
+                answers,
+                observed_at: ANCHOR,
+            }
         }
 
         fn observed_at(mut self, at: &'static str) -> Self {
@@ -308,7 +315,9 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         lane(&pool, "ledger", "/code/ledger").await;
         let source = FakeSource::new(vec![("ledger", Answer::None)]);
-        let report = sync(&pool, &source, &targets(&pool).await.unwrap()).await.unwrap();
+        let report = sync(&pool, &source, &targets(&pool).await.unwrap())
+            .await
+            .unwrap();
         assert_eq!(report.considered, 1);
         assert_eq!(report.absent, 1);
         assert_eq!(report.recorded, 0);
@@ -334,10 +343,15 @@ mod tests {
         lane(&pool, "ledger", "/code/ledger").await;
         row(&pool, "ledger", "/code/ledger").await;
         let source = FakeSource::new(vec![("ledger", Answer::Pr("open"))]);
-        let report = sync(&pool, &source, &targets(&pool).await.unwrap()).await.unwrap();
+        let report = sync(&pool, &source, &targets(&pool).await.unwrap())
+            .await
+            .unwrap();
         assert_eq!((report.recorded, report.absent, report.failed), (1, 0, 0));
 
-        let recorded = pull_request::for_lane(&pool, "ledger").await.unwrap().unwrap();
+        let recorded = pull_request::for_lane(&pool, "ledger")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(recorded.state, "open");
         assert_eq!(recorded.head_branch, "lane/ledger");
 
@@ -345,7 +359,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let linked = stored.pull_request.expect("the row carries the recorded PR");
+        let linked = stored
+            .pull_request
+            .expect("the row carries the recorded PR");
         assert_eq!(linked.pr_number, 12);
         assert_eq!(linked.state, "open");
 
@@ -366,19 +382,35 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         lane(&pool, "ledger", "/code/ledger").await;
         let early = FakeSource::new(vec![("ledger", Answer::Pr("open"))]);
-        let first = sync(&pool, &early, &targets(&pool).await.unwrap()).await.unwrap();
+        let first = sync(&pool, &early, &targets(&pool).await.unwrap())
+            .await
+            .unwrap();
         assert_eq!(first.recorded, 1);
-        let before = pull_request::for_lane(&pool, "ledger").await.unwrap().unwrap();
+        let before = pull_request::for_lane(&pool, "ledger")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(before.observed_at, ANCHOR);
 
         let later = FakeSource::new(vec![("ledger", Answer::Pr("open"))])
             .observed_at("2026-11-01T06:00:00+00:00");
-        let second = sync(&pool, &later, &targets(&pool).await.unwrap()).await.unwrap();
+        let second = sync(&pool, &later, &targets(&pool).await.unwrap())
+            .await
+            .unwrap();
         assert_eq!(second.recorded, 0);
         assert_eq!(second.unchanged, 1);
-        let after = pull_request::for_lane(&pool, "ledger").await.unwrap().unwrap();
-        assert_eq!(before, after, "an unchanged observation does not touch the row");
-        assert_eq!(after.observed_at, ANCHOR, "observed_at still means 'unchanged since'");
+        let after = pull_request::for_lane(&pool, "ledger")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            before, after,
+            "an unchanged observation does not touch the row"
+        );
+        assert_eq!(
+            after.observed_at, ANCHOR,
+            "observed_at still means 'unchanged since'"
+        );
     }
 
     /// T6's path, reached the way production reaches it: the merge is observed by the sync and the
@@ -444,13 +476,19 @@ mod tests {
             ("broken", Answer::Fail),
             ("ledger", Answer::Pr("open")),
         ]);
-        let report = sync(&pool, &source, &targets(&pool).await.unwrap()).await.unwrap();
+        let report = sync(&pool, &source, &targets(&pool).await.unwrap())
+            .await
+            .unwrap();
         assert_eq!(report.considered, 2);
         assert_eq!(report.failed, 1);
         assert_eq!(report.failed_lanes, ["broken"]);
         assert_eq!(report.recorded, 1);
         assert_eq!(
-            pull_request::for_lane(&pool, "ledger").await.unwrap().unwrap().state,
+            pull_request::for_lane(&pool, "ledger")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
             "open"
         );
         assert_eq!(pull_request::for_lane(&pool, "broken").await.unwrap(), None);
@@ -463,14 +501,22 @@ mod tests {
         lane(&pool, "ledger", "/code/ledger").await;
         row(&pool, "ledger", "/code/ledger").await;
         let source = FakeSource::new(vec![("ledger", Answer::Pr("open"))]);
-        pass(&pool, &source, &day(1)).await.expect("seed observation");
+        pass(&pool, &source, &day(1))
+            .await
+            .expect("seed observation");
         let report = pass(&pool, &source, &day(1)).await.expect("unchanged pass");
         let frames = std::cell::RefCell::new(Vec::new());
-        publish_changes(&pool, &report, &day(1), &|model| frames.borrow_mut().push(model.clone()))
-            .await.expect("publication");
+        publish_changes(&pool, &report, &day(1), &|model| {
+            frames.borrow_mut().push(model.clone())
+        })
+        .await
+        .expect("publication");
         assert_eq!(report.prs.recorded, 0);
         assert_eq!(report.settle.settled(), 0);
-        assert!(frames.borrow().is_empty(), "no callback for an unchanged pass");
+        assert!(
+            frames.borrow().is_empty(),
+            "no callback for an unchanged pass"
+        );
     }
 
     /// Without this test a PR-only change could miss publication or carry a lane key instead
@@ -479,21 +525,41 @@ mod tests {
     async fn a_pr_change_publishes_once_with_the_changed_row_identity() {
         let pool = crate::storage::memory().await.expect("database");
         lane(&pool, "ledger", "/code/ledger").await;
-        lifecycle::apply(&pool, "w:owner/ledger", "owner", "/code/ledger", &LifecycleOp::Activate, None, ANCHOR)
-            .await.expect("managed owner row");
+        lifecycle::apply(
+            &pool,
+            "w:owner/ledger",
+            "owner",
+            "/code/ledger",
+            &LifecycleOp::Activate,
+            None,
+            ANCHOR,
+        )
+        .await
+        .expect("managed owner row");
         let source = FakeSource::new(vec![("ledger", Answer::Pr("open"))]);
         let report = pass(&pool, &source, &day(1)).await.expect("changed pass");
         let frames = std::cell::RefCell::new(Vec::new());
-        publish_changes(&pool, &report, &day(1), &|model| frames.borrow_mut().push(model.clone()))
-            .await.expect("publication");
+        publish_changes(&pool, &report, &day(1), &|model| {
+            frames.borrow_mut().push(model.clone())
+        })
+        .await
+        .expect("publication");
         let frames = frames.into_inner();
         assert_eq!(frames.len(), 1);
         let row = &frames[0].sections[0].rows[0];
         assert_eq!(row.worktree_key, "w:owner/ledger");
-        assert_eq!(row.pull_request.as_ref().map(|pr| pr.state.as_str()), Some("open"));
+        assert_eq!(
+            row.pull_request.as_ref().map(|pr| pr.state.as_str()),
+            Some("open")
+        );
         assert_eq!(row.effective_state, "active");
         // The frame is the same durable read a client that missed it gets, not transient state.
-        assert_eq!(frames[0], lifecycle::model(&pool, &day(1)).await.expect("reconnect read"));
+        assert_eq!(
+            frames[0],
+            lifecycle::model(&pool, &day(1))
+                .await
+                .expect("reconnect read")
+        );
     }
 
     /// Without this test a settle-only pass (no PR changed) could stay silent, or plain-folder
@@ -502,20 +568,35 @@ mod tests {
     async fn a_settle_without_a_pr_change_publishes_the_settlement() {
         let pool = crate::storage::memory().await.expect("database");
         let key = lifecycle::worktree_key("owner", "C:\\code\\folder\\", None);
-        lifecycle::apply(&pool, &key, "owner", "C:\\code\\folder\\", &LifecycleOp::Activate, None, ANCHOR)
-            .await.expect("plain folder row");
+        lifecycle::apply(
+            &pool,
+            &key,
+            "owner",
+            "C:\\code\\folder\\",
+            &LifecycleOp::Activate,
+            None,
+            ANCHOR,
+        )
+        .await
+        .expect("plain folder row");
         let source = FakeSource::new(Vec::new());
         let report = pass(&pool, &source, &day(8)).await.expect("settle pass");
         let frames = std::cell::RefCell::new(Vec::new());
-        publish_changes(&pool, &report, &day(8), &|model| frames.borrow_mut().push(model.clone()))
-            .await.expect("publication");
+        publish_changes(&pool, &report, &day(8), &|model| {
+            frames.borrow_mut().push(model.clone())
+        })
+        .await
+        .expect("publication");
         let frames = frames.into_inner();
         assert_eq!(report.prs.recorded, 0);
         assert_eq!(frames.len(), 1);
         let row = &frames[0].sections[0].rows[0];
         assert_eq!(row.worktree_key, "p:owner/C:/code/folder");
         assert_eq!(row.effective_state, "settled");
-        assert_eq!(row.settle_reason.as_deref(), Some(lane_settle::REASON_INACTIVITY));
+        assert_eq!(
+            row.settle_reason.as_deref(),
+            Some(lane_settle::REASON_INACTIVITY)
+        );
     }
 
     /// Without this test the loop could forget to invoke its callback even while its helper
@@ -526,25 +607,45 @@ mod tests {
         lane(&pool, "ledger", "/code/ledger").await;
         row(&pool, "ledger", "/code/ledger").await;
         let open = FakeSource::new(vec![("ledger", Answer::Pr("open"))]);
-        sync(&pool, &open, &targets(&pool).await.expect("targets")).await.expect("open PR");
+        sync(&pool, &open, &targets(&pool).await.expect("targets"))
+            .await
+            .expect("open PR");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let worker = tokio::spawn(serve(
             pool.clone(),
             Arc::new(FakeSource::new(vec![("ledger", Answer::Pr("merged"))])),
             SYNC_EVERY,
-            move |model| { tx.send(model.clone()).expect("callback receiver"); },
+            move |model| {
+                tx.send(model.clone()).expect("callback receiver");
+            },
         ));
         let received = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
         worker.abort();
-        assert!(worker.await.expect_err("aborted generation task").is_cancelled());
-        let model = received.expect("bounded callback").expect("one publication");
+        assert!(worker
+            .await
+            .expect_err("aborted generation task")
+            .is_cancelled());
+        let model = received
+            .expect("bounded callback")
+            .expect("one publication");
         let row = &model.sections[0].rows[0];
         assert_eq!(row.worktree_key, "w:ferryx/ledger");
-        assert_eq!(row.pull_request.as_ref().map(|pr| pr.state.as_str()), Some("merged"));
-        assert_eq!(row.settle_reason.as_deref(), Some(lane_settle::REASON_PR_MERGED));
+        assert_eq!(
+            row.pull_request.as_ref().map(|pr| pr.state.as_str()),
+            Some("merged")
+        );
+        assert_eq!(
+            row.settle_reason.as_deref(),
+            Some(lane_settle::REASON_PR_MERGED)
+        );
         assert_eq!(row.effective_state, "settled");
         assert!(rx.try_recv().is_err(), "one pass publishes exactly once");
-        assert_eq!(model, lifecycle::model(&pool, &now_rfc3339()).await.expect("durable read"));
+        assert_eq!(
+            model,
+            lifecycle::model(&pool, &now_rfc3339())
+                .await
+                .expect("durable read")
+        );
     }
 
     /// Ended lanes are not polled; every other lane is, and a lane with no directory is skipped

@@ -21,14 +21,14 @@
 //! 7. Serial Test Lock: Unit tests targeting static `STATE` are serialized using an explicit
 //!    test mutex guard held across the entire test case to eliminate parallel race conditions.
 
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use crate::remote::machine_protocol::RemoteTerminalTarget;
+use crate::scoped_contracts::Epoch;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use crate::remote::machine_protocol::RemoteTerminalTarget;
-use crate::scoped_contracts::Epoch;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -134,7 +134,8 @@ pub struct ObserverState {
     fences: HashMap<String, FenceRecord>, // keyed by fence_id
 }
 
-static STATE: LazyLock<Mutex<ObserverState>> = LazyLock::new(|| Mutex::new(ObserverState::default()));
+static STATE: LazyLock<Mutex<ObserverState>> =
+    LazyLock::new(|| Mutex::new(ObserverState::default()));
 
 /// Record ingress of an incoming frame at the host WebSocket receiver.
 /// Preserve payload hash and optional intent identity as separate evidence.
@@ -207,7 +208,10 @@ pub fn arm_fence(
     }
     let mut state = STATE.lock().unwrap();
     state.next_fence_id += 1;
-    let fence_id = format!("fence-{}-{}-{}", target.session_id, generation.0, state.next_fence_id);
+    let fence_id = format!(
+        "fence-{}-{}-{}",
+        target.session_id, generation.0, state.next_fence_id
+    );
     let start_delivery_seq = state.next_delivery_seq;
     let start_ingress_seq = state.next_ingress_seq;
 
@@ -233,7 +237,10 @@ pub fn arm_fence(
 /// Explicitly seal a previously armed fault interval fence once only.
 /// Borrows fence immutably first to snapshot boundaries, then computes unresolved intents,
 /// and re-borrows mutably to complete seal without E0502 borrow checker conflict.
-pub fn seal_fence(fence_id: &str, target: &RemoteTerminalTarget) -> Result<FenceRecord, &'static str> {
+pub fn seal_fence(
+    fence_id: &str,
+    target: &RemoteTerminalTarget,
+) -> Result<FenceRecord, &'static str> {
     let mut state = STATE.lock().unwrap();
     let concrete_target = ConcreteTarget::from(target);
 
@@ -294,7 +301,11 @@ pub fn audit(target: &RemoteTerminalTarget, fence_id: &str) -> Result<Value, &'s
     let state = STATE.lock().unwrap();
     let concrete_target = ConcreteTarget::from(target);
 
-    let fence = state.fences.get(fence_id).cloned().ok_or("FENCE_NOT_FOUND")?;
+    let fence = state
+        .fences
+        .get(fence_id)
+        .cloned()
+        .ok_or("FENCE_NOT_FOUND")?;
     if fence.target != concrete_target {
         return Err("FENCE_TARGET_MISMATCH");
     }
@@ -343,7 +354,10 @@ pub fn audit(target: &RemoteTerminalTarget, fence_id: &str) -> Result<Value, &'s
     // 1. Writes: Compare nonced write payloads against pre-interval deliveries.
     let mut replay_violations = Vec::new();
     for delivered_write in &interval_delivered_writes {
-        if let Some(pre) = pre_interval.iter().find(|p| p.operation == "write" && p.payload_hash == delivered_write.payload_hash) {
+        if let Some(pre) = pre_interval
+            .iter()
+            .find(|p| p.operation == "write" && p.payload_hash == delivered_write.payload_hash)
+        {
             replay_violations.push(json!({
                 "payloadHash": delivered_write.payload_hash,
                 "operation": "write",
@@ -359,7 +373,9 @@ pub fn audit(target: &RemoteTerminalTarget, fence_id: &str) -> Result<Value, &'s
     // 2. Signals with unique intent_id: Compare intent_id against pre-interval signal deliveries.
     for delivered_signal in &interval_delivered_signals {
         if let Some(ref intent) = delivered_signal.intent_id {
-            if let Some(pre) = pre_interval.iter().find(|p| p.operation == "signal" && p.intent_id.as_deref() == Some(intent.as_str())) {
+            if let Some(pre) = pre_interval.iter().find(|p| {
+                p.operation == "signal" && p.intent_id.as_deref() == Some(intent.as_str())
+            }) {
                 replay_violations.push(json!({
                     "intentId": intent,
                     "operation": "signal",
@@ -504,11 +520,20 @@ mod tests {
             daemon_epoch: Epoch(1),
             session_id: "pre-arm-unresolved".into(),
         };
-        let ingress = record_ingress(&target, 1, "signal", b"interrupt", Some("intent-before-arm"));
+        let ingress = record_ingress(
+            &target,
+            1,
+            "signal",
+            b"interrupt",
+            Some("intent-before-arm"),
+        );
         let fence = arm_fence(&target, Epoch(1), None, None).unwrap();
         seal_fence(&fence, &target).unwrap();
         let before = audit(&target, &fence).unwrap();
-        assert_eq!(before["unresolvedAtSeal"][0]["intentId"], "intent-before-arm");
+        assert_eq!(
+            before["unresolvedAtSeal"][0]["intentId"],
+            "intent-before-arm"
+        );
         record_delivery(ingress, true, None);
         assert_eq!(audit(&target, &fence).unwrap(), before);
     }
@@ -527,8 +552,14 @@ mod tests {
             session_id: "s-test-mismatch".into(),
         };
         let fence_id = arm_fence(&t, Epoch(1), None, None).unwrap();
-        assert_eq!(seal_fence(&fence_id, &other).unwrap_err(), "FENCE_TARGET_MISMATCH");
-        assert_eq!(audit(&t, "nonexistent-fence").unwrap_err(), "FENCE_NOT_FOUND");
+        assert_eq!(
+            seal_fence(&fence_id, &other).unwrap_err(),
+            "FENCE_TARGET_MISMATCH"
+        );
+        assert_eq!(
+            audit(&t, "nonexistent-fence").unwrap_err(),
+            "FENCE_NOT_FOUND"
+        );
     }
 
     #[test]
@@ -591,4 +622,3 @@ mod tests {
         assert_eq!(replays[0]["operation"], "write");
     }
 }
-

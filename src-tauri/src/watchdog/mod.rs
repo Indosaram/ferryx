@@ -435,8 +435,7 @@ fn observe_windows<R: tauri::Runtime>(shared: &WatchdogShutdown, app: &tauri::Ap
             continue;
         }
         // A window that cannot answer (it is being destroyed) counts as gone.
-        let shown =
-            window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true);
+        let shown = window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true);
         visible |= shown;
         focused |= shown && window.is_focused().unwrap_or(false);
     }

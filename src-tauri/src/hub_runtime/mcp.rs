@@ -7,14 +7,20 @@ pub(super) const MCP_ROLE_RECHECK: std::time::Duration = std::time::Duration::fr
 
 /// Slower role recheck interval when no supervisor lease is configured on this machine,
 /// avoiding 5s IPC chatter against the daemon on single-machine hubs.
-pub(super) const MCP_ROLE_RECHECK_UNLEASED: std::time::Duration = std::time::Duration::from_secs(30);
+pub(super) const MCP_ROLE_RECHECK_UNLEASED: std::time::Duration =
+    std::time::Duration::from_secs(30);
 
 /// The daemon's `role` answer, `None` when the daemon cannot be asked (absent, older, or slow).
 pub(super) async fn ask_daemon_role() -> Option<Value> {
     use crate::daemon::protocol::SupervisorReadAction;
-    let request = DaemonRequest::SupervisorReadV1 { request: SupervisorReadAction::Role };
-    let exchange = crate::cli::supervisor_goal::exchange_once(SUPERVISOR_READ_CAPABILITY, request, false);
-    let answer = tokio::time::timeout(std::time::Duration::from_secs(15), exchange).await.ok()?;
+    let request = DaemonRequest::SupervisorReadV1 {
+        request: SupervisorReadAction::Role,
+    };
+    let exchange =
+        crate::cli::supervisor_goal::exchange_once(SUPERVISOR_READ_CAPABILITY, request, false);
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(15), exchange)
+        .await
+        .ok()?;
     match answer {
         Ok(DaemonResponse::SupervisorReadV1Ok { value }) => Some(value),
         _ => None,
@@ -51,13 +57,21 @@ pub(super) fn mcp_refusal(
 /// standby state in production). A process that started on standby has no hub database open,
 /// so once this machine serves it refuses until restarted instead of answering from its empty
 /// store. Never returns.
-pub(super) async fn follow_mcp_role<A, Fut, S>(started_on_standby: bool, lease_configured: bool, mut ask: A, set: S)
-where
+pub(super) async fn follow_mcp_role<A, Fut, S>(
+    started_on_standby: bool,
+    lease_configured: bool,
+    mut ask: A,
+    set: S,
+) where
     A: FnMut() -> Fut,
     Fut: std::future::Future<Output = Option<Value>>,
     S: Fn(Option<ferryx_hub::supervisor::request::RequestFailure>),
 {
-    let interval = if lease_configured { MCP_ROLE_RECHECK } else { MCP_ROLE_RECHECK_UNLEASED };
+    let interval = if lease_configured {
+        MCP_ROLE_RECHECK
+    } else {
+        MCP_ROLE_RECHECK_UNLEASED
+    };
     let mut ticks = tokio::time::interval(interval);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticks.tick().await;
@@ -80,11 +94,16 @@ where
 }
 
 /// The refusal a `role` answer means for the MCP process.
-pub(super) fn mcp_role_refusal(role: &Value) -> Option<ferryx_hub::supervisor::request::RequestFailure> {
+pub(super) fn mcp_role_refusal(
+    role: &Value,
+) -> Option<ferryx_hub::supervisor::request::RequestFailure> {
     if role["standby"].as_bool() != Some(true) {
         return None;
     }
-    Some(ferryx_hub::holder::standby_failure(role["holderMachineId"].as_str(), role["holderLabel"].as_str()))
+    Some(ferryx_hub::holder::standby_failure(
+        role["holderMachineId"].as_str(),
+        role["holderLabel"].as_str(),
+    ))
 }
 
 /// Forwards every writing `supervisor.request` (submit, adopt, a message with work, goal
@@ -156,7 +175,10 @@ pub(super) async fn forward_to_daemon(
 
 /// `ferryx-cli mcp` — a stdio MCP server over this machine's daemon.
 pub fn run_mcp() -> i32 {
-    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("ferryx mcp: {error}");
@@ -168,7 +190,10 @@ pub fn run_mcp() -> i32 {
         let config = HubConfig::load().unwrap_or_default();
         // The same database the daemon's hub opened: the config file path wins, then
         // FERRYX_HUB_DB, then the default.
-        let path = config.database_path.clone().unwrap_or_else(ferryx_hub::hub::default_database_path);
+        let path = config
+            .database_path
+            .clone()
+            .unwrap_or_else(ferryx_hub::hub::default_database_path);
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -176,7 +201,9 @@ pub fn run_mcp() -> i32 {
         // writes are refused with the holder, and the file is never opened (an empty
         // in-memory store backs the agent tools only). The role is re-read while serving.
         // The lease file read is blocking: off the runtime thread; a failed read fails closed.
-        let lease_configured = tokio::task::spawn_blocking(mcp_lease_configured).await.unwrap_or(true);
+        let lease_configured = tokio::task::spawn_blocking(mcp_lease_configured)
+            .await
+            .unwrap_or(true);
         let standby = mcp_refusal(ask_daemon_role().await.as_ref(), lease_configured);
         let started_on_standby = standby.is_some();
         let opened = if standby.is_some() {
@@ -205,8 +232,12 @@ pub fn run_mcp() -> i32 {
             // daemon's dispatcher and scheduler pick them up on their rescans.
             runtime: ferryx_hub::supervisor::SupervisorRuntime::new(),
         });
-        let follower =
-            follow_mcp_role(started_on_standby, lease_configured, ask_daemon_role, ferryx_hub::holder::set_standby);
+        let follower = follow_mcp_role(
+            started_on_standby,
+            lease_configured,
+            ask_daemon_role,
+            ferryx_hub::holder::set_standby,
+        );
         tokio::select! {
             served = ferryx_hub::mcp::serve(context) => match served {
                 Ok(()) => 0,
@@ -222,6 +253,8 @@ pub fn run_mcp() -> i32 {
 
 /// The `ferryx-cli mcp` database open: a plain open that leaves a staged checkpoint import
 /// (`hub.sqlite.incoming`) for the daemon's hub open to swap in.
-pub(super) async fn open_mcp_pool(path: &std::path::Path) -> Result<ferryx_hub::goals::SqlitePool, HubError> {
+pub(super) async fn open_mcp_pool(
+    path: &std::path::Path,
+) -> Result<ferryx_hub::goals::SqlitePool, HubError> {
     ferryx_hub::storage::connect(path).await
 }

@@ -84,11 +84,26 @@ mod peer_check {
         let own = peer::own_image();
         let me = std::process::id();
         let expectations = [Expectation::Image(own)];
-        assert!(peer::judge(&identity(None, Some(me), owned_exe().as_deref()), 501, &expectations).is_err());
-        assert!(peer::judge(&identity(Some(501), None, owned_exe().as_deref()), 501, &expectations).is_err());
+        assert!(peer::judge(
+            &identity(None, Some(me), owned_exe().as_deref()),
+            501,
+            &expectations
+        )
+        .is_err());
+        assert!(peer::judge(
+            &identity(Some(501), None, owned_exe().as_deref()),
+            501,
+            &expectations
+        )
+        .is_err());
         assert!(peer::judge(&identity(Some(501), Some(me), None), 501, &expectations).is_err());
         assert!(
-            peer::judge(&identity(Some(502), Some(me), owned_exe().as_deref()), 501, &expectations).is_err(),
+            peer::judge(
+                &identity(Some(502), Some(me), owned_exe().as_deref()),
+                501,
+                &expectations
+            )
+            .is_err(),
             "another user is never the GUI"
         );
     }
@@ -195,7 +210,10 @@ async fn serve_gui_sequence(
     // connects; without it the proxy fails closed before the broker ever asks the owner.
     let token_path = socket_path.with_file_name(format!(
         "{}.token",
-        socket_path.file_name().and_then(|name| name.to_str()).expect("socket name")
+        socket_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("socket name")
     ));
     std::fs::write(&token_path, "fake-gui-token").expect("write gui token");
     let listener = UnixListener::bind(&socket_path).expect("bind fake gui");
@@ -292,7 +310,10 @@ async fn proxy_forwards_fill_and_keeps_secret_off_reply() {
         seen[1].get("secret").is_none() && !seen[1].to_string().contains(SECRET),
         "the fill request must carry no secret: {seen:?}"
     );
-    assert!(seen[1]["leaseId"].is_string(), "the fill names its broker lease: {seen:?}");
+    assert!(
+        seen[1]["leaseId"].is_string(),
+        "the fill names its broker lease: {seen:?}"
+    );
     broker.shutdown().await.expect("shutdown");
 }
 
@@ -311,7 +332,10 @@ async fn a_listener_at_the_bridge_receives_no_secret_even_when_it_looks_like_the
     // The impostor publishes the token file the proxy reads, exactly as a same-uid agent could.
     let token_path = socket.with_file_name(format!(
         "{}.token",
-        socket.file_name().and_then(|name| name.to_str()).expect("socket name")
+        socket
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("socket name")
     ));
     std::fs::write(&token_path, "impostor-token").expect("write impostor token");
     let listener = UnixListener::bind(&socket).expect("bind impostor listener");
@@ -326,7 +350,10 @@ async fn a_listener_at_the_bridge_receives_no_secret_even_when_it_looks_like_the
         let mut reader = BufReader::new(read);
         let mut line = String::new();
         reader.read_line(&mut line).await.expect("read request");
-        served.lock().expect("received").extend_from_slice(line.as_bytes());
+        served
+            .lock()
+            .expect("received")
+            .extend_from_slice(line.as_bytes());
         write
             .write_all(b"{\"type\":\"vaultBrokerFilled\",\"filled\":true}\n")
             .await
@@ -345,17 +372,20 @@ async fn a_listener_at_the_bridge_receives_no_secret_even_when_it_looks_like_the
         tab: "tab-1".to_owned(),
         lease_id: uuid::Uuid::new_v4(),
     };
-    let _outcome = <GuiBrowserFillProxy as keyferryx_core::service::broker::BrowserFillHandler>::execute_fill(
-        &proxy,
-        request,
-    )
-    .await;
+    let _outcome =
+        <GuiBrowserFillProxy as keyferryx_core::service::broker::BrowserFillHandler>::execute_fill(
+            &proxy, request,
+        )
+        .await;
     let _ = tokio::time::timeout(Duration::from_secs(10), impostor).await;
     let seen = received.lock().expect("received");
     let text = String::from_utf8_lossy(&seen);
     // This process is the same image as the daemon's peer, so verification passed and the request
     // was written: the assertions below run against a real fill request, not an empty buffer.
-    assert!(!text.is_empty(), "the fill request was never written: {text}");
+    assert!(
+        !text.is_empty(),
+        "the fill request was never written: {text}"
+    );
     assert!(
         text.contains("vaultBrokerFill"),
         "expected a broker fill request: {text}"
@@ -403,7 +433,10 @@ async fn proxy_maps_gui_error_to_denied() {
     // one constant transport error and never echoes the GUI's text, which could quote the secret.
     assert_eq!(reply["error"]["code"], "TRANSPORT_FAILED", "{reply}");
     assert!(!reply.to_string().contains(SECRET), "{reply}");
-    assert!(!reply.to_string().contains("BROWSER_CREDENTIAL_BLOCKED"), "{reply}");
+    assert!(
+        !reply.to_string().contains("BROWSER_CREDENTIAL_BLOCKED"),
+        "{reply}"
+    );
     gui.await.expect("gui");
     broker.shutdown().await.expect("shutdown");
 }

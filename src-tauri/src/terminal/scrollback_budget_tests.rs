@@ -58,7 +58,9 @@ fn budget_with_sessions(
     let mut budget = ScrollbackBudget::new_with_bounds(budget_bytes, min_session_bytes, usize::MAX);
     let ids: Vec<String> = (0..count).map(|index| format!("s{index}")).collect();
     for id in &ids {
-        budget.admit(id).expect("every session is within the admission limit");
+        budget
+            .admit(id)
+            .expect("every session is within the admission limit");
     }
     (budget, ids)
 }
@@ -69,8 +71,11 @@ fn budget_with_sessions(
 fn inactive_evicted_before_active() {
     // 7 sessions: s0..s3 never touched (inactive, oldest stamps), s4 focused once then blurred
     // (inactive with the newest stamp), s5 active but not in view, s6 the pane in view.
-    let (mut budget, ids) =
-        budget_with_sessions(DEFAULT_SCROLLBACK_BUDGET_BYTES, MIN_SESSION_HISTORY_BYTES, 7);
+    let (mut budget, ids) = budget_with_sessions(
+        DEFAULT_SCROLLBACK_BUDGET_BYTES,
+        MIN_SESSION_HISTORY_BYTES,
+        7,
+    );
     budget.note_focus("s4");
     budget.note_blur("s4");
     budget.note_focus("s5");
@@ -83,7 +88,10 @@ fn inactive_evicted_before_active() {
     );
 
     let ceiling = budget.ceiling_bytes();
-    assert!(ceiling > MIN_SESSION_HISTORY_BYTES, "7 sessions of 1.5 GiB exceed the floor each");
+    assert!(
+        ceiling > MIN_SESSION_HISTORY_BYTES,
+        "7 sessions of 1.5 GiB exceed the floor each"
+    );
 
     // Every pane holds twice its share, as an imported handover can, so the daemon total is past
     // the budget before any trim runs.
@@ -92,16 +100,30 @@ fn inactive_evicted_before_active() {
         history.hold(id, ceiling * 2);
     }
     history.account(&mut budget);
-    assert_eq!(budget.eviction_count(), 0, "no trim is counted before the plan runs");
+    assert_eq!(
+        budget.eviction_count(),
+        0,
+        "no trim is counted before the plan runs"
+    );
     assert_eq!(budget.evicted_bytes(), 0);
-    assert!(budget.total_retained_bytes() > budget.budget_bytes(), "pressure is real");
+    assert!(
+        budget.total_retained_bytes() > budget.budget_bytes(),
+        "pressure is real"
+    );
     assert!(budget.next_trim().is_some(), "the budget demands a trim");
 
     let evictions = history.apply_all(&mut budget);
 
-    assert_eq!(evictions.len(), ids.len(), "every over-share pane is trimmed");
     assert_eq!(
-        evictions.iter().map(|e| e.session_id.as_str()).collect::<Vec<_>>(),
+        evictions.len(),
+        ids.len(),
+        "every over-share pane is trimmed"
+    );
+    assert_eq!(
+        evictions
+            .iter()
+            .map(|e| e.session_id.as_str())
+            .collect::<Vec<_>>(),
         ids.iter().map(String::as_str).collect::<Vec<_>>(),
         "eviction order is the declared order: inactive, then active, then focused"
     );
@@ -112,8 +134,15 @@ fn inactive_evicted_before_active() {
     );
     for (index, eviction) in evictions.iter().enumerate() {
         assert_eq!(eviction.ceiling_bytes, ceiling);
-        assert_eq!(eviction.released_bytes, ceiling, "each pane gives exactly its excess");
-        assert_eq!(eviction.eviction_count, index as u64 + 1, "the counter is monotonic");
+        assert_eq!(
+            eviction.released_bytes, ceiling,
+            "each pane gives exactly its excess"
+        );
+        assert_eq!(
+            eviction.eviction_count,
+            index as u64 + 1,
+            "the counter is monotonic"
+        );
     }
     assert_eq!(budget.eviction_count(), ids.len() as u64);
     assert_eq!(budget.evicted_bytes(), (ceiling * ids.len()) as u64);
@@ -122,7 +151,11 @@ fn inactive_evicted_before_active() {
         "the aggregate stays inside the budget"
     );
     for id in &ids {
-        assert_eq!(budget.retained_bytes(id), ceiling, "{id} is at its ceiling, not past it");
+        assert_eq!(
+            budget.retained_bytes(id),
+            ceiling,
+            "{id} is at its ceiling, not past it"
+        );
         assert!(budget.retained_bytes(id) <= budget.ceiling_bytes());
     }
 }
@@ -146,17 +179,27 @@ fn all_sessions_active_stays_within_budget() {
     for id in &ids {
         budget.note_focus(id);
     }
-    assert_eq!(budget.live_sessions(), limit, "every session is live and active");
+    assert_eq!(
+        budget.live_sessions(),
+        limit,
+        "every session is live and active"
+    );
 
     let ceiling = budget.ceiling_bytes();
-    assert_eq!(ceiling, MIN_SESSION_HISTORY_BYTES, "at the limit each share is the floor");
+    assert_eq!(
+        ceiling, MIN_SESSION_HISTORY_BYTES,
+        "at the limit each share is the floor"
+    );
 
     let mut history = SyntheticHistory::default();
     for id in &ids {
         history.hold(id, ceiling);
     }
     history.account(&mut budget);
-    assert!(history.apply_all(&mut budget).is_empty(), "at its own ceiling nothing is trimmed");
+    assert!(
+        history.apply_all(&mut budget).is_empty(),
+        "at its own ceiling nothing is trimmed"
+    );
     assert_eq!(budget.eviction_count(), 0);
     assert!(budget.total_retained_bytes() <= budget.budget_bytes());
 
@@ -178,20 +221,32 @@ fn all_sessions_active_stays_within_budget() {
     assert_eq!(evictions[0].ceiling_bytes, ceiling);
     assert_eq!(evictions[0].released_bytes, ceiling);
     assert_eq!(budget.retained_bytes(&victim), ceiling);
-    assert!(budget.total_retained_bytes() <= budget.budget_bytes(), "the aggregate is bounded");
+    assert!(
+        budget.total_retained_bytes() <= budget.budget_bytes(),
+        "the aggregate is bounded"
+    );
 
     for id in &ids {
         let retained = budget.retained_bytes(id);
-        assert!(retained <= budget.ceiling_bytes(), "{id} exceeds its own ceiling: {retained}");
+        assert!(
+            retained <= budget.ceiling_bytes(),
+            "{id} exceeds its own ceiling: {retained}"
+        );
     }
     assert_eq!(budget.next_trim(), None, "nothing is left to trim");
 
     // The refusal path is exercised, not exceeded: session N+1 is refused by name.
     let beyond = format!("s{limit}");
-    let error = budget.admit(&beyond).expect_err("beyond the limit is refused");
+    let error = budget
+        .admit(&beyond)
+        .expect_err("beyond the limit is refused");
     assert!(matches!(&error, PtyError::SessionCapacityExhausted { .. }));
     assert_eq!(budget.live_sessions(), limit, "a refusal admits nothing");
-    assert_eq!(budget.retained_bytes(&beyond), 0, "no session was given a silent allotment");
+    assert_eq!(
+        budget.retained_bytes(&beyond),
+        0,
+        "no session was given a silent allotment"
+    );
 }
 
 /// (c) Floor exhaustion: every session sits at the 8 MiB floor, a further allocation is trimmed
@@ -215,8 +270,15 @@ fn floor_exhaustion_refuses_typed() {
         history.hold(id, min_session_bytes);
     }
     history.account(&mut budget);
-    assert!(history.apply_all(&mut budget).is_empty(), "every session is already at the floor");
-    assert_eq!(budget.eviction_count(), 0, "no eviction is counted before any pressure");
+    assert!(
+        history.apply_all(&mut budget).is_empty(),
+        "every session is already at the floor"
+    );
+    assert_eq!(
+        budget.eviction_count(),
+        0,
+        "no eviction is counted before any pressure"
+    );
     assert_eq!(budget.evicted_bytes(), 0);
     assert_eq!(
         budget.total_retained_bytes(),
@@ -231,12 +293,19 @@ fn floor_exhaustion_refuses_typed() {
     let evictions = history.apply_all(&mut budget);
     assert_eq!(evictions.len(), 1, "the over-floor pane is trimmed once");
     assert_eq!(evictions[0].session_id, focused);
-    assert_eq!(evictions[0].ceiling_bytes, min_session_bytes, "the floor is the target");
+    assert_eq!(
+        evictions[0].ceiling_bytes, min_session_bytes,
+        "the floor is the target"
+    );
     assert_eq!(evictions[0].released_bytes, min_session_bytes);
     assert_eq!(budget.retained_bytes(&focused), min_session_bytes);
     assert_eq!(budget.eviction_count(), 1);
     assert_eq!(budget.evicted_bytes(), min_session_bytes as u64);
-    assert_eq!(budget.total_retained_bytes(), budget.budget_bytes(), "still exactly the budget");
+    assert_eq!(
+        budget.total_retained_bytes(),
+        budget.budget_bytes(),
+        "still exactly the budget"
+    );
 
     // The typed refusal, exact code and all: the whole rendered message must match, not a
     // substring, so a changed code or a reformatted limit fails this test.
@@ -259,11 +328,18 @@ fn floor_exhaustion_refuses_typed() {
         }
         other => panic!("expected the typed capacity refusal, got: {other:?}"),
     }
-    assert_eq!(error.to_string(), expected, "the exact SESSION_CAPACITY_EXHAUSTED code");
+    assert_eq!(
+        error.to_string(),
+        expected,
+        "the exact SESSION_CAPACITY_EXHAUSTED code"
+    );
     // `capacity_error()` is the same refusal the seam reports, and the refused admission changed
     // neither the live count nor the retained total.
     let reported = budget.capacity_error();
-    assert!(matches!(&reported, PtyError::SessionCapacityExhausted { .. }));
+    assert!(matches!(
+        &reported,
+        PtyError::SessionCapacityExhausted { .. }
+    ));
     assert_eq!(reported.to_string(), expected);
     assert_eq!(budget.live_sessions(), limit);
     assert_eq!(budget.total_retained_bytes(), budget.budget_bytes());
@@ -293,7 +369,10 @@ fn a_sole_focused_session_is_trimmed_to_its_own_ceiling() {
     assert_eq!(evictions[0].session_id, only);
     assert_eq!(evictions[0].ceiling_bytes, DEFAULT_SCROLLBACK_BUDGET_BYTES);
     assert_eq!(evictions[0].released_bytes, DEFAULT_SCROLLBACK_BUDGET_BYTES);
-    assert_eq!(budget.retained_bytes(&only), DEFAULT_SCROLLBACK_BUDGET_BYTES);
+    assert_eq!(
+        budget.retained_bytes(&only),
+        DEFAULT_SCROLLBACK_BUDGET_BYTES
+    );
 }
 
 /// (e) The per-session cap holds however few sessions share the budget: a lone session would own
@@ -324,7 +403,11 @@ fn eviction_counters_only_grow_and_start_at_zero() {
     assert_eq!(budget.evicted_bytes(), 0);
 
     let ceiling = budget.ceiling_bytes();
-    assert_eq!(ceiling, 2 * 1024 * 1024, "4 MiB shared by 2 sessions, above a 1 MiB floor");
+    assert_eq!(
+        ceiling,
+        2 * 1024 * 1024,
+        "4 MiB shared by 2 sessions, above a 1 MiB floor"
+    );
 
     let mut history = SyntheticHistory::default();
     for id in &ids {
@@ -332,7 +415,11 @@ fn eviction_counters_only_grow_and_start_at_zero() {
     }
     history.account(&mut budget);
     assert!(history.apply_all(&mut budget).is_empty());
-    assert_eq!(budget.eviction_count(), 0, "filling to the ceiling is not pressure");
+    assert_eq!(
+        budget.eviction_count(),
+        0,
+        "filling to the ceiling is not pressure"
+    );
 
     let mib = 1024 * 1024;
     let (mut last_count, mut last_bytes) = (0u64, 0u64);
@@ -341,15 +428,33 @@ fn eviction_counters_only_grow_and_start_at_zero() {
         history.hold(&ids[0], ceiling + round as usize * mib);
         history.account(&mut budget);
         let evictions = history.apply_all(&mut budget);
-        assert_eq!(evictions.len(), 1, "round {round}: one pane is over its share");
+        assert_eq!(
+            evictions.len(),
+            1,
+            "round {round}: one pane is over its share"
+        );
         assert_eq!(evictions[0].released_bytes, round as usize * mib);
-        assert!(budget.eviction_count() > last_count, "round {round}: the count grows");
-        assert!(budget.evicted_bytes() > last_bytes, "round {round}: the byte total grows");
-        assert_eq!(budget.retained_bytes(&ids[0]), ceiling, "round {round}: trimmed back");
+        assert!(
+            budget.eviction_count() > last_count,
+            "round {round}: the count grows"
+        );
+        assert!(
+            budget.evicted_bytes() > last_bytes,
+            "round {round}: the byte total grows"
+        );
+        assert_eq!(
+            budget.retained_bytes(&ids[0]),
+            ceiling,
+            "round {round}: trimmed back"
+        );
         last_count = budget.eviction_count();
         last_bytes = budget.evicted_bytes();
     }
     assert_eq!(last_count, 4);
-    assert_eq!(last_bytes, (1 + 2 + 3 + 4) * mib as u64, "the total is every release summed");
+    assert_eq!(
+        last_bytes,
+        (1 + 2 + 3 + 4) * mib as u64,
+        "the total is every release summed"
+    );
     assert!(budget.total_retained_bytes() <= budget.budget_bytes());
 }

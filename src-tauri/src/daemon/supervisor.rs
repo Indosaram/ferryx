@@ -32,8 +32,11 @@ pub type Result<T> = std::result::Result<T, String>;
 pub const SUPERVISOR_NAME_ENV: &str = "FERRYX_DAEMON_SUPERVISOR_NAME";
 
 /// Environment overrides that mark an isolated runtime.
-pub const ISOLATED_RUNTIME_ENV: [&str; 3] =
-    ["FERRYX_DATA_DIR", "FERRYX_RUNTIME_DIR", "FERRYX_SESSION_DIR"];
+pub const ISOLATED_RUNTIME_ENV: [&str; 3] = [
+    "FERRYX_DATA_DIR",
+    "FERRYX_RUNTIME_DIR",
+    "FERRYX_SESSION_DIR",
+];
 
 /// Environment lookup, injectable so the policy is testable without mutating the process env.
 pub(crate) type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
@@ -239,7 +242,9 @@ impl crate::daemon::owner_admission::SupervisorOps for ProcessSupervisorOps {
 /// second run is a no-op. The newest generation is registered for login by
 /// [`reconcile_login_registration`]. Runs whether or not the user opted out of autostart, since
 /// it only ever removes login autostart. Returns whether anything changed.
-pub(crate) fn migrate_legacy_job(owner: &crate::daemon::owner_admission::OwnerState) -> Result<bool> {
+pub(crate) fn migrate_legacy_job(
+    owner: &crate::daemon::owner_admission::OwnerState,
+) -> Result<bool> {
     if !supported() {
         return Ok(false);
     }
@@ -295,7 +300,7 @@ pub(crate) fn register_running_generation_for_login() -> Result<bool> {
 pub(crate) fn start_handover_candidate(
     request: &crate::daemon::handover_request::HandoverRequest,
 ) -> Result<crate::daemon::handover_request::CandidateStart> {
-    use crate::daemon::handover_request as handover_request;
+    use crate::daemon::handover_request;
     if !supported() {
         return Ok(handover_request::CandidateStart::Refused(
             "No daemon supervisor is supported in this runtime".to_string(),
@@ -321,7 +326,11 @@ impl crate::daemon::handover_request::CandidateStarter for ProcessCandidateStart
         &self,
         request: &crate::daemon::handover_request::HandoverRequest,
     ) -> Result<crate::daemon::handover_request::CandidateStart> {
-        backend::start_candidate(&process_env, &request.generation_key, &request.staged_executable)
+        backend::start_candidate(
+            &process_env,
+            &request.generation_key,
+            &request.staged_executable,
+        )
     }
 }
 
@@ -344,7 +353,10 @@ pub(crate) trait GenerationLiveness {
 
 /// [`GenerationLiveness`] backed by the OS process table, a backend job probe, and the executables
 /// every registered job definition names.
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 pub(crate) struct SystemGenerationLiveness<'a> {
     job_probe: &'a dyn Fn(&str) -> bool,
     registered_job_executables: Vec<PathBuf>,
@@ -352,9 +364,15 @@ pub(crate) struct SystemGenerationLiveness<'a> {
     running: Option<Vec<PathBuf>>,
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 impl<'a> SystemGenerationLiveness<'a> {
-    pub(crate) fn new(job_probe: &'a dyn Fn(&str) -> bool, registered_job_executables: Vec<PathBuf>) -> Self {
+    pub(crate) fn new(
+        job_probe: &'a dyn Fn(&str) -> bool,
+        registered_job_executables: Vec<PathBuf>,
+    ) -> Self {
         use crate::daemon::runtime_stage::RuntimeUsage as _;
         let usage = crate::daemon::runtime_stage::SystemRuntimeUsage {
             registered_job_executables: Vec::new(),
@@ -368,7 +386,10 @@ impl<'a> SystemGenerationLiveness<'a> {
         };
         Self {
             job_probe,
-            registered_job_executables: registered_job_executables.iter().map(|path| canonical(path)).collect(),
+            registered_job_executables: registered_job_executables
+                .iter()
+                .map(|path| canonical(path))
+                .collect(),
             running,
         }
     }
@@ -377,7 +398,10 @@ impl<'a> SystemGenerationLiveness<'a> {
 impl GenerationLiveness for SystemGenerationLiveness<'_> {
     fn job_loaded(&self, key: &str, dir: &Path) -> bool {
         let dir = canonical(dir);
-        self.registered_job_executables.iter().any(|exe| exe.starts_with(&dir)) || (self.job_probe)(key)
+        self.registered_job_executables
+            .iter()
+            .any(|exe| exe.starts_with(&dir))
+            || (self.job_probe)(key)
     }
 
     fn has_live_process(&self, dir: &Path) -> bool {
@@ -389,7 +413,10 @@ impl GenerationLiveness for SystemGenerationLiveness<'_> {
     }
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -401,7 +428,10 @@ fn canonical(path: &Path) -> PathBuf {
 /// (one previous generation, for rollback). Any older generation is removed only when it has no
 /// loaded OS job and no live process; in-flight staging dirs (`.tmp-`) are never touched. When
 /// `current_key` is not staged under `root` nothing is removed. Returns the removed keys.
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 pub(crate) fn prune_stale_runtime_generations(
     root: &Path,
     current_key: &str,
@@ -450,7 +480,10 @@ pub(crate) fn prune_stale_runtime_generations(
     removed
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 fn staged_at(dir: &Path) -> u128 {
     std::fs::read_to_string(dir.join(crate::daemon::runtime_stage::STAGED_AT_FILE))
         .ok()
@@ -459,7 +492,10 @@ fn staged_at(dir: &Path) -> u128 {
 }
 
 /// [`prune_stale_runtime_generations`] under the real runtime root, logging what it removed.
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 pub(crate) fn prune_runtime_generations(current_key: &str, liveness: &dyn GenerationLiveness) {
     let Some(root) = crate::daemon::server::daemon_runtime_root() else {
         return;
@@ -497,8 +533,11 @@ mod backend {
     }
 
     fn agents_dir(env: Env<'_>) -> Result<PathBuf> {
-        generation::launch_agents_dir(env(launchd::PLIST_PATH_ENV).as_deref(), env("HOME").as_deref())
-            .ok_or_else(|| "Cannot determine the LaunchAgents directory".to_string())
+        generation::launch_agents_dir(
+            env(launchd::PLIST_PATH_ENV).as_deref(),
+            env("HOME").as_deref(),
+        )
+        .ok_or_else(|| "Cannot determine the LaunchAgents directory".to_string())
     }
 
     fn uid() -> u32 {
@@ -511,7 +550,8 @@ mod backend {
     fn current_job(env: Env<'_>, gui_executable: &Path) -> Result<generation::GenerationJob> {
         let root = crate::daemon::server::daemon_runtime_root()
             .ok_or("Cannot determine the daemon runtime directory")?;
-        let staged = runtime_stage::stage_runtime(&root, gui_executable).map_err(|e| e.to_string())?;
+        let staged =
+            runtime_stage::stage_runtime(&root, gui_executable).map_err(|e| e.to_string())?;
         job_for(env, &staged)
     }
 
@@ -599,13 +639,17 @@ mod backend {
     }
 
     /// [`register_for_login`] for an already staged generation (the running daemon's own).
-    pub fn register_staged_for_login(env: Env<'_>, staged: &runtime_stage::StagedRuntime) -> Result<bool> {
+    pub fn register_staged_for_login(
+        env: Env<'_>,
+        staged: &runtime_stage::StagedRuntime,
+    ) -> Result<bool> {
         let job = job_for(env, staged)?;
         register_job_for_login(env, &job)
     }
 
     fn register_job_for_login(env: Env<'_>, job: &generation::GenerationJob) -> Result<bool> {
-        let (changed, dir, base) = login_registration_with(&generation::SystemLaunchctl, uid(), env, job)?;
+        let (changed, dir, base) =
+            login_registration_with(&generation::SystemLaunchctl, uid(), env, job)?;
         collect_unused_runtimes(env, &dir, &base);
         prune_stale_generations(env, &dir, &base, job);
         Ok(changed)
@@ -613,7 +657,12 @@ mod backend {
 
     /// Keeps `job`'s generation and one previous; older generation dirs go only when launchd has
     /// no job for their label, no plist names them, and no process runs from them.
-    fn prune_stale_generations(env: Env<'_>, dir: &Path, base: &str, job: &generation::GenerationJob) {
+    fn prune_stale_generations(
+        env: Env<'_>,
+        dir: &Path,
+        base: &str,
+        job: &generation::GenerationJob,
+    ) {
         let Some(current_key) = job.label.strip_prefix(&format!("{base}.")) else {
             return;
         };
@@ -622,7 +671,11 @@ mod backend {
         };
         let uid = uid();
         let probe = |key: &str| {
-            generation::job_loaded(&generation::SystemLaunchctl, uid, &generation::generation_label(base, key))
+            generation::job_loaded(
+                &generation::SystemLaunchctl,
+                uid,
+                &generation::generation_label(base, key),
+            )
         };
         let liveness = super::SystemGenerationLiveness::new(&probe, registered);
         super::prune_runtime_generations(current_key, &liveness);
@@ -675,7 +728,9 @@ mod backend {
         };
         if let Some(legacy) = legacy_plist_path(env) {
             match std::fs::read_to_string(&legacy) {
-                Ok(content) => registered.extend(generation::plist_program(&content).map(PathBuf::from)),
+                Ok(content) => {
+                    registered.extend(generation::plist_program(&content).map(PathBuf::from))
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     tracing::warn!(%error, "Cannot read the legacy daemon plist; keeping every runtime generation");
@@ -696,7 +751,10 @@ mod backend {
     /// Reloading would unload the job that holds the live daemon; per-generation jobs are only ever
     /// bootstrapped or kickstarted for an Absent owner (`ensure`).
     pub fn reload(_env: Env<'_>) -> Result<()> {
-        Err("Reloading a launchd daemon job is not supported; it would stop the live daemon".to_string())
+        Err(
+            "Reloading a launchd daemon job is not supported; it would stop the live daemon"
+                .to_string(),
+        )
     }
 
     /// Explicit user uninstall: unloads and removes every generation job and the legacy job.
@@ -756,7 +814,13 @@ mod backend {
         let mut changed = false;
         let mut first_error = None;
         for (label, path) in legacy_jobs(env)? {
-            match generation::migrate_legacy_job(&generation::SystemLaunchctl, uid(), &label, &path, owner) {
+            match generation::migrate_legacy_job(
+                &generation::SystemLaunchctl,
+                uid(),
+                &label,
+                &path,
+                owner,
+            ) {
                 Ok(job_changed) => changed |= job_changed,
                 Err(error) => {
                     first_error.get_or_insert(error);
@@ -862,7 +926,10 @@ mod backend {
     /// Stages this build's daemon runtime and names its generation unit
     /// `<base>-<generation key>` next to the base unit. The unit runs the staged executable, never
     /// the app install or AppImage path, so replacing the app leaves a running generation intact.
-    fn generation_unit(env: Env<'_>, executable: &Path) -> Result<(String, String, PathBuf, PathBuf)> {
+    fn generation_unit(
+        env: Env<'_>,
+        executable: &Path,
+    ) -> Result<(String, String, PathBuf, PathBuf)> {
         let (base, base_path) = unit(env)?;
         let source = supervisor_linux::daemon_executable(env("APPIMAGE").as_deref(), executable);
         let root = crate::daemon::server::daemon_runtime_root()
@@ -921,7 +988,10 @@ mod backend {
     }
 
     /// [`register_for_login`] for an already staged generation (the running daemon's own).
-    pub fn register_staged_for_login(env: Env<'_>, staged: &runtime_stage::StagedRuntime) -> Result<bool> {
+    pub fn register_staged_for_login(
+        env: Env<'_>,
+        staged: &runtime_stage::StagedRuntime,
+    ) -> Result<bool> {
         let (base, base_path) = unit(env)?;
         let name = supervisor_linux::generation_unit_name(&base, &staged.key)?;
         let path = base_path.with_file_name(format!("{name}.service"));
@@ -987,7 +1057,11 @@ mod backend {
         let unit_dir = path
             .parent()
             .ok_or("Cannot determine the systemd user unit directory")?;
-        supervisor_linux::remove_login_autostart_with(&supervisor_linux::UserSystemctl, unit_dir, &base)
+        supervisor_linux::remove_login_autostart_with(
+            &supervisor_linux::UserSystemctl,
+            unit_dir,
+            &base,
+        )
     }
 }
 
@@ -1072,12 +1146,18 @@ mod tests {
     fn supervisor_is_unsupported_for_isolated_runtimes() {
         for key in ISOLATED_RUNTIME_ENV {
             let isolated = env_of(&[(key, "/tmp/ferryx-fixture")]);
-            assert!(!supported_in(&isolated, false), "{key} must disable the supervisor");
+            assert!(
+                !supported_in(&isolated, false),
+                "{key} must disable the supervisor"
+            );
             assert!(
                 !supported_for(true, false, isolated_runtime(&isolated), false),
                 "{key} must disable the supervisor even where a backend exists"
             );
-            let qa = env_of(&[(key, "/tmp/ferryx-fixture"), (SUPERVISOR_NAME_ENV, "com.ferryx.qa")]);
+            let qa = env_of(&[
+                (key, "/tmp/ferryx-fixture"),
+                (SUPERVISOR_NAME_ENV, "com.ferryx.qa"),
+            ]);
             assert_eq!(
                 supported_in(&qa, false),
                 backend::TARGET_HAS_BACKEND,
@@ -1085,8 +1165,14 @@ mod tests {
             );
         }
         let empty = env_of(&[("FERRYX_DATA_DIR", "")]);
-        assert!(!isolated_runtime(&empty), "an empty override is not an isolated runtime");
-        assert!(!supported_for(true, true, false, false), "a dev runtime is unsupported");
+        assert!(
+            !isolated_runtime(&empty),
+            "an empty override is not an isolated runtime"
+        );
+        assert!(
+            !supported_for(true, true, false, false),
+            "a dev runtime is unsupported"
+        );
         assert!(supported_for(true, false, false, false));
     }
 
@@ -1152,33 +1238,43 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let staged = crate::daemon::runtime_stage::StagedRuntime {
             key: "2026.1013.2-0a1b2c3d".to_string(),
-            executable: home
-                .path()
-                .join("daemon-runtime/2026.1013.2-0a1b2c3d/Ferryx Daemon.app/Contents/MacOS/ferryx"),
+            executable: home.path().join(
+                "daemon-runtime/2026.1013.2-0a1b2c3d/Ferryx Daemon.app/Contents/MacOS/ferryx",
+            ),
         };
         let env = env_of(&[("HOME", home.path().to_str().unwrap())]);
         let job = backend::job_for(&env, &staged).unwrap();
         assert_eq!(job.label, "com.ferryx.daemon.2026.1013.2-0a1b2c3d");
         assert_eq!(
             job.plist_path,
-            home.path().join("Library/LaunchAgents/com.ferryx.daemon.2026.1013.2-0a1b2c3d.plist")
+            home.path()
+                .join("Library/LaunchAgents/com.ferryx.daemon.2026.1013.2-0a1b2c3d.plist")
         );
         let rendered = job.render(true);
         assert_eq!(
             crate::daemon::launchd::generation::plist_program(&rendered),
             Some(staged.executable.to_str().unwrap())
         );
-        assert!(!rendered.contains("/Applications/"), "the job must not run the app bundle");
+        assert!(
+            !rendered.contains("/Applications/"),
+            "the job must not run the app bundle"
+        );
 
         let agents = home.path().join("qa-agents");
         let qa = env_of(&[
             ("HOME", home.path().to_str().unwrap()),
             (SUPERVISOR_NAME_ENV, "ferryx-qa-1"),
-            (crate::daemon::launchd::PLIST_PATH_ENV, agents.to_str().unwrap()),
+            (
+                crate::daemon::launchd::PLIST_PATH_ENV,
+                agents.to_str().unwrap(),
+            ),
         ]);
         let job = backend::job_for(&qa, &staged).unwrap();
         assert_eq!(job.label, "ferryx-qa-1.2026.1013.2-0a1b2c3d");
-        assert_eq!(job.plist_path, agents.join("ferryx-qa-1.2026.1013.2-0a1b2c3d.plist"));
+        assert_eq!(
+            job.plist_path,
+            agents.join("ferryx-qa-1.2026.1013.2-0a1b2c3d.plist")
+        );
     }
 
     /// The barrier env reaches the job daemon only through a QA-named generation plist: job_for
@@ -1189,19 +1285,32 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let staged = crate::daemon::runtime_stage::StagedRuntime {
             key: "2026.1013.2-0a1b2c3d".to_string(),
-            executable: home.path().join("daemon-runtime/2026.1013.2-0a1b2c3d/Ferryx Daemon.app/Contents/MacOS/ferryx"),
+            executable: home.path().join(
+                "daemon-runtime/2026.1013.2-0a1b2c3d/Ferryx Daemon.app/Contents/MacOS/ferryx",
+            ),
         };
         let home_str = home.path().to_str().unwrap();
-        let barrier = [("FERRYX_QA_BARRIER_DIR", "/qa/barrier"), ("FERRYX_QA_RUN_ID", "run-1")];
+        let barrier = [
+            ("FERRYX_QA_BARRIER_DIR", "/qa/barrier"),
+            ("FERRYX_QA_RUN_ID", "run-1"),
+        ];
         let user: Vec<(&str, &str)> = [("HOME", home_str)].into_iter().chain(barrier).collect();
-        let plist = backend::job_for(&env_of(&user), &staged).unwrap().render(true);
+        let plist = backend::job_for(&env_of(&user), &staged)
+            .unwrap()
+            .render(true);
         assert!(!plist.contains("EnvironmentVariables") && !plist.contains("/qa/barrier"));
 
-        let qa: Vec<(&str, &str)> = [("HOME", home_str), (SUPERVISOR_NAME_ENV, "ferryx-qa-run-1"), ("FERRYX_RUNTIME_DIR", "/qa/run")]
-            .into_iter()
-            .chain(barrier)
-            .collect();
-        let plist = backend::job_for(&env_of(&qa), &staged).unwrap().render(true);
+        let qa: Vec<(&str, &str)> = [
+            ("HOME", home_str),
+            (SUPERVISOR_NAME_ENV, "ferryx-qa-run-1"),
+            ("FERRYX_RUNTIME_DIR", "/qa/run"),
+        ]
+        .into_iter()
+        .chain(barrier)
+        .collect();
+        let plist = backend::job_for(&env_of(&qa), &staged)
+            .unwrap()
+            .render(true);
         let forwarded = cfg!(feature = "local-split-qa");
         for (key, value) in barrier.iter().chain([&("FERRYX_RUNTIME_DIR", "/qa/run")]) {
             let pair = format!("<key>{key}</key>\n        <string>{value}</string>");
@@ -1222,19 +1331,31 @@ mod tests {
         assert_eq!(
             backend::legacy_jobs(&env).unwrap(),
             vec![
-                ("com.ferryx.daemon".to_string(), agents.join("com.ferryx.daemon.plist")),
-                ("com.rorca.daemon".to_string(), agents.join("com.rorca.daemon.plist")),
+                (
+                    "com.ferryx.daemon".to_string(),
+                    agents.join("com.ferryx.daemon.plist")
+                ),
+                (
+                    "com.rorca.daemon".to_string(),
+                    agents.join("com.rorca.daemon.plist")
+                ),
             ]
         );
         let qa_agents = home.path().join("qa-agents");
         let qa = env_of(&[
             ("HOME", home.path().to_str().unwrap()),
             (SUPERVISOR_NAME_ENV, "ferryx-qa-1"),
-            (crate::daemon::launchd::PLIST_PATH_ENV, qa_agents.to_str().unwrap()),
+            (
+                crate::daemon::launchd::PLIST_PATH_ENV,
+                qa_agents.to_str().unwrap(),
+            ),
         ]);
         assert_eq!(
             backend::legacy_jobs(&qa).unwrap(),
-            vec![("ferryx-qa-1".to_string(), qa_agents.join("ferryx-qa-1.plist"))]
+            vec![(
+                "ferryx-qa-1".to_string(),
+                qa_agents.join("ferryx-qa-1.plist")
+            )]
         );
     }
 
@@ -1249,7 +1370,9 @@ mod tests {
         struct Printer(std::cell::RefCell<Vec<Vec<String>>>);
         impl Launchctl for Printer {
             fn run(&self, args: &[&str]) -> std::io::Result<LaunchctlOutput> {
-                self.0.borrow_mut().push(args.iter().map(|a| a.to_string()).collect());
+                self.0
+                    .borrow_mut()
+                    .push(args.iter().map(|a| a.to_string()).collect());
                 Ok(LaunchctlOutput {
                     success: true,
                     stdout: "state = running\n\tpid = 4242\n".to_string(),
@@ -1261,9 +1384,9 @@ mod tests {
         let env = env_of(&[("HOME", home.path().to_str().unwrap())]);
         let staged = |key: &str| crate::daemon::runtime_stage::StagedRuntime {
             key: key.to_string(),
-            executable: home
-                .path()
-                .join(format!("daemon-runtime/{key}/Ferryx Daemon.app/Contents/MacOS/ferryx")),
+            executable: home.path().join(format!(
+                "daemon-runtime/{key}/Ferryx Daemon.app/Contents/MacOS/ferryx"
+            )),
         };
         let old = backend::job_for(&env, &staged("2026.1023.3-8f33b601")).unwrap();
         let new = backend::job_for(&env, &staged("2026.1024.1-f83e7ee2")).unwrap();
@@ -1277,11 +1400,21 @@ mod tests {
         assert!(run_at_load(&old.plist_path) && !run_at_load(&new.plist_path));
 
         let launchctl = Printer(Default::default());
-        let (changed, _, _) = backend::login_registration_with(&launchctl, 501, &env, &new).unwrap();
+        let (changed, _, _) =
+            backend::login_registration_with(&launchctl, 501, &env, &new).unwrap();
         assert!(changed);
-        assert!(run_at_load(&new.plist_path), "the successor must autostart at the next login");
-        assert!(old.plist_path.exists(), "a running predecessor keeps its plist");
-        assert!(!run_at_load(&old.plist_path), "the predecessor must lose login autostart");
+        assert!(
+            run_at_load(&new.plist_path),
+            "the successor must autostart at the next login"
+        );
+        assert!(
+            old.plist_path.exists(),
+            "a running predecessor keeps its plist"
+        );
+        assert!(
+            !run_at_load(&old.plist_path),
+            "the predecessor must lose login autostart"
+        );
         assert!(
             launchctl.0.borrow().iter().all(|call| call[0] == "print"),
             "registration never starts, stops or reloads a job"
@@ -1311,7 +1444,11 @@ mod tests {
         let stage = |key: &str, staged_at: u128| {
             let dir = root.path().join(key);
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join(crate::daemon::runtime_stage::STAGED_AT_FILE), staged_at.to_string()).unwrap();
+            std::fs::write(
+                dir.join(crate::daemon::runtime_stage::STAGED_AT_FILE),
+                staged_at.to_string(),
+            )
+            .unwrap();
             std::fs::write(dir.join("ferryx"), "exe").unwrap();
             dir
         };
@@ -1328,19 +1465,32 @@ mod tests {
             loaded: vec!["2026.1010.1-22222222".to_string()],
             live_dirs: vec![older_live_pid.clone()],
         };
-        let removed = prune_stale_runtime_generations(root.path(), "2026.1020.1-44444444", &liveness);
+        let removed =
+            prune_stale_runtime_generations(root.path(), "2026.1020.1-44444444", &liveness);
         assert_eq!(removed, vec!["2026.1005.1-11111111".to_string()]);
-        assert!(!older_dead.exists(), "an older generation with no job and no process is pruned");
-        for kept in [&newer, &current, &previous, &older_loaded, &older_live_pid, &staging] {
+        assert!(
+            !older_dead.exists(),
+            "an older generation with no job and no process is pruned"
+        );
+        for kept in [
+            &newer,
+            &current,
+            &previous,
+            &older_loaded,
+            &older_live_pid,
+            &staging,
+        ] {
             assert!(kept.exists(), "{} must be kept", kept.display());
         }
 
         assert!(
-            prune_stale_runtime_generations(root.path(), "2026.1020.1-44444444", &liveness).is_empty(),
+            prune_stale_runtime_generations(root.path(), "2026.1020.1-44444444", &liveness)
+                .is_empty(),
             "a second run removes nothing"
         );
         assert!(
-            prune_stale_runtime_generations(root.path(), "2026.0101.1-00000000", &liveness).is_empty(),
+            prune_stale_runtime_generations(root.path(), "2026.0101.1-00000000", &liveness)
+                .is_empty(),
             "an unknown current generation prunes nothing"
         );
         assert!(previous.exists() && older_loaded.exists() && older_live_pid.exists());

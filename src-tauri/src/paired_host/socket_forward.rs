@@ -179,10 +179,7 @@ pub async fn listen(
 /// The encrypted session is already established by `attach_socket_forward`, so this is a plain
 /// byte copy in both directions and ends when either side closes.
 #[cfg(unix)]
-async fn carry(
-    local: tokio::net::UnixStream,
-    forward: PairedSocketForward,
-) -> std::io::Result<()> {
+async fn carry(local: tokio::net::UnixStream, forward: PairedSocketForward) -> std::io::Result<()> {
     use crate::remote::attach_crypto::WebSocketByteStream;
     let mut local = local;
     let mut remote = WebSocketByteStream::new(forward.socket);

@@ -103,9 +103,16 @@ pub async fn deliver(
             if store::occurrence_done(pool, delivery.job_id, delivery.due_at).await? {
                 return Ok(false);
             }
-            transcript::append(pool, Role::Supervisor, delivery.text, &[], &key, now.timestamp_millis())
-                .await
-                .map_err(|error| HubError::message(error.to_string()))?;
+            transcript::append(
+                pool,
+                Role::Supervisor,
+                delivery.text,
+                &[],
+                &key,
+                now.timestamp_millis(),
+            )
+            .await
+            .map_err(|error| HubError::message(error.to_string()))?;
             store::claim(
                 pool,
                 delivery.job_id,

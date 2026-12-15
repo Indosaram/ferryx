@@ -1,6 +1,6 @@
 use super::*;
-use crate::terminal::{SessionAttachment, TerminalSignal};
 use crate::ssh::{projects, SshAuthMethod, SshHost, SshHostSource};
+use crate::terminal::{SessionAttachment, TerminalSignal};
 
 fn fixture() -> (tempfile::TempDir, Arc<RemoteGatewayState>, String) {
     let dir = tempfile::tempdir().unwrap();

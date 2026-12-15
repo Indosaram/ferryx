@@ -59,7 +59,10 @@ fn main() -> std::process::ExitCode {
         std::process::exit(ferryx_lib::cli::run_rd_bridge_cli());
     }
     // Internal, like `agent-hook`: the managed git hooks call it and it is never a CLI group.
-    if args.get(1).is_some_and(|arg| arg == ferryx_lib::cli::why::COMMIT_OWNER_SUBCOMMAND) {
+    if args
+        .get(1)
+        .is_some_and(|arg| arg == ferryx_lib::cli::why::COMMIT_OWNER_SUBCOMMAND)
+    {
         std::process::exit(ferryx_lib::cli::why::run_commit_owner_cli(&args));
     }
     // `cloud` dispatches by name rather than through `group`: `CLI_GROUPS` is pinned to the api
@@ -101,7 +104,10 @@ fn main() -> std::process::ExitCode {
     };
     // Only the groups named in CLI_GROUPS dispatch here; everything else falls through to
     // the launch-mode handling below.
-    let group = args.get(1).map(String::as_str).filter(|arg| CLI_GROUPS.contains(arg));
+    let group = args
+        .get(1)
+        .map(String::as_str)
+        .filter(|arg| CLI_GROUPS.contains(arg));
     if group == Some("api") {
         std::process::exit(run_api_cli(&args));
     }

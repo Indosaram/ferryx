@@ -75,7 +75,9 @@ impl DbPool {
     /// panicking mail operation into a dead helper process.
     pub fn get(&self) -> Result<DbConnection<'_>, AppError> {
         Ok(DbConnection(
-            self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
         ))
     }
 }
@@ -118,7 +120,9 @@ fn ensure_wal_journal(conn: &Connection, db_path: &Path) -> Result<(), AppError>
 
     let mut last_busy: Option<rusqlite::Error> = None;
     for attempt in 0..ATTEMPTS {
-        match conn.query_row("PRAGMA journal_mode=WAL;", [], |row| row.get::<_, String>(0)) {
+        match conn.query_row("PRAGMA journal_mode=WAL;", [], |row| {
+            row.get::<_, String>(0)
+        }) {
             Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
             Ok(_) => {}
             Err(err) => {
@@ -175,7 +179,9 @@ fn vfs_uri(db_path: &Path) -> String {
     };
     format!(
         "file:{}?vfs={NATIVE_VFS}",
-        path.replace('%', "%25").replace('?', "%3f").replace('#', "%23")
+        path.replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23")
     )
 }
 
@@ -384,25 +390,37 @@ fn table_counts(conn: &Connection) -> Result<Vec<(String, i64)>, rusqlite::Error
         .into_iter()
         .map(|name| {
             let quoted = name.replace('"', "\"\"");
-            let count = conn.query_row(&format!("SELECT count(*) FROM \"{quoted}\""), [], |row| row.get(0))?;
+            let count =
+                conn.query_row(&format!("SELECT count(*) FROM \"{quoted}\""), [], |row| {
+                    row.get(0)
+                })?;
             Ok((name, count))
         })
         .collect()
 }
 
 /// Opens `path` with `key` and proves it holds `expected` (header, integrity, every row).
-fn verify_encrypted_copy(path: &Path, key: &str, expected: &[(String, i64)]) -> Result<(), AppError> {
+fn verify_encrypted_copy(
+    path: &Path,
+    key: &str,
+    expected: &[(String, i64)],
+) -> Result<(), AppError> {
     let conn = open_keyed_database(path, key)?;
     probe_readable(&conn).map_err(|e| db_step_error("encrypted copy read", path, &e))?;
     let check: String = conn
         .query_row("PRAGMA quick_check;", [], |row| row.get(0))
         .map_err(|e| db_step_error("encrypted copy check", path, &e))?;
     if check != "ok" {
-        return Err(AppError::Internal(format!("encrypted copy failed its integrity check: {check}")));
+        return Err(AppError::Internal(format!(
+            "encrypted copy failed its integrity check: {check}"
+        )));
     }
-    let counts = table_counts(&conn).map_err(|e| db_step_error("encrypted copy count", path, &e))?;
+    let counts =
+        table_counts(&conn).map_err(|e| db_step_error("encrypted copy count", path, &e))?;
     if counts != expected {
-        return Err(AppError::Internal("encrypted copy does not hold every row of the plaintext store".into()));
+        return Err(AppError::Internal(
+            "encrypted copy does not hold every row of the plaintext store".into(),
+        ));
     }
     Ok(())
 }
@@ -423,17 +441,22 @@ pub fn encrypt_plaintext_database(db_path: &Path, key: &str) -> Result<(), AppEr
     let expected = {
         let plain = open_mail_database(db_path)?;
         if !sqlcipher_available(&plain) {
-            return Err(AppError::Internal("this build's SQLite has no SQLCipher".into()));
+            return Err(AppError::Internal(
+                "this build's SQLite has no SQLCipher".into(),
+            ));
         }
         // Fold the WAL in so the file on disk is the whole store before it is swapped away.
         let _ = plain.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
-        let expected = table_counts(&plain).map_err(|e| db_step_error("plaintext count", db_path, &e))?;
+        let expected =
+            table_counts(&plain).map_err(|e| db_step_error("plaintext count", db_path, &e))?;
         let export = (|| -> Result<(), rusqlite::Error> {
             plain.execute(
                 "ATTACH DATABASE ?1 AS ferryx_encrypted KEY ?2",
                 rusqlite::params![encrypting.to_string_lossy().into_owned(), key],
             )?;
-            plain.query_row("SELECT sqlcipher_export('ferryx_encrypted');", [], |_| Ok(()))?;
+            plain.query_row("SELECT sqlcipher_export('ferryx_encrypted');", [], |_| {
+                Ok(())
+            })?;
             plain.execute_batch("DETACH DATABASE ferryx_encrypted;")
         })();
         if let Err(err) = export {
@@ -488,13 +511,18 @@ pub fn init_encrypted_database_pool(db_path: &Path, key: &str) -> Result<Encrypt
 
     let conn = open_keyed_database(db_path, key)?;
     if !sqlcipher_available(&conn) {
-        return Err(AppError::Internal("this build's SQLite has no SQLCipher; the mail store stays closed".into()));
+        return Err(AppError::Internal(
+            "this build's SQLite has no SQLCipher; the mail store stays closed".into(),
+        ));
     }
     match probe_readable(&conn) {
         Ok(()) => {
             // A finished conversion whose backup removal was interrupted.
             remove_database_files(&backup);
-            return Ok(EncryptedPool { pool: finish_pool_setup(conn, db_path)?, encrypted: true });
+            return Ok(EncryptedPool {
+                pool: finish_pool_setup(conn, db_path)?,
+                encrypted: true,
+            });
         }
         Err(err) if is_not_a_database(&err) => drop(conn),
         Err(err) => return Err(db_step_error("header read", db_path, &err)),
@@ -506,7 +534,10 @@ pub fn init_encrypted_database_pool(db_path: &Path, key: &str) -> Result<Encrypt
                 log::info!("mail store {} is now encrypted", db_path.display());
                 let conn = open_keyed_database(db_path, key)?;
                 probe_readable(&conn).map_err(|e| db_step_error("header read", db_path, &e))?;
-                Ok(EncryptedPool { pool: finish_pool_setup(conn, db_path)?, encrypted: true })
+                Ok(EncryptedPool {
+                    pool: finish_pool_setup(conn, db_path)?,
+                    encrypted: true,
+                })
             }
             Err(err) => {
                 log::error!(
@@ -514,7 +545,10 @@ pub fn init_encrypted_database_pool(db_path: &Path, key: &str) -> Result<Encrypt
                     db_path.display()
                 );
                 let conn = open_setup_connection(db_path)?;
-                Ok(EncryptedPool { pool: finish_pool_setup(conn, db_path)?, encrypted: false })
+                Ok(EncryptedPool {
+                    pool: finish_pool_setup(conn, db_path)?,
+                    encrypted: false,
+                })
             }
         };
     }
@@ -527,7 +561,10 @@ pub fn init_encrypted_database_pool(db_path: &Path, key: &str) -> Result<Encrypt
     );
     let conn = open_keyed_database(db_path, key)?;
     probe_readable(&conn).map_err(|e| db_step_error("header read", db_path, &e))?;
-    Ok(EncryptedPool { pool: finish_pool_setup(conn, db_path)?, encrypted: true })
+    Ok(EncryptedPool {
+        pool: finish_pool_setup(conn, db_path)?,
+        encrypted: true,
+    })
 }
 
 #[cfg(test)]

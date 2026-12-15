@@ -50,7 +50,10 @@ impl HandoverRequest {
             predecessor_epoch,
             generation_key,
             staged_executable,
-            nonce: nonce_bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+            nonce: nonce_bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
             expires_at_unix_ms: now_unix_ms.saturating_add(REQUEST_TTL_MS),
         }
     }
@@ -142,7 +145,10 @@ pub(crate) fn validate_staged_executable(
         }
     }
     if !executable.is_file() {
-        return Err(format!("staged executable {} does not exist", executable.display()));
+        return Err(format!(
+            "staged executable {} does not exist",
+            executable.display()
+        ));
     }
     Ok(())
 }
@@ -155,7 +161,10 @@ pub(crate) enum StartupRole {
     /// Run the existing `--handover-from` path against the predecessor's legacy socket.
     /// The request's expiry also bounds the transfer: a candidate that has not sent
     /// CommitHandover by then aborts and exits 0 (todo 8).
-    Candidate { legacy_socket_path: PathBuf, expires_at_unix_ms: u64 },
+    Candidate {
+        legacy_socket_path: PathBuf,
+        expires_at_unix_ms: u64,
+    },
     /// Invalid, expired or foreign request: exit 0 without taking any lock.
     Exit { reason: String },
 }
@@ -201,7 +210,10 @@ pub(crate) fn startup_role(
 /// Time left before a candidate's handover request expires. Checked before every pre-commit
 /// step; once it is gone the candidate aborts (AbortHandover) and exits 0 instead of committing,
 /// and the predecessor keeps serving everything.
-pub(crate) fn pre_commit_remaining(expires_at_unix_ms: u64, now_unix_ms: u64) -> Result<Duration, String> {
+pub(crate) fn pre_commit_remaining(
+    expires_at_unix_ms: u64,
+    now_unix_ms: u64,
+) -> Result<Duration, String> {
     if now_unix_ms >= expires_at_unix_ms {
         return Err(format!(
             "handover request expired before commit ({now_unix_ms} >= {expires_at_unix_ms})"
@@ -283,9 +295,12 @@ pub(crate) fn start_handover_candidate_with(
     starter: &dyn CandidateStarter,
     lock_deadline: Duration,
 ) -> Result<CandidateStart, String> {
-    let _admission = acquire_admission_lock(admission_lock, lock_deadline).map_err(|e| e.to_string())?;
+    let _admission =
+        acquire_admission_lock(admission_lock, lock_deadline).map_err(|e| e.to_string())?;
     let Some(on_disk) = read_record::<HandoverRequest>(&request_path(runtime_dir))? else {
-        return Ok(CandidateStart::Refused("no handover request on disk".to_string()));
+        return Ok(CandidateStart::Refused(
+            "no handover request on disk".to_string(),
+        ));
     };
     if let Err(reason) = authorizes(&on_disk, expected, caller_pid) {
         return Ok(CandidateStart::Refused(reason));
@@ -342,7 +357,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let written = request(dir.path(), 11, 22, 0);
         write_request(dir.path(), &written).unwrap();
-        let mode = std::fs::metadata(request_path(dir.path())).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(request_path(dir.path()))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600);
         let read: Option<HandoverRequest> = read_record(&request_path(dir.path())).unwrap();
         assert_eq!(read, Some(written));
@@ -358,15 +377,23 @@ mod tests {
         assert_eq!(validate_staged_executable(&root, &exe, KEY), Ok(()));
         assert!(validate_staged_executable(&root, &exe, "2026.1012.1-ffee0011").is_err());
         assert!(validate_staged_executable(&root, &dir.path().join("ferryx"), KEY).is_err());
-        assert!(validate_staged_executable(&root, &root.join(KEY).join("../x/ferryx"), KEY).is_err());
-        assert!(validate_staged_executable(&root, &root.join(KEY), KEY).is_err(), "the dir itself is not an executable inside it");
+        assert!(
+            validate_staged_executable(&root, &root.join(KEY).join("../x/ferryx"), KEY).is_err()
+        );
+        assert!(
+            validate_staged_executable(&root, &root.join(KEY), KEY).is_err(),
+            "the dir itself is not an executable inside it"
+        );
         assert!(validate_staged_executable(&root, &root.join(KEY).join("missing"), KEY).is_err());
-        let bundle = root.join(KEY).join("Ferryx Daemon.app/Contents/MacOS/ferryx");
+        let bundle = root
+            .join(KEY)
+            .join("Ferryx Daemon.app/Contents/MacOS/ferryx");
         assert_eq!(generation_key_under(&root, &bundle).as_deref(), Some(KEY));
     }
 
     #[test]
-    fn startup_role_is_candidate_only_for_an_unexpired_own_generation_request_of_a_live_predecessor() {
+    fn startup_role_is_candidate_only_for_an_unexpired_own_generation_request_of_a_live_predecessor(
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let req = request(dir.path(), 4242, 99, 1_000);
         let alive = |pid: u32| (pid == 4242).then_some(99);
@@ -377,7 +404,10 @@ mod tests {
                 expires_at_unix_ms: req.expires_at_unix_ms,
             }
         );
-        assert_eq!(startup_role(Ok(None), Some(KEY), 2_000, &alive), StartupRole::Ordinary);
+        assert_eq!(
+            startup_role(Ok(None), Some(KEY), 2_000, &alive),
+            StartupRole::Ordinary
+        );
     }
 
     #[test]
@@ -386,7 +416,12 @@ mod tests {
         let req = request(dir.path(), 4242, 99, 1_000);
         let alive = |pid: u32| (pid == 4242).then_some(99);
         assert!(matches!(
-            startup_role(Ok(Some(req.clone())), Some(KEY), req.expires_at_unix_ms, &alive),
+            startup_role(
+                Ok(Some(req.clone())),
+                Some(KEY),
+                req.expires_at_unix_ms,
+                &alive
+            ),
             StartupRole::Exit { .. }
         ));
     }
@@ -396,8 +431,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let req = request(dir.path(), 4242, 99, 1_000);
         let alive = |pid: u32| (pid == 4242).then_some(99);
-        assert!(matches!(startup_role(Ok(Some(req.clone())), Some("other-00000000"), 2_000, &alive), StartupRole::Exit { .. }));
-        assert!(matches!(startup_role(Ok(Some(req)), None, 2_000, &alive), StartupRole::Exit { .. }));
+        assert!(matches!(
+            startup_role(Ok(Some(req.clone())), Some("other-00000000"), 2_000, &alive),
+            StartupRole::Exit { .. }
+        ));
+        assert!(matches!(
+            startup_role(Ok(Some(req)), None, 2_000, &alive),
+            StartupRole::Exit { .. }
+        ));
     }
 
     #[test]
@@ -406,9 +447,18 @@ mod tests {
         let req = request(dir.path(), 4242, 99, 1_000);
         let reused_pid = |pid: u32| (pid == 4242).then_some(100);
         let dead = |_pid: u32| None;
-        assert!(matches!(startup_role(Ok(Some(req.clone())), Some(KEY), 2_000, &reused_pid), StartupRole::Exit { .. }));
-        assert!(matches!(startup_role(Ok(Some(req)), Some(KEY), 2_000, &dead), StartupRole::Exit { .. }));
-        assert!(matches!(startup_role(Err("malformed".into()), Some(KEY), 2_000, &dead), StartupRole::Exit { .. }));
+        assert!(matches!(
+            startup_role(Ok(Some(req.clone())), Some(KEY), 2_000, &reused_pid),
+            StartupRole::Exit { .. }
+        ));
+        assert!(matches!(
+            startup_role(Ok(Some(req)), Some(KEY), 2_000, &dead),
+            StartupRole::Exit { .. }
+        ));
+        assert!(matches!(
+            startup_role(Err("malformed".into()), Some(KEY), 2_000, &dead),
+            StartupRole::Exit { .. }
+        ));
     }
 
     #[test]
@@ -417,15 +467,33 @@ mod tests {
         let alive = |pid: u32| (pid == 4242).then_some(99);
         let req = request(dir.path(), 4242, 99, 1_000);
         write_request(dir.path(), &req).unwrap();
-        assert!(matches!(take_startup_request(dir.path(), Some(KEY), 2_000, &alive), StartupRole::Candidate { .. }));
+        assert!(matches!(
+            take_startup_request(dir.path(), Some(KEY), 2_000, &alive),
+            StartupRole::Candidate { .. }
+        ));
         assert!(!request_path(dir.path()).exists());
         write_request(dir.path(), &req).unwrap();
-        assert!(matches!(take_startup_request(dir.path(), Some(KEY), u64::MAX, &alive), StartupRole::Exit { .. }));
-        assert!(!request_path(dir.path()).exists(), "an invalid request is deleted");
+        assert!(matches!(
+            take_startup_request(dir.path(), Some(KEY), u64::MAX, &alive),
+            StartupRole::Exit { .. }
+        ));
+        assert!(
+            !request_path(dir.path()).exists(),
+            "an invalid request is deleted"
+        );
         std::fs::write(request_path(dir.path()), b"not json").unwrap();
-        assert!(matches!(take_startup_request(dir.path(), Some(KEY), 2_000, &alive), StartupRole::Exit { .. }));
-        assert!(!request_path(dir.path()).exists(), "a malformed request is deleted");
-        assert_eq!(take_startup_request(dir.path(), Some(KEY), 2_000, &alive), StartupRole::Ordinary);
+        assert!(matches!(
+            take_startup_request(dir.path(), Some(KEY), 2_000, &alive),
+            StartupRole::Exit { .. }
+        ));
+        assert!(
+            !request_path(dir.path()).exists(),
+            "a malformed request is deleted"
+        );
+        assert_eq!(
+            take_startup_request(dir.path(), Some(KEY), 2_000, &alive),
+            StartupRole::Ordinary
+        );
     }
 
     #[test]
@@ -435,7 +503,15 @@ mod tests {
         write_request(dir.path(), &req).unwrap();
         let starter = CountingStarter::default();
         let lock = dir.path().join("admission.lock");
-        let outcome = start_handover_candidate_with(dir.path(), &lock, &req, 4242, &starter, Duration::from_secs(1)).unwrap();
+        let outcome = start_handover_candidate_with(
+            dir.path(),
+            &lock,
+            &req,
+            4242,
+            &starter,
+            Duration::from_secs(1),
+        )
+        .unwrap();
         assert_eq!(outcome, CandidateStart::Started);
         assert_eq!(starter.calls.borrow().len(), 1);
     }
@@ -449,7 +525,15 @@ mod tests {
         forged.nonce = "00".repeat(32);
         let starter = CountingStarter::default();
         let lock = dir.path().join("admission.lock");
-        let outcome = start_handover_candidate_with(dir.path(), &lock, &forged, 4242, &starter, Duration::from_secs(1)).unwrap();
+        let outcome = start_handover_candidate_with(
+            dir.path(),
+            &lock,
+            &forged,
+            4242,
+            &starter,
+            Duration::from_secs(1),
+        )
+        .unwrap();
         assert!(matches!(outcome, CandidateStart::Refused(_)));
         assert!(starter.calls.borrow().is_empty());
     }
@@ -461,12 +545,31 @@ mod tests {
         write_request(dir.path(), &req).unwrap();
         let starter = CountingStarter::default();
         let lock = dir.path().join("admission.lock");
-        let outcome = start_handover_candidate_with(dir.path(), &lock, &req, 4242, &starter, Duration::from_secs(1)).unwrap();
+        let outcome = start_handover_candidate_with(
+            dir.path(),
+            &lock,
+            &req,
+            4242,
+            &starter,
+            Duration::from_secs(1),
+        )
+        .unwrap();
         assert!(matches!(outcome, CandidateStart::Refused(_)));
         assert!(starter.calls.borrow().is_empty());
         std::fs::remove_file(request_path(dir.path())).unwrap();
-        let outcome = start_handover_candidate_with(dir.path(), &lock, &req, 5151, &starter, Duration::from_secs(1)).unwrap();
-        assert!(matches!(outcome, CandidateStart::Refused(_)), "no request on disk authorizes nothing");
+        let outcome = start_handover_candidate_with(
+            dir.path(),
+            &lock,
+            &req,
+            5151,
+            &starter,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, CandidateStart::Refused(_)),
+            "no request on disk authorizes nothing"
+        );
         assert!(starter.calls.borrow().is_empty());
     }
 }

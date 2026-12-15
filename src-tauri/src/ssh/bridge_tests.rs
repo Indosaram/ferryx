@@ -472,16 +472,20 @@ async fn ssh_bridge_independent_read_does_not_block_control() {
     });
 
     tokio::time::timeout(Duration::from_secs(5), reader_locked_rx)
-        .await.expect("reader must acquire its connection")
+        .await
+        .expect("reader must acquire its connection")
         .expect("reader ownership notification");
 
     let start = std::time::Instant::now();
     let write_res = tokio::time::timeout(
         Duration::from_millis(500),
         client.pty_write(&target, b"hello-independent-channel\n"),
-    ).await;
+    )
+    .await;
     let elapsed = start.elapsed();
-    release_reader_tx.send(()).expect("release reader after write");
+    release_reader_tx
+        .send(())
+        .expect("release reader after write");
     let write_res = write_res.expect("write must not wait for the reader connection");
 
     assert!(write_res.is_ok(), "write must succeed: {write_res:?}");
@@ -507,12 +511,20 @@ async fn ssh_bridge_independent_read_does_not_block_control() {
             }
             assert!(!read_res.exited, "PTY exited before echo: {read_res:?}");
             if decoded.windows(4).any(|bytes| bytes == b"\x1b[6n") {
-                client.pty_write(&target, b"\x1b[1;1R").await.expect("cursor report");
+                client
+                    .pty_write(&target, b"\x1b[1;1R")
+                    .await
+                    .expect("cursor report");
                 decoded.clear();
             }
-            read_res = client.pty_read(&target, read_res.cursor, 4000).await.expect("read echo");
+            read_res = client
+                .pty_read(&target, read_res.cursor, 4000)
+                .await
+                .expect("read echo");
         }
-    }).await.expect("input echo must arrive within five seconds");
+    })
+    .await
+    .expect("input echo must arrive within five seconds");
 
     // Cursor must be canonical u64
     assert!(read_res.cursor.as_u64() > 0);
@@ -858,8 +870,8 @@ impl LoopbackSshd {
             .await
             .expect("bind the loopback sshd fixture");
         let port = listener.local_addr().expect("fixture address").port();
-        let host_key =
-            std::fs::read_to_string(dir.path().join("host_key.pub")).expect("read fixture host key");
+        let host_key = std::fs::read_to_string(dir.path().join("host_key.pub"))
+            .expect("read fixture host key");
         let known_hosts = dir.path().join("known_hosts");
         std::fs::write(&known_hosts, format!("[127.0.0.1]:{port} {host_key}"))
             .expect("write fixture known_hosts");
@@ -1087,7 +1099,9 @@ async fn exercise_live_loopback_bridge(root: &Path) {
                 let stderr = conn.check_stderr();
                 let child_id = conn.child_id();
                 let cleanup = tokio::time::timeout(Duration::from_secs(3), conn.close()).await;
-                format!("{hs_res:?} [helper_pid={child_id:?}, stderr={stderr:?}, cleanup={cleanup:?}]")
+                format!(
+                    "{hs_res:?} [helper_pid={child_id:?}, stderr={stderr:?}, cleanup={cleanup:?}]"
+                )
             };
 
             panic!(
@@ -2636,12 +2650,11 @@ async fn ssh_bridge_supervised_mux_preserves_exit_code_127() {
         "-c".to_string(),
         "printf 'ferryx-ssh-helper: not found\\n' >&2; exit 127".to_string(),
     ];
-    let handle = tokio::task::spawn_blocking(move || {
-        pool.spawn_transport("/bin/sh", &args, &[], None)
-    })
-    .await
-    .expect("spawn_blocking mux")
-    .expect("mux spawn_transport");
+    let handle =
+        tokio::task::spawn_blocking(move || pool.spawn_transport("/bin/sh", &args, &[], None))
+            .await
+            .expect("spawn_blocking mux")
+            .expect("mux spawn_transport");
     let owner = crate::ssh::transport_unix::Owner::from_mux(handle).expect("owner from mux");
     let mut connection =
         BridgeConnection::from_supervised_mux(owner).expect("connection from supervised mux");
@@ -2653,7 +2666,11 @@ async fn ssh_bridge_supervised_mux_preserves_exit_code_127() {
 
     match result {
         Err(BridgeError::ProcessExited { code, stderr }) => {
-            assert_eq!(code, Some(127), "mux supervision must preserve exit code 127");
+            assert_eq!(
+                code,
+                Some(127),
+                "mux supervision must preserve exit code 127"
+            );
             assert!(
                 stderr.contains("not found"),
                 "expected stderr from exited helper, got {stderr:?}"
@@ -2702,12 +2719,10 @@ async fn ssh_bridge_request_stdout_eof_awaits_stderr_drain() {
     let mut fifo_file = unsafe { std::fs::File::from_raw_fd(fifo_fd) };
 
     let mut command = tokio::process::Command::new("/bin/sh");
-    command
-        .arg("-c")
-        .arg(format!(
-            "exec 1>&-; read -r _ < '{}'; printf 'Permission denied (publickey).\\n' >&2; exit 255",
-            fifo_path.display()
-        ));
+    command.arg("-c").arg(format!(
+        "exec 1>&-; read -r _ < '{}'; printf 'Permission denied (publickey).\\n' >&2; exit 255",
+        fifo_path.display()
+    ));
     let owner = prepare_test_owner(&mut command, None);
     let child = command.spawn().expect("spawn supervisor");
     let owner = owner.attach(&child).await.expect("attach owner");
@@ -2718,7 +2733,10 @@ async fn ssh_bridge_request_stdout_eof_awaits_stderr_drain() {
     connection.stdout_eof_tx = Some(eof_tx);
 
     let release_task = tokio::spawn(async move {
-        if matches!(tokio::time::timeout(Duration::from_secs(3), eof_rx).await, Ok(Ok(()))) {
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(3), eof_rx).await,
+            Ok(Ok(()))
+        ) {
             let _ = fifo_file.write_all(b"go\n");
             let _ = fifo_file.flush();
         }
@@ -2803,9 +2821,9 @@ async fn ssh_bridge_supervisor_spec_descriptors_have_cloexec_restored() {
         Ok(Ok((_, Ok(n)))) => panic!("expected EOF on closed stdout, got {n} bytes"),
         Ok(Ok((_, Err(e)))) => panic!("read stdout failed: {e}"),
         Ok(Err(join_err)) => panic!("read task join failed: {join_err}"),
-        Err(_) => panic!(
-            "stdout EOF timed out while the transport was live; a pipe writer remained open"
-        ),
+        Err(_) => {
+            panic!("stdout EOF timed out while the transport was live; a pipe writer remained open")
+        }
     };
     connection.reader = Some(returned_reader);
 

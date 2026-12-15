@@ -314,7 +314,10 @@ where
                     }
                 };
                 if !admitted {
-                    queue.push_channel_frame(channel, encode_mux_frame(channel, MuxKind::Close, &[]));
+                    queue.push_channel_frame(
+                        channel,
+                        encode_mux_frame(channel, MuxKind::Close, &[]),
+                    );
                     continue;
                 }
                 let connect = Arc::clone(&connect_gateway);
@@ -326,7 +329,10 @@ where
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .remove(&channel);
-                        queue.push_channel_frame(channel, encode_mux_frame(channel, MuxKind::Close, &[]));
+                        queue.push_channel_frame(
+                            channel,
+                            encode_mux_frame(channel, MuxKind::Close, &[]),
+                        );
                         return;
                     };
                     let (mut gw_rx, mut gw_tx) = tokio::io::split(gateway);
@@ -354,7 +360,10 @@ where
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .remove(&channel);
-                    queue.push_channel_frame(channel, encode_mux_frame(channel, MuxKind::Close, &[]));
+                    queue.push_channel_frame(
+                        channel,
+                        encode_mux_frame(channel, MuxKind::Close, &[]),
+                    );
                 });
             }
             MuxKind::Data => {
@@ -607,7 +616,10 @@ async fn client_ping_task(
             mux.mark_dead();
             return;
         }
-        if !mux.queue.push_control(encode_mux_frame(0, MuxKind::Ping, &[])) {
+        if !mux
+            .queue
+            .push_control(encode_mux_frame(0, MuxKind::Ping, &[]))
+        {
             mux.mark_dead();
             return;
         }

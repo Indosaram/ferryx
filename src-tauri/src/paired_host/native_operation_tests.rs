@@ -152,7 +152,9 @@ impl Fixture {
             "fixture left {} unjoined listener task(s)",
             self.tasks.len()
         );
-        eprintln!("A14 cleanup owned tasks joined; relay/gateway listeners closed by task shutdown");
+        eprintln!(
+            "A14 cleanup owned tasks joined; relay/gateway listeners closed by task shutdown"
+        );
         Ok(())
     }
 }
@@ -312,7 +314,10 @@ async fn exercise(root: &Path, fixture: &mut Fixture) -> anyhow::Result<()> {
         tokio::net::TcpListener::from_std(relay_socket.try_clone()?)?,
         crate::remote::relay_server::relay_router(relay),
     )?;
-    ensure!(restarted == origin, "relay origin changed across the restart");
+    ensure!(
+        restarted == origin,
+        "relay origin changed across the restart"
+    );
     let a = fixture.gateway(root.join("a"), origin.clone()).await?;
     let b = fixture.gateway(root.join("b"), origin.clone()).await?;
     let client = fixture.native(root.to_owned()).await?;

@@ -229,9 +229,7 @@ pub async fn resolve_local_session_cwd(
 
 /// `app_cache_dir()/remote-files`, the only absolute location a remote session
 /// may open locally. `None` when the cache directory cannot be resolved.
-pub fn app_remote_files_root<R: tauri::Runtime>(
-    app: &impl tauri::Manager<R>,
-) -> Option<PathBuf> {
+pub fn app_remote_files_root<R: tauri::Runtime>(app: &impl tauri::Manager<R>) -> Option<PathBuf> {
     app.path()
         .app_cache_dir()
         .ok()
@@ -370,7 +368,10 @@ const ACTIVE_DOCUMENT_EXTENSIONS: &[&str] = &["html", "htm", "xhtml"];
 /// Executables and launcher types (`.bat`, `.command`, `.app`, `.lnk`, `.js`, `.sh`,
 /// ...) are in neither list, and an unknown extension is refused.
 pub fn is_passive_document(path: &Path) -> bool {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let ext = path
         .extension()
         .map(|ext| ext.to_string_lossy().to_ascii_lowercase())

@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::agent_control::{failure, UsageError, EXIT_INVALID, EXIT_NOT_FOUND, EXIT_OK};
-use crate::daemon::protocol::{DaemonRequest, DaemonResponse, SupervisorGoalAction, DAEMON_PROTOCOL_VERSION};
+use crate::daemon::protocol::{
+    DaemonRequest, DaemonResponse, SupervisorGoalAction, DAEMON_PROTOCOL_VERSION,
+};
 use ferryx_hub::goals::contract::RequirementSpec;
 use ferryx_hub::goals::GoalMode;
 
@@ -42,14 +44,25 @@ pub struct SetupArgs {
 
 /// Parse `ferryx-cli supervisor setup ...`. Every flag is required once; nothing else is accepted.
 pub fn parse_setup_cli(args: &[String]) -> Result<SetupArgs, UsageError> {
-    if args.get(1).map(String::as_str) != Some("supervisor") || args.get(2).map(String::as_str) != Some("setup") {
+    if args.get(1).map(String::as_str) != Some("supervisor")
+        || args.get(2).map(String::as_str) != Some("setup")
+    {
         return Err(UsageError(SETUP_USAGE.into()));
     }
-    let mut rest: Vec<String> = args.iter().skip(3).filter(|arg| *arg != "--json").cloned().collect();
+    let mut rest: Vec<String> = args
+        .iter()
+        .skip(3)
+        .filter(|arg| *arg != "--json")
+        .cloned()
+        .collect();
     let remote = match rest.iter().filter(|arg| *arg == "--remote").count() {
         0 => false,
         1 => true,
-        _ => return Err(UsageError(format!("--remote may be given once\n{SETUP_USAGE}"))),
+        _ => {
+            return Err(UsageError(format!(
+                "--remote may be given once\n{SETUP_USAGE}"
+            )))
+        }
     };
     rest.retain(|arg| arg != "--remote");
     let mut flag = |name: &str| -> Result<String, UsageError> {
@@ -67,7 +80,9 @@ pub fn parse_setup_cli(args: &[String]) -> Result<SetupArgs, UsageError> {
         remote,
     };
     if let Some(extra) = rest.first() {
-        return Err(UsageError(format!("unexpected argument {extra}\n{SETUP_USAGE}")));
+        return Err(UsageError(format!(
+            "unexpected argument {extra}\n{SETUP_USAGE}"
+        )));
     }
     let absolute = if parsed.remote {
         remote_path_separators(&parsed.git_common_dir).is_some()
@@ -75,7 +90,9 @@ pub fn parse_setup_cli(args: &[String]) -> Result<SetupArgs, UsageError> {
         std::path::Path::new(&parsed.git_common_dir).is_absolute()
     };
     if !absolute {
-        return Err(UsageError("--git-common-dir must be an absolute path".into()));
+        return Err(UsageError(
+            "--git-common-dir must be an absolute path".into(),
+        ));
     }
     if parsed.remote && parsed.host == ferryx_hub::agent_control::LOCAL_HOST_ID {
         return Err(UsageError(format!("--remote is for a paired host; this host (local) is resolved without it\n{SETUP_USAGE}")));
@@ -105,7 +122,9 @@ fn refused_in_pane(session_id: Option<&std::ffi::OsStr>) -> bool {
 
 fn canonical(path: &Path) -> std::io::Result<PathBuf> {
     let resolved = std::fs::canonicalize(path)?;
-    Ok(PathBuf::from(crate::worktree::git::strip_verbatim_prefix(&resolved.to_string_lossy())))
+    Ok(PathBuf::from(crate::worktree::git::strip_verbatim_prefix(
+        &resolved.to_string_lossy(),
+    )))
 }
 
 /// One `git rev-parse <flag>` in `dir`, free of any inherited GIT_DIR-style override.
@@ -140,24 +159,40 @@ pub fn canonical_git_common_dir(host: &str, dir: &str) -> Result<String, (&'stat
             format!("host {host} is not this host ({local}); its git common dir can only be resolved there, so run `ferryx-cli supervisor setup --host {local}` on that host"),
         ));
     }
-    let refuse = |why: String| (NOT_A_GIT_DIR, format!("{dir} is not a git common dir or checkout root: {why}"));
+    let refuse = |why: String| {
+        (
+            NOT_A_GIT_DIR,
+            format!("{dir} is not a git common dir or checkout root: {why}"),
+        )
+    };
     let given = canonical(Path::new(dir)).map_err(|error| refuse(error.to_string()))?;
     if !given.is_dir() {
         return Err(refuse("not a directory".into()));
     }
-    let common = rev_parse(&given, "--git-common-dir").ok_or_else(|| refuse("git rev-parse --git-common-dir failed".into()))?;
+    let common = rev_parse(&given, "--git-common-dir")
+        .ok_or_else(|| refuse("git rev-parse --git-common-dir failed".into()))?;
     let common = Path::new(&common);
-    let common = canonical(&if common.is_absolute() { common.to_path_buf() } else { given.join(common) })
-        .map_err(|error| refuse(error.to_string()))?;
+    let common = canonical(&if common.is_absolute() {
+        common.to_path_buf()
+    } else {
+        given.join(common)
+    })
+    .map_err(|error| refuse(error.to_string()))?;
     let checkout_root = || {
         rev_parse(&given, "--show-toplevel")
             .and_then(|top| canonical(Path::new(&top)).ok())
             .is_some_and(|top| top == given)
     };
     if given != common && !checkout_root() {
-        return Err(refuse(format!("it is inside the repository whose common dir is {}", common.display())));
+        return Err(refuse(format!(
+            "it is inside the repository whose common dir is {}",
+            common.display()
+        )));
     }
-    common.to_str().map(str::to_owned).ok_or_else(|| refuse("the path is not UTF-8".into()))
+    common
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| refuse("the path is not UTF-8".into()))
 }
 
 /// The repository identity and canonical git common dir of a checkout on this host, as
@@ -203,7 +238,11 @@ fn remote_path_separators(dir: &str) -> Option<&'static [char]> {
     let bytes = dir.as_bytes();
     if dir.starts_with('/') {
         Some(POSIX)
-    } else if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\') {
+    } else if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+    {
         Some(WINDOWS)
     } else {
         None
@@ -217,16 +256,28 @@ fn remote_path_separators(dir: &str) -> Option<&'static [char]> {
 /// common dir itself, not a checkout root). `local` is resolved by [`canonical_git_common_dir`].
 pub fn remote_git_common_dir(host: &str, dir: &str) -> Result<String, (&'static str, String)> {
     if host == ferryx_hub::agent_control::LOCAL_HOST_ID {
-        return Err(("INVALID_REQUEST", "a remote mapping names a paired host, not local".into()));
+        return Err((
+            "INVALID_REQUEST",
+            "a remote mapping names a paired host, not local".into(),
+        ));
     }
-    let refuse = |why: &str| (NOT_A_GIT_DIR, format!("{dir} is not an absolute <repo>/.git path on host {host}: {why}"));
+    let refuse = |why: &str| {
+        (
+            NOT_A_GIT_DIR,
+            format!("{dir} is not an absolute <repo>/.git path on host {host}: {why}"),
+        )
+    };
     let Some(separators) = remote_path_separators(dir) else {
         return Err(refuse("it is not absolute"));
     };
     let trimmed = dir.trim_end_matches(separators);
     let components: Vec<&str> = trimmed.split(separators).collect();
     // The first component is the root (empty on POSIX, the drive on Windows).
-    if components.iter().skip(1).any(|part| part.is_empty() || *part == "." || *part == "..") {
+    if components
+        .iter()
+        .skip(1)
+        .any(|part| part.is_empty() || *part == "." || *part == "..")
+    {
         return Err(refuse("it has an empty, `.` or `..` component"));
     }
     if components.len() < 2 || components.last() != Some(&".git") {
@@ -255,10 +306,16 @@ async fn run_setup(setup: SetupArgs) -> (Value, i32) {
         Ok(config) => config,
         Err(error) => return failure("INVALID_REQUEST", &format!("hub config: {error}")),
     };
-    let path = config.database_path.clone().unwrap_or_else(ferryx_hub::hub::default_database_path);
+    let path = config
+        .database_path
+        .clone()
+        .unwrap_or_else(ferryx_hub::hub::default_database_path);
     if let Some(parent) = path.parent() {
         if let Err(error) = std::fs::create_dir_all(parent) {
-            return failure("STORAGE", &format!("cannot create {}: {error}", parent.display()));
+            return failure(
+                "STORAGE",
+                &format!("cannot create {}: {error}", parent.display()),
+            );
         }
     }
     let pool = match ferryx_hub::storage::connect(&path).await {
@@ -308,7 +365,10 @@ fn run_setup_cli(args: &[String]) -> i32 {
             let (value, _) = failure("INVALID_REQUEST", &message);
             (value, EXIT_INVALID)
         }
-        Ok(setup) => match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(setup) => match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
             Ok(runtime) => runtime.block_on(run_setup(setup)),
             Err(error) => failure("INTERNAL", &error.to_string()),
         },
@@ -341,7 +401,9 @@ fn take_value(args: &mut Vec<String>, name: &str) -> Result<Option<String>, Usag
 }
 
 fn lane_arg(rest: &[String]) -> Result<String, UsageError> {
-    let lane = rest.first().ok_or_else(|| UsageError("a lane key is required".into()))?;
+    let lane = rest
+        .first()
+        .ok_or_else(|| UsageError("a lane key is required".into()))?;
     if lane.trim().is_empty() || lane.starts_with("--") {
         return Err(UsageError(format!("not a lane key: {lane}")));
     }
@@ -364,7 +426,9 @@ fn requirement_arg(text: &str) -> Result<RequirementSpec, UsageError> {
     let mut parts = text.splitn(3, '|');
     match (parts.next(), parts.next(), parts.next()) {
         (Some(id), Some(requirement), Some(verifier))
-            if !id.trim().is_empty() && !requirement.trim().is_empty() && !verifier.trim().is_empty() =>
+            if !id.trim().is_empty()
+                && !requirement.trim().is_empty()
+                && !verifier.trim().is_empty() =>
         {
             Ok(RequirementSpec {
                 id: id.trim().to_owned(),
@@ -372,18 +436,30 @@ fn requirement_arg(text: &str) -> Result<RequirementSpec, UsageError> {
                 verifier: verifier.trim().to_owned(),
             })
         }
-        _ => Err(UsageError(format!("--requirement must be <id>|<text>|<verifier>: {text}"))),
+        _ => Err(UsageError(format!(
+            "--requirement must be <id>|<text>|<verifier>: {text}"
+        ))),
     }
 }
 
 /// Parse `ferryx-cli supervisor goal ...` (`args[0]` is the binary, `args[1]` is `supervisor`).
 pub fn parse_supervisor_cli(args: &[String]) -> Result<SupervisorGoalAction, UsageError> {
-    if args.get(1).map(String::as_str) != Some("supervisor") || args.get(2).map(String::as_str) != Some("goal") {
+    if args.get(1).map(String::as_str) != Some("supervisor")
+        || args.get(2).map(String::as_str) != Some("goal")
+    {
         return Err(UsageError(SUPERVISOR_USAGE.into()));
     }
-    let command = args.get(3).cloned().ok_or_else(|| UsageError(SUPERVISOR_USAGE.into()))?;
+    let command = args
+        .get(3)
+        .cloned()
+        .ok_or_else(|| UsageError(SUPERVISOR_USAGE.into()))?;
     // JSON is the only output format; --json is accepted so callers can state it explicitly.
-    let mut rest: Vec<String> = args.iter().skip(4).filter(|arg| *arg != "--json").cloned().collect();
+    let mut rest: Vec<String> = args
+        .iter()
+        .skip(4)
+        .filter(|arg| *arg != "--json")
+        .cloned()
+        .collect();
     let action = match command.as_str() {
         "set" => {
             let mut requirements = take_values(&mut rest, "--requirement")?
@@ -396,28 +472,52 @@ pub fn parse_supervisor_cli(args: &[String]) -> Result<SupervisorGoalAction, Usa
                 requirements.extend(parsed);
             }
             if requirements.is_empty() {
-                return Err(UsageError("give at least one --requirement or --requirements-json".into()));
+                return Err(UsageError(
+                    "give at least one --requirement or --requirements-json".into(),
+                ));
             }
-            let mode = take_value(&mut rest, "--mode")?.map(|mode| mode_arg(&mode)).transpose()?;
+            let mode = take_value(&mut rest, "--mode")?
+                .map(|mode| mode_arg(&mode))
+                .transpose()?;
             let turn_limit = take_value(&mut rest, "--turn-limit")?
                 .map(|limit| match limit.parse::<u32>() {
                     Ok(limit) if limit > 0 => Ok(limit),
                     _ => Err(UsageError("--turn-limit must be a positive number".into())),
                 })
                 .transpose()?;
-            SupervisorGoalAction::Set { lane_key: lane_arg(&rest)?, requirements, mode, turn_limit }
+            SupervisorGoalAction::Set {
+                lane_key: lane_arg(&rest)?,
+                requirements,
+                mode,
+                turn_limit,
+            }
         }
-        "show" => SupervisorGoalAction::Show { lane_key: lane_arg(&rest)? },
+        "show" => SupervisorGoalAction::Show {
+            lane_key: lane_arg(&rest)?,
+        },
         "mode" => {
             let lane_key = lane_arg(&rest)?;
-            let mode = rest.get(1).ok_or_else(|| UsageError("a mode is required".into()))?;
-            SupervisorGoalAction::Mode { lane_key, mode: mode_arg(mode)? }
+            let mode = rest
+                .get(1)
+                .ok_or_else(|| UsageError("a mode is required".into()))?;
+            SupervisorGoalAction::Mode {
+                lane_key,
+                mode: mode_arg(mode)?,
+            }
         }
-        "approve" => SupervisorGoalAction::Approve { lane_key: lane_arg(&rest)? },
-        "discard" => SupervisorGoalAction::Discard { lane_key: lane_arg(&rest)? },
+        "approve" => SupervisorGoalAction::Approve {
+            lane_key: lane_arg(&rest)?,
+        },
+        "discard" => SupervisorGoalAction::Discard {
+            lane_key: lane_arg(&rest)?,
+        },
         "accept-revision" => SupervisorGoalAction::AcceptRevision { id: id_arg(&rest)? },
         "reject-revision" => SupervisorGoalAction::RejectRevision { id: id_arg(&rest)? },
-        other => return Err(UsageError(format!("unknown goal command {other}\n{SUPERVISOR_USAGE}"))),
+        other => {
+            return Err(UsageError(format!(
+                "unknown goal command {other}\n{SUPERVISOR_USAGE}"
+            )))
+        }
     };
     Ok(action)
 }
@@ -436,7 +536,10 @@ pub fn outcome_of(response: DaemonResponse) -> (Value, i32) {
             let code = code.unwrap_or_default();
             failure(if code.is_empty() { "INTERNAL" } else { &code }, &message)
         }
-        other => failure("INTERNAL", &format!("unexpected daemon response: {other:?}")),
+        other => failure(
+            "INTERNAL",
+            &format!("unexpected daemon response: {other:?}"),
+        ),
     }
 }
 
@@ -445,16 +548,24 @@ pub(super) async fn connect_daemon() -> Result<tokio::net::UnixStream, (Value, i
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let path = crate::daemon::server::get_socket_path();
     let not_running = || {
-        let (value, _) = failure("NOT_FOUND", &format!("no Ferryx daemon is listening at {}", path.display()));
+        let (value, _) = failure(
+            "NOT_FOUND",
+            &format!("no Ferryx daemon is listening at {}", path.display()),
+        );
         (value, EXIT_NOT_FOUND)
     };
     let metadata = std::fs::symlink_metadata(&path).map_err(|_| not_running())?;
     // SAFETY: getuid takes no arguments, dereferences nothing and cannot fail.
     let uid = unsafe { libc::getuid() };
     if !metadata.file_type().is_socket() || metadata.uid() != uid {
-        return Err(failure("FORBIDDEN", "the daemon socket is not a socket owned by this user"));
+        return Err(failure(
+            "FORBIDDEN",
+            "the daemon socket is not a socket owned by this user",
+        ));
     }
-    tokio::net::UnixStream::connect(&path).await.map_err(|_| not_running())
+    tokio::net::UnixStream::connect(&path)
+        .await
+        .map_err(|_| not_running())
 }
 
 #[cfg(not(unix))]
@@ -469,7 +580,9 @@ pub(super) async fn connect_daemon() -> Result<tokio::net::TcpStream, (Value, i3
         .ok()
         .and_then(|text| text.trim().parse().ok())
         .ok_or_else(not_running)?;
-    tokio::net::TcpStream::connect(("127.0.0.1", port)).await.map_err(|_| not_running())
+    tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|_| not_running())
 }
 
 /// Send one goal action to the running daemon, gated on `supervisorGoalV1` so an older daemon
@@ -483,20 +596,33 @@ pub async fn request_goal(action: SupervisorGoalAction) -> (Value, i32) {
     };
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
-    async fn exchange<R, W>(reader: &mut BufReader<R>, writer: &mut W, request: &DaemonRequest) -> Result<DaemonResponse, String>
+    async fn exchange<R, W>(
+        reader: &mut BufReader<R>,
+        writer: &mut W,
+        request: &DaemonRequest,
+    ) -> Result<DaemonResponse, String>
     where
         R: tokio::io::AsyncRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
         let mut line = serde_json::to_string(request).map_err(|error| error.to_string())?;
         line.push('\n');
-        writer.write_all(line.as_bytes()).await.map_err(|error| error.to_string())?;
+        writer
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|error| error.to_string())?;
         writer.flush().await.map_err(|error| error.to_string())?;
         let mut response = String::new();
-        if reader.read_line(&mut response).await.map_err(|error| error.to_string())? == 0 {
+        if reader
+            .read_line(&mut response)
+            .await
+            .map_err(|error| error.to_string())?
+            == 0
+        {
             return Err("the daemon closed the connection".into());
         }
-        serde_json::from_str(response.trim()).map_err(|error| format!("unreadable daemon response: {error}"))
+        serde_json::from_str(response.trim())
+            .map_err(|error| format!("unreadable daemon response: {error}"))
     }
     let handshake = DaemonRequest::Handshake {
         version: DAEMON_PROTOCOL_VERSION,
@@ -504,21 +630,49 @@ pub async fn request_goal(action: SupervisorGoalAction) -> (Value, i32) {
     };
     match exchange(&mut reader, &mut write_half, &handshake).await {
         Ok(DaemonResponse::HandshakeOk { .. }) => {}
-        Ok(DaemonResponse::ProtocolMismatch { .. }) => return failure("UNSUPPORTED", "the daemon speaks another protocol version"),
-        Ok(other) => return failure("UNSUPPORTED", &format!("unexpected handshake response: {other:?}")),
+        Ok(DaemonResponse::ProtocolMismatch { .. }) => {
+            return failure("UNSUPPORTED", "the daemon speaks another protocol version")
+        }
+        Ok(other) => {
+            return failure(
+                "UNSUPPORTED",
+                &format!("unexpected handshake response: {other:?}"),
+            )
+        }
         Err(message) => return failure("INTERNAL", &message),
     }
     let required = crate::hub_runtime::SUPERVISOR_GOAL_CAPABILITY;
-    match exchange(&mut reader, &mut write_half, &DaemonRequest::GetCapabilities).await {
-        Ok(DaemonResponse::CapabilitiesOk { capabilities }) if capabilities.iter().any(|known| known == required) => {}
+    match exchange(
+        &mut reader,
+        &mut write_half,
+        &DaemonRequest::GetCapabilities,
+    )
+    .await
+    {
+        Ok(DaemonResponse::CapabilitiesOk { capabilities })
+            if capabilities.iter().any(|known| known == required) => {}
         Ok(DaemonResponse::CapabilitiesOk { .. }) => {
-            return failure("UNSUPPORTED", &format!("this daemon does not advertise {required}"))
+            return failure(
+                "UNSUPPORTED",
+                &format!("this daemon does not advertise {required}"),
+            )
         }
-        Ok(other) => return failure("INTERNAL", &format!("unexpected capabilities response: {other:?}")),
+        Ok(other) => {
+            return failure(
+                "INTERNAL",
+                &format!("unexpected capabilities response: {other:?}"),
+            )
+        }
         Err(message) => return failure("INTERNAL", &message),
     }
     let mutates = action.mutates();
-    match exchange(&mut reader, &mut write_half, &DaemonRequest::SupervisorGoal { request: action }).await {
+    match exchange(
+        &mut reader,
+        &mut write_half,
+        &DaemonRequest::SupervisorGoal { request: action },
+    )
+    .await
+    {
         Ok(response) => outcome_of(response),
         Err(message) if mutates => failure("OPERATION_OUTCOME_UNKNOWN", &message),
         Err(message) => failure("INTERNAL", &message),
@@ -665,17 +819,35 @@ mod tests {
     fn the_cli_parses_every_goal_command() {
         assert_eq!(
             parse_supervisor_cli(&argv(&[
-                "ferryx-cli", "supervisor", "goal", "set", "ledger",
-                "--requirement", "r1|tests pass|cargo test",
-                "--requirement", "r2|docs updated|git diff docs",
-                "--mode", "full", "--turn-limit", "5", "--json",
+                "ferryx-cli",
+                "supervisor",
+                "goal",
+                "set",
+                "ledger",
+                "--requirement",
+                "r1|tests pass|cargo test",
+                "--requirement",
+                "r2|docs updated|git diff docs",
+                "--mode",
+                "full",
+                "--turn-limit",
+                "5",
+                "--json",
             ]))
             .unwrap(),
             SupervisorGoalAction::Set {
                 lane_key: "ledger".into(),
                 requirements: vec![
-                    RequirementSpec { id: "r1".into(), text: "tests pass".into(), verifier: "cargo test".into() },
-                    RequirementSpec { id: "r2".into(), text: "docs updated".into(), verifier: "git diff docs".into() },
+                    RequirementSpec {
+                        id: "r1".into(),
+                        text: "tests pass".into(),
+                        verifier: "cargo test".into()
+                    },
+                    RequirementSpec {
+                        id: "r2".into(),
+                        text: "docs updated".into(),
+                        verifier: "git diff docs".into()
+                    },
                 ],
                 mode: Some(GoalMode::Full),
                 turn_limit: Some(5),
@@ -683,39 +855,102 @@ mod tests {
         );
         assert_eq!(
             parse_supervisor_cli(&argv(&[
-                "ferryx-cli", "supervisor", "goal", "set", "ledger",
-                "--requirements-json", r#"[{"id":"r1","text":"tests pass","verifier":"cargo test"}]"#,
+                "ferryx-cli",
+                "supervisor",
+                "goal",
+                "set",
+                "ledger",
+                "--requirements-json",
+                r#"[{"id":"r1","text":"tests pass","verifier":"cargo test"}]"#,
             ]))
             .unwrap(),
             SupervisorGoalAction::Set {
                 lane_key: "ledger".into(),
-                requirements: vec![RequirementSpec { id: "r1".into(), text: "tests pass".into(), verifier: "cargo test".into() }],
+                requirements: vec![RequirementSpec {
+                    id: "r1".into(),
+                    text: "tests pass".into(),
+                    verifier: "cargo test".into()
+                }],
                 mode: None,
                 turn_limit: None,
             }
         );
         assert_eq!(
-            parse_supervisor_cli(&argv(&["ferryx-cli", "supervisor", "goal", "show", "ledger", "--json"])).unwrap(),
-            SupervisorGoalAction::Show { lane_key: "ledger".into() }
+            parse_supervisor_cli(&argv(&[
+                "ferryx-cli",
+                "supervisor",
+                "goal",
+                "show",
+                "ledger",
+                "--json"
+            ]))
+            .unwrap(),
+            SupervisorGoalAction::Show {
+                lane_key: "ledger".into()
+            }
         );
         assert_eq!(
-            parse_supervisor_cli(&argv(&["ferryx-cli", "supervisor", "goal", "mode", "ledger", "supervised"])).unwrap(),
-            SupervisorGoalAction::Mode { lane_key: "ledger".into(), mode: GoalMode::Supervised }
+            parse_supervisor_cli(&argv(&[
+                "ferryx-cli",
+                "supervisor",
+                "goal",
+                "mode",
+                "ledger",
+                "supervised"
+            ]))
+            .unwrap(),
+            SupervisorGoalAction::Mode {
+                lane_key: "ledger".into(),
+                mode: GoalMode::Supervised
+            }
         );
         assert_eq!(
-            parse_supervisor_cli(&argv(&["ferryx-cli", "supervisor", "goal", "approve", "ledger"])).unwrap(),
-            SupervisorGoalAction::Approve { lane_key: "ledger".into() }
+            parse_supervisor_cli(&argv(&[
+                "ferryx-cli",
+                "supervisor",
+                "goal",
+                "approve",
+                "ledger"
+            ]))
+            .unwrap(),
+            SupervisorGoalAction::Approve {
+                lane_key: "ledger".into()
+            }
         );
         assert_eq!(
-            parse_supervisor_cli(&argv(&["ferryx-cli", "supervisor", "goal", "discard", "ledger"])).unwrap(),
-            SupervisorGoalAction::Discard { lane_key: "ledger".into() }
+            parse_supervisor_cli(&argv(&[
+                "ferryx-cli",
+                "supervisor",
+                "goal",
+                "discard",
+                "ledger"
+            ]))
+            .unwrap(),
+            SupervisorGoalAction::Discard {
+                lane_key: "ledger".into()
+            }
         );
         assert_eq!(
-            parse_supervisor_cli(&argv(&["ferryx-cli", "supervisor", "goal", "accept-revision", "3"])).unwrap(),
+            parse_supervisor_cli(&argv(&[
+                "ferryx-cli",
+                "supervisor",
+                "goal",
+                "accept-revision",
+                "3"
+            ]))
+            .unwrap(),
             SupervisorGoalAction::AcceptRevision { id: 3 }
         );
         assert_eq!(
-            parse_supervisor_cli(&argv(&["ferryx-cli", "supervisor", "goal", "reject-revision", "4", "--json"])).unwrap(),
+            parse_supervisor_cli(&argv(&[
+                "ferryx-cli",
+                "supervisor",
+                "goal",
+                "reject-revision",
+                "4",
+                "--json"
+            ]))
+            .unwrap(),
             SupervisorGoalAction::RejectRevision { id: 4 }
         );
     }
@@ -728,24 +963,78 @@ mod tests {
             &["ferryx-cli", "supervisor", "goal", "frobnicate", "ledger"],
             &["ferryx-cli", "supervisor", "goal", "show"],
             &["ferryx-cli", "supervisor", "goal", "set", "ledger"],
-            &["ferryx-cli", "supervisor", "goal", "set", "ledger", "--requirement", "only-an-id"],
-            &["ferryx-cli", "supervisor", "goal", "set", "ledger", "--requirement", "r1|t|v", "--turn-limit", "0"],
-            &["ferryx-cli", "supervisor", "goal", "set", "ledger", "--requirement", "r1|t|v", "--mode", "turbo"],
+            &[
+                "ferryx-cli",
+                "supervisor",
+                "goal",
+                "set",
+                "ledger",
+                "--requirement",
+                "only-an-id",
+            ],
+            &[
+                "ferryx-cli",
+                "supervisor",
+                "goal",
+                "set",
+                "ledger",
+                "--requirement",
+                "r1|t|v",
+                "--turn-limit",
+                "0",
+            ],
+            &[
+                "ferryx-cli",
+                "supervisor",
+                "goal",
+                "set",
+                "ledger",
+                "--requirement",
+                "r1|t|v",
+                "--mode",
+                "turbo",
+            ],
             &["ferryx-cli", "supervisor", "goal", "mode", "ledger"],
-            &["ferryx-cli", "supervisor", "goal", "mode", "ledger", "turbo"],
+            &[
+                "ferryx-cli",
+                "supervisor",
+                "goal",
+                "mode",
+                "ledger",
+                "turbo",
+            ],
             &["ferryx-cli", "supervisor", "goal", "accept-revision", "abc"],
             &["ferryx-cli", "supervisor", "goal", "reject-revision"],
         ] {
-            assert!(parse_supervisor_cli(&argv(words)).is_err(), "{words:?} should be refused");
+            assert!(
+                parse_supervisor_cli(&argv(words)).is_err(),
+                "{words:?} should be refused"
+            );
         }
     }
 
     #[test]
     fn the_setup_cli_needs_every_flag_once_and_an_absolute_dir() {
-        let dir = if cfg!(windows) { r"C:\work\qa\.git" } else { "/work/qa/.git" };
+        let dir = if cfg!(windows) {
+            r"C:\work\qa\.git"
+        } else {
+            "/work/qa/.git"
+        };
         let full = [
-            "ferryx-cli", "supervisor", "setup", "--owner", "qa-owner", "--project", "qa-supervisor",
-            "--repo-identity", "qa:qa-supervisor", "--host", "local", "--git-common-dir", dir, "--json",
+            "ferryx-cli",
+            "supervisor",
+            "setup",
+            "--owner",
+            "qa-owner",
+            "--project",
+            "qa-supervisor",
+            "--repo-identity",
+            "qa:qa-supervisor",
+            "--host",
+            "local",
+            "--git-common-dir",
+            dir,
+            "--json",
         ];
         assert_eq!(
             parse_setup_cli(&argv(&full)).unwrap(),
@@ -760,24 +1049,61 @@ mod tests {
         );
         let without = |flag: &str| -> Vec<String> {
             let index = full.iter().position(|word| *word == flag).unwrap();
-            full.iter().enumerate().filter(|(i, _)| *i != index && *i != index + 1).map(|(_, w)| (*w).to_owned()).collect()
+            full.iter()
+                .enumerate()
+                .filter(|(i, _)| *i != index && *i != index + 1)
+                .map(|(_, w)| (*w).to_owned())
+                .collect()
         };
-        for flag in ["--owner", "--project", "--repo-identity", "--host", "--git-common-dir"] {
-            assert!(parse_setup_cli(&without(flag)).is_err(), "{flag} is required");
+        for flag in [
+            "--owner",
+            "--project",
+            "--repo-identity",
+            "--host",
+            "--git-common-dir",
+        ] {
+            assert!(
+                parse_setup_cli(&without(flag)).is_err(),
+                "{flag} is required"
+            );
         }
         let mut twice = argv(&full);
         twice.extend(["--host".to_owned(), "other".to_owned()]);
-        assert!(parse_setup_cli(&twice).is_err(), "a flag given twice is refused");
+        assert!(
+            parse_setup_cli(&twice).is_err(),
+            "a flag given twice is refused"
+        );
         let mut extra = argv(&full);
         extra.push("stray".into());
-        assert!(parse_setup_cli(&extra).is_err(), "an unknown argument is refused");
-        let relative: Vec<String> = full.iter().map(|w| if *w == dir { "work/.git".to_owned() } else { (*w).to_owned() }).collect();
-        assert!(parse_setup_cli(&relative).is_err(), "a relative dir is refused");
-        assert_eq!(setup_exit_code(ferryx_hub::supervisor::SETUP_CONFLICT), EXIT_REFUSED);
+        assert!(
+            parse_setup_cli(&extra).is_err(),
+            "an unknown argument is refused"
+        );
+        let relative: Vec<String> = full
+            .iter()
+            .map(|w| {
+                if *w == dir {
+                    "work/.git".to_owned()
+                } else {
+                    (*w).to_owned()
+                }
+            })
+            .collect();
+        assert!(
+            parse_setup_cli(&relative).is_err(),
+            "a relative dir is refused"
+        );
+        assert_eq!(
+            setup_exit_code(ferryx_hub::supervisor::SETUP_CONFLICT),
+            EXIT_REFUSED
+        );
         assert_eq!(setup_exit_code("INVALID_REQUEST"), EXIT_INVALID);
         assert_eq!(setup_exit_code(NOT_A_GIT_DIR), EXIT_INVALID);
         assert_eq!(setup_exit_code(HOST_NOT_LOCAL), EXIT_INVALID);
-        assert!(refused_in_pane(Some(std::ffi::OsStr::new("pane-1"))), "a pane worker never provisions");
+        assert!(
+            refused_in_pane(Some(std::ffi::OsStr::new("pane-1"))),
+            "a pane worker never provisions"
+        );
         assert!(!refused_in_pane(Some(std::ffi::OsStr::new(""))));
         assert!(!refused_in_pane(None));
     }
@@ -811,13 +1137,20 @@ mod tests {
             spellings
         };
         for spelling in &spellings {
-            assert_eq!(canonical_git_common_dir("local", spelling).unwrap(), common, "{spelling}");
+            assert_eq!(
+                canonical_git_common_dir("local", spelling).unwrap(),
+                common,
+                "{spelling}"
+            );
         }
 
         let pool = ferryx_hub::storage::memory().await.unwrap();
         let first = canonical_git_common_dir("local", &spellings[0]).unwrap();
-        let (_, project, _) =
-            ferryx_hub::supervisor::provision_owner(&pool, "qa-owner", "a", "id-a", "local", &first).await.unwrap();
+        let (_, project, _) = ferryx_hub::supervisor::provision_owner(
+            &pool, "qa-owner", "a", "id-a", "local", &first,
+        )
+        .await
+        .unwrap();
         for (index, spelling) in spellings.iter().enumerate().skip(1) {
             let dir = canonical_git_common_dir("local", spelling).unwrap();
             let refused = ferryx_hub::supervisor::provision_owner(
@@ -830,13 +1163,21 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert_eq!(refused.code(), ferryx_hub::supervisor::SETUP_CONFLICT, "{spelling}: {refused}");
+            assert_eq!(
+                refused.code(),
+                ferryx_hub::supervisor::SETUP_CONFLICT,
+                "{spelling}: {refused}"
+            );
         }
         let last = canonical_git_common_dir("local", spellings.last().unwrap()).unwrap();
-        let again = ferryx_hub::supervisor::provision_owner(&pool, "qa-owner", "a", "id-a", "local", &last)
-            .await
-            .unwrap();
-        assert_eq!(again.1, project, "the same project through another spelling is the same mapping");
+        let again =
+            ferryx_hub::supervisor::provision_owner(&pool, "qa-owner", "a", "id-a", "local", &last)
+                .await
+                .unwrap();
+        assert_eq!(
+            again.1, project,
+            "the same project through another spelling is the same mapping"
+        );
     }
 
     /// `--remote` maps a paired host's `<repo>/.git` lexically: accepted for a paired host id,
@@ -846,8 +1187,18 @@ mod tests {
     async fn setup_remote_form_maps_a_paired_host_lexically() {
         let paired = "relay:http://127.0.0.1:8787#machine-1";
         let base = [
-            "ferryx-cli", "supervisor", "setup", "--owner", "qa-owner", "--project", "qa-supervisor",
-            "--repo-identity", "qa:qa-supervisor", "--git-common-dir", "/r/.git", "--json",
+            "ferryx-cli",
+            "supervisor",
+            "setup",
+            "--owner",
+            "qa-owner",
+            "--project",
+            "qa-supervisor",
+            "--repo-identity",
+            "qa:qa-supervisor",
+            "--git-common-dir",
+            "/r/.git",
+            "--json",
         ];
         let with = |host: &str, remote: bool| -> Vec<String> {
             let mut words = argv(&base);
@@ -865,68 +1216,154 @@ mod tests {
             let at = local_form.iter().position(|w| w == "/r/.git").unwrap();
             local_form[at] = r"C:\r\.git".into();
         }
-        assert!(!parse_setup_cli(&local_form).unwrap().remote, "without --remote the local path runs (HOST_NOT_LOCAL)");
-        assert!(parse_setup_cli(&with("local", true)).is_err(), "--remote with host local is a usage error");
+        assert!(
+            !parse_setup_cli(&local_form).unwrap().remote,
+            "without --remote the local path runs (HOST_NOT_LOCAL)"
+        );
+        assert!(
+            parse_setup_cli(&with("local", true)).is_err(),
+            "--remote with host local is a usage error"
+        );
         let mut twice = with(paired, true);
         twice.push("--remote".into());
         assert!(parse_setup_cli(&twice).is_err());
-        assert_eq!(canonical_git_common_dir(paired, "/r/.git").unwrap_err().0, HOST_NOT_LOCAL, "the local path still refuses a paired host");
+        assert_eq!(
+            canonical_git_common_dir(paired, "/r/.git").unwrap_err().0,
+            HOST_NOT_LOCAL,
+            "the local path still refuses a paired host"
+        );
 
         assert_eq!(remote_git_common_dir(paired, "/r/.git").unwrap(), "/r/.git");
-        assert_eq!(remote_git_common_dir(paired, "/r/.git/").unwrap(), "/r/.git");
-        assert_eq!(remote_git_common_dir(paired, "/r/.git//").unwrap(), "/r/.git");
+        assert_eq!(
+            remote_git_common_dir(paired, "/r/.git/").unwrap(),
+            "/r/.git"
+        );
+        assert_eq!(
+            remote_git_common_dir(paired, "/r/.git//").unwrap(),
+            "/r/.git"
+        );
         assert!(remote_git_common_dir("local", "/r/.git").is_err());
-        for refused in ["r/.git", "/r/../r/.git", "/r/./.git", "/r//.git", "/r", "/r/", "/r/.git/objects", "/.git.bak", "/"] {
-            assert_eq!(remote_git_common_dir(paired, refused).unwrap_err().0, NOT_A_GIT_DIR, "{refused}");
+        for refused in [
+            "r/.git",
+            "/r/../r/.git",
+            "/r/./.git",
+            "/r//.git",
+            "/r",
+            "/r/",
+            "/r/.git/objects",
+            "/.git.bak",
+            "/",
+        ] {
+            assert_eq!(
+                remote_git_common_dir(paired, refused).unwrap_err().0,
+                NOT_A_GIT_DIR,
+                "{refused}"
+            );
         }
         // A paired host's path is judged by its own spelling, whatever this machine runs.
-        assert_eq!(remote_git_common_dir(paired, r"C:\r\.git\").unwrap(), r"C:\r\.git");
-        assert_eq!(remote_git_common_dir(paired, "C:/r/.git").unwrap(), "C:/r/.git");
+        assert_eq!(
+            remote_git_common_dir(paired, r"C:\r\.git\").unwrap(),
+            r"C:\r\.git"
+        );
+        assert_eq!(
+            remote_git_common_dir(paired, "C:/r/.git").unwrap(),
+            "C:/r/.git"
+        );
         for refused in [r"C:r\.git", r"C:\r\..\.git", r"\r\.git", r"C:\r"] {
-            assert_eq!(remote_git_common_dir(paired, refused).unwrap_err().0, NOT_A_GIT_DIR, "{refused}");
+            assert_eq!(
+                remote_git_common_dir(paired, refused).unwrap_err().0,
+                NOT_A_GIT_DIR,
+                "{refused}"
+            );
         }
         let mut windows_remote = with(paired, true);
         let at = windows_remote.iter().position(|w| w == "/r/.git").unwrap();
         windows_remote[at] = r"D:\r\.git".into();
-        assert!(parse_setup_cli(&windows_remote).is_ok(), "a Windows paired host's path parses on any machine");
+        assert!(
+            parse_setup_cli(&windows_remote).is_ok(),
+            "a Windows paired host's path parses on any machine"
+        );
         windows_remote[at] = "r/.git".into();
-        assert!(parse_setup_cli(&windows_remote).is_err(), "a relative remote dir is refused");
+        assert!(
+            parse_setup_cli(&windows_remote).is_err(),
+            "a relative remote dir is refused"
+        );
 
         let pool = ferryx_hub::storage::memory().await.unwrap();
         let first = remote_git_common_dir(paired, "/r/.git").unwrap();
         let (_, project, host) =
-            ferryx_hub::supervisor::provision_owner(&pool, "qa-owner", "a", "id-a", paired, &first).await.unwrap();
-        assert_eq!((host.host_id.as_str(), host.git_common_dir.as_str()), (paired, "/r/.git"));
+            ferryx_hub::supervisor::provision_owner(&pool, "qa-owner", "a", "id-a", paired, &first)
+                .await
+                .unwrap();
+        assert_eq!(
+            (host.host_id.as_str(), host.git_common_dir.as_str()),
+            (paired, "/r/.git")
+        );
         let respelled = remote_git_common_dir(paired, "/r/.git/").unwrap();
-        let again = ferryx_hub::supervisor::provision_owner(&pool, "qa-owner", "a", "id-a", paired, &respelled).await.unwrap();
-        assert_eq!(again.1, project, "the trailing separator is the same mapping");
-        let refused = ferryx_hub::supervisor::provision_owner(&pool, "qa-owner", "b", "id-b", paired, &respelled)
-            .await
-            .unwrap_err();
-        assert_eq!(refused.code(), ferryx_hub::supervisor::SETUP_CONFLICT, "{refused}");
+        let again = ferryx_hub::supervisor::provision_owner(
+            &pool, "qa-owner", "a", "id-a", paired, &respelled,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            again.1, project,
+            "the trailing separator is the same mapping"
+        );
+        let refused = ferryx_hub::supervisor::provision_owner(
+            &pool, "qa-owner", "b", "id-b", paired, &respelled,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            refused.code(),
+            ferryx_hub::supervisor::SETUP_CONFLICT,
+            "{refused}"
+        );
     }
 
     #[test]
     fn setup_refuses_missing_non_git_inner_and_remote_paths() {
         let temp = tempfile::TempDir::new().unwrap();
         let missing = temp.path().join("missing").to_string_lossy().into_owned();
-        assert_eq!(canonical_git_common_dir("local", &missing).unwrap_err().0, NOT_A_GIT_DIR);
+        assert_eq!(
+            canonical_git_common_dir("local", &missing).unwrap_err().0,
+            NOT_A_GIT_DIR
+        );
         let plain = temp.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
-        assert_eq!(canonical_git_common_dir("local", &plain.to_string_lossy()).unwrap_err().0, NOT_A_GIT_DIR);
+        assert_eq!(
+            canonical_git_common_dir("local", &plain.to_string_lossy())
+                .unwrap_err()
+                .0,
+            NOT_A_GIT_DIR
+        );
         let repo = git_repo(temp.path());
         let inner = repo.join("src");
         std::fs::create_dir_all(&inner).unwrap();
-        assert_eq!(canonical_git_common_dir("local", &inner.to_string_lossy()).unwrap_err().0, NOT_A_GIT_DIR);
+        assert_eq!(
+            canonical_git_common_dir("local", &inner.to_string_lossy())
+                .unwrap_err()
+                .0,
+            NOT_A_GIT_DIR
+        );
         let objects = repo.join(".git").join("objects");
-        assert_eq!(canonical_git_common_dir("local", &objects.to_string_lossy()).unwrap_err().0, NOT_A_GIT_DIR);
-        let remote = canonical_git_common_dir("host-b", &repo.join(".git").to_string_lossy()).unwrap_err();
+        assert_eq!(
+            canonical_git_common_dir("local", &objects.to_string_lossy())
+                .unwrap_err()
+                .0,
+            NOT_A_GIT_DIR
+        );
+        let remote =
+            canonical_git_common_dir("host-b", &repo.join(".git").to_string_lossy()).unwrap_err();
         assert_eq!(remote.0, HOST_NOT_LOCAL, "{}", remote.1);
     }
 
     #[test]
     fn a_request_conflict_exits_four_and_a_goal_reply_exits_zero() {
-        assert_eq!(crate::agent_control::exit_code_for("REQUEST_CONFLICT"), EXIT_REFUSED);
+        assert_eq!(
+            crate::agent_control::exit_code_for("REQUEST_CONFLICT"),
+            EXIT_REFUSED
+        );
         let (value, code) = outcome_of(DaemonResponse::Error {
             message: "lane ledger has no proposal awaiting approval".into(),
             code: Some("REQUEST_CONFLICT".into()),
@@ -942,7 +1379,11 @@ mod tests {
         assert_eq!(code, EXIT_OK);
         assert_eq!(value["ok"], true);
         assert_eq!(value["goal"]["laneKey"], "ledger");
-        let (_, code) = outcome_of(DaemonResponse::Error { message: "x".into(), code: Some("NOT_FOUND".into()), details: None });
+        let (_, code) = outcome_of(DaemonResponse::Error {
+            message: "x".into(),
+            code: Some("NOT_FOUND".into()),
+            details: None,
+        });
         assert_eq!(code, EXIT_NOT_FOUND);
     }
 }

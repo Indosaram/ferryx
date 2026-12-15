@@ -1,6 +1,7 @@
 use crate::supervisor::*;
 
-pub(in crate::supervisor) const DISPATCH_COLUMNS: &str = "id, goal_id, goal_revision, ordinal, request_id, generation, \
+pub(in crate::supervisor) const DISPATCH_COLUMNS: &str =
+    "id, goal_id, goal_revision, ordinal, request_id, generation, \
      instruction, state, run_id, provider_session_id, uncertain_code, claimed_at, accepted_at, \
      started_at, settled_at, uncertain_at, owner_resolved_at, created_at";
 
@@ -9,7 +10,9 @@ pub(in crate::supervisor) const DISPATCH_COLUMNS: &str = "id, goal_id, goal_revi
 pub(in crate::supervisor) const IN_FLIGHT: &str = "(d.state IN ('claimed','accepted','started') \
      OR (d.state = 'uncertain' AND d.owner_resolved_at IS NULL))";
 
-pub(in crate::supervisor) fn dispatch_from_row(row: DispatchRow) -> Result<Dispatch, SupervisorError> {
+pub(in crate::supervisor) fn dispatch_from_row(
+    row: DispatchRow,
+) -> Result<Dispatch, SupervisorError> {
     Ok(Dispatch {
         id: row.id,
         goal_id: row.goal_id,
@@ -109,7 +112,9 @@ pub async fn dispatches_of(
     pool: &SqlitePool,
     goal_id: &str,
 ) -> Result<Vec<Dispatch>, SupervisorError> {
-    let sql = format!("SELECT {DISPATCH_COLUMNS} FROM supervisor_dispatches WHERE goal_id = ? ORDER BY id");
+    let sql = format!(
+        "SELECT {DISPATCH_COLUMNS} FROM supervisor_dispatches WHERE goal_id = ? ORDER BY id"
+    );
     let rows: Vec<DispatchRow> = sqlx::query_as(&sql).bind(goal_id).fetch_all(pool).await?;
     rows.into_iter().map(dispatch_from_row).collect()
 }
@@ -342,7 +347,10 @@ pub(in crate::supervisor) async fn claim_moved(
 /// released here; the dispatcher's one confirm call does that once the transport refuses.
 /// The daemon asks it right before it hands a claimed dispatch to a paired host, which has no
 /// typing fence of this hub's ([`delivery`]); it is never asked after a send.
-pub async fn claim_still_current(pool: &SqlitePool, request_id: &str) -> Result<(), SupervisorError> {
+pub async fn claim_still_current(
+    pool: &SqlitePool,
+    request_id: &str,
+) -> Result<(), SupervisorError> {
     // One read transaction, so the dispatch, goal and binding are read from the same snapshot.
     let mut snapshot = pool.begin().await?;
     match claim_moved(&mut snapshot, request_id).await? {

@@ -1,48 +1,95 @@
 use super::*;
 use std::sync::atomic::Ordering;
-#[path = "retained_recovery_tests.rs"]
-mod retained_recovery_tests;
 #[path = "predecessor_retire_tests.rs"]
 mod predecessor_retire_tests;
+#[path = "retained_recovery_tests.rs"]
+mod retained_recovery_tests;
 
 async fn settlement_stage(
     stages: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>,
     expected: &'static str,
 ) {
-    assert_eq!(tokio::time::timeout(Duration::from_secs(5), stages.recv()).await.unwrap(), Some(expected));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), stages.recv())
+            .await
+            .unwrap(),
+        Some(expected)
+    );
 }
 
 async fn settlement_barriers_prevent_retirement(cleanup_failure: bool, terminal_failure: bool) {
     let dir = tempfile::tempdir().unwrap();
-    let daemon = DaemonServer::new_with_paths(Some(dir.path().join("config")), Some(dir.path().join("auth")));
-    let descriptor = serde_json::from_value(handover_persistence_record("settlement-ssh", "settlement-target")["descriptor"].clone()).unwrap();
-    daemon.terminal_service.remote().live_import(crate::terminal::remote::RemoteExportState {
-        descriptor, generation: 1, pending_size: None, pid: None, bridge_transfer: None,
-    }, None).unwrap();
-    daemon.persist_remote_sessions_at(daemon.remote_sessions_path.clone()).await.unwrap();
-    let entry = daemon.terminal_service.remote().entry_for_test("settlement-ssh").unwrap();
+    let daemon = DaemonServer::new_with_paths(
+        Some(dir.path().join("config")),
+        Some(dir.path().join("auth")),
+    );
+    let descriptor = serde_json::from_value(
+        handover_persistence_record("settlement-ssh", "settlement-target")["descriptor"].clone(),
+    )
+    .unwrap();
+    daemon
+        .terminal_service
+        .remote()
+        .live_import(
+            crate::terminal::remote::RemoteExportState {
+                descriptor,
+                generation: 1,
+                pending_size: None,
+                pid: None,
+                bridge_transfer: None,
+            },
+            None,
+        )
+        .unwrap();
+    daemon
+        .persist_remote_sessions_at(daemon.remote_sessions_path.clone())
+        .await
+        .unwrap();
+    let entry = daemon
+        .terminal_service
+        .remote()
+        .entry_for_test("settlement-ssh")
+        .unwrap();
     entry.state.lock().details.state = crate::terminal::remote::RemoteConnectionState::Expired;
     entry.notify_for_test();
     let legacy = dir.path().join("legacy.sock");
     let _listener = UnixListener::bind(&legacy).unwrap();
-    daemon.handover_manager.force_prepared_for_test(legacy.clone());
+    daemon
+        .handover_manager
+        .force_prepared_for_test(legacy.clone());
     let (done, mut retired) = tokio::sync::watch::channel(false);
-    daemon.handover_manager.set_retirement_action(move || { done.send_replace(true); });
+    daemon.handover_manager.set_retirement_action(move || {
+        done.send_replace(true);
+    });
     let manager = daemon.handover_manager.clone();
     let terminals = daemon.terminal_service.clone();
-    tokio::task::spawn_blocking(move || manager.commit_handover_v5(&terminals)).await.unwrap().unwrap();
-    assert_eq!(daemon.handover_manager.status(), crate::daemon::handover::HandoverStatus::Draining);
+    tokio::task::spawn_blocking(move || manager.commit_handover_v5(&terminals))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        daemon.handover_manager.status(),
+        crate::daemon::handover::HandoverStatus::Draining
+    );
     assert!(legacy.exists());
     let (reached, mut stages) = tokio::sync::mpsc::unbounded_channel();
     let barrier = Arc::new(crate::daemon::session_service::SettlementTestBarrier {
-        reached, proceed: tokio::sync::Semaphore::new(0),
+        reached,
+        proceed: tokio::sync::Semaphore::new(0),
     });
     let mut events = daemon.remote_event_tx.subscribe();
-    crate::daemon::session_service::SETTLEMENT_TEST_BARRIER.scope(barrier.clone(), async {
-        daemon.session_service.watch_remote_session("settlement-ssh").unwrap();
-    }).await;
+    crate::daemon::session_service::SETTLEMENT_TEST_BARRIER
+        .scope(barrier.clone(), async {
+            daemon
+                .session_service
+                .watch_remote_session("settlement-ssh")
+                .unwrap();
+        })
+        .await;
     settlement_stage(&mut stages, "before_terminal").await;
-    daemon.handover_manager.check_retirement_if_empty(&daemon.terminal_service);
+    daemon
+        .handover_manager
+        .check_retirement_if_empty(&daemon.terminal_service);
     assert!(!*retired.borrow());
     assert!(events.try_recv().is_err());
     let sidecar = daemon.remote_sessions_path.with_extension("lock");
@@ -53,7 +100,9 @@ async fn settlement_barriers_prevent_retirement(cleanup_failure: bool, terminal_
     barrier.proceed.add_permits(1);
     if terminal_failure {
         settlement_stage(&mut stages, "terminal_failed").await;
-        daemon.handover_manager.check_retirement_if_empty(&daemon.terminal_service);
+        daemon
+            .handover_manager
+            .check_retirement_if_empty(&daemon.terminal_service);
         assert!(!*retired.borrow());
         assert!(events.try_recv().is_err());
         assert!(daemon.terminal_service.remote().contains("settlement-ssh"));
@@ -61,17 +110,25 @@ async fn settlement_barriers_prevent_retirement(cleanup_failure: bool, terminal_
         barrier.proceed.add_permits(1);
     }
     settlement_stage(&mut stages, "terminal_committed").await;
-    daemon.handover_manager.check_retirement_if_empty(&daemon.terminal_service);
+    daemon
+        .handover_manager
+        .check_retirement_if_empty(&daemon.terminal_service);
     assert!(!*retired.borrow());
-    let snapshot = crate::session::load_session_from_path(&daemon.remote_sessions_path).unwrap().unwrap();
+    let snapshot = crate::session::load_session_from_path(&daemon.remote_sessions_path)
+        .unwrap()
+        .unwrap();
     assert_eq!(snapshot.extra["remoteSessions"][0]["terminal"], true);
     barrier.proceed.add_permits(1);
     settlement_stage(&mut stages, "exit_published").await;
-    daemon.handover_manager.check_retirement_if_empty(&daemon.terminal_service);
+    daemon
+        .handover_manager
+        .check_retirement_if_empty(&daemon.terminal_service);
     assert!(!*retired.borrow());
     let mut exits = 0;
     while let Ok(event) = events.try_recv() {
-        if event.event == "terminal_lifecycle" { exits += 1; }
+        if event.event == "terminal_lifecycle" {
+            exits += 1;
+        }
     }
     assert_eq!(exits, 1);
     if cleanup_failure {
@@ -81,19 +138,36 @@ async fn settlement_barriers_prevent_retirement(cleanup_failure: bool, terminal_
     barrier.proceed.add_permits(1);
     if cleanup_failure {
         settlement_stage(&mut stages, "cleanup_failed").await;
-        daemon.handover_manager.check_retirement_if_empty(&daemon.terminal_service);
+        daemon
+            .handover_manager
+            .check_retirement_if_empty(&daemon.terminal_service);
         assert!(!*retired.borrow());
         assert!(legacy.exists());
-        let restart = DaemonServer::new_with_paths(Some(dir.path().join("config2")), Some(dir.path().join("auth2")));
+        let restart = DaemonServer::new_with_paths(
+            Some(dir.path().join("config2")),
+            Some(dir.path().join("auth2")),
+        );
         let mut restart_events = restart.remote_event_tx.subscribe();
-        restart.restore_remote_sessions_at(daemon.remote_sessions_path.clone()).await.unwrap();
+        restart
+            .restore_remote_sessions_at(daemon.remote_sessions_path.clone())
+            .await
+            .unwrap();
         assert!(!restart.terminal_service.remote().contains("settlement-ssh"));
         assert!(restart_events.try_recv().is_err());
-        assert_eq!(crate::session::load_session_from_path(&daemon.remote_sessions_path).unwrap().unwrap().extra["remoteSessions"][0]["terminal"], true);
+        assert_eq!(
+            crate::session::load_session_from_path(&daemon.remote_sessions_path)
+                .unwrap()
+                .unwrap()
+                .extra["remoteSessions"][0]["terminal"],
+            true
+        );
         std::fs::remove_dir(&sidecar).unwrap();
         barrier.proceed.add_permits(1);
     }
-    tokio::time::timeout(Duration::from_secs(5), retired.wait_for(|done| *done)).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), retired.wait_for(|done| *done))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!daemon.terminal_service.remote().contains("settlement-ssh"));
     assert!(persisted_durable_ids(&daemon.remote_sessions_path).is_empty());
     assert!(events.try_recv().is_err());
@@ -116,20 +190,41 @@ async fn ssh_settlement_terminal_write_failure_retains_owner_until_retry() {
 
 struct RetryHelper {
     inner: LiveFakeHelper,
-    reads: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Result<crate::ssh::bridge::ReadResult, crate::ssh::bridge::BridgeError>>>,
+    reads: tokio::sync::Mutex<
+        tokio::sync::mpsc::UnboundedReceiver<
+            Result<crate::ssh::bridge::ReadResult, crate::ssh::bridge::BridgeError>,
+        >,
+    >,
 }
 
 impl crate::terminal::remote::Transport for RetryHelper {
-    fn describe<'a>(&'a self, target: &'a crate::scoped_contracts::TargetRef) -> FakeRpc<'a, crate::ssh::bridge::DescribeResult> {
+    fn describe<'a>(
+        &'a self,
+        target: &'a crate::scoped_contracts::TargetRef,
+    ) -> FakeRpc<'a, crate::ssh::bridge::DescribeResult> {
         self.inner.describe(target)
     }
-    fn read<'a>(&'a self, _: &'a crate::scoped_contracts::TargetRef, _: crate::ssh::bridge::RemoteCursor, _: crate::ssh::bridge::RemoteCursor) -> FakeRpc<'a, crate::ssh::bridge::ReadResult> {
+    fn read<'a>(
+        &'a self,
+        _: &'a crate::scoped_contracts::TargetRef,
+        _: crate::ssh::bridge::RemoteCursor,
+        _: crate::ssh::bridge::RemoteCursor,
+    ) -> FakeRpc<'a, crate::ssh::bridge::ReadResult> {
         Box::pin(async move { self.reads.lock().await.recv().await.unwrap() })
     }
-    fn write<'a>(&'a self, target: &'a crate::scoped_contracts::TargetRef, bytes: &'a [u8]) -> FakeRpc<'a, ()> {
+    fn write<'a>(
+        &'a self,
+        target: &'a crate::scoped_contracts::TargetRef,
+        bytes: &'a [u8],
+    ) -> FakeRpc<'a, ()> {
         self.inner.write(target, bytes)
     }
-    fn resize<'a>(&'a self, target: &'a crate::scoped_contracts::TargetRef, cols: u16, rows: u16) -> FakeRpc<'a, ()> {
+    fn resize<'a>(
+        &'a self,
+        target: &'a crate::scoped_contracts::TargetRef,
+        cols: u16,
+        rows: u16,
+    ) -> FakeRpc<'a, ()> {
         self.inner.resize(target, cols, rows)
     }
     fn stop<'a>(&'a self, target: &'a crate::scoped_contracts::TargetRef) -> FakeRpc<'a, ()> {
@@ -140,7 +235,10 @@ impl crate::terminal::remote::Transport for RetryHelper {
 struct RetryConnector(Arc<RetryHelper>);
 
 impl crate::terminal::remote::Connector for RetryConnector {
-    fn connect<'a>(&'a self, _: &'a crate::terminal::remote::RemoteSessionDescriptor) -> FakeRpc<'a, Arc<dyn crate::terminal::remote::Transport>> {
+    fn connect<'a>(
+        &'a self,
+        _: &'a crate::terminal::remote::RemoteSessionDescriptor,
+    ) -> FakeRpc<'a, Arc<dyn crate::terminal::remote::Transport>> {
         Box::pin(async move { Ok(self.0.clone() as Arc<dyn crate::terminal::remote::Transport>) })
     }
     fn delay(&self, _: u32) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
@@ -158,43 +256,105 @@ async fn ssh_retiring_connected_owner_survives_background_disconnect() {
     let (reads, receiver) = tokio::sync::mpsc::unbounded_channel();
     let (_, inner_reads) = tokio::sync::mpsc::unbounded_channel();
     let helper = Arc::new(RetryHelper {
-        inner: LiveFakeHelper { reads: tokio::sync::Mutex::new(inner_reads), written: tokio::sync::watch::channel(Vec::new()).0 },
+        inner: LiveFakeHelper {
+            reads: tokio::sync::Mutex::new(inner_reads),
+            written: tokio::sync::watch::channel(Vec::new()).0,
+        },
         reads: tokio::sync::Mutex::new(receiver),
     });
-    let terminals = Arc::new(TerminalService::with_remote_connector_for_test(Arc::new(RetryConnector(helper.clone()))));
-    let daemon = DaemonServer::new_with_terminal_service(Some(dir.path().join("config")), Some(dir.path().join("auth")), Some(terminals.clone()));
-    let descriptor = serde_json::from_value(handover_persistence_record("retiring-ssh", "retiring-target")["descriptor"].clone()).unwrap();
-    terminals.remote().live_import(crate::terminal::remote::RemoteExportState {
-        descriptor, generation: 1, pending_size: None, pid: None, bridge_transfer: None,
-    }, Some(helper as Arc<dyn Transport>)).unwrap();
+    let terminals = Arc::new(TerminalService::with_remote_connector_for_test(Arc::new(
+        RetryConnector(helper.clone()),
+    )));
+    let daemon = DaemonServer::new_with_terminal_service(
+        Some(dir.path().join("config")),
+        Some(dir.path().join("auth")),
+        Some(terminals.clone()),
+    );
+    let descriptor = serde_json::from_value(
+        handover_persistence_record("retiring-ssh", "retiring-target")["descriptor"].clone(),
+    )
+    .unwrap();
+    terminals
+        .remote()
+        .live_import(
+            crate::terminal::remote::RemoteExportState {
+                descriptor,
+                generation: 1,
+                pending_size: None,
+                pid: None,
+                bridge_transfer: None,
+            },
+            Some(helper as Arc<dyn Transport>),
+        )
+        .unwrap();
     let mut states = terminals.remote().subscribe("retiring-ssh").unwrap();
-    tokio::time::timeout(Duration::from_secs(5), states.wait_for(|d| d.state == S::Connected)).await.unwrap().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        states.wait_for(|d| d.state == S::Connected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(daemon.handover_manager.status(), HandoverStatus::Active);
-    assert_eq!(crate::daemon::handover::live_session_counts(&terminals), (0, 1, 0));
+    assert_eq!(
+        crate::daemon::handover::live_session_counts(&terminals),
+        (0, 1, 0)
+    );
     let (done, retired) = tokio::sync::watch::channel(false);
-    daemon.handover_manager.set_retirement_action(move || { done.send_replace(true); });
+    daemon.handover_manager.set_retirement_action(move || {
+        done.send_replace(true);
+    });
     let (reached, mut stages) = tokio::sync::mpsc::unbounded_channel();
     let barrier = Arc::new(crate::daemon::session_service::SettlementTestBarrier {
-        reached, proceed: tokio::sync::Semaphore::new(0),
+        reached,
+        proceed: tokio::sync::Semaphore::new(0),
     });
-    crate::daemon::session_service::SETTLEMENT_TEST_BARRIER.scope(barrier.clone(), async {
-        daemon.session_service.watch_remote_session("retiring-ssh").unwrap();
-    }).await;
-    let request = daemon.handover_manager.retain_request(terminals.clone()).unwrap();
-    assert_eq!(daemon.handover_manager.control_retire_when_idle(&terminals), 1);
+    crate::daemon::session_service::SETTLEMENT_TEST_BARRIER
+        .scope(barrier.clone(), async {
+            daemon
+                .session_service
+                .watch_remote_session("retiring-ssh")
+                .unwrap();
+        })
+        .await;
+    let request = daemon
+        .handover_manager
+        .retain_request(terminals.clone())
+        .unwrap();
+    assert_eq!(
+        daemon.handover_manager.control_retire_when_idle(&terminals),
+        1
+    );
     drop(request); // The response is complete before the background failure.
     assert_eq!(daemon.handover_manager.status(), HandoverStatus::Retiring);
     assert!(!daemon.handover_manager.retiring_signalled());
-    let owner = terminals.remote().take_recovery_owner_for_test("retiring-ssh").unwrap();
+    let owner = terminals
+        .remote()
+        .take_recovery_owner_for_test("retiring-ssh")
+        .unwrap();
 
     // When the reader fails in the background, wait until its watcher checked retirement.
-    reads.send(Err(crate::ssh::bridge::BridgeError::TargetNotFound)).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), states.wait_for(|d| d.state == S::Disconnected)).await.unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(5), owner).await.unwrap().unwrap();
+    reads
+        .send(Err(crate::ssh::bridge::BridgeError::TargetNotFound))
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        states.wait_for(|d| d.state == S::Disconnected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), owner)
+        .await
+        .unwrap()
+        .unwrap();
     settlement_stage(&mut stages, "disconnected_checked").await;
 
     // Then the recoverable controller remains Retiring without an exit signal.
-    assert!(!daemon.handover_manager.retiring_signalled(), "recoverable SSH owner must prevent retirement");
+    assert!(
+        !daemon.handover_manager.retiring_signalled(),
+        "recoverable SSH owner must prevent retirement"
+    );
     assert_eq!(daemon.handover_manager.status(), HandoverStatus::Retiring);
     assert!(!*retired.borrow());
     assert!(terminals.remote().contains("retiring-ssh"));
@@ -202,28 +362,72 @@ async fn ssh_retiring_connected_owner_survives_background_disconnect() {
     terminals.remote().close("retiring-ssh").await.unwrap();
 }
 
-async fn disconnected_predecessor_is_retained(kind: crate::terminal::remote::RemoteFailureKind, fail_before_commit: bool) {
+async fn disconnected_predecessor_is_retained(
+    kind: crate::terminal::remote::RemoteFailureKind,
+    fail_before_commit: bool,
+) {
     use crate::terminal::remote::{RemoteConnectionState as S, RemoteFailureKind as F, Transport};
     let dir = tempfile::tempdir().unwrap();
     let (reads, receiver) = tokio::sync::mpsc::unbounded_channel();
     let (_, inner_reads) = tokio::sync::mpsc::unbounded_channel();
     let helper = Arc::new(RetryHelper {
-        inner: LiveFakeHelper { reads: tokio::sync::Mutex::new(inner_reads), written: tokio::sync::watch::channel(Vec::new()).0 },
+        inner: LiveFakeHelper {
+            reads: tokio::sync::Mutex::new(inner_reads),
+            written: tokio::sync::watch::channel(Vec::new()).0,
+        },
         reads: tokio::sync::Mutex::new(receiver),
     });
-    let terminals = Arc::new(TerminalService::with_remote_connector_for_test(Arc::new(RetryConnector(helper.clone()))));
-    let daemon = DaemonServer::new_with_terminal_service(Some(dir.path().join("config")), Some(dir.path().join("auth")), Some(terminals.clone()));
-    let descriptor: crate::terminal::remote::RemoteSessionDescriptor = serde_json::from_value(handover_persistence_record("retryable-ssh", "original-target")["descriptor"].clone()).unwrap();
+    let terminals = Arc::new(TerminalService::with_remote_connector_for_test(Arc::new(
+        RetryConnector(helper.clone()),
+    )));
+    let daemon = DaemonServer::new_with_terminal_service(
+        Some(dir.path().join("config")),
+        Some(dir.path().join("auth")),
+        Some(terminals.clone()),
+    );
+    let descriptor: crate::terminal::remote::RemoteSessionDescriptor = serde_json::from_value(
+        handover_persistence_record("retryable-ssh", "original-target")["descriptor"].clone(),
+    )
+    .unwrap();
     let target = descriptor.target.clone();
-    terminals.remote().live_import(crate::terminal::remote::RemoteExportState {
-        descriptor, generation: 1, pending_size: None, pid: None, bridge_transfer: None,
-    }, Some(helper.clone() as Arc<dyn Transport>)).unwrap();
+    terminals
+        .remote()
+        .live_import(
+            crate::terminal::remote::RemoteExportState {
+                descriptor,
+                generation: 1,
+                pending_size: None,
+                pid: None,
+                bridge_transfer: None,
+            },
+            Some(helper.clone() as Arc<dyn Transport>),
+        )
+        .unwrap();
     let mut states = terminals.remote().subscribe("retryable-ssh").unwrap();
-    tokio::time::timeout(Duration::from_secs(5), states.wait_for(|d| d.state == S::Connected)).await.unwrap().unwrap();
-    let dead: crate::terminal::remote::RemoteSessionDescriptor = serde_json::from_value(handover_persistence_record("other-dead-ssh", "other-target")["descriptor"].clone()).unwrap();
-    terminals.remote().live_import(crate::terminal::remote::RemoteExportState {
-        descriptor: dead, generation: 1, pending_size: None, pid: None, bridge_transfer: None,
-    }, None).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        states.wait_for(|d| d.state == S::Connected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let dead: crate::terminal::remote::RemoteSessionDescriptor = serde_json::from_value(
+        handover_persistence_record("other-dead-ssh", "other-target")["descriptor"].clone(),
+    )
+    .unwrap();
+    terminals
+        .remote()
+        .live_import(
+            crate::terminal::remote::RemoteExportState {
+                descriptor: dead,
+                generation: 1,
+                pending_size: None,
+                pid: None,
+                bridge_transfer: None,
+            },
+            None,
+        )
+        .unwrap();
     {
         let dead = terminals.remote().entry_for_test("other-dead-ssh").unwrap();
         dead.state.lock().details.state = S::Expired;
@@ -232,47 +436,114 @@ async fn disconnected_predecessor_is_retained(kind: crate::terminal::remote::Rem
     let (_, mut dead_output) = terminals.output_hub().subscribe("other-dead-ssh").unwrap();
     let legacy = dir.path().join("legacy.sock");
     let _listener = UnixListener::bind(&legacy).unwrap();
-    daemon.handover_manager.force_prepared_for_test(legacy.clone());
+    daemon
+        .handover_manager
+        .force_prepared_for_test(legacy.clone());
     let (done, retired) = tokio::sync::watch::channel(false);
-    daemon.handover_manager.set_retirement_action(move || { done.send_replace(true); });
+    daemon.handover_manager.set_retirement_action(move || {
+        done.send_replace(true);
+    });
     let commit = || {
         let manager = daemon.handover_manager.clone();
         let terminals = terminals.clone();
         tokio::task::spawn_blocking(move || manager.commit_handover_v5(&terminals))
     };
-    if !fail_before_commit { commit().await.unwrap().unwrap(); }
-    let owner = terminals.remote().take_recovery_owner_for_test("retryable-ssh").unwrap();
+    if !fail_before_commit {
+        commit().await.unwrap().unwrap();
+    }
+    let owner = terminals
+        .remote()
+        .take_recovery_owner_for_test("retryable-ssh")
+        .unwrap();
     let failure = match kind {
         F::Missing => crate::ssh::bridge::BridgeError::TargetNotFound,
-        F::Authentication => crate::ssh::bridge::BridgeError::ProcessExited { code: Some(255), stderr: "Permission denied (publickey)".into() },
+        F::Authentication => crate::ssh::bridge::BridgeError::ProcessExited {
+            code: Some(255),
+            stderr: "Permission denied (publickey)".into(),
+        },
         F::Protocol => crate::ssh::bridge::BridgeError::Protocol("invalid response".into()),
         other => panic!("unexpected test failure kind: {other:?}"),
     };
     reads.send(Err(failure)).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), states.wait_for(|d| d.state == S::Disconnected)).await.unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(5), owner).await.unwrap().unwrap();
-    assert_eq!(terminals.remote().details("retryable-ssh").unwrap().failure.unwrap().kind, kind);
-    if fail_before_commit { commit().await.unwrap().unwrap(); }
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        states.wait_for(|d| d.state == S::Disconnected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), owner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        terminals
+            .remote()
+            .details("retryable-ssh")
+            .unwrap()
+            .failure
+            .unwrap()
+            .kind,
+        kind
+    );
+    if fail_before_commit {
+        commit().await.unwrap().unwrap();
+    }
     let mut events = daemon.remote_event_tx.subscribe();
-    daemon.session_service.watch_remote_session("retryable-ssh").unwrap();
+    daemon
+        .session_service
+        .watch_remote_session("retryable-ssh")
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let event = events.recv().await.unwrap();
-            if event.event == "terminal_remote_status" && event.payload["state"] == "disconnected" { break; }
+            if event.event == "terminal_remote_status" && event.payload["state"] == "disconnected" {
+                break;
+            }
         }
-    }).await.unwrap();
-    assert_eq!(daemon.handover_manager.status(), crate::daemon::handover::HandoverStatus::Draining);
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        daemon.handover_manager.status(),
+        crate::daemon::handover::HandoverStatus::Draining
+    );
     assert!(!*retired.borrow());
     assert!(legacy.exists());
     assert!(persisted_durable_ids(&daemon.remote_sessions_path).contains(&"retryable-ssh".into()));
-    daemon.session_service.watch_remote_session("other-dead-ssh").unwrap();
-    assert!(matches!(tokio::time::timeout(Duration::from_secs(5), dead_output.recv()).await.unwrap(), Err(tokio::sync::broadcast::error::RecvError::Closed)));
-    daemon.handover_manager.check_retirement_if_empty(&terminals);
-    assert_eq!(daemon.handover_manager.status(), crate::daemon::handover::HandoverStatus::Draining);
+    daemon
+        .session_service
+        .watch_remote_session("other-dead-ssh")
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), dead_output.recv())
+            .await
+            .unwrap(),
+        Err(tokio::sync::broadcast::error::RecvError::Closed)
+    ));
+    daemon
+        .handover_manager
+        .check_retirement_if_empty(&terminals);
+    assert_eq!(
+        daemon.handover_manager.status(),
+        crate::daemon::handover::HandoverStatus::Draining
+    );
     terminals.remote().retry("retryable-ssh").unwrap();
-    let recovered = tokio::time::timeout(Duration::from_secs(5), states.wait_for(|d| d.state == S::Connected && d.generation > 1)).await.unwrap().unwrap().clone();
+    let recovered = tokio::time::timeout(
+        Duration::from_secs(5),
+        states.wait_for(|d| d.state == S::Connected && d.generation > 1),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .clone();
     assert_eq!(recovered.descriptor.target, target);
-    terminals.remote().write("retryable-ssh", recovered.generation, b"recovered".to_vec()).unwrap().await.unwrap();
+    terminals
+        .remote()
+        .write("retryable-ssh", recovered.generation, b"recovered".to_vec())
+        .unwrap()
+        .await
+        .unwrap();
     assert_eq!(&*helper.inner.written.borrow(), b"recovered");
     assert!(!*retired.borrow());
     terminals.remote().close("retryable-ssh").await.unwrap();
@@ -280,65 +551,140 @@ async fn disconnected_predecessor_is_retained(kind: crate::terminal::remote::Rem
 
 #[tokio::test]
 async fn ssh_disconnected_missing_survives_watcher_checkpoint() {
-    disconnected_predecessor_is_retained(crate::terminal::remote::RemoteFailureKind::Missing, false).await;
+    disconnected_predecessor_is_retained(
+        crate::terminal::remote::RemoteFailureKind::Missing,
+        false,
+    )
+    .await;
 }
 #[tokio::test]
 async fn ssh_disconnected_authentication_survives_watcher_checkpoint() {
-    disconnected_predecessor_is_retained(crate::terminal::remote::RemoteFailureKind::Authentication, false).await;
+    disconnected_predecessor_is_retained(
+        crate::terminal::remote::RemoteFailureKind::Authentication,
+        false,
+    )
+    .await;
 }
 #[tokio::test]
 async fn ssh_disconnected_protocol_survives_watcher_checkpoint() {
-    disconnected_predecessor_is_retained(crate::terminal::remote::RemoteFailureKind::Protocol, false).await;
+    disconnected_predecessor_is_retained(
+        crate::terminal::remote::RemoteFailureKind::Protocol,
+        false,
+    )
+    .await;
 }
 #[tokio::test]
 async fn ssh_disconnected_missing_survives_handover_commit() {
-    disconnected_predecessor_is_retained(crate::terminal::remote::RemoteFailureKind::Missing, true).await;
+    disconnected_predecessor_is_retained(crate::terminal::remote::RemoteFailureKind::Missing, true)
+        .await;
 }
 #[tokio::test]
 async fn ssh_disconnected_authentication_survives_handover_commit() {
-    disconnected_predecessor_is_retained(crate::terminal::remote::RemoteFailureKind::Authentication, true).await;
+    disconnected_predecessor_is_retained(
+        crate::terminal::remote::RemoteFailureKind::Authentication,
+        true,
+    )
+    .await;
 }
 #[tokio::test]
 async fn ssh_disconnected_protocol_survives_handover_commit() {
-    disconnected_predecessor_is_retained(crate::terminal::remote::RemoteFailureKind::Protocol, true).await;
+    disconnected_predecessor_is_retained(
+        crate::terminal::remote::RemoteFailureKind::Protocol,
+        true,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn ssh_expired_session_settles_exited_and_preserves_agent_identity() {
     let dir = tempfile::tempdir().unwrap();
-    let daemon = DaemonServer::new_with_paths(Some(dir.path().join("config")), Some(dir.path().join("auth")));
-    let descriptor: crate::terminal::remote::RemoteSessionDescriptor = serde_json::from_value(handover_persistence_record("ended-ssh", "ended-target")["descriptor"].clone()).unwrap();
+    let daemon = DaemonServer::new_with_paths(
+        Some(dir.path().join("config")),
+        Some(dir.path().join("auth")),
+    );
+    let descriptor: crate::terminal::remote::RemoteSessionDescriptor = serde_json::from_value(
+        handover_persistence_record("ended-ssh", "ended-target")["descriptor"].clone(),
+    )
+    .unwrap();
     let target = descriptor.target.clone();
     let (reads_tx, reads_rx) = tokio::sync::mpsc::unbounded_channel();
     let (written, _) = tokio::sync::watch::channel(Vec::new());
-    let helper = Arc::new(LiveFakeHelper { reads: tokio::sync::Mutex::new(reads_rx), written });
-    daemon.terminal_service.remote().live_import(crate::terminal::remote::RemoteExportState {
-        descriptor, generation: 1, pending_size: None, pid: None, bridge_transfer: None,
-    }, Some(helper)).unwrap();
-    daemon.session_service.agent_states.publish_canonical(crate::daemon::agent_state::AgentState {
-        session_id: "ended-ssh".into(), state: "idle".into(), agent: Some("claude".into()),
-        provider_session: Some(serde_json::from_value(serde_json::json!({"key":"session_id","id":"conversation-original"})).unwrap()),
-        detail: None, origin: crate::daemon::protocol::AgentStateOrigin::Agent,
-        outcome: None,
-        kind: None,
+    let helper = Arc::new(LiveFakeHelper {
+        reads: tokio::sync::Mutex::new(reads_rx),
+        written,
     });
-    let before = daemon.session_service.agent_states.current("ended-ssh").unwrap();
+    daemon
+        .terminal_service
+        .remote()
+        .live_import(
+            crate::terminal::remote::RemoteExportState {
+                descriptor,
+                generation: 1,
+                pending_size: None,
+                pid: None,
+                bridge_transfer: None,
+            },
+            Some(helper),
+        )
+        .unwrap();
+    daemon
+        .session_service
+        .agent_states
+        .publish_canonical(crate::daemon::agent_state::AgentState {
+            session_id: "ended-ssh".into(),
+            state: "idle".into(),
+            agent: Some("claude".into()),
+            provider_session: Some(
+                serde_json::from_value(
+                    serde_json::json!({"key":"session_id","id":"conversation-original"}),
+                )
+                .unwrap(),
+            ),
+            detail: None,
+            origin: crate::daemon::protocol::AgentStateOrigin::Agent,
+            outcome: None,
+            kind: None,
+        });
+    let before = daemon
+        .session_service
+        .agent_states
+        .current("ended-ssh")
+        .unwrap();
     let startup = TerminalStartup::AgentResume {
-        agent_type: "claude".into(), provider_session: before.provider_session.clone().unwrap(),
+        agent_type: "claude".into(),
+        provider_session: before.provider_session.clone().unwrap(),
     };
-    daemon.session_service.reserve_provider_claim_for_test("ended-request", "ended-ssh", &startup).unwrap();
-    daemon.persist_remote_sessions_at(daemon.remote_sessions_path.clone()).await.unwrap();
+    daemon
+        .session_service
+        .reserve_provider_claim_for_test("ended-request", "ended-ssh", &startup)
+        .unwrap();
+    daemon
+        .persist_remote_sessions_at(daemon.remote_sessions_path.clone())
+        .await
+        .unwrap();
     let mut events = daemon.remote_event_tx.subscribe();
-    let (_, mut output) = daemon.terminal_service.output_hub().subscribe("ended-ssh").unwrap();
+    let (_, mut output) = daemon
+        .terminal_service
+        .output_hub()
+        .subscribe("ended-ssh")
+        .unwrap();
     let legacy = dir.path().join("legacy.sock");
     let _listener = UnixListener::bind(&legacy).unwrap();
     let (retired_tx, mut retired) = tokio::sync::watch::channel(false);
-    daemon.handover_manager.set_retirement_action(move || { retired_tx.send_replace(true); });
+    daemon.handover_manager.set_retirement_action(move || {
+        retired_tx.send_replace(true);
+    });
     daemon.handover_manager.force_prepared_for_test(legacy);
     let manager = daemon.handover_manager.clone();
     let terminals = daemon.terminal_service.clone();
-    tokio::task::spawn_blocking(move || manager.commit_handover_v5(&terminals)).await.unwrap().unwrap();
-    daemon.session_service.watch_remote_session("ended-ssh").unwrap();
+    tokio::task::spawn_blocking(move || manager.commit_handover_v5(&terminals))
+        .await
+        .unwrap()
+        .unwrap();
+    daemon
+        .session_service
+        .watch_remote_session("ended-ssh")
+        .unwrap();
     let mut read = ssh_fixture_output(&target, 0, b"");
     read.chunks.clear();
     read.exited = true;
@@ -346,68 +692,163 @@ async fn ssh_expired_session_settles_exited_and_preserves_agent_identity() {
     let exit = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let event = events.recv().await.unwrap();
-            if event.event == "terminal_lifecycle" { break event; }
+            if event.event == "terminal_lifecycle" {
+                break event;
+            }
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(exit.payload["state"], "exited");
-    assert!(exit.payload["reason"].as_str().is_some_and(|reason| !reason.is_empty()));
-    assert_eq!(daemon.session_service.agent_states.current("ended-ssh").unwrap(), before);
+    assert!(exit.payload["reason"]
+        .as_str()
+        .is_some_and(|reason| !reason.is_empty()));
+    assert_eq!(
+        daemon
+            .session_service
+            .agent_states
+            .current("ended-ssh")
+            .unwrap(),
+        before
+    );
     assert_eq!(daemon.session_service.provider_claim_len_for_test(), 0);
-    daemon.session_service.reserve_provider_claim_for_test("resume-request", "reopened-ssh", &startup).unwrap();
-    assert!(matches!(tokio::time::timeout(Duration::from_secs(5), output.recv()).await.unwrap(), Err(tokio::sync::broadcast::error::RecvError::Closed)));
-    tokio::time::timeout(Duration::from_secs(5), retired.wait_for(|done| *done)).await.unwrap().unwrap();
-    assert!(!daemon.terminal_service.list_sessions().contains(&"ended-ssh".into()));
+    daemon
+        .session_service
+        .reserve_provider_claim_for_test("resume-request", "reopened-ssh", &startup)
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap(),
+        Err(tokio::sync::broadcast::error::RecvError::Closed)
+    ));
+    tokio::time::timeout(Duration::from_secs(5), retired.wait_for(|done| *done))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!daemon
+        .terminal_service
+        .list_sessions()
+        .contains(&"ended-ssh".into()));
     assert!(persisted_durable_ids(&daemon.remote_sessions_path).is_empty());
-    assert_eq!(daemon.handover_manager.status(), crate::daemon::handover::HandoverStatus::Retired);
+    assert_eq!(
+        daemon.handover_manager.status(),
+        crate::daemon::handover::HandoverStatus::Retired
+    );
     println!("QA_EXPIRED_SETTLED session=ended-ssh state=exited identity=preserved");
 }
 
 #[tokio::test]
 async fn ssh_all_dead_predecessor_retires_but_connected_session_stays() {
     let dir = tempfile::tempdir().unwrap();
-    let daemon = Arc::new(DaemonServer::new_with_paths(Some(dir.path().join("config")), Some(dir.path().join("auth"))));
-    let descriptor = serde_json::from_value(handover_persistence_record("dead-ssh", "dead-target")["descriptor"].clone()).unwrap();
-    daemon.terminal_service.remote().live_import(crate::terminal::remote::RemoteExportState {
-        descriptor, generation: 1, pending_size: None, pid: None, bridge_transfer: None,
-    }, None).unwrap();
+    let daemon = Arc::new(DaemonServer::new_with_paths(
+        Some(dir.path().join("config")),
+        Some(dir.path().join("auth")),
+    ));
+    let descriptor = serde_json::from_value(
+        handover_persistence_record("dead-ssh", "dead-target")["descriptor"].clone(),
+    )
+    .unwrap();
+    daemon
+        .terminal_service
+        .remote()
+        .live_import(
+            crate::terminal::remote::RemoteExportState {
+                descriptor,
+                generation: 1,
+                pending_size: None,
+                pid: None,
+                bridge_transfer: None,
+            },
+            None,
+        )
+        .unwrap();
     let (retired_tx, mut retired) = tokio::sync::watch::channel(false);
-    daemon.handover_manager.set_retirement_action(move || { retired_tx.send_replace(true); });
+    daemon.handover_manager.set_retirement_action(move || {
+        retired_tx.send_replace(true);
+    });
     let legacy = dir.path().join("legacy.sock");
     let _listener = UnixListener::bind(&legacy).unwrap();
     daemon.handover_manager.force_prepared_for_test(legacy);
     let manager = daemon.handover_manager.clone();
     let terminals = daemon.terminal_service.clone();
-    tokio::task::spawn_blocking(move || manager.commit_handover_v5(&terminals)).await.unwrap().unwrap();
-    daemon.handover_manager.check_retirement_if_empty(&daemon.terminal_service);
-    assert_eq!(daemon.handover_manager.status(), crate::daemon::handover::HandoverStatus::Draining);
-    let entry = daemon.terminal_service.remote().entry_for_test("dead-ssh").unwrap();
+    tokio::task::spawn_blocking(move || manager.commit_handover_v5(&terminals))
+        .await
+        .unwrap()
+        .unwrap();
+    daemon
+        .handover_manager
+        .check_retirement_if_empty(&daemon.terminal_service);
+    assert_eq!(
+        daemon.handover_manager.status(),
+        crate::daemon::handover::HandoverStatus::Draining
+    );
+    let entry = daemon
+        .terminal_service
+        .remote()
+        .entry_for_test("dead-ssh")
+        .unwrap();
     entry.state.lock().details.state = crate::terminal::remote::RemoteConnectionState::Expired;
-    daemon.handover_manager.check_retirement_if_empty(&daemon.terminal_service);
-    assert_eq!(daemon.handover_manager.status(), crate::daemon::handover::HandoverStatus::Draining);
+    daemon
+        .handover_manager
+        .check_retirement_if_empty(&daemon.terminal_service);
+    assert_eq!(
+        daemon.handover_manager.status(),
+        crate::daemon::handover::HandoverStatus::Draining
+    );
     entry.notify_for_test();
-    daemon.session_service.watch_remote_session("dead-ssh").unwrap();
-    tokio::time::timeout(Duration::from_secs(5), retired.wait_for(|done| *done)).await.unwrap().unwrap();
-    assert_eq!(daemon.handover_manager.status(), crate::daemon::handover::HandoverStatus::Retired);
+    daemon
+        .session_service
+        .watch_remote_session("dead-ssh")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), retired.wait_for(|done| *done))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        daemon.handover_manager.status(),
+        crate::daemon::handover::HandoverStatus::Retired
+    );
     assert!(!daemon.terminal_service.remote().contains("dead-ssh"));
     println!("QA_DEAD_PREDECESSOR_RETIRED connected=retained dead=retired");
 }
 
 #[tokio::test]
 async fn ssh_handover_prunes_sessions_not_owned_by_reachable_predecessor() {
-    let legacy = FakeLegacyDaemon::start(serde_json::json!({"type":"listSessionsOk","epoch":1,"sessions":["live-ssh"]}));
+    let legacy = FakeLegacyDaemon::start(
+        serde_json::json!({"type":"listSessionsOk","epoch":1,"sessions":["live-ssh"]}),
+    );
     let path = legacy.socket_path.with_file_name("handover_routes.json");
-    crate::daemon::manifest::HandoverManifest { routes: vec![crate::daemon::manifest::HandoverRoute {
-        legacy_socket_path: legacy.socket_path.clone(), sessions: vec!["live-ssh".into(), "ghost-ssh".into()],
-    }] }.save_to_path(&path).unwrap();
+    crate::daemon::manifest::HandoverManifest {
+        routes: vec![crate::daemon::manifest::HandoverRoute {
+            legacy_socket_path: legacy.socket_path.clone(),
+            sessions: vec!["live-ssh".into(), "ghost-ssh".into()],
+        }],
+    }
+    .save_to_path(&path)
+    .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let daemon = DaemonServer::new_with_paths(Some(dir.path().join("config")), Some(dir.path().join("auth")));
+    let daemon = DaemonServer::new_with_paths(
+        Some(dir.path().join("config")),
+        Some(dir.path().join("auth")),
+    );
     let router = &daemon.session_router;
-    router.adopt_routes_from_manifest_at(path.clone()).await.unwrap();
+    router
+        .adopt_routes_from_manifest_at(path.clone())
+        .await
+        .unwrap();
     assert!(router.find_legacy_peer_for_session("live-ssh").is_some());
     assert!(router.find_legacy_peer_for_session("ghost-ssh").is_none());
     let manifest = crate::daemon::manifest::HandoverManifest::load_from_path(&path);
     assert_eq!(manifest.routes[0].sessions, vec!["live-ssh"]);
-    assert!(crate::remote::backend::RemoteSessionBackend::describe_session(router.as_ref(), "ghost-ssh").await.is_err());
+    assert!(
+        crate::remote::backend::RemoteSessionBackend::describe_session(
+            router.as_ref(),
+            "ghost-ssh"
+        )
+        .await
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -516,8 +957,14 @@ async fn ssh_agent_screen_is_readable_once_retention_evicts_the_gap_seam() {
     let dir = tempfile::tempdir().unwrap();
     // A lone pane's ceiling is the whole daemon budget, so the budget is pinned here: the output
     // below must really pass this session's retention, not a compiled-in constant.
-    let bounded_hub = Arc::new(TerminalOutputHub::for_daemon_with_budget(1024 * 1024, 256 * 1024));
-    let terminals = Arc::new(TerminalService::new(Arc::new(PtyManager::new()), bounded_hub));
+    let bounded_hub = Arc::new(TerminalOutputHub::for_daemon_with_budget(
+        1024 * 1024,
+        256 * 1024,
+    ));
+    let terminals = Arc::new(TerminalService::new(
+        Arc::new(PtyManager::new()),
+        bounded_hub,
+    ));
     let server = DaemonServer::new_with_terminal_service(
         Some(dir.path().join("config")),
         Some(dir.path().join("auth")),
@@ -528,7 +975,11 @@ async fn ssh_agent_screen_is_readable_once_retention_evicts_the_gap_seam() {
         "config":{"host":{"id":"host","label":"host","hostname":"127.0.0.1","port":1,"source":"manual","authMethod":"agent"},"environment":{"platform":"posix","executor":"sh","version":"test","home":"/tmp","temp":"/tmp","git":true},"helper":{"executable":"/helper","root":"/root"},"projectId":"ssh:abcd","projectPath":"/project","worktree":null,"agentIdentity":null},
         "clientRequestId":"inline-agent-request","remoteCursor":"0","cols":80,"rows":24
     })).unwrap();
-    server.terminal_service.remote().restore(descriptor).unwrap();
+    server
+        .terminal_service
+        .remote()
+        .restore(descriptor)
+        .unwrap();
     let hub = server.terminal_service.output_hub();
     hub.publish("inline-agent-pane", b"before the gap\r\n".to_vec());
     hub.publish_gap("inline-agent-pane").unwrap();
@@ -536,7 +987,9 @@ async fn ssh_agent_screen_is_readable_once_retention_evicts_the_gap_seam() {
     let read = || async {
         crate::remote::server::agent_control_service::handle(
             &server.remote_state,
-            crate::agent_control::AgentControlOp::Read { session_id: "inline-agent-pane".into() },
+            crate::agent_control::AgentControlOp::Read {
+                session_id: "inline-agent-pane".into(),
+            },
         )
         .await
         .expect("read")
@@ -567,13 +1020,20 @@ async fn ssh_agent_screen_is_readable_once_retention_evicts_the_gap_seam() {
 #[tokio::test]
 async fn ssh_full_attach_reports_a_gap_only_for_lost_history() {
     let dir = tempfile::tempdir().unwrap();
-    let server = DaemonServer::new_with_paths(Some(dir.path().join("config")), Some(dir.path().join("auth")));
+    let server = DaemonServer::new_with_paths(
+        Some(dir.path().join("config")),
+        Some(dir.path().join("auth")),
+    );
     let descriptor: crate::terminal::remote::RemoteSessionDescriptor = serde_json::from_value(serde_json::json!({
         "backendSessionId":"full-attach-pane", "target":{"hostId":"host","ownerId":"owner","epoch":"1","backendSessionId":"full-attach-target"},
         "config":{"host":{"id":"host","label":"host","hostname":"127.0.0.1","port":1,"source":"manual","authMethod":"agent"},"environment":{"platform":"posix","executor":"sh","version":"test","home":"/tmp","temp":"/tmp","git":true},"helper":{"executable":"/helper","root":"/root"},"projectId":"ssh:abcd","projectPath":"/project","worktree":null,"agentIdentity":null},
         "clientRequestId":"full-attach-request","remoteCursor":"0","cols":80,"rows":24
     })).unwrap();
-    server.terminal_service.remote().restore(descriptor).unwrap();
+    server
+        .terminal_service
+        .remote()
+        .restore(descriptor)
+        .unwrap();
     let server = Arc::new(server);
     let hub = server.terminal_service.output_hub();
     hub.publish("full-attach-pane", b"prompt> ".to_vec());
@@ -600,13 +1060,27 @@ async fn ssh_full_attach_reports_a_gap_only_for_lost_history() {
         }
     };
 
-    assert_eq!(attach_gap("null").await, None, "a whole history replayed in full is not a gap");
-    assert!(attach_gap("1").await.is_some(), "a delta request answered with a full replay is a gap");
+    assert_eq!(
+        attach_gap("null").await,
+        None,
+        "a whole history replayed in full is not a gap"
+    );
+    assert!(
+        attach_gap("1").await.is_some(),
+        "a delta request answered with a full replay is a gap"
+    );
     hub.publish_gap("full-attach-pane").unwrap();
     hub.publish("full-attach-pane", b"after the gap".to_vec());
-    assert!(attach_gap("null").await.is_some(), "history that lost output is a gap");
+    assert!(
+        attach_gap("null").await.is_some(),
+        "history that lost output is a gap"
+    );
     hub.publish("full-attach-pane", b"\x1b[2J\x1b[Hrepainted".to_vec());
-    assert_eq!(attach_gap("null").await, None, "a full-screen repaint makes the history whole again");
+    assert_eq!(
+        attach_gap("null").await,
+        None,
+        "a full-screen repaint makes the history whole again"
+    );
 }
 
 #[tokio::test]
@@ -728,7 +1202,10 @@ impl FakeLegacyDaemon {
         Self::start_with_inventory_hook(reply, Arc::new(|| {}))
     }
 
-    fn start_with_inventory_hook(reply: serde_json::Value, inventory_hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+    fn start_with_inventory_hook(
+        reply: serde_json::Value,
+        inventory_hook: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::Builder::new()
             .prefix("fx")
@@ -812,44 +1289,110 @@ async fn ssh_inventory_write_failure_keeps_peer_route_and_single_controller() {
             observed.store(true, Ordering::SeqCst);
         }),
     );
-    crate::daemon::manifest::HandoverManifest { routes: vec![crate::daemon::manifest::HandoverRoute {
-        legacy_socket_path: legacy.socket_path.clone(), sessions: vec!["live-ssh".into(), "stale-ssh".into()],
-    }] }.save_to_path(&path).unwrap();
+    crate::daemon::manifest::HandoverManifest {
+        routes: vec![crate::daemon::manifest::HandoverRoute {
+            legacy_socket_path: legacy.socket_path.clone(),
+            sessions: vec!["live-ssh".into(), "stale-ssh".into()],
+        }],
+    }
+    .save_to_path(&path)
+    .unwrap();
     let durable = dir.path().join("remote_sessions.json");
-    let owner = DaemonServer::new_with_paths(Some(dir.path().join("owner/config")), Some(dir.path().join("owner/auth")));
-    let descriptor = serde_json::from_value(handover_persistence_record("live-ssh", "live-target")["descriptor"].clone()).unwrap();
-    owner.terminal_service.remote().live_import(crate::terminal::remote::RemoteExportState {
-        descriptor, generation: 1, pending_size: None, pid: None, bridge_transfer: None,
-    }, None).unwrap();
-    owner.persist_remote_sessions_at(durable.clone()).await.unwrap();
-    let successor = DaemonServer::new_with_paths(Some(dir.path().join("successor/config")), Some(dir.path().join("successor/auth")));
+    let owner = DaemonServer::new_with_paths(
+        Some(dir.path().join("owner/config")),
+        Some(dir.path().join("owner/auth")),
+    );
+    let descriptor = serde_json::from_value(
+        handover_persistence_record("live-ssh", "live-target")["descriptor"].clone(),
+    )
+    .unwrap();
+    owner
+        .terminal_service
+        .remote()
+        .live_import(
+            crate::terminal::remote::RemoteExportState {
+                descriptor,
+                generation: 1,
+                pending_size: None,
+                pid: None,
+                bridge_transfer: None,
+            },
+            None,
+        )
+        .unwrap();
+    owner
+        .persist_remote_sessions_at(durable.clone())
+        .await
+        .unwrap();
+    let successor = DaemonServer::new_with_paths(
+        Some(dir.path().join("successor/config")),
+        Some(dir.path().join("successor/auth")),
+    );
 
-    successor.session_router.adopt_routes_from_manifest_at(path.clone()).await.unwrap();
+    successor
+        .session_router
+        .adopt_routes_from_manifest_at(path.clone())
+        .await
+        .unwrap();
     successor.restore_remote_sessions_at(durable).await.unwrap();
 
     assert!(injected.load(Ordering::SeqCst));
     assert!(path.with_extension("lock").is_dir());
-    let peer = successor.session_router.find_legacy_peer_for_session("live-ssh").expect("reachable inventory lost its peer");
+    let peer = successor
+        .session_router
+        .find_legacy_peer_for_session("live-ssh")
+        .expect("reachable inventory lost its peer");
     assert_eq!(peer.socket_path(), legacy.socket_path);
-    assert!(successor.session_router.find_legacy_peer_for_session("stale-ssh").is_none());
+    assert!(successor
+        .session_router
+        .find_legacy_peer_for_session("stale-ssh")
+        .is_none());
     let manifest = crate::daemon::manifest::HandoverManifest::load_from_path(&path);
-    assert!(manifest.routes.iter().any(|r| r.legacy_socket_path == legacy.socket_path && r.sessions.contains(&"live-ssh".into())));
+    assert!(manifest
+        .routes
+        .iter()
+        .any(|r| r.legacy_socket_path == legacy.socket_path
+            && r.sessions.contains(&"live-ssh".into())));
     assert!(owner.terminal_service.remote().contains("live-ssh"));
-    assert!(!successor.terminal_service.remote().contains("live-ssh"), "successor created a competing controller");
+    assert!(
+        !successor.terminal_service.remote().contains("live-ssh"),
+        "successor created a competing controller"
+    );
 }
 
 #[tokio::test]
 async fn ssh_inventory_order_only_change_does_not_persist() {
-    let legacy = FakeLegacyDaemon::start(serde_json::json!({"type":"listSessionsOk","epoch":1,"sessions":["second","first"]}));
+    let legacy = FakeLegacyDaemon::start(
+        serde_json::json!({"type":"listSessionsOk","epoch":1,"sessions":["second","first"]}),
+    );
     let path = legacy.socket_path.with_file_name("handover_routes.json");
-    crate::daemon::manifest::HandoverManifest { routes: vec![crate::daemon::manifest::HandoverRoute {
-        legacy_socket_path: legacy.socket_path.clone(), sessions: vec!["first".into(), "second".into()],
-    }] }.save_to_path(&path).unwrap();
+    crate::daemon::manifest::HandoverManifest {
+        routes: vec![crate::daemon::manifest::HandoverRoute {
+            legacy_socket_path: legacy.socket_path.clone(),
+            sessions: vec!["first".into(), "second".into()],
+        }],
+    }
+    .save_to_path(&path)
+    .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let daemon = DaemonServer::new_with_paths(Some(dir.path().join("config")), Some(dir.path().join("auth")));
-    daemon.session_router.adopt_routes_from_manifest_at(path.clone()).await.unwrap();
-    let peer = daemon.session_router.find_legacy_peer_for_session("first").unwrap();
-    let lock = std::fs::OpenOptions::new().read(true).write(true).open(path.with_extension("lock")).unwrap();
+    let daemon = DaemonServer::new_with_paths(
+        Some(dir.path().join("config")),
+        Some(dir.path().join("auth")),
+    );
+    daemon
+        .session_router
+        .adopt_routes_from_manifest_at(path.clone())
+        .await
+        .unwrap();
+    let peer = daemon
+        .session_router
+        .find_legacy_peer_for_session("first")
+        .unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))
+        .unwrap();
     lock.lock().unwrap();
 
     let inventory = tokio::time::timeout(Duration::from_secs(5), peer.list_sessions()).await;
@@ -882,7 +1425,10 @@ fn peer_remote_details_reply(session_id: &str) -> serde_json::Value {
     })
 }
 
-async fn request_response(server: &Arc<DaemonServer>, request: serde_json::Value) -> DaemonResponse {
+async fn request_response(
+    server: &Arc<DaemonServer>,
+    request: serde_json::Value,
+) -> DaemonResponse {
     let (client, stream) = tokio::io::duplex(32 * 1024);
     let serving = tokio::spawn(Arc::clone(server).handle_client(stream));
     let (read, mut write) = tokio::io::split(client);
@@ -967,9 +1513,19 @@ async fn ssh_handover_remote_details_fall_back_when_peer_lacks_session() {
             legacy_direct_ssh: false
         }
     ));
-    assert!(server.session_router.find_legacy_peer_for_session("ghost-session").is_none());
-    let again = request_response(&server, serde_json::json!({"type":"remoteSessionDetails","sessionId":"ghost-session"})).await;
-    assert!(matches!(again, DaemonResponse::RemoteSessionDetailsOk { details: None, .. }));
+    assert!(server
+        .session_router
+        .find_legacy_peer_for_session("ghost-session")
+        .is_none());
+    let again = request_response(
+        &server,
+        serde_json::json!({"type":"remoteSessionDetails","sessionId":"ghost-session"}),
+    )
+    .await;
+    assert!(matches!(
+        again,
+        DaemonResponse::RemoteSessionDetailsOk { details: None, .. }
+    ));
     assert_eq!(legacy.recorded().len(), 1);
 
     // An unreachable peer is not evidence of absence.
@@ -1004,22 +1560,37 @@ async fn local_pty_is_not_routed_to_stale_legacy_peer() {
         .pty_manager()
         .spawn(portable_pty::CommandBuilder::new("/bin/cat"), 80, 24)
         .expect("spawn a live pty session");
-    server.session_router.add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(
-        dir.path().join("gone.sock"),
-        vec![session_id.clone()],
-    )));
+    server
+        .session_router
+        .add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(
+            dir.path().join("gone.sock"),
+            vec![session_id.clone()],
+        )));
 
-    assert!(server.session_router.find_legacy_peer_for_session(&session_id).is_none());
+    assert!(server
+        .session_router
+        .find_legacy_peer_for_session(&session_id)
+        .is_none());
     let reply = request_response(
         &server,
         serde_json::json!({"type":"remoteSessionDetails","sessionId":session_id}),
     )
     .await;
     assert!(
-        matches!(reply, DaemonResponse::RemoteSessionDetailsOk { details: None, legacy_direct_ssh: false }),
+        matches!(
+            reply,
+            DaemonResponse::RemoteSessionDetailsOk {
+                details: None,
+                legacy_direct_ssh: false
+            }
+        ),
         "local pty must be classified locally, got {reply:?}"
     );
-    server.terminal_service.close_session(&session_id).await.unwrap();
+    server
+        .terminal_service
+        .close_session(&session_id)
+        .await
+        .unwrap();
 }
 
 /// Retry has to reach the daemon that owns the controller, and must stay local when this
@@ -1166,7 +1737,10 @@ async fn ssh_handover_persistence_keeps_predecessor_owned_records() {
     let durable_dir = dir.path().join("durable");
     std::fs::create_dir_all(&durable_dir).unwrap();
     let durable = durable_dir.join("remote_sessions.json");
-    let mut persisted = crate::session::PersistedWorkspaceSession { version: 3, ..Default::default() };
+    let mut persisted = crate::session::PersistedWorkspaceSession {
+        version: 3,
+        ..Default::default()
+    };
     persisted.extra.insert(
         "remoteSessions".into(),
         serde_json::json!([
@@ -1194,7 +1768,10 @@ async fn ssh_handover_persistence_keeps_predecessor_owned_records() {
     assert!(ids.contains(&"local-session".to_string()));
     // Additive checkpoints cannot infer closure: a record no runtime owns is
     // preserved until the targeted teardown removes it with positive evidence.
-    assert!(ids.contains(&"closed-session".to_string()), "additive checkpoints must not drop unknown records, got {ids:?}");
+    assert!(
+        ids.contains(&"closed-session".to_string()),
+        "additive checkpoints must not drop unknown records, got {ids:?}"
+    );
     crate::daemon::session_service::DaemonSessionService::remove_persisted_remote_record(
         durable.clone(),
         server.remote_persistence_lock.clone(),
@@ -1221,17 +1798,25 @@ async fn restored_terminal_remote_record_answers_expired_for_the_pane() {
     let durable_dir = dir.path().join("durable");
     std::fs::create_dir_all(&durable_dir).unwrap();
     let durable = durable_dir.join("remote_sessions.json");
-    let mut persisted = crate::session::PersistedWorkspaceSession { version: 3, ..Default::default() };
+    let mut persisted = crate::session::PersistedWorkspaceSession {
+        version: 3,
+        ..Default::default()
+    };
     let mut record = handover_persistence_record("rebooted-ssh", "rebooted-target");
     record["terminal"] = serde_json::json!(true);
-    persisted.extra.insert("remoteSessions".into(), serde_json::json!([record]));
+    persisted
+        .extra
+        .insert("remoteSessions".into(), serde_json::json!([record]));
     crate::session::save_session_to_path(&durable, &persisted).unwrap();
 
     let server = Arc::new(DaemonServer::new_with_paths(
         Some(dir.path().join("config")),
         Some(dir.path().join("auth")),
     ));
-    server.restore_remote_sessions_at(durable.clone()).await.unwrap();
+    server
+        .restore_remote_sessions_at(durable.clone())
+        .await
+        .unwrap();
     assert!(
         server.terminal_service.remote().list().is_empty(),
         "terminal evidence must never be restored as a live remote controller"
@@ -1242,15 +1827,28 @@ async fn restored_terminal_remote_record_answers_expired_for_the_pane() {
         serde_json::json!({"type":"remoteSessionDetails","sessionId":"rebooted-ssh"}),
     )
     .await;
-    let DaemonResponse::RemoteSessionDetailsOk { details, legacy_direct_ssh } = reply else {
+    let DaemonResponse::RemoteSessionDetailsOk {
+        details,
+        legacy_direct_ssh,
+    } = reply
+    else {
         panic!("expected remoteSessionDetailsOk, got {reply:?}");
     };
-    assert!(!legacy_direct_ssh, "a settled remote session must not degrade into legacy direct SSH");
+    assert!(
+        !legacy_direct_ssh,
+        "a settled remote session must not degrade into legacy direct SSH"
+    );
     let details = details.expect("the pane's retained id must stay answerable after restart");
     assert_eq!(details.descriptor.backend_session_id, "rebooted-ssh");
-    assert_eq!(details.state, crate::terminal::remote::RemoteConnectionState::Expired);
     assert_eq!(
-        details.failure.expect("expired must carry the exit evidence").kind,
+        details.state,
+        crate::terminal::remote::RemoteConnectionState::Expired
+    );
+    assert_eq!(
+        details
+            .failure
+            .expect("expired must carry the exit evidence")
+            .kind,
         crate::terminal::remote::RemoteFailureKind::Expired
     );
     assert!(
@@ -1265,9 +1863,7 @@ type FakeRpc<'a, T> = std::pin::Pin<
 
 /// A live fake remote helper: reads are fed by the test, writes are recorded.
 struct LiveFakeHelper {
-    reads: tokio::sync::Mutex<
-        tokio::sync::mpsc::UnboundedReceiver<crate::ssh::bridge::ReadResult>,
-    >,
+    reads: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<crate::ssh::bridge::ReadResult>>,
     written: tokio::sync::watch::Sender<Vec<u8>>,
 }
 
@@ -1311,7 +1907,12 @@ impl crate::terminal::remote::Transport for LiveFakeHelper {
             Ok(())
         })
     }
-    fn resize<'a>(&'a self, _: &'a crate::scoped_contracts::TargetRef, _: u16, _: u16) -> FakeRpc<'a, ()> {
+    fn resize<'a>(
+        &'a self,
+        _: &'a crate::scoped_contracts::TargetRef,
+        _: u16,
+        _: u16,
+    ) -> FakeRpc<'a, ()> {
         Box::pin(async move { Ok(()) })
     }
     fn stop<'a>(&'a self, _: &'a crate::scoped_contracts::TargetRef) -> FakeRpc<'a, ()> {
@@ -1352,7 +1953,8 @@ fn ssh_fixture_output(
 /// output continues on the predecessor, and the predecessor retires only after the session
 /// closes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ssh_session_stays_with_the_committed_predecessor_and_the_successor_restores_no_controller() {
+async fn ssh_session_stays_with_the_committed_predecessor_and_the_successor_restores_no_controller()
+{
     let dir = tempfile::tempdir().unwrap();
     // dir stands in for the daemon runtime directory that holds the legacy handover sockets;
     // LegacyPeer only connects to a socket in a 0700 directory (validate_runtime_socket_path).
@@ -1396,12 +1998,17 @@ async fn ssh_session_stays_with_the_committed_predecessor_and_the_successor_rest
         .expect("the SSH fixture session has an output hub entry");
     let durable = dir.path().join("remote_sessions.json");
     // TransferSessions persists the remote snapshot before anything moves.
-    predecessor.persist_remote_sessions_at(durable.clone()).await.unwrap();
+    predecessor
+        .persist_remote_sessions_at(durable.clone())
+        .await
+        .unwrap();
 
     let legacy = dir.path().join("legacy-ssh.sock");
     Arc::clone(&predecessor)
         .serve_legacy_handover_socket(tokio::net::UnixListener::bind(&legacy).unwrap());
-    predecessor.handover_manager.force_prepared_for_test(legacy.clone());
+    predecessor
+        .handover_manager
+        .force_prepared_for_test(legacy.clone());
     let (retired_tx, mut retired) = tokio::sync::watch::channel(false);
     predecessor.handover_manager.set_retirement_action(move || {
         retired_tx.send_replace(true);
@@ -1418,10 +2025,9 @@ async fn ssh_session_stays_with_the_committed_predecessor_and_the_successor_rest
     );
     let routes = dir.path().join("handover_routes.json");
     let manifest = crate::daemon::manifest::HandoverManifest::load_from_path(&routes);
-    assert!(manifest
-        .routes
-        .iter()
-        .any(|r| r.legacy_socket_path == legacy && r.sessions.contains(&"retained-ssh".to_string())));
+    assert!(manifest.routes.iter().any(
+        |r| r.legacy_socket_path == legacy && r.sessions.contains(&"retained-ssh".to_string())
+    ));
 
     let successor = Arc::new(DaemonServer::new_with_paths(
         Some(dir.path().join("succ/config")),
@@ -1432,7 +2038,10 @@ async fn ssh_session_stays_with_the_committed_predecessor_and_the_successor_rest
         .adopt_routes_from_manifest_at(routes)
         .await
         .unwrap();
-    successor.restore_remote_sessions_at(durable.clone()).await.unwrap();
+    successor
+        .restore_remote_sessions_at(durable.clone())
+        .await
+        .unwrap();
     assert!(
         successor.terminal_service.remote().list().is_empty(),
         "the successor created an SSH controller for a retained session"
@@ -1450,8 +2059,15 @@ async fn ssh_session_stays_with_the_committed_predecessor_and_the_successor_rest
     };
     let details = details.expect("the predecessor still owns the retained SSH session");
     assert_eq!(details.descriptor.backend_session_id, "retained-ssh");
-    assert_eq!(details.pid.map(|pid| pid.0), Some(SSH_FIXTURE_REMOTE_PID), "remote_pid changed");
-    assert!(predecessor.terminal_service.remote().contains("retained-ssh"));
+    assert_eq!(
+        details.pid.map(|pid| pid.0),
+        Some(SSH_FIXTURE_REMOTE_PID),
+        "remote_pid changed"
+    );
+    assert!(predecessor
+        .terminal_service
+        .remote()
+        .contains("retained-ssh"));
 
     // Input through the successor's request path is accepted by the predecessor's helper.
     let reply = request_response(
@@ -1464,14 +2080,22 @@ async fn ssh_session_stays_with_the_committed_predecessor_and_the_successor_rest
         .unwrap(),
     )
     .await;
-    assert!(matches!(reply, DaemonResponse::WriteOk), "routed SSH write: {reply:?}");
-    tokio::time::timeout(Duration::from_secs(10), written.wait_for(|all| all.ends_with(b"todo8-ssh-input\n")))
-        .await
-        .expect("input never reached the SSH helper")
-        .unwrap();
+    assert!(
+        matches!(reply, DaemonResponse::WriteOk),
+        "routed SSH write: {reply:?}"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        written.wait_for(|all| all.ends_with(b"todo8-ssh-input\n")),
+    )
+    .await
+    .expect("input never reached the SSH helper")
+    .unwrap();
 
     // Output continues on the predecessor after the commit.
-    reads_tx.send(ssh_fixture_output(&target, 1, b"todo8-ssh-output")).unwrap();
+    reads_tx
+        .send(ssh_fixture_output(&target, 1, b"todo8-ssh-output"))
+        .unwrap();
     let chunk = tokio::time::timeout(Duration::from_secs(10), output.recv())
         .await
         .expect("output never continued after the commit")
@@ -1481,7 +2105,9 @@ async fn ssh_session_stays_with_the_committed_predecessor_and_the_successor_rest
     // Chained upgrade B -> C while A's SSH session is open: B owns nothing, commits, retires;
     // its route is never written and A's route is untouched, so C routes to A directly.
     let legacy_b = dir.path().join("legacy-b.sock");
-    successor.handover_manager.force_prepared_for_test(legacy_b.clone());
+    successor
+        .handover_manager
+        .force_prepared_for_test(legacy_b.clone());
     let (b_retired_tx, mut b_retired) = tokio::sync::watch::channel(false);
     successor.handover_manager.set_retirement_action(move || {
         b_retired_tx.send_replace(true);
@@ -1500,20 +2126,42 @@ async fn ssh_session_stays_with_the_committed_predecessor_and_the_successor_rest
         .unwrap();
     let routes_path = dir.path().join("handover_routes.json");
     let manifest = crate::daemon::manifest::HandoverManifest::load_from_path(&routes_path);
-    assert!(manifest.routes.iter().all(|r| r.legacy_socket_path != legacy_b), "B wrote a route");
-    assert!(manifest.routes.iter().any(|r| r.legacy_socket_path == legacy), "A's route was disturbed");
+    assert!(
+        manifest
+            .routes
+            .iter()
+            .all(|r| r.legacy_socket_path != legacy_b),
+        "B wrote a route"
+    );
+    assert!(
+        manifest
+            .routes
+            .iter()
+            .any(|r| r.legacy_socket_path == legacy),
+        "A's route was disturbed"
+    );
     let c = Arc::new(DaemonServer::new_with_paths(
         Some(dir.path().join("c/config")),
         Some(dir.path().join("c/auth")),
     ));
-    c.session_router.adopt_routes_from_manifest_at(routes_path.clone()).await.unwrap();
+    c.session_router
+        .adopt_routes_from_manifest_at(routes_path.clone())
+        .await
+        .unwrap();
     c.restore_remote_sessions_at(durable.clone()).await.unwrap();
-    assert!(c.terminal_service.remote().list().is_empty(), "C created an SSH controller");
+    assert!(
+        c.terminal_service.remote().list().is_empty(),
+        "C created an SSH controller"
+    );
     let peer = c
         .session_router
         .find_legacy_peer_for_session("retained-ssh")
         .expect("C routes A's SSH session");
-    assert_eq!(peer.socket_path(), legacy.as_path(), "C must talk to A directly");
+    assert_eq!(
+        peer.socket_path(),
+        legacy.as_path(),
+        "C must talk to A directly"
+    );
     let reply = request_response(
         &c,
         serde_json::to_value(DaemonRequest::RemoteWrite {
@@ -1524,15 +2172,29 @@ async fn ssh_session_stays_with_the_committed_predecessor_and_the_successor_rest
         .unwrap(),
     )
     .await;
-    assert!(matches!(reply, DaemonResponse::WriteOk), "chained SSH write: {reply:?}");
-    tokio::time::timeout(Duration::from_secs(10), written.wait_for(|all| all.ends_with(b"todo8-chained\n")))
-        .await
-        .expect("chained input never reached the SSH helper")
-        .unwrap();
+    assert!(
+        matches!(reply, DaemonResponse::WriteOk),
+        "chained SSH write: {reply:?}"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        written.wait_for(|all| all.ends_with(b"todo8-chained\n")),
+    )
+    .await
+    .expect("chained input never reached the SSH helper")
+    .unwrap();
 
     // The predecessor stays until its retained session closes, then retires.
-    assert!(!*retired.borrow(), "the predecessor retired while its SSH session was open");
-    predecessor.terminal_service.remote().close("retained-ssh").await.unwrap();
+    assert!(
+        !*retired.borrow(),
+        "the predecessor retired while its SSH session was open"
+    );
+    predecessor
+        .terminal_service
+        .remote()
+        .close("retained-ssh")
+        .await
+        .unwrap();
     predecessor
         .handover_manager
         .check_retirement_if_empty(&predecessor.terminal_service);
@@ -1541,7 +2203,13 @@ async fn ssh_session_stays_with_the_committed_predecessor_and_the_successor_rest
         .expect("the predecessor never retired after its last session closed")
         .unwrap();
     let manifest = crate::daemon::manifest::HandoverManifest::load_from_path(&routes_path);
-    assert!(manifest.routes.iter().all(|r| r.legacy_socket_path != legacy), "A's route outlived A");
+    assert!(
+        manifest
+            .routes
+            .iter()
+            .all(|r| r.legacy_socket_path != legacy),
+        "A's route outlived A"
+    );
 }
 
 fn retained_agent_state(value: &str) -> crate::daemon::agent_state::AgentState {
@@ -1563,7 +2231,11 @@ async fn next_agent_state_frame<R: tokio::io::AsyncBufRead + Unpin>(
 ) -> serde_json::Value {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let line = lines.next_line().await.unwrap().expect("attach stream closed");
+            let line = lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("attach stream closed");
             let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
             if frame["type"] == "agentState" {
                 return frame;
@@ -1615,7 +2287,9 @@ async fn retained_ssh_agent_state_changes_reach_clients_attached_through_the_suc
     let legacy = dir.path().join("legacy-agent.sock");
     Arc::clone(&predecessor)
         .serve_legacy_handover_socket(tokio::net::UnixListener::bind(&legacy).unwrap());
-    predecessor.handover_manager.force_prepared_for_test(legacy.clone());
+    predecessor
+        .handover_manager
+        .force_prepared_for_test(legacy.clone());
     predecessor.handover_manager.set_retirement_action(|| {});
     let manager = Arc::clone(&predecessor.handover_manager);
     let service = Arc::clone(&predecessor.terminal_service);
@@ -1633,10 +2307,15 @@ async fn retained_ssh_agent_state_changes_reach_clients_attached_through_the_suc
         .adopt_routes_from_manifest_at(dir.path().join("handover_routes.json"))
         .await
         .unwrap();
-    assert!(successor.session_router.find_legacy_peer_for_session("retained-ssh").is_some());
+    assert!(successor
+        .session_router
+        .find_legacy_peer_for_session("retained-ssh")
+        .is_some());
 
     // The agent was idle when the GUI attached through the new daemon.
-    predecessor.agent_states.publish_canonical(retained_agent_state("idle"));
+    predecessor
+        .agent_states
+        .publish_canonical(retained_agent_state("idle"));
     let (client, stream) = tokio::io::duplex(64 * 1024);
     let serving = tokio::spawn(Arc::clone(&successor).handle_client(stream));
     let (read, mut write) = tokio::io::split(client);
@@ -1652,23 +2331,42 @@ async fn retained_ssh_agent_state_changes_reach_clients_attached_through_the_suc
     write.write_all(&attach).await.unwrap();
     let baseline = next_agent_state_frame(&mut lines).await;
     assert_eq!(baseline["state"], "idle");
-    assert_eq!(baseline["isSnapshot"], true, "the predecessor's state on attach is a quiet baseline");
+    assert_eq!(
+        baseline["isSnapshot"], true,
+        "the predecessor's state on attach is a quiet baseline"
+    );
 
     // Every later turn of the remote agent is reported to the predecessor only.
     for value in ["working", "blocked", "idle"] {
-        predecessor.agent_states.publish_canonical(retained_agent_state(value));
+        predecessor
+            .agent_states
+            .publish_canonical(retained_agent_state(value));
         let frame = next_agent_state_frame(&mut lines).await;
-        assert_eq!(frame["state"], value, "the attached client missed a live state change");
-        assert_ne!(frame["isSnapshot"], true, "a live change must not be delivered as a quiet snapshot");
         assert_eq!(
-            successor.agent_states.current("retained-ssh").map(|state| state.state),
+            frame["state"], value,
+            "the attached client missed a live state change"
+        );
+        assert_ne!(
+            frame["isSnapshot"], true,
+            "a live change must not be delivered as a quiet snapshot"
+        );
+        assert_eq!(
+            successor
+                .agent_states
+                .current("retained-ssh")
+                .map(|state| state.state),
             Some(value.to_string()),
         );
     }
 
     drop(write);
     serving.abort();
-    predecessor.terminal_service.remote().close("retained-ssh").await.unwrap();
+    predecessor
+        .terminal_service
+        .remote()
+        .close("retained-ssh")
+        .await
+        .unwrap();
 }
 
 /// A failed durable-snapshot read must abort the checkpoint without overwriting
@@ -1687,7 +2385,11 @@ async fn ssh_handover_persistence_read_failure_preserves_snapshot() {
         handover_persistence_record("local-session", "local-target")["descriptor"].clone(),
     )
     .unwrap();
-    server.terminal_service.remote().restore(descriptor).unwrap();
+    server
+        .terminal_service
+        .remote()
+        .restore(descriptor)
+        .unwrap();
 
     let result = server.persist_remote_sessions_at(durable.clone()).await;
 
@@ -1713,7 +2415,10 @@ async fn ssh_handover_predecessor_retire_keeps_successor_records() {
         Some(dir.path().join("auth")),
     );
     let durable = dir.path().join("remote_sessions.json");
-    let mut persisted = crate::session::PersistedWorkspaceSession { version: 3, ..Default::default() };
+    let mut persisted = crate::session::PersistedWorkspaceSession {
+        version: 3,
+        ..Default::default()
+    };
     persisted.extra.insert(
         "remoteSessions".into(),
         serde_json::json!([
@@ -1856,7 +2561,9 @@ async fn test_transfer_sessions_excludes_remote_sessions_from_handover() {
         .contains(&remote_id.to_string()));
 
     // TransferSessions is only served while a handover is prepared.
-    server.handover_manager.force_prepared_for_test(dir.path().join("legacy.sock"));
+    server
+        .handover_manager
+        .force_prepared_for_test(dir.path().join("legacy.sock"));
     let handover_path = dir.path().join("test_handover.sock");
     let listener = crate::daemon::handover_socket::HandoverSocketListener::bind(&handover_path)
         .expect("handover socket bind must succeed");
@@ -1924,7 +2631,10 @@ async fn test_transfer_sessions_excludes_remote_sessions_from_handover() {
 /// every line the client received after `attachOk`, once the relay ended.
 async fn legacy_status_dedup_relay(frames: Vec<String>) -> Vec<serde_json::Value> {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::Builder::new().prefix("fx").tempdir_in("/tmp").unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("fx")
+        .tempdir_in("/tmp")
+        .unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.path().join("daemon.sock");
     let listener = UnixListener::bind(&path).unwrap();
@@ -1932,8 +2642,16 @@ async fn legacy_status_dedup_relay(frames: Vec<String>) -> Vec<serde_json::Value
         let (stream, _) = listener.accept().await.unwrap();
         let (read, mut write) = stream.into_split();
         let mut lines = BufReader::new(read).lines();
-        assert!(lines.next_line().await.unwrap().unwrap().contains("handshake"));
-        write.write_all(b"{\"type\":\"handshakeOk\",\"version\":3,\"pid\":1,\"epoch\":1}\n").await.unwrap();
+        assert!(lines
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("handshake"));
+        write
+            .write_all(b"{\"type\":\"handshakeOk\",\"version\":3,\"pid\":1,\"epoch\":1}\n")
+            .await
+            .unwrap();
         assert!(lines.next_line().await.unwrap().unwrap().contains("attach"));
         write.write_all(b"{\"type\":\"attachOk\",\"epoch\":1,\"sessionId\":\"s\",\"startSequence\":null,\"endSequence\":null,\"gap\":null,\"history\":\"\"}\n").await.unwrap();
         for frame in frames {
@@ -1951,24 +2669,48 @@ async fn legacy_status_dedup_relay(frames: Vec<String>) -> Vec<serde_json::Value
     // Kept open for the whole relay: closing it would read as a client disconnect.
     let (_client_input, mut relay_reader) = tokio::io::duplex(64);
     let relay = tokio::spawn(async move {
-        peer.attach_and_stream("s", None, &mut relay_writer, &mut relay_reader, agent_states, agent_hub).await
+        peer.attach_and_stream(
+            "s",
+            None,
+            &mut relay_writer,
+            &mut relay_reader,
+            agent_states,
+            agent_hub,
+        )
+        .await
     });
     let mut received = Vec::new();
     let mut lines = BufReader::new(client_side).lines();
     tokio::time::timeout(Duration::from_secs(10), async {
-        assert!(lines.next_line().await.unwrap().unwrap().contains("attachOk"));
+        assert!(lines
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("attachOk"));
         while let Some(line) = lines.next_line().await.unwrap() {
             received.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
         }
     })
     .await
     .expect("the relay must end after the predecessor's exit frame");
-    tokio::time::timeout(Duration::from_secs(5), relay).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), relay)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     legacy.abort();
     received
 }
 
-fn legacy_status_frame(state: &str, generation: u64, failure: serde_json::Value, replay_gap: serde_json::Value, host: &str, cursor: u64) -> String {
+fn legacy_status_frame(
+    state: &str,
+    generation: u64,
+    failure: serde_json::Value,
+    replay_gap: serde_json::Value,
+    host: &str,
+    cursor: u64,
+) -> String {
     serde_json::json!({
         "type": "remoteStatus", "sessionId": "s", "state": state, "generation": generation,
         "failure": failure, "replayGap": replay_gap,
@@ -1978,7 +2720,8 @@ fn legacy_status_frame(state: &str, generation: u64, failure: serde_json::Value,
 }
 
 fn legacy_output_frame(sequence: u64) -> String {
-    serde_json::json!({"type":"output","sessionId":"s","sequence":sequence,"data":"eA=="}).to_string()
+    serde_json::json!({"type":"output","sessionId":"s","sequence":sequence,"data":"eA=="})
+        .to_string()
 }
 
 const LEGACY_EXIT_FRAME: &str = "{\"type\":\"exit\",\"sessionId\":\"s\",\"exitCode\":0}";
@@ -1987,20 +2730,46 @@ const LEGACY_EXIT_FRAME: &str = "{\"type\":\"exit\",\"sessionId\":\"s\",\"exitCo
 async fn legacy_status_dedup_forwards_one_of_a_thousand_identical_statuses_and_every_output() {
     let mut frames = Vec::new();
     for sequence in 1..=1000 {
-        frames.push(legacy_status_frame("connected", 1, serde_json::Value::Null, serde_json::Value::Null, "host", 0));
+        frames.push(legacy_status_frame(
+            "connected",
+            1,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            "host",
+            0,
+        ));
         frames.push(legacy_output_frame(sequence));
     }
     frames.push(LEGACY_EXIT_FRAME.to_string());
     let received = legacy_status_dedup_relay(frames).await;
-    let statuses: Vec<_> = received.iter().filter(|frame| frame["type"] == "remoteStatus").collect();
-    assert_eq!(statuses.len(), 1, "identical statuses must collapse to the first");
-    assert_eq!(received[0]["type"], "remoteStatus", "the first status is forwarded before any later frame");
-    let sequences: Vec<u64> = received.iter()
+    let statuses: Vec<_> = received
+        .iter()
+        .filter(|frame| frame["type"] == "remoteStatus")
+        .collect();
+    assert_eq!(
+        statuses.len(),
+        1,
+        "identical statuses must collapse to the first"
+    );
+    assert_eq!(
+        received[0]["type"], "remoteStatus",
+        "the first status is forwarded before any later frame"
+    );
+    let sequences: Vec<u64> = received
+        .iter()
         .filter(|frame| frame["type"] == "output")
         .map(|frame| frame["sequence"].as_u64().unwrap())
         .collect();
-    assert_eq!(sequences, (1..=1000).collect::<Vec<_>>(), "every output arrives, in order");
-    assert_eq!(received.last().unwrap()["type"], "exit", "exit is forwarded last");
+    assert_eq!(
+        sequences,
+        (1..=1000).collect::<Vec<_>>(),
+        "every output arrives, in order"
+    );
+    assert_eq!(
+        received.last().unwrap()["type"],
+        "exit",
+        "exit is forwarded last"
+    );
     assert_eq!(received.len(), 1002);
 }
 
@@ -2011,16 +2780,67 @@ async fn legacy_status_dedup_forwards_each_real_change_once_and_ignores_the_curs
     let gap = json!({"requestedAfterCursor":"1","availableFromCursor":"9"});
     let statuses = [
         // (frame, forwarded)
-        (legacy_status_frame("connected", 1, Null, Null, "host", 0), true),
-        (legacy_status_frame("connected", 1, Null, Null, "host", 0), false),
-        (legacy_status_frame("connected", 1, Null, Null, "host", 4096), false),
-        (legacy_status_frame("reconnecting", 1, Null, Null, "host", 4096), true),
-        (legacy_status_frame("reconnecting", 2, Null, Null, "host", 4096), true),
-        (legacy_status_frame("reconnecting", 2, failure.clone(), Null, "host", 4096), true),
-        (legacy_status_frame("reconnecting", 2, failure.clone(), gap.clone(), "host", 4096), true),
-        (legacy_status_frame("reconnecting", 2, failure.clone(), gap.clone(), "other-host", 4096), true),
-        (legacy_status_frame("reconnecting", 2, failure.clone(), gap.clone(), "other-host", 8192), false),
-        (legacy_status_frame("reconnecting", 2, failure, gap, "other-host", 8192), false),
+        (
+            legacy_status_frame("connected", 1, Null, Null, "host", 0),
+            true,
+        ),
+        (
+            legacy_status_frame("connected", 1, Null, Null, "host", 0),
+            false,
+        ),
+        (
+            legacy_status_frame("connected", 1, Null, Null, "host", 4096),
+            false,
+        ),
+        (
+            legacy_status_frame("reconnecting", 1, Null, Null, "host", 4096),
+            true,
+        ),
+        (
+            legacy_status_frame("reconnecting", 2, Null, Null, "host", 4096),
+            true,
+        ),
+        (
+            legacy_status_frame("reconnecting", 2, failure.clone(), Null, "host", 4096),
+            true,
+        ),
+        (
+            legacy_status_frame(
+                "reconnecting",
+                2,
+                failure.clone(),
+                gap.clone(),
+                "host",
+                4096,
+            ),
+            true,
+        ),
+        (
+            legacy_status_frame(
+                "reconnecting",
+                2,
+                failure.clone(),
+                gap.clone(),
+                "other-host",
+                4096,
+            ),
+            true,
+        ),
+        (
+            legacy_status_frame(
+                "reconnecting",
+                2,
+                failure.clone(),
+                gap.clone(),
+                "other-host",
+                8192,
+            ),
+            false,
+        ),
+        (
+            legacy_status_frame("reconnecting", 2, failure, gap, "other-host", 8192),
+            false,
+        ),
     ];
     let mut frames = Vec::new();
     let mut expected = Vec::new();
@@ -2043,35 +2863,66 @@ async fn legacy_status_dedup_forwards_each_real_change_once_and_ignores_the_curs
 async fn legacy_status_dedup_watch_loop_sends_no_event_for_cursor_only_updates() {
     use crate::terminal::remote::RemoteConnectionState as S;
     let dir = tempfile::tempdir().unwrap();
-    let daemon = DaemonServer::new_with_paths(Some(dir.path().join("config")), Some(dir.path().join("auth")));
-    let descriptor = serde_json::from_value(handover_persistence_record("cursor-ssh", "cursor-target")["descriptor"].clone()).unwrap();
-    daemon.terminal_service.remote().live_import(crate::terminal::remote::RemoteExportState {
-        descriptor, generation: 1, pending_size: None, pid: None, bridge_transfer: None,
-    }, None).unwrap();
-    let entry = daemon.terminal_service.remote().entry_for_test("cursor-ssh").unwrap();
+    let daemon = DaemonServer::new_with_paths(
+        Some(dir.path().join("config")),
+        Some(dir.path().join("auth")),
+    );
+    let descriptor = serde_json::from_value(
+        handover_persistence_record("cursor-ssh", "cursor-target")["descriptor"].clone(),
+    )
+    .unwrap();
+    daemon
+        .terminal_service
+        .remote()
+        .live_import(
+            crate::terminal::remote::RemoteExportState {
+                descriptor,
+                generation: 1,
+                pending_size: None,
+                pid: None,
+                bridge_transfer: None,
+            },
+            None,
+        )
+        .unwrap();
+    let entry = daemon
+        .terminal_service
+        .remote()
+        .entry_for_test("cursor-ssh")
+        .unwrap();
     // A disconnected session passes the "disconnected_checked" barrier once per loop iteration,
     // which tells the test exactly when each update has been handled.
     entry.state.lock().details.state = S::Disconnected;
     entry.notify_for_test();
     let (reached, mut stages) = tokio::sync::mpsc::unbounded_channel();
     let barrier = Arc::new(crate::daemon::session_service::SettlementTestBarrier {
-        reached, proceed: tokio::sync::Semaphore::new(0),
+        reached,
+        proceed: tokio::sync::Semaphore::new(0),
     });
     let mut events = daemon.remote_event_tx.subscribe();
-    crate::daemon::session_service::SETTLEMENT_TEST_BARRIER.scope(barrier.clone(), async {
-        daemon.session_service.watch_remote_session("cursor-ssh").unwrap();
-    }).await;
+    crate::daemon::session_service::SETTLEMENT_TEST_BARRIER
+        .scope(barrier.clone(), async {
+            daemon
+                .session_service
+                .watch_remote_session("cursor-ssh")
+                .unwrap();
+        })
+        .await;
     settlement_stage(&mut stages, "disconnected_checked").await;
     let first = events.try_recv().expect("the first status is always sent");
     assert_eq!(first.event, "terminal_remote_status");
     assert_eq!(first.payload["state"], "disconnected");
     assert!(events.try_recv().is_err());
     for cursor in 1..=100u64 {
-        entry.state.lock().details.descriptor.remote_cursor = crate::ssh::bridge::RemoteCursor(cursor);
+        entry.state.lock().details.descriptor.remote_cursor =
+            crate::ssh::bridge::RemoteCursor(cursor);
         entry.notify_for_test();
         barrier.proceed.add_permits(1);
         settlement_stage(&mut stages, "disconnected_checked").await;
-        assert!(events.try_recv().is_err(), "cursor-only update {cursor} must not send an event");
+        assert!(
+            events.try_recv().is_err(),
+            "cursor-only update {cursor} must not send an event"
+        );
     }
     entry.state.lock().details.generation = 2;
     entry.notify_for_test();

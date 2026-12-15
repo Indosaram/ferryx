@@ -37,7 +37,10 @@ async fn transport() -> (
                 }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(filled > 0, "TCP stream returned WouldBlock with 0 bytes filled");
+                assert!(
+                    filled > 0,
+                    "TCP stream returned WouldBlock with 0 bytes filled"
+                );
                 break;
             }
             Err(e) => panic!("unexpected error while saturating TCP stream: {:?}", e),

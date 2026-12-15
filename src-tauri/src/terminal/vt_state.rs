@@ -191,15 +191,25 @@ impl TerminalStateRecorder {
     fn apply_sgr(&mut self) {
         let params = std::mem::take(&mut self.params);
         // `\x1b[m` and `\x1b[0m` both reset, which makes every earlier attribute irrelevant.
-        if params.is_empty() || params.split(|b| *b == b';').all(|p| p == b"0" || p.is_empty()) {
+        if params.is_empty()
+            || params
+                .split(|b| *b == b';')
+                .all(|p| p == b"0" || p.is_empty())
+        {
             self.sgr.clear();
             return;
         }
         let fields: Vec<&[u8]> = params.split(|byte| *byte == b';').collect();
         let mut index = 0;
         while index < fields.len() {
-            let first = fields[index].split(|byte| *byte == b':').next().unwrap_or_default();
-            let code = std::str::from_utf8(first).ok().and_then(|value| value.parse::<u16>().ok()).unwrap_or(0);
+            let first = fields[index]
+                .split(|byte| *byte == b':')
+                .next()
+                .unwrap_or_default();
+            let code = std::str::from_utf8(first)
+                .ok()
+                .and_then(|value| value.parse::<u16>().ok())
+                .unwrap_or(0);
             if code == 0 {
                 self.sgr.clear();
                 index += 1;
@@ -212,12 +222,19 @@ impl TerminalStateRecorder {
                     Some(b"2") => 5,
                     _ => 1,
                 }
-            } else { 1 };
+            } else {
+                1
+            };
             let end = (index + count).min(fields.len());
             if let Some(group) = group {
                 self.sgr.retain(|prior| {
-                    let first = prior.split(|byte| *byte == b';' || *byte == b':').next().unwrap_or_default();
-                    let prior_code = std::str::from_utf8(first).ok().and_then(|value| value.parse::<u16>().ok());
+                    let first = prior
+                        .split(|byte| *byte == b';' || *byte == b':')
+                        .next()
+                        .unwrap_or_default();
+                    let prior_code = std::str::from_utf8(first)
+                        .ok()
+                        .and_then(|value| value.parse::<u16>().ok());
                     prior_code.and_then(sgr_group) != Some(group)
                 });
                 if code == 22 {
@@ -304,7 +321,11 @@ mod tests {
             recorder.observe(format!("\x1b[38;5;{}m", value % 256).as_bytes());
         }
         let prelude = recorder.prelude().encode();
-        assert!(prelude.len() < 128, "SGR history grew to {} bytes", prelude.len());
+        assert!(
+            prelude.len() < 128,
+            "SGR history grew to {} bytes",
+            prelude.len()
+        );
         assert!(prelude.windows(4).any(|bytes| bytes == b"\x1b[1m"));
         assert!(prelude.windows(10).any(|bytes| bytes == b"\x1b[38;5;15m"));
     }

@@ -8,7 +8,10 @@ async fn a_newly_named_holder_is_paired_at_once_and_an_unchanged_one_is_not_repa
     let limit = std::time::Duration::from_secs(1);
     let link = Arc::new(holder_link::HolderLink::new());
     let hosts = Arc::new(FakeHosts::default());
-    let account = Arc::new(FakeAccount { session: true, grants: parking_lot::Mutex::new(Vec::new()) });
+    let account = Arc::new(FakeAccount {
+        session: true,
+        grants: parking_lot::Mutex::new(Vec::new()),
+    });
     let (paired_tx, mut paired) = tokio::sync::mpsc::unbounded_channel();
     let (roles_tx, roles) = tokio::sync::watch::channel(standby_under("mach-b"));
     let follower = {
@@ -16,10 +19,16 @@ async fn a_newly_named_holder_is_paired_at_once_and_an_unchanged_one_is_not_repa
         tokio::spawn(async move {
             let pairing_link = Arc::clone(&link);
             follow_holder_pairing_with(roles, "mach-a".into(), &link, move |holder| {
-                let (link, hosts, account) = (Arc::clone(&pairing_link), Arc::clone(&hosts), Arc::clone(&account));
+                let (link, hosts, account) = (
+                    Arc::clone(&pairing_link),
+                    Arc::clone(&hosts),
+                    Arc::clone(&account),
+                );
                 let paired_tx = paired_tx.clone();
                 async move {
-                    let host = link.holder_host(&holder, hosts.as_ref(), account.as_ref()).await;
+                    let host = link
+                        .holder_host(&holder, hosts.as_ref(), account.as_ref())
+                        .await;
                     let _ = paired_tx.send((holder.machine_id, host.is_some()));
                 }
             })
@@ -27,7 +36,10 @@ async fn a_newly_named_holder_is_paired_at_once_and_an_unchanged_one_is_not_repa
         })
     };
 
-    let first = tokio::time::timeout(limit, paired.recv()).await.expect("paired at once").unwrap();
+    let first = tokio::time::timeout(limit, paired.recv())
+        .await
+        .expect("paired at once")
+        .unwrap();
     assert_eq!(first, (Some("mach-b".to_owned()), true));
 
     // The same holder under a renewed fence: no second pairing, even well past the backoff.
@@ -37,18 +49,30 @@ async fn a_newly_named_holder_is_paired_at_once_and_an_unchanged_one_is_not_repa
         fence: Some(2),
     });
     tokio::time::sleep(holder_link::PAIRING_RETRY * 2).await;
-    assert!(paired.try_recv().is_err(), "an unchanged holder was paired again");
+    assert!(
+        paired.try_recv().is_err(),
+        "an unchanged holder was paired again"
+    );
 
     let moved = tokio::time::Instant::now();
     roles_tx.send_replace(standby_under("mach-c"));
-    let second = tokio::time::timeout(limit, paired.recv()).await.expect("paired without the 300 s pull").unwrap();
+    let second = tokio::time::timeout(limit, paired.recv())
+        .await
+        .expect("paired without the 300 s pull")
+        .unwrap();
     assert_eq!(second, (Some("mach-c".to_owned()), true));
     assert!(moved.elapsed() < limit);
-    assert_eq!(*account.grants.lock(), vec!["mach-b".to_owned(), "mach-c".to_owned()]);
+    assert_eq!(
+        *account.grants.lock(),
+        vec!["mach-b".to_owned(), "mach-c".to_owned()]
+    );
     assert_eq!(link.pairing_state(), "paired");
 
     drop(roles_tx);
-    tokio::time::timeout(limit, follower).await.expect("ends with the role stream").unwrap();
+    tokio::time::timeout(limit, follower)
+        .await
+        .expect("ends with the role stream")
+        .unwrap();
 }
 
 /// Q6: a standby whose holder has no checkpoint yet pulls again soon (the old code pulled
@@ -73,7 +97,8 @@ async fn the_first_standby_pull_retries_until_the_holder_identity_is_known() {
                 std::future::ready(false)
             },
             move || {
-                let known = (known_after.load(Ordering::SeqCst) >= 3).then(|| "sv-holder".to_owned());
+                let known =
+                    (known_after.load(Ordering::SeqCst) >= 3).then(|| "sv-holder".to_owned());
                 async move { known }
             },
         ),
@@ -81,8 +106,16 @@ async fn the_first_standby_pull_retries_until_the_holder_identity_is_known() {
     .await
     .expect("the loop returns once the identity is known");
 
-    assert_eq!(pulls.load(Ordering::SeqCst), 3, "pulled until the identity was known, then stopped");
-    assert_eq!(started.elapsed(), FIRST_PUBLISH_RETRY * 3, "after 5 s, then 10 s");
+    assert_eq!(
+        pulls.load(Ordering::SeqCst),
+        3,
+        "pulled until the identity was known, then stopped"
+    );
+    assert_eq!(
+        started.elapsed(),
+        FIRST_PUBLISH_RETRY * 3,
+        "after 5 s, then 10 s"
+    );
 }
 
 /// Run m: a stored holder checkpoint that names no identity (a young holder's first one,
@@ -114,7 +147,11 @@ async fn the_first_standby_pull_keeps_pulling_past_a_checkpoint_without_identity
     )
     .await
     .expect("the loop returns once the identity is known");
-    assert_eq!(drained(&mut pulled).len(), 4, "stored checkpoints without identity kept it pulling");
+    assert_eq!(
+        drained(&mut pulled).len(),
+        4,
+        "stored checkpoints without identity kept it pulling"
+    );
 }
 
 /// Run m: a hold whose checkpoints name no supervisor identity yet publishes again after
@@ -122,7 +159,9 @@ async fn the_first_standby_pull_keeps_pulling_past_a_checkpoint_without_identity
 #[test]
 fn the_first_publish_retry_backs_off_to_the_publish_interval() {
     let every = crate::supervisor_checkpoint::PUBLISH_EVERY;
-    let retries: Vec<_> = (0..8).map(|failed| first_publish_retry(failed, every)).collect();
+    let retries: Vec<_> = (0..8)
+        .map(|failed| first_publish_retry(failed, every))
+        .collect();
     let secs: Vec<u64> = retries.iter().map(std::time::Duration::as_secs).collect();
     assert_eq!(secs[..6], [5, 5, 10, 20, 40, 80]);
     assert!(retries.iter().all(|retry| *retry <= every), "{retries:?}");
@@ -154,7 +193,11 @@ async fn the_first_standby_pull_backs_off_to_the_publish_interval() {
     let gaps: Vec<_> = pulls.windows(2).map(|pair| pair[1] - pair[0]).collect();
     assert_eq!(gaps.first(), Some(&FIRST_PUBLISH_RETRY));
     assert!(gaps.iter().all(|gap| *gap <= every), "{gaps:?}");
-    assert_eq!(gaps.last(), Some(&every), "capped at the publish interval: {gaps:?}");
+    assert_eq!(
+        gaps.last(),
+        Some(&every),
+        "capped at the publish interval: {gaps:?}"
+    );
 }
 
 /// Q6: the retry pauses while this machine is not standby under another holder and pulls
@@ -173,16 +216,28 @@ async fn the_first_standby_pull_pauses_off_standby_and_resumes_under_a_new_holde
         || async { None::<String> },
     ));
     for _ in 0..2 {
-        tokio::time::timeout(limit, pulled.recv()).await.expect("pulled again soon").unwrap();
+        tokio::time::timeout(limit, pulled.recv())
+            .await
+            .expect("pulled again soon")
+            .unwrap();
     }
 
     roles_tx.send_replace(crate::daemon::supervisor_lease_role::Role::Holder { fence: 2 });
     tokio::time::sleep(crate::supervisor_checkpoint::PUBLISH_EVERY * 2).await;
-    assert!(pulled.try_recv().is_err(), "no pull while this machine holds the lease");
+    assert!(
+        pulled.try_recv().is_err(),
+        "no pull while this machine holds the lease"
+    );
 
     roles_tx.send_replace(standby_under("mach-c"));
-    tokio::time::timeout(limit, pulled.recv()).await.expect("pulled under the new holder").unwrap();
-    tokio::time::timeout(limit, pulled.recv()).await.expect("on the short retry again").unwrap();
+    tokio::time::timeout(limit, pulled.recv())
+        .await
+        .expect("pulled under the new holder")
+        .unwrap();
+    tokio::time::timeout(limit, pulled.recv())
+        .await
+        .expect("on the short retry again")
+        .unwrap();
 
     drop(roles_tx);
     tokio::time::timeout(crate::supervisor_checkpoint::PUBLISH_EVERY, retry)
@@ -196,21 +251,34 @@ async fn the_first_standby_pull_pauses_off_standby_and_resumes_under_a_new_holde
 #[test]
 fn the_lease_client_config_carries_the_lease_handed_over_at_commit() {
     use crate::daemon::handover::HandoverManager;
-    use crate::daemon::handover_transaction::{HandoverState, HandoverTransaction, SupervisorLeaseTransfer};
+    use crate::daemon::handover_transaction::{
+        HandoverState, HandoverTransaction, SupervisorLeaseTransfer,
+    };
     let root = tempfile::tempdir().unwrap();
     let legacy = root.path().join("legacy.sock");
     let identity = legacy.to_string_lossy().into_owned();
-    let lease = SupervisorLeaseTransfer { machine_id: "rec-a".into(), fence: 7, deadline_unix_ms: 1_800_000_105_000 };
+    let lease = SupervisorLeaseTransfer {
+        machine_id: "rec-a".into(),
+        fence: 7,
+        deadline_unix_ms: 1_800_000_105_000,
+    };
     let mut record = HandoverTransaction::new_simple(&identity, &identity, 1, 0, 0, 0, &identity);
     record.state = HandoverState::Retired;
     record.supervisor_lease = Some(lease.clone());
-    std::fs::write(legacy.with_extension("transaction"), serde_json::to_vec(&record).unwrap()).unwrap();
+    std::fs::write(
+        legacy.with_extension("transaction"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
 
     let successor = HandoverManager::new(root.path().join("successor.sock"));
     successor.adopt_recorded_supervisor_lease(&legacy);
     let config = lease_client_config("rec-a".to_owned(), Some("acct".to_owned()), &successor);
     assert_eq!(config.handed_over, Some(lease));
-    assert_eq!((config.machine_id.as_str(), config.account.as_deref()), ("rec-a", Some("acct")));
+    assert_eq!(
+        (config.machine_id.as_str(), config.account.as_deref()),
+        ("rec-a", Some("acct"))
+    );
     let again = lease_client_config("rec-a".to_owned(), Some("acct".to_owned()), &successor);
     assert_eq!(again.handed_over, None, "handed over once");
 }
@@ -228,21 +296,35 @@ fn machines_without_lease_names_paired_hosts_the_relay_did_not_list() {
         account_machine_count: Some(count),
     };
 
-    assert!(machines_without_lease(None, &hosts).is_empty(), "an older relay names nobody");
-    assert!(machines_without_lease(Some(&peers(&["me", "mach-a", "mach-c"], 3)), &hosts).is_empty());
-    assert_eq!(machines_without_lease(Some(&peers(&["me", "mach-a"], 3)), &hosts), ["Desk"]);
+    assert!(
+        machines_without_lease(None, &hosts).is_empty(),
+        "an older relay names nobody"
+    );
+    assert!(
+        machines_without_lease(Some(&peers(&["me", "mach-a", "mach-c"], 3)), &hosts).is_empty()
+    );
+    assert_eq!(
+        machines_without_lease(Some(&peers(&["me", "mach-a"], 3)), &hosts),
+        ["Desk"]
+    );
     assert_eq!(
         machines_without_lease(Some(&peers(&["me"], 4)), &hosts),
         ["Laptop A", "Desk", "1 unpaired machine"]
     );
-    assert_eq!(machines_without_lease(Some(&peers(&["me"], 3)), &[]), ["2 unpaired machines"]);
+    assert_eq!(
+        machines_without_lease(Some(&peers(&["me"], 3)), &[]),
+        ["2 unpaired machines"]
+    );
 
     let mut offline_desk = paired_host("mach-off");
     offline_desk.display_label = "Offline Desk".into();
     offline_desk.online = false;
     assert!(
-        !machines_without_lease(Some(&peers(&["me", "mach-a", "mach-c"], 4)), &[paired_host("mach-a"), desk, offline_desk])
-            .contains(&"Offline Desk".to_owned()),
+        !machines_without_lease(
+            Some(&peers(&["me", "mach-a", "mach-c"], 4)),
+            &[paired_host("mach-a"), desk, offline_desk]
+        )
+        .contains(&"Offline Desk".to_owned()),
         "offline paired hosts are not running a competing supervisor"
     );
 }
@@ -252,7 +334,10 @@ fn machines_without_lease_names_paired_hosts_the_relay_did_not_list() {
 #[test]
 fn a_forwarding_standby_maps_to_the_holders_paired_host_key() {
     let hosts = [paired_host("mach-a"), paired_host("mach-c")];
-    assert_eq!(observer_host(&hosts, "mach-a").as_deref(), Some("https://relay.test/host/mach-a"));
+    assert_eq!(
+        observer_host(&hosts, "mach-a").as_deref(),
+        Some("https://relay.test/host/mach-a")
+    );
     assert_eq!(observer_host(&hosts, "mach-z"), None);
 }
 
@@ -266,11 +351,22 @@ async fn an_observation_is_attributed_to_the_calling_devices_paired_host() {
     let pool = lane_pool().await;
     let hosts = [paired_host("mach-a"), paired_host("mach-c")];
     let host_a = observer_host(&hosts, "mach-a").unwrap();
-    ferryx_hub::lanes::state::insert_lane(&pool, "remote-ledger", "Remote", "lead", "/tmp", "file marker")
+    ferryx_hub::lanes::state::insert_lane(
+        &pool,
+        "remote-ledger",
+        "Remote",
+        "lead",
+        "/tmp",
+        "file marker",
+    )
+    .await
+    .unwrap();
+    ferryx_hub::lanes::state::set_pane(&pool, "remote-ledger", "pane-1")
         .await
         .unwrap();
-    ferryx_hub::lanes::state::set_pane(&pool, "remote-ledger", "pane-1").await.unwrap();
-    ferryx_hub::lanes::state::set_host(&pool, "remote-ledger", &host_a).await.unwrap();
+    ferryx_hub::lanes::state::set_host(&pool, "remote-ledger", &host_a)
+        .await
+        .unwrap();
     let effects = CountingEffects::new();
     let (launch, _) = test_launch(pool.clone(), HubConfig::default(), &effects);
     publish_hub(&launch, &Arc::new(tokio::sync::Mutex::new(None)));
@@ -282,18 +378,36 @@ async fn an_observation_is_attributed_to_the_calling_devices_paired_host() {
     let observation = json!({"kind": "agentControlInput", "op": op});
     let remote_rows = || {
         let pool = pool.clone();
-        async move { ferryx_hub::goals::turns::turns_of(&pool, "remote-ledger").await.unwrap().len() }
+        async move {
+            ferryx_hub::goals::turns::turns_of(&pool, "remote-ledger")
+                .await
+                .unwrap()
+                .len()
+        }
     };
 
-    let applied = apply_observation(Some("mach-a"), &hosts, observation.clone()).await.unwrap();
-    assert_eq!(applied["hostId"], host_a.as_str(), "attributed to the caller's paired host");
+    let applied = apply_observation(Some("mach-a"), &hosts, observation.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        applied["hostId"],
+        host_a.as_str(),
+        "attributed to the caller's paired host"
+    );
     assert_eq!(applied["recorded"], true);
     assert_eq!(remote_rows().await, 1, "the caller's lane got the turn");
-    assert!(turn_rows(&pool).await.is_empty(), "the holder's own pane-1 lane did not");
+    assert!(
+        turn_rows(&pool).await.is_empty(),
+        "the holder's own pane-1 lane did not"
+    );
 
-    let anonymous = apply_observation(None, &hosts, observation.clone()).await.unwrap_err();
+    let anonymous = apply_observation(None, &hosts, observation.clone())
+        .await
+        .unwrap_err();
     assert_eq!(anonymous.code, "FORBIDDEN");
-    let unpaired = apply_observation(Some("mach-z"), &hosts, observation).await.unwrap_err();
+    let unpaired = apply_observation(Some("mach-z"), &hosts, observation)
+        .await
+        .unwrap_err();
     assert_eq!(unpaired.code, "NOT_FOUND");
     assert_eq!(remote_rows().await, 1);
     assert!(turn_rows(&pool).await.is_empty());
@@ -308,14 +422,30 @@ async fn an_observation_is_attributed_to_the_calling_devices_paired_host() {
 async fn forwarded_keystrokes_and_input_match_the_lane_of_the_senders_host() {
     let pool = lane_pool().await;
     let host_a = observer_host(&[paired_host("mach-a")], "mach-a").unwrap();
-    ferryx_hub::lanes::state::insert_lane(&pool, "remote-ledger", "Remote", "lead", "/tmp", "file marker")
+    ferryx_hub::lanes::state::insert_lane(
+        &pool,
+        "remote-ledger",
+        "Remote",
+        "lead",
+        "/tmp",
+        "file marker",
+    )
+    .await
+    .unwrap();
+    ferryx_hub::lanes::state::set_pane(&pool, "remote-ledger", "pane-1")
         .await
         .unwrap();
-    ferryx_hub::lanes::state::set_pane(&pool, "remote-ledger", "pane-1").await.unwrap();
-    ferryx_hub::lanes::state::set_host(&pool, "remote-ledger", &host_a).await.unwrap();
+    ferryx_hub::lanes::state::set_host(&pool, "remote-ledger", &host_a)
+        .await
+        .unwrap();
     let remote_rows = || {
         let pool = pool.clone();
-        async move { ferryx_hub::goals::turns::turns_of(&pool, "remote-ledger").await.unwrap().len() }
+        async move {
+            ferryx_hub::goals::turns::turns_of(&pool, "remote-ledger")
+                .await
+                .unwrap()
+                .len()
+        }
     };
 
     let applied = apply_observation_to(
@@ -327,16 +457,23 @@ async fn forwarded_keystrokes_and_input_match_the_lane_of_the_senders_host() {
     .unwrap();
     assert_eq!(applied["recorded"], true);
     assert_eq!(remote_rows().await, 1, "the sender's lane got the note");
-    assert!(turn_rows(&pool).await.is_empty(), "the holder's own pane-1 lane did not");
+    assert!(
+        turn_rows(&pool).await.is_empty(),
+        "the holder's own pane-1 lane did not"
+    );
 
     let op = AgentControlOp::Send {
         session_id: "pane-1".into(),
         text: "please also fix the docs".into(),
         request_id: Some("lane-ledger-owner-msg9".into()),
     };
-    let applied = apply_observation_to(&pool, &host_a, json!({"kind": "agentControlInput", "op": op}))
-        .await
-        .unwrap();
+    let applied = apply_observation_to(
+        &pool,
+        &host_a,
+        json!({"kind": "agentControlInput", "op": op}),
+    )
+    .await
+    .unwrap();
     assert_eq!(applied["recorded"], true);
     assert_eq!(remote_rows().await, 2);
     assert!(turn_rows(&pool).await.is_empty());
@@ -349,7 +486,10 @@ async fn forwarded_keystrokes_and_input_match_the_lane_of_the_senders_host() {
     )
     .await
     .unwrap();
-    assert_eq!(applied["recorded"], false, "pane-1 of another host is no lane here");
+    assert_eq!(
+        applied["recorded"], false,
+        "pane-1 of another host is no lane here"
+    );
     assert_eq!(remote_rows().await, 2);
     assert!(turn_rows(&pool).await.is_empty());
 }
@@ -361,10 +501,16 @@ async fn a_forwarded_worker_report_matches_the_binding_under_the_senders_host_ke
     let pool = ferryx_hub::storage::memory().await.unwrap();
     let host_a = observer_host(&[paired_host("mach-a")], "mach-a").unwrap();
     let owner = "desktop:qa-owner";
-    let (identity, project, _) =
-        sv::provision_owner(&pool, owner, "qa", "github.com/example/qa", &host_a, "/qa/repo/.git")
-            .await
-            .unwrap();
+    let (identity, project, _) = sv::provision_owner(
+        &pool,
+        owner,
+        "qa",
+        "github.com/example/qa",
+        &host_a,
+        "/qa/repo/.git",
+    )
+    .await
+    .unwrap();
     let request = sv::AdmitRequest {
         supervisor_id: identity.supervisor_id.clone(),
         owner_principal: owner.into(),
@@ -373,7 +519,10 @@ async fn a_forwarded_worker_report_matches_the_binding_under_the_senders_host_ke
         body: "Create result.txt containing READY.".into(),
         project_id: project.project_id.clone(),
         channel_binding_id: None,
-        target: sv::ExecutionTarget { kind: sv::ExecutionKind::Pty, host_id: host_a.clone() },
+        target: sv::ExecutionTarget {
+            kind: sv::ExecutionKind::Pty,
+            host_id: host_a.clone(),
+        },
         title: "Write result.txt".into(),
         cwd: "/qa/repo".into(),
         instruction: "Create result.txt containing READY.".into(),
@@ -386,15 +535,32 @@ async fn a_forwarded_worker_report_matches_the_binding_under_the_senders_host_ke
         turn_limit: sv::DEFAULT_TURN_LIMIT,
         operation_grant: Vec::new(),
     };
-    let goal_id = sv::admit_request(&pool, &ferryx_hub::supervisor::SupervisorRuntime::new(), &request).await.unwrap().receipt.goal_id;
-    sv::attach_session(&pool, &goal_id, 1, "pane-remote").await.unwrap();
+    let goal_id = sv::admit_request(
+        &pool,
+        &ferryx_hub::supervisor::SupervisorRuntime::new(),
+        &request,
+    )
+    .await
+    .unwrap()
+    .receipt
+    .goal_id;
+    sv::attach_session(&pool, &goal_id, 1, "pane-remote")
+        .await
+        .unwrap();
     let report = json!({"kind": "workerReport", "sessionId": "pane-remote", "eventId": "r-1", "body": "progress"});
 
-    let applied = apply_observation_to(&pool, &host_a, report.clone()).await.unwrap();
+    let applied = apply_observation_to(&pool, &host_a, report.clone())
+        .await
+        .unwrap();
     assert_eq!(applied["ok"], true);
     assert_eq!(applied["goalId"], goal_id.as_str());
-    let bare_machine = apply_observation_to(&pool, "mach-a", report).await.unwrap_err();
-    assert_eq!(bare_machine.code, "NOT_FOUND", "the bare machine id binds nothing");
+    let bare_machine = apply_observation_to(&pool, "mach-a", report)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        bare_machine.code, "NOT_FOUND",
+        "the bare machine id binds nothing"
+    );
 }
 
 /// `hub status` names the pairing next to `holderPaired`, and the stderr hint carries it.
@@ -402,24 +568,43 @@ async fn a_forwarded_worker_report_matches_the_binding_under_the_senders_host_ke
 async fn hub_status_reports_the_holder_pairing_state() {
     let pool = ferryx_hub::storage::memory().await.unwrap();
     let live = ferryx_hub::control::LiveHub {
-        lease: Some(lease_status(Some(&FakeLease::new(false, false) as &dyn LeaseGate))),
+        lease: Some(lease_status(Some(
+            &FakeLease::new(false, false) as &dyn LeaseGate
+        ))),
         ..Default::default()
     };
-    let report = with_holder_pairing(ferryx_hub::control::status_report(&pool, &live).await, "not paired to holder", None);
-    assert_eq!(report["supervisor_lease"]["holderPairing"], "not paired to holder");
-    assert!(report["supervisor_lease"].get("holderPairingReason").is_none());
+    let report = with_holder_pairing(
+        ferryx_hub::control::status_report(&pool, &live).await,
+        "not paired to holder",
+        None,
+    );
+    assert_eq!(
+        report["supervisor_lease"]["holderPairing"],
+        "not paired to holder"
+    );
+    assert!(report["supervisor_lease"]
+        .get("holderPairingReason")
+        .is_none());
     assert!(report["supervisor_lease"]["holderPaired"].is_boolean());
     assert!(report["supervisor_lease"]["observeDropped"].is_u64());
-    let hint = status_hint_line(ferryx_hub::control::ControlOp::Status, &report.to_string()).unwrap();
-    assert!(hint.ends_with("holder pairing: not paired to holder"), "{hint}");
+    let hint =
+        status_hint_line(ferryx_hub::control::ControlOp::Status, &report.to_string()).unwrap();
+    assert!(
+        hint.ends_with("holder pairing: not paired to holder"),
+        "{hint}"
+    );
 
     let report = with_holder_pairing(
         ferryx_hub::control::status_report(&pool, &live).await,
         "not paired to holder",
         Some(holder_link::NEEDS_LOGIN_REASON),
     );
-    assert_eq!(report["supervisor_lease"]["holderPairingReason"], holder_link::NEEDS_LOGIN_REASON);
-    let hint = status_hint_line(ferryx_hub::control::ControlOp::Status, &report.to_string()).unwrap();
+    assert_eq!(
+        report["supervisor_lease"]["holderPairingReason"],
+        holder_link::NEEDS_LOGIN_REASON
+    );
+    let hint =
+        status_hint_line(ferryx_hub::control::ControlOp::Status, &report.to_string()).unwrap();
     assert!(hint.contains("ferryx account login"), "{hint}");
 }
 
@@ -429,9 +614,15 @@ async fn hub_status_reports_the_holder_pairing_state() {
 fn the_mcp_role_fails_closed_when_a_leased_daemon_cannot_answer() {
     let refused = mcp_refusal(None, true).expect("a leased machine refuses");
     assert_eq!(refused.code, "SUPERVISOR_UNAVAILABLE");
-    assert!(mcp_refusal(None, false).is_none(), "an unleased hub serves as before");
+    assert!(
+        mcp_refusal(None, false).is_none(),
+        "an unleased hub serves as before"
+    );
     let standby = json!({"standby": true, "holderMachineId": "mach-b", "holderLabel": "Laptop B"});
-    assert_eq!(mcp_refusal(Some(&standby), true).unwrap().code, ferryx_hub::holder::SUPERVISOR_STANDBY);
+    assert_eq!(
+        mcp_refusal(Some(&standby), true).unwrap().code,
+        ferryx_hub::holder::SUPERVISOR_STANDBY
+    );
     assert!(mcp_refusal(Some(&json!({"standby": false})), true).is_none());
 }
 
@@ -446,11 +637,18 @@ fn a_standby_daemon_reports_its_role_so_mcp_refuses_writes() {
 
     assert_eq!(standby["standby"], json!(true), "{standby}");
     assert_eq!(standby["holderMachineId"], json!("mach-b"));
-    let refused = mcp_refusal(Some(&standby), true).expect("a standby refuses MCP supervisor writes");
+    let refused =
+        mcp_refusal(Some(&standby), true).expect("a standby refuses MCP supervisor writes");
     assert_eq!(refused.code, ferryx_hub::holder::SUPERVISOR_STANDBY);
-    assert_eq!(refused.holder, Some((Some("mach-b".to_owned()), Some("Laptop B".to_owned()))));
+    assert_eq!(
+        refused.holder,
+        Some((Some("mach-b".to_owned()), Some("Laptop B".to_owned())))
+    );
     assert_eq!(serving["standby"], json!(false), "{serving}");
-    assert!(mcp_refusal(Some(&serving), true).is_none(), "a serving daemon lets MCP write");
+    assert!(
+        mcp_refusal(Some(&serving), true).is_none(),
+        "a serving daemon lets MCP write"
+    );
 }
 
 /// The role is re-read while `ferryx-cli mcp` serves: a takeover elsewhere refuses with
@@ -471,7 +669,10 @@ async fn the_mcp_role_is_rechecked_while_serving() {
                 async move { next }
             },
             move |refusal: Option<ferryx_hub::supervisor::request::RequestFailure>| {
-                record.lock().unwrap().push(refusal.map(|refusal| refusal.code));
+                record
+                    .lock()
+                    .unwrap()
+                    .push(refusal.map(|refusal| refusal.code));
             },
         ));
         (seen, task)
@@ -479,18 +680,28 @@ async fn the_mcp_role_is_rechecked_while_serving() {
     let serving = json!({"standby": false});
     let standby = json!({"standby": true, "holderMachineId": "mach-b", "holderLabel": "Laptop B"});
 
-    let (seen, task) = follow(false, vec![Some(serving.clone()), Some(standby.clone()), None]);
+    let (seen, task) = follow(
+        false,
+        vec![Some(serving.clone()), Some(standby.clone()), None],
+    );
     tokio::time::sleep(MCP_ROLE_RECHECK * 3 + std::time::Duration::from_millis(1)).await;
     task.abort();
     assert_eq!(
         *seen.lock().unwrap(),
-        vec![None, Some("SUPERVISOR_STANDBY".to_owned()), Some("SUPERVISOR_UNAVAILABLE".to_owned())]
+        vec![
+            None,
+            Some("SUPERVISOR_STANDBY".to_owned()),
+            Some("SUPERVISOR_UNAVAILABLE".to_owned())
+        ]
     );
 
     let (seen, task) = follow(true, vec![Some(serving)]);
     tokio::time::sleep(MCP_ROLE_RECHECK + std::time::Duration::from_millis(1)).await;
     task.abort();
-    assert_eq!(*seen.lock().unwrap(), vec![Some("SUPERVISOR_UNAVAILABLE".to_owned())]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![Some("SUPERVISOR_UNAVAILABLE".to_owned())]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -523,7 +734,10 @@ async fn follow_mcp_role_skips_unchanged_updates_and_slows_when_unleased() {
     tokio::time::sleep(MCP_ROLE_RECHECK * 5 + std::time::Duration::from_millis(1)).await;
     task.abort();
     // Five ticks with only one state transition produce two `set` calls, not five.
-    assert_eq!(*seen.lock().unwrap(), vec![None, Some("SUPERVISOR_STANDBY".to_owned())]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![None, Some("SUPERVISOR_STANDBY".to_owned())]
+    );
 
     let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let poll_counter = Arc::clone(&polls);
@@ -550,7 +764,10 @@ async fn follow_mcp_role_skips_unchanged_updates_and_slows_when_unleased() {
 async fn the_stored_stop_is_read_without_opening_the_hub() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("hub.sqlite");
-    assert!(stored_stop(&database).await, "no database is a fresh install, stopped");
+    assert!(
+        stored_stop(&database).await,
+        "no database is a fresh install, stopped"
+    );
     assert!(!database.exists(), "reading the flag created no database");
     let pool = ferryx_hub::storage::connect(&database).await.unwrap();
     ferryx_hub::control::clear_stopped(&pool).await.unwrap();
@@ -563,12 +780,33 @@ async fn the_stored_stop_is_read_without_opening_the_hub() {
 #[test]
 fn only_an_enrolled_machine_that_may_share_its_account_follows_a_holder() {
     use crate::daemon::supervisor_lease_role::PersistedLease;
-    let alone = PersistedLease { account_machine_count: Some(1), ..PersistedLease::default() };
-    let shared = PersistedLease { account_machine_count: Some(2), ..PersistedLease::default() };
-    assert!(!follows_holder(&BootLeaseFacts { enrolled: false, persisted: Some(shared.clone()) }));
-    assert!(!follows_holder(&BootLeaseFacts { enrolled: true, persisted: Some(alone) }));
-    assert!(follows_holder(&BootLeaseFacts { enrolled: true, persisted: Some(shared) }));
-    assert!(follows_holder(&BootLeaseFacts { enrolled: true, persisted: None }), "unknown account size");
+    let alone = PersistedLease {
+        account_machine_count: Some(1),
+        ..PersistedLease::default()
+    };
+    let shared = PersistedLease {
+        account_machine_count: Some(2),
+        ..PersistedLease::default()
+    };
+    assert!(!follows_holder(&BootLeaseFacts {
+        enrolled: false,
+        persisted: Some(shared.clone())
+    }));
+    assert!(!follows_holder(&BootLeaseFacts {
+        enrolled: true,
+        persisted: Some(alone)
+    }));
+    assert!(follows_holder(&BootLeaseFacts {
+        enrolled: true,
+        persisted: Some(shared)
+    }));
+    assert!(
+        follows_holder(&BootLeaseFacts {
+            enrolled: true,
+            persisted: None
+        }),
+        "unknown account size"
+    );
 }
 
 /// The boot race: a supervisor surface that arrives while the boot still reads its lease
@@ -588,20 +826,41 @@ async fn a_surface_during_the_boot_decision_never_opens_the_hub_a_second_time() 
         move || async move {
             reading.notify_one();
             release.notified().await;
-            BootLeaseFacts { enrolled: true, persisted: None }
+            BootLeaseFacts {
+                enrolled: true,
+                persisted: None,
+            }
         }
     };
-    let booting = tokio::spawn(boot(inputs_of(&launch), true, facts, counting_open(&launch, &opens, Ok(()))));
+    let booting = tokio::spawn(boot(
+        inputs_of(&launch),
+        true,
+        facts,
+        counting_open(&launch, &opens, Ok(())),
+    ));
     reading.notified().await;
-    assert!(hub_parked(), "the window: the inputs are published and no hub is open yet");
-    let surface = tokio::spawn(ensure_open_with(false, counting_open(&launch, &opens, Ok(()))));
+    assert!(
+        hub_parked(),
+        "the window: the inputs are published and no hub is open yet"
+    );
+    let surface = tokio::spawn(ensure_open_with(
+        false,
+        counting_open(&launch, &opens, Ok(())),
+    ));
     // One turn of this (current-thread) runtime lets the surface reach the transition lock.
     tokio::task::yield_now().await;
-    assert!(!surface.is_finished(), "the surface waits for the boot decision");
+    assert!(
+        !surface.is_finished(),
+        "the surface waits for the boot decision"
+    );
     release.notify_one();
     booting.await.unwrap().unwrap();
     surface.await.unwrap();
-    assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1, "the hub was opened once");
+    assert_eq!(
+        opens.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the hub was opened once"
+    );
     assert!(supervisor_view().is_some() && !hub_parked());
     slot_set(&SUPERVISOR_VIEW, None);
     slot_set(&SUPERVISOR_LAUNCH, None);
@@ -623,10 +882,17 @@ async fn a_failed_open_is_retried_by_surfaces_only_after_the_backoff() {
     ensure_open_with(false, counting_open(&launch, &opens, Err("broken".into()))).await;
     assert_eq!(count(), 1);
     ensure_open_with(false, counting_open(&launch, &opens, Err("broken".into()))).await;
-    assert_eq!(count(), 1, "a poll right after the failure does not open again");
+    assert_eq!(
+        count(),
+        1,
+        "a poll right after the failure does not open again"
+    );
     ensure_open_with(true, counting_open(&launch, &opens, Err("broken".into()))).await;
     assert_eq!(count(), 2, "hub start retries at once");
-    slot_set(&OPEN_FAILED_AT, Some(tokio::time::Instant::now() - OPEN_RETRY_AFTER));
+    slot_set(
+        &OPEN_FAILED_AT,
+        Some(tokio::time::Instant::now() - OPEN_RETRY_AFTER),
+    );
     ensure_open_with(false, counting_open(&launch, &opens, Ok(()))).await;
     assert_eq!(count(), 3, "after the backoff a surface opens it");
     assert!(slot_get(&OPEN_FAILED_AT).is_none() && !hub_parked());
@@ -652,35 +918,61 @@ async fn a_start_on_standby_is_refused_with_the_holder_and_spawns_nothing() {
     let lease = FakeLease::new(false, false);
     let calls = std::sync::atomic::AtomicUsize::new(0);
 
-    let refused = gated_start(&running, &pool, Some(&lease as &dyn LeaseGate), || counting_spawn(&calls)).await.unwrap_err();
+    let refused = gated_start(&running, &pool, Some(&lease as &dyn LeaseGate), || {
+        counting_spawn(&calls)
+    })
+    .await
+    .unwrap_err();
 
     assert!(
         matches!(&refused, HubStartError::Standby { holder_machine_id, holder_label }
             if holder_machine_id.as_deref() == Some("mach-b") && holder_label.as_deref() == Some("Laptop B")),
         "{refused:?}"
     );
-    assert_eq!(lease.acquires.load(std::sync::atomic::Ordering::SeqCst), 1, "asked for the lease once, unforced");
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "no replies flushed, no pane, no tasks");
+    assert_eq!(
+        lease.acquires.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "asked for the lease once, unforced"
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no replies flushed, no pane, no tasks"
+    );
     assert!(running.lock().await.is_none());
     assert_eq!(HUB_TASKS.live(), 0);
-    assert!(ferryx_hub::control::is_stopped(&pool).await.unwrap(), "a refused start writes nothing");
+    assert!(
+        ferryx_hub::control::is_stopped(&pool).await.unwrap(),
+        "a refused start writes nothing"
+    );
     assert_eq!(
         standby_reply(&refused),
         json!({"status": "standby", "op": "start", "holder": "Laptop B"})
     );
-    assert!(!ferryx_hub::control::reply_ok(&standby_reply(&refused).to_string()), "the CLI exits non-zero");
+    assert!(
+        !ferryx_hub::control::reply_ok(&standby_reply(&refused).to_string()),
+        "the CLI exits non-zero"
+    );
 }
 
 /// `ferryx-cli mcp` reads the daemon's role before it opens the hub database: a standby
 /// answer becomes SUPERVISOR_STANDBY naming the holder; a serving or older daemon none.
 #[test]
 fn the_mcp_role_answer_on_standby_refuses_with_the_holder() {
-    let refused = mcp_role_refusal(&json!({"standby": true, "holderMachineId": "mach-b", "holderLabel": "Laptop B"}))
-        .expect("standby refuses");
+    let refused = mcp_role_refusal(
+        &json!({"standby": true, "holderMachineId": "mach-b", "holderLabel": "Laptop B"}),
+    )
+    .expect("standby refuses");
     assert_eq!(refused.code, ferryx_hub::holder::SUPERVISOR_STANDBY);
-    assert_eq!(refused.holder, Some((Some("mach-b".into()), Some("Laptop B".into()))));
+    assert_eq!(
+        refused.holder,
+        Some((Some("mach-b".into()), Some("Laptop B".into())))
+    );
     assert!(mcp_role_refusal(&json!({"standby": false})).is_none());
-    assert!(mcp_role_refusal(&json!({})).is_none(), "an older daemon serves as before");
+    assert!(
+        mcp_role_refusal(&json!({})).is_none(),
+        "an older daemon serves as before"
+    );
 }
 
 /// The lease is re-read at use: one installed predicate flips every gate.
@@ -704,7 +996,10 @@ fn the_lease_status_reports_the_holder_and_the_standby_role() {
     let wire = serde_json::to_value(&holder).unwrap();
     assert_eq!(wire["role"], "holder");
     assert_eq!(wire["fence"], 7);
-    assert_eq!(wire["leaseExpiresIn"], 0, "the fake holds no expiring grant");
+    assert_eq!(
+        wire["leaseExpiresIn"], 0,
+        "the fake holds no expiring grant"
+    );
     assert!(wire["holderMachineId"].is_null());
 
     let standby = lease_status(Some(&FakeLease::new(false, false) as &dyn LeaseGate));
@@ -716,12 +1011,21 @@ fn the_lease_status_reports_the_holder_and_the_standby_role() {
     assert!(wire["holderPaired"].is_boolean());
     assert!(wire["observeDropped"].is_u64());
     assert!(!standby.no_holder_past_ttl);
-    for absent in ["checkpointId", "checkpointAge", "promotionBlockReason", "adoptable"] {
+    for absent in [
+        "checkpointId",
+        "checkpointAge",
+        "promotionBlockReason",
+        "adoptable",
+    ] {
         assert!(wire.get(absent).is_none(), "{absent} in {wire}");
     }
 
     let unleased = lease_status(None);
-    assert_eq!(unleased.role, ferryx_hub::control::LeaseRole::Holder, "no lease client runs the hub");
+    assert_eq!(
+        unleased.role,
+        ferryx_hub::control::LeaseRole::Holder,
+        "no lease client runs the hub"
+    );
     assert_eq!(unleased.fence, 0);
 }
 
@@ -729,7 +1033,10 @@ fn the_lease_status_reports_the_holder_and_the_standby_role() {
 /// to its wire fields, and is absent when there are none.
 #[test]
 fn the_lease_status_reports_the_adoptable_archived_goals() {
-    let none = ferryx_hub::control::LiveLease { adoptable: status_adoptable(Vec::new()), ..Default::default() };
+    let none = ferryx_hub::control::LiveLease {
+        adoptable: status_adoptable(Vec::new()),
+        ..Default::default()
+    };
     let wire = serde_json::to_value(&none).unwrap();
     assert!(wire.get("adoptable").is_none(), "{wire}");
 
@@ -741,7 +1048,10 @@ fn the_lease_status_reports_the_adoptable_archived_goals() {
         project_name: "ferryx".into(),
         run_state: "running".into(),
     };
-    let some = ferryx_hub::control::LiveLease { adoptable: status_adoptable(vec![goal]), ..Default::default() };
+    let some = ferryx_hub::control::LiveLease {
+        adoptable: status_adoptable(vec![goal]),
+        ..Default::default()
+    };
     let wire = serde_json::to_value(&some).unwrap();
     assert_eq!(
         wire["adoptable"],
@@ -757,7 +1067,11 @@ fn a_standby_status_reports_its_checkpoint_and_the_promotion_block() {
     let have = "a".repeat(64);
     let expected = "b".repeat(64);
     let checkpoints = CheckpointState::default();
-    checkpoints.set_local(Some(StoredCheckpoint { id: have.clone(), at: 1_000, pulled: true }));
+    checkpoints.set_local(Some(StoredCheckpoint {
+        id: have.clone(),
+        at: 1_000,
+        pulled: true,
+    }));
     checkpoints.note_refusal(Some(LeaseRefusal {
         code: crate::daemon::supervisor_lease_role::LEASE_CHECKPOINT_MISMATCH.to_owned(),
         expected_checkpoint: Some(expected.clone()),
@@ -774,7 +1088,11 @@ fn a_standby_status_reports_its_checkpoint_and_the_promotion_block() {
     assert_eq!(wire["promotionBlockReason"]["code"], "CHECKPOINT_STALE");
     let message = wire["promotionBlockReason"]["message"].as_str().unwrap();
     assert!(message.contains(&expected), "{message}");
-    assert_eq!(wire["promotionBlockReason"].as_object().unwrap().len(), 2, "{wire}");
+    assert_eq!(
+        wire["promotionBlockReason"].as_object().unwrap().len(),
+        2,
+        "{wire}"
+    );
 
     checkpoints.set_hub_stopped(true);
     let stopped = lease_status_with(Some(&standby as &dyn LeaseGate), checkpoints.status(1_090));
@@ -782,7 +1100,10 @@ fn a_standby_status_reports_its_checkpoint_and_the_promotion_block() {
     assert_eq!(wire["promotionBlockReason"]["code"], "HUB_STOPPED");
     assert_eq!(wire["checkpointId"], have.as_str());
 
-    let nothing = lease_status_with(Some(&standby as &dyn LeaseGate), CheckpointState::default().status(1_090));
+    let nothing = lease_status_with(
+        Some(&standby as &dyn LeaseGate),
+        CheckpointState::default().status(1_090),
+    );
     let wire = serde_json::to_value(&nothing).unwrap();
     for absent in ["checkpointId", "checkpointAge", "promotionBlockReason"] {
         assert!(wire.get(absent).is_none(), "{absent} in {wire}");
@@ -801,20 +1122,28 @@ async fn a_standby_status_is_healthy_until_no_holder_is_known_past_the_ttl() {
 
     let known = ferryx_hub::control::status_report(
         &pool,
-        &live(lease_status(Some(&FakeLease::new(false, false) as &dyn LeaseGate))),
+        &live(lease_status(Some(
+            &FakeLease::new(false, false) as &dyn LeaseGate
+        ))),
     )
     .await;
     assert_eq!(known["healthy"], true, "{known}");
     assert_eq!(known["supervisor_lease"]["role"], "standby");
-    let hint = status_hint_line(ferryx_hub::control::ControlOp::Status, &known.to_string()).unwrap();
-    assert!(hint.starts_with("status_hint ") && hint.contains("Laptop B"), "{hint}");
+    let hint =
+        status_hint_line(ferryx_hub::control::ControlOp::Status, &known.to_string()).unwrap();
+    assert!(
+        hint.starts_with("status_hint ") && hint.contains("Laptop B"),
+        "{hint}"
+    );
     assert!(status_hint_line(ferryx_hub::control::ControlOp::Start, &known.to_string()).is_none());
 
     let at_ttl = lease_status(Some(&NoHolder { unknown_for: ttl } as &dyn LeaseGate));
     assert!(!at_ttl.no_holder_past_ttl);
     let past = ferryx_hub::control::status_report(
         &pool,
-        &live(lease_status(Some(&NoHolder { unknown_for: ttl + std::time::Duration::from_secs(1) } as &dyn LeaseGate))),
+        &live(lease_status(Some(&NoHolder {
+            unknown_for: ttl + std::time::Duration::from_secs(1),
+        } as &dyn LeaseGate))),
     )
     .await;
     assert_eq!(past["healthy"], false);
@@ -825,7 +1154,9 @@ async fn a_standby_status_is_healthy_until_no_holder_is_known_past_the_ttl() {
 #[tokio::test]
 async fn the_supervisor_snapshot_hub_reports_the_lease_role() {
     let server = DaemonServer::new();
-    set_lease_gate(Some(Arc::new(FakeLease::new(false, false)) as Arc<dyn LeaseGate>));
+    set_lease_gate(Some(
+        Arc::new(FakeLease::new(false, false)) as Arc<dyn LeaseGate>
+    ));
     let standby = supervisor_snapshot(server.remote_state()).await;
     let hub = &standby["hub"];
     assert_eq!(hub["available"], false);
@@ -836,9 +1167,14 @@ async fn the_supervisor_snapshot_hub_reports_the_lease_role() {
     assert_eq!(hub["unmappedHosts"], json!([]));
     assert_eq!(hub["unreachableHosts"], json!([]));
     assert!(hub["observeDropped"].is_u64());
-    assert!(hub["holderPairing"].is_string(), "the pairing state sits next to holderPaired");
+    assert!(
+        hub["holderPairing"].is_string(),
+        "the pairing state sits next to holderPaired"
+    );
 
-    set_lease_gate(Some(Arc::new(FakeLease::new(true, false)) as Arc<dyn LeaseGate>));
+    set_lease_gate(Some(
+        Arc::new(FakeLease::new(true, false)) as Arc<dyn LeaseGate>
+    ));
     let holder = supervisor_snapshot(server.remote_state()).await;
     assert_eq!(holder["hub"]["role"], "holder");
     assert_eq!(holder["hub"]["fence"], 7);
@@ -855,12 +1191,19 @@ async fn a_standby_start_that_wins_the_lease_runs_the_generation() {
     let lease = FakeLease::new(false, true);
     let calls = std::sync::atomic::AtomicUsize::new(0);
 
-    let started = gated_start(&running, &pool, Some(&lease as &dyn LeaseGate), || counting_spawn(&calls)).await.unwrap();
+    let started = gated_start(&running, &pool, Some(&lease as &dyn LeaseGate), || {
+        counting_spawn(&calls)
+    })
+    .await
+    .unwrap();
 
     assert!(started);
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(running.lock().await.is_some());
-    assert!(!ferryx_hub::control::is_stopped(&pool).await.unwrap(), "start clears the owner's stop");
+    assert!(
+        !ferryx_hub::control::is_stopped(&pool).await.unwrap(),
+        "start clears the owner's stop"
+    );
 }
 
 #[tokio::test]
@@ -868,8 +1211,17 @@ async fn an_unleased_daemon_starts_as_before() {
     let pool = ferryx_hub::storage::memory().await.unwrap();
     let running = tokio::sync::Mutex::new(None);
     let calls = std::sync::atomic::AtomicUsize::new(0);
-    assert!(gated_start(&running, &pool, None, || counting_spawn(&calls)).await.unwrap());
-    assert!(!gated_start(&running, &pool, None, || counting_spawn(&calls)).await.unwrap(), "already running");
+    assert!(
+        gated_start(&running, &pool, None, || counting_spawn(&calls))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !gated_start(&running, &pool, None, || counting_spawn(&calls))
+            .await
+            .unwrap(),
+        "already running"
+    );
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
@@ -889,7 +1241,13 @@ async fn a_failed_move_release_restarts_the_generation_and_a_released_one_does_n
         let restarts = AtomicUsize::new(0);
         let result = release_generation_to(
             &running,
-            || async move { if export_ok { Ok("c".repeat(64)) } else { Err("disk full".to_owned()) } },
+            || async move {
+                if export_ok {
+                    Ok("c".repeat(64))
+                } else {
+                    Err("disk full".to_owned())
+                }
+            },
             || {
                 releases.fetch_add(1, Ordering::SeqCst);
                 async move { released }
@@ -908,13 +1266,20 @@ async fn a_failed_move_release_restarts_the_generation_and_a_released_one_does_n
         )
         .await;
 
-        assert!(ended.await.is_err(), "the generation was quiesced before the export");
+        assert!(
+            ended.await.is_err(),
+            "the generation was quiesced before the export"
+        );
         assert_eq!(result.as_ref().err().map(|error| error.code.as_str()), code);
         // No release is attempted without a published checkpoint.
         assert_eq!(releases.load(Ordering::SeqCst), usize::from(export_ok));
         let failed = code.is_some();
         assert_eq!(restarts.load(Ordering::SeqCst), usize::from(failed));
-        assert_eq!(running.lock().await.is_some(), failed, "export_ok={export_ok} released={released}");
+        assert_eq!(
+            running.lock().await.is_some(),
+            failed,
+            "export_ok={export_ok} released={released}"
+        );
     }
 }
 
@@ -936,7 +1301,10 @@ async fn a_failed_move_starts_no_generation_that_was_not_running() {
         },
     )
     .await;
-    assert_eq!(result.err().map(|error| error.code), Some("SUPERVISOR_UNAVAILABLE".to_owned()));
+    assert_eq!(
+        result.err().map(|error| error.code),
+        Some("SUPERVISOR_UNAVAILABLE".to_owned())
+    );
     assert!(running.lock().await.is_none());
 }
 
@@ -964,14 +1332,29 @@ async fn losing_the_lease_aborts_the_generation_and_regaining_runs_it_again() {
     let limit = std::time::Duration::from_secs(10);
 
     wanted.send_replace(false);
-    assert!(tokio::time::timeout(limit, ended).await.expect("bounded").is_err(), "the task was aborted");
+    assert!(
+        tokio::time::timeout(limit, ended)
+            .await
+            .expect("bounded")
+            .is_err(),
+        "the task was aborted"
+    );
     // The stand-down takes the generation out of the slot before it aborts the tasks.
     assert!(running.lock().await.is_none());
-    assert!(!ferryx_hub::control::is_stopped(&pool).await.unwrap(), "lease loss leaves hub_stopped as it was");
+    assert!(
+        !ferryx_hub::control::is_stopped(&pool).await.unwrap(),
+        "lease loss leaves hub_stopped as it was"
+    );
 
     wanted.send_replace(true);
-    tokio::time::timeout(limit, promoted.recv()).await.expect("bounded").expect("promoted");
+    tokio::time::timeout(limit, promoted.recv())
+        .await
+        .expect("bounded")
+        .expect("promoted");
     // The follower assigns the slot under the lock it held while promoting.
-    assert!(running.lock().await.is_some(), "regaining the lease runs a generation again");
+    assert!(
+        running.lock().await.is_some(),
+        "regaining the lease runs a generation again"
+    );
     follower.abort();
 }

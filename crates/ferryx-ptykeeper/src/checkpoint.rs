@@ -390,7 +390,11 @@ pub struct CheckpointStore {
 impl CheckpointStore {
     /// A store that charges the keeper's aggregate budget.
     pub fn new(budget: Arc<Mutex<MemoryBudget>>) -> Self {
-        Self { budget, sessions: HashMap::new(), next_upload_token: 0 }
+        Self {
+            budget,
+            sessions: HashMap::new(),
+            next_upload_token: 0,
+        }
     }
 
     /// The next attempt token. Saturating rather than wrapping: a token must never be reused, and a
@@ -485,7 +489,10 @@ impl CheckpointStore {
                 KeeperErrorCode::StaleCheckpoint,
                 format!(
                     "download pinned checkpoint {} at offset {}, but {} at offset {} is committed",
-                    pinned.checkpoint_id, pinned.sequence_offset, current.checkpoint_id, current.sequence_offset
+                    pinned.checkpoint_id,
+                    pinned.sequence_offset,
+                    current.checkpoint_id,
+                    current.sequence_offset
                 ),
                 current.sequence_offset,
             ));
@@ -1061,7 +1068,9 @@ impl CheckpointStore {
         if error.code != KeeperErrorCode::CheckpointBudgetExhausted || error.offset.is_some() {
             return error;
         }
-        error.offset = self.checkpoint(session_id).map(|checkpoint| checkpoint.sequence_offset);
+        error.offset = self
+            .checkpoint(session_id)
+            .map(|checkpoint| checkpoint.sequence_offset);
         error
     }
 
@@ -1100,7 +1109,9 @@ impl CheckpointStore {
 /// Locks the shared budget, recovering from a poisoned guard: the accounting is plain numbers and
 /// one panicking connection thread must not take the checkpoint state down with it.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Refuses a checkpoint id that cannot address a stored checkpoint.
@@ -1171,7 +1182,10 @@ mod tests {
         assert_eq!(info.stored_bytes, 6);
         assert_eq!(info.bytes(), 6);
         assert_eq!(store.stored("s1"), info);
-        assert_eq!(store.checkpoint("s1").expect("committed").bytes(), &b"abcdef"[..]);
+        assert_eq!(
+            store.checkpoint("s1").expect("committed").bytes(),
+            &b"abcdef"[..]
+        );
         assert_eq!(store.pending_bytes(), 0);
         assert_eq!(
             store.committed_bytes(),
@@ -1186,7 +1200,10 @@ mod tests {
 
         assert_eq!(info.sequence_offset, 100);
         assert_eq!(info.stored_bytes, 6);
-        assert_eq!(store.checkpoint("s1").expect("committed").bytes(), &b"abcdef"[..]);
+        assert_eq!(
+            store.checkpoint("s1").expect("committed").bytes(),
+            &b"abcdef"[..]
+        );
         assert_eq!(store.pending_bytes(), 0);
         assert_eq!(
             store.committed_bytes(),
@@ -1228,7 +1245,11 @@ mod tests {
                 .install("s1", id, offset, 4, b"bbbb".to_vec())
                 .expect_err("stale install must be refused");
             assert_eq!(error.code, KeeperErrorCode::StaleCheckpoint);
-            assert_eq!(error.offset, Some(100), "the newest committed offset is reported");
+            assert_eq!(
+                error.offset,
+                Some(100),
+                "the newest committed offset is reported"
+            );
 
             let error = store
                 .begin("s1", id, offset, 4, 0)
@@ -1257,7 +1278,10 @@ mod tests {
             .expect_err("an install over the cap must be refused");
         assert_eq!(error.code, KeeperErrorCode::CheckpointBudgetExhausted);
 
-        assert_eq!(store.checkpoint("s1").expect("preserved").sequence_offset, 10);
+        assert_eq!(
+            store.checkpoint("s1").expect("preserved").sequence_offset,
+            10
+        );
         assert_eq!(store.pending_bytes(), 0);
         assert_eq!(store.committed_bytes(), 4);
     }
@@ -1272,7 +1296,10 @@ mod tests {
             .begin("s1", "cp2", 20, 64, 0)
             .expect_err("the aggregate ceiling must refuse the second upload");
         assert_eq!(error.code, KeeperErrorCode::CheckpointBudgetExhausted);
-        assert_eq!(store.checkpoint("s1").expect("preserved").bytes(), &b"aaaa"[..]);
+        assert_eq!(
+            store.checkpoint("s1").expect("preserved").bytes(),
+            &b"aaaa"[..]
+        );
         assert_eq!(store.pending_bytes(), 0);
         assert_eq!(store.committed_bytes(), 4);
 
@@ -1281,7 +1308,10 @@ mod tests {
         let replaced = install(&mut store, "cp2", 20, b"bbbb");
         assert_eq!(replaced.stored_bytes, 4);
         assert_eq!(store.committed_bytes(), 4);
-        assert_eq!(store.checkpoint("s1").expect("replaced").sequence_offset, 20);
+        assert_eq!(
+            store.checkpoint("s1").expect("replaced").sequence_offset,
+            20
+        );
     }
 
     #[test]
@@ -1352,9 +1382,14 @@ mod tests {
         store.begin("s1", "cp1", 1, 4, 0).expect("begin");
         store.push_chunk("s1", "cp1", 0, b"ab").expect("fits");
 
-        let error = store.push_chunk("s1", "cp1", 1, b"cde").expect_err("overrun");
+        let error = store
+            .push_chunk("s1", "cp1", 1, b"cde")
+            .expect_err("overrun");
         assert_eq!(error.code, KeeperErrorCode::CheckpointChunkMismatch);
-        assert_eq!(store.upload("s1", "cp1").expect("upload").received_bytes(), 2);
+        assert_eq!(
+            store.upload("s1", "cp1").expect("upload").received_bytes(),
+            2
+        );
     }
 
     #[test]
@@ -1397,8 +1432,14 @@ mod tests {
             !store.abort("s1", "nope", 0),
             "an abort of nothing reports false"
         );
-        assert!(!store.abort("s1", "nope", 1), "a token cannot name an upload that never existed");
-        assert!(store.stored("s1").is_empty(), "an unknown session stores nothing");
+        assert!(
+            !store.abort("s1", "nope", 1),
+            "a token cannot name an upload that never existed"
+        );
+        assert!(
+            store.stored("s1").is_empty(),
+            "an unknown session stores nothing"
+        );
     }
 
     #[test]
@@ -1437,7 +1478,9 @@ mod tests {
     fn a_commit_that_lost_the_race_releases_its_upload_instead_of_stranding_the_charge() {
         let mut store = store();
         store.begin("s1", "cp2", 200, 16, 0).expect("begin");
-        store.push_chunk("s1", "cp2", 0, &[0u8; 16]).expect("a complete upload");
+        store
+            .push_chunk("s1", "cp2", 0, &[0u8; 16])
+            .expect("a complete upload");
         let pending = store.upload("s1", "cp2").expect("upload").charged_bytes();
         assert_eq!(store.pending_bytes() as u64, pending);
 
@@ -1454,8 +1497,15 @@ mod tests {
             0,
             "a stale upload can never commit, so its charge must not be held until the session dies"
         );
-        assert!(store.upload("s1", "cp2").is_none(), "the stale upload is dropped");
-        assert_eq!(store.committed_bytes() as u64, committed, "the newer commit is untouched");
+        assert!(
+            store.upload("s1", "cp2").is_none(),
+            "the stale upload is dropped"
+        );
+        assert_eq!(
+            store.committed_bytes() as u64,
+            committed,
+            "the newer commit is untouched"
+        );
     }
 
     #[test]
@@ -1466,7 +1516,9 @@ mod tests {
         let live = store.upload("s1", "cpB").expect("upload").charged_bytes();
 
         store.begin("s1", "cpC", 300, 8, 0).expect("upload C");
-        store.push_chunk("s1", "cpC", 0, &[0u8; 8]).expect("complete");
+        store
+            .push_chunk("s1", "cpC", 0, &[0u8; 8])
+            .expect("complete");
         store.commit("s1", "cpC", 300).expect("commit at 300");
 
         let error = store
@@ -1477,21 +1529,33 @@ mod tests {
             store.upload("s1", "cpA").is_none(),
             "an upload at or below the committed offset can never commit and is released"
         );
-        let kept = store.upload("s1", "cpB").expect("a newer upload survives the stale frame");
+        let kept = store
+            .upload("s1", "cpB")
+            .expect("a newer upload survives the stale frame");
         assert_eq!(kept.sequence_offset(), 400);
-        assert_eq!(store.pending_bytes() as u64, live, "only what is still committable stays charged");
+        assert_eq!(
+            store.pending_bytes() as u64,
+            live,
+            "only what is still committable stays charged"
+        );
     }
 
     #[test]
     fn an_install_under_an_open_upload_id_moves_that_uploads_charge_to_committed() {
         let mut store = store();
         store.begin("s1", "cp1", 10, 8, 0).expect("begin");
-        store.push_chunk("s1", "cp1", 0, b"abcd").expect("partial chunk");
+        store
+            .push_chunk("s1", "cp1", 0, b"abcd")
+            .expect("partial chunk");
         assert!(store.pending_bytes() > 0);
 
         let info = install(&mut store, "cp1", 20, b"abcdefgh");
         assert_eq!(info.stored_bytes, 8);
-        assert_eq!(store.pending_bytes(), 0, "the superseded upload returns its charge");
+        assert_eq!(
+            store.pending_bytes(),
+            0,
+            "the superseded upload returns its charge"
+        );
         assert!(store.upload("s1", "cp1").is_none());
         assert_eq!(
             store.committed_bytes(),
@@ -1506,19 +1570,35 @@ mod tests {
         // first charge is returned before the second is taken. With headroom above that, a retry
         // that charged twice would still pass and prove nothing.
         let mut probe = store();
-        probe.begin("s1", "cp1", 10, 32, 0).expect("measure the charge");
+        probe
+            .begin("s1", "cp1", 10, 32, 0)
+            .expect("measure the charge");
         let charge = probe.upload("s1", "cp1").expect("upload").charged_bytes();
         assert!(charge >= 32);
 
         let mut store = store_with_cap(charge);
         store.begin("s1", "cp1", 10, 32, 0).expect("first attempt");
-        assert_eq!(store.pending_bytes() as u64, charge, "the whole cap is one attempt");
+        assert_eq!(
+            store.pending_bytes() as u64,
+            charge,
+            "the whole cap is one attempt"
+        );
 
-        let progress = store.begin("s1", "cp1", 10, 32, 0).expect("the retry reclaims the first charge");
+        let progress = store
+            .begin("s1", "cp1", 10, 32, 0)
+            .expect("the retry reclaims the first charge");
         assert_eq!(progress.received_bytes, 0);
         let second = store.upload("s1", "cp1").expect("upload").charged_bytes();
-        assert_eq!(store.pending_bytes() as u64, second, "one upload, one charge");
-        assert_eq!(store.pending_bytes() as u64, charge, "and it still fits the cap exactly");
+        assert_eq!(
+            store.pending_bytes() as u64,
+            second,
+            "one upload, one charge"
+        );
+        assert_eq!(
+            store.pending_bytes() as u64,
+            charge,
+            "and it still fits the cap exactly"
+        );
     }
 
     #[test]
@@ -1531,7 +1611,11 @@ mod tests {
         let progress = store.begin("s1", "cp1", 10, 32, 0).expect("retried begin");
         assert_eq!(progress.received_bytes, 0);
         let again = store.upload("s1", "cp1").expect("upload").charged_bytes();
-        assert_eq!(store.pending_bytes() as u64, again, "one charge for one upload");
+        assert_eq!(
+            store.pending_bytes() as u64,
+            again,
+            "one charge for one upload"
+        );
 
         store.push_chunk("s1", "cp1", 0, &[0u8; 32]).expect("chunk");
         let committed = store.upload("s1", "cp1").expect("upload").charged_bytes();
@@ -1581,8 +1665,12 @@ mod tests {
     #[test]
     fn sessions_hold_their_checkpoints_independently() {
         let mut store = store();
-        store.install("s1", "cp1", 10, 4, b"aaaa".to_vec()).expect("s1");
-        store.install("s2", "cp1", 5, 3, b"bbb".to_vec()).expect("s2");
+        store
+            .install("s1", "cp1", 10, 4, b"aaaa".to_vec())
+            .expect("s1");
+        store
+            .install("s2", "cp1", 5, 3, b"bbb".to_vec())
+            .expect("s2");
 
         assert_eq!(store.stored("s1").sequence_offset, 10);
         assert_eq!(store.stored("s2").sequence_offset, 5);
@@ -1635,8 +1723,14 @@ mod tests {
             .expect_err("the peak allocation must be refused");
         assert_eq!(error.code, KeeperErrorCode::CheckpointBudgetExhausted);
 
-        assert_eq!(store.checkpoint("s1").expect("preserved").bytes(), &b"aaaa"[..]);
-        assert_eq!(store.checkpoint("s1").expect("preserved").sequence_offset, 10);
+        assert_eq!(
+            store.checkpoint("s1").expect("preserved").bytes(),
+            &b"aaaa"[..]
+        );
+        assert_eq!(
+            store.checkpoint("s1").expect("preserved").sequence_offset,
+            10
+        );
         assert_eq!(
             store.committed_bytes(),
             store.checkpoint("s1").expect("preserved").allocated_bytes(),
@@ -1653,7 +1747,10 @@ mod tests {
         let mut store = store_with_cap(128);
         store.begin("s1", "cp1", 10, 64, 0).expect("begin");
         let upload = store.upload("s1", "cp1").expect("upload");
-        assert!(upload.allocated_bytes() >= 64, "the declared size is allocated up front");
+        assert!(
+            upload.allocated_bytes() >= 64,
+            "the declared size is allocated up front"
+        );
         assert_eq!(upload.charged_bytes(), expected_charge(upload));
         assert_eq!(store.pending_bytes() as u64, upload.charged_bytes());
         assert!(store.pending_bytes() as u64 <= 128);
@@ -1684,14 +1781,24 @@ mod tests {
         assert_eq!(error.code, KeeperErrorCode::CheckpointBudgetExhausted);
 
         assert!(store.upload("s1", "cp1").is_none());
-        assert_eq!(store.pending_bytes(), 0, "a refused begin leaves no charge behind");
+        assert_eq!(
+            store.pending_bytes(),
+            0,
+            "a refused begin leaves no charge behind"
+        );
         assert!(store.checkpoint("s1").is_none());
-        assert_eq!(store.session_count(), 0, "no session record is created for a refusal");
+        assert_eq!(
+            store.session_count(),
+            0,
+            "no session record is created for a refusal"
+        );
     }
 
     #[test]
     fn a_download_reads_bounded_chunks_of_one_pinned_checkpoint() {
-        let bytes: Vec<u8> = (0..(MAX_CHECKPOINT_READ_CHUNK + 100)).map(|i| (i % 251) as u8).collect();
+        let bytes: Vec<u8> = (0..(MAX_CHECKPOINT_READ_CHUNK + 100))
+            .map(|i| (i % 251) as u8)
+            .collect();
         let mut store = store();
         store
             .install("s1", "cp1", 10, bytes.len() as u64, bytes.clone())
@@ -1706,7 +1813,9 @@ mod tests {
         let mut collected = Vec::new();
         let mut offset = 0;
         loop {
-            let chunk = store.read_chunk(&pinned, offset, &mut buffer).expect("chunk");
+            let chunk = store
+                .read_chunk(&pinned, offset, &mut buffer)
+                .expect("chunk");
             assert_eq!(chunk.checkpoint_id, "cp1");
             assert_eq!(chunk.sequence_offset, 10);
             assert_eq!(chunk.offset, offset);
@@ -1731,7 +1840,9 @@ mod tests {
         let pinned = store.pin("s1").expect("pinned");
 
         let mut buffer = [0u8; 4];
-        let first = store.read_chunk(&pinned, 0, &mut buffer).expect("first chunk");
+        let first = store
+            .read_chunk(&pinned, 0, &mut buffer)
+            .expect("first chunk");
         assert_eq!(&buffer[..first.filled], b"aaaa");
         assert!(!first.complete);
 
@@ -1744,7 +1855,11 @@ mod tests {
             .read_chunk(&pinned, first.next_offset(), &mut buffer)
             .expect_err("the stream must not splice two generations together");
         assert_eq!(error.code, KeeperErrorCode::StaleCheckpoint);
-        assert_eq!(error.offset, Some(20), "the newest committed offset is reported");
+        assert_eq!(
+            error.offset,
+            Some(20),
+            "the newest committed offset is reported"
+        );
     }
 
     #[test]
@@ -1766,7 +1881,10 @@ mod tests {
     #[test]
     fn a_download_past_the_end_and_an_empty_store_are_typed_answers() {
         let mut store = store();
-        assert!(store.pin("s1").is_none(), "nothing committed, nothing to pin");
+        assert!(
+            store.pin("s1").is_none(),
+            "nothing committed, nothing to pin"
+        );
 
         store
             .install("s1", "cp1", 10, 4, b"aaaa".to_vec())
@@ -1794,7 +1912,11 @@ mod tests {
             .expect_err("an empty id is not a checkpoint id");
         assert_eq!(error.code, KeeperErrorCode::BadFrame);
         assert_eq!(store.pending_bytes(), 0, "nothing was charged");
-        assert_eq!(store.committed_bytes(), committed, "the commit is untouched");
+        assert_eq!(
+            store.committed_bytes(),
+            committed,
+            "the commit is untouched"
+        );
 
         let error = store
             .begin("s1", "", 300, 64, 0)
@@ -1811,15 +1933,30 @@ mod tests {
         // wrong-victim failure the epoch alone could not prevent.
         let mut store = store();
         let first = store.begin("s1", "cp1", 10, 32, 1).expect("first attempt");
-        let second = store.begin("s1", "cp1", 10, 32, 1).expect("retry supersedes it");
+        let second = store
+            .begin("s1", "cp1", 10, 32, 1)
+            .expect("retry supersedes it");
         assert_ne!(first.upload_token, second.upload_token);
-        assert_eq!(store.upload("s1", "cp1").expect("upload").upload_token(), second.upload_token);
+        assert_eq!(
+            store.upload("s1", "cp1").expect("upload").upload_token(),
+            second.upload_token
+        );
 
         let live = store.pending_bytes();
         assert!(live > 0);
-        assert!(!store.abort("s1", "cp1", first.upload_token), "the superseded attempt is gone");
-        assert_eq!(store.pending_bytes(), live, "the live attempt keeps its charge");
-        assert!(store.abort("s1", "cp1", second.upload_token), "the live attempt aborts");
+        assert!(
+            !store.abort("s1", "cp1", first.upload_token),
+            "the superseded attempt is gone"
+        );
+        assert_eq!(
+            store.pending_bytes(),
+            live,
+            "the live attempt keeps its charge"
+        );
+        assert!(
+            store.abort("s1", "cp1", second.upload_token),
+            "the live attempt aborts"
+        );
         assert_eq!(store.pending_bytes(), 0);
     }
 
@@ -1835,13 +1972,35 @@ mod tests {
         let both = store.pending_bytes();
         assert!(both > retired_charge);
 
-        assert_eq!(store.retire_uploads_before_epoch("s1", 2), 1, "one attempt was retired");
-        assert!(store.upload("s1", "old").is_none(), "the predecessor's upload is gone");
-        assert!(store.upload("s1", "new").is_some(), "the successor's upload is untouched");
-        assert_eq!(store.pending_bytes(), both - retired_charge, "exactly the retired charge returned");
+        assert_eq!(
+            store.retire_uploads_before_epoch("s1", 2),
+            1,
+            "one attempt was retired"
+        );
+        assert!(
+            store.upload("s1", "old").is_none(),
+            "the predecessor's upload is gone"
+        );
+        assert!(
+            store.upload("s1", "new").is_some(),
+            "the successor's upload is untouched"
+        );
+        assert_eq!(
+            store.pending_bytes(),
+            both - retired_charge,
+            "exactly the retired charge returned"
+        );
 
-        assert_eq!(store.retire_uploads_before_epoch("s1", 2), 0, "nothing left below epoch 2");
-        assert_eq!(store.pending_bytes(), both - retired_charge, "a no-op retires nothing");
+        assert_eq!(
+            store.retire_uploads_before_epoch("s1", 2),
+            0,
+            "nothing left below epoch 2"
+        );
+        assert_eq!(
+            store.pending_bytes(),
+            both - retired_charge,
+            "a no-op retires nothing"
+        );
     }
 
     #[test]
@@ -1850,7 +2009,9 @@ mod tests {
         // place to shadow it: `push_chunk`, `commit` and `abort` all select the first match, so the
         // real upload could never take a chunk and the stale metadata accumulated without bound.
         let mut store = store();
-        let first = store.begin("s1", "cp1", 10, 0, 0).expect("zero-byte attempt");
+        let first = store
+            .begin("s1", "cp1", 10, 0, 0)
+            .expect("zero-byte attempt");
         let second = store.begin("s1", "cp1", 10, 0, 0).expect("zero-byte retry");
 
         assert_ne!(first.upload_token, second.upload_token);
@@ -1859,7 +2020,11 @@ mod tests {
             second.upload_token,
             "the retry is the upload the store keeps"
         );
-        assert_eq!(store.pending_bytes(), 0, "a zero-byte attempt charges nothing either way");
+        assert_eq!(
+            store.pending_bytes(),
+            0,
+            "a zero-byte attempt charges nothing either way"
+        );
         assert!(
             !store.abort("s1", "cp1", first.upload_token),
             "the superseded attempt is gone, not merely uncharged"

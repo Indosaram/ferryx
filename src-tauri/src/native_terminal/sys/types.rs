@@ -27,14 +27,9 @@ pub type GhosttyTerminalWritePtyFn = unsafe extern "C" fn(
     len: usize,
 );
 
-
 /// C callback for writing bytes from a source slice to a destination matching `include/ghostty/vt/io.h`.
-pub type GhosttyWriterFn = unsafe extern "C" fn(
-    userdata: *mut c_void,
-    data: *const u8,
-    len: usize,
-) -> bool;
-
+pub type GhosttyWriterFn =
+    unsafe extern "C" fn(userdata: *mut c_void, data: *const u8, len: usize) -> bool;
 
 /// Byte destination callback and its opaque context matching `include/ghostty/vt/io.h`.
 #[repr(C)]
