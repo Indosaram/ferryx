@@ -1512,6 +1512,18 @@ fn process_agent_snapshot(
     }
 }
 
+/// The output one helper read added past `after`, as a single hub record. A reconnect reads the
+/// helper's retained output from cursor 0, which arrives as thousands of tiny chunks (one per
+/// remote PTY read); publishing each one separately fills every machine subscriber's bounded
+/// queue in one tick, which disconnects it as an overflow, and lags every broadcast subscriber.
+fn new_output(chunks: Vec<ReadChunk>, after: RemoteCursor) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for chunk in chunks.into_iter().filter(|chunk| chunk.cursor > after) {
+        bytes.extend_from_slice(&chunk.bytes);
+    }
+    bytes
+}
+
 async fn run(
     e: Arc<Entry>,
     hub: Arc<TerminalOutputHub>,
@@ -1555,11 +1567,7 @@ async fn run(
                         if read.gap {
                             hub.publish_gap(&d.backend_session_id);
                         }
-                        for chunk in read.chunks {
-                            if chunk.cursor > cursor {
-                                hub.publish(&d.backend_session_id, chunk.bytes);
-                            }
-                        }
+                        hub.publish(&d.backend_session_id, new_output(read.chunks, cursor));
                         if read.cursor > cursor {
                             s.details.descriptor.remote_cursor = read.cursor;
                         }
@@ -1674,16 +1682,10 @@ async fn run(
                             .unwrap_or(read.cursor),
                     });
                 }
-                let mut replies = Vec::new();
-                for chunk in read.chunks {
-                    if chunk.cursor > cursor {
-                        if let Some((_chunk, chunk_replies)) =
-                            hub.publish_with_replies(&d.backend_session_id, chunk.bytes, None)
-                        {
-                            replies.extend(chunk_replies);
-                        }
-                    }
-                }
+                let replies = hub
+                    .publish_with_replies(&d.backend_session_id, new_output(read.chunks, cursor), None)
+                    .map(|(_chunk, replies)| replies)
+                    .unwrap_or_default();
                 s.details.descriptor.remote_cursor = read.cursor;
                 let ack_before = s.agent_ack;
                 if let Some(ref snapshot) = read.agent_state {
@@ -1854,16 +1856,10 @@ async fn run_live(
                     .unwrap_or(read.cursor),
             });
         }
-        let mut replies = Vec::new();
-        for chunk in read.chunks {
-            if chunk.cursor > cursor {
-                if let Some((_chunk, chunk_replies)) =
-                    hub.publish_with_replies(&d.backend_session_id, chunk.bytes, None)
-                {
-                    replies.extend(chunk_replies);
-                }
-            }
-        }
+        let replies = hub
+            .publish_with_replies(&d.backend_session_id, new_output(read.chunks, cursor), None)
+            .map(|(_chunk, replies)| replies)
+            .unwrap_or_default();
         s.details.descriptor.remote_cursor = read.cursor;
         let ack_before = s.agent_ack;
         if let Some(ref snapshot) = read.agent_state {
@@ -3068,5 +3064,32 @@ mod tests {
         assert_eq!(attachment.snapshot.history, history);
         assert_eq!(mapped[0].start, 0);
         assert_eq!(mapped[0].end, history.len());
+    }
+
+    #[test]
+    fn a_reconnect_replay_burst_is_one_record_that_keeps_machine_subscribers() {
+        // Given: a machine subscriber, and a reconnect read from cursor 0 carrying far more
+        // chunks than a machine queue holds entries (one per remote PTY read).
+        let hub = TerminalOutputHub::new(1 << 20);
+        hub.register_session("burst");
+        let attachment = hub
+            .subscribe_machine("burst", None)
+            .expect("session exists")
+            .expect("empty replay fits");
+        let chunks = (1..=3000u64)
+            .map(|n| ReadChunk {
+                cursor: RemoteCursor(n),
+                sequence: n,
+                data_base64: String::new(),
+                bytes: vec![b'x'],
+            })
+            .collect();
+        // When: the output past the old cursor is published.
+        let published = hub
+            .publish("burst", new_output(chunks, RemoteCursor(10)))
+            .expect("new output is published");
+        // Then: it is one record of exactly the new bytes, and the subscriber is not overflowed.
+        assert_eq!(published.bytes.len(), 2990);
+        assert!(attachment.receiver.termination().borrow().is_none());
     }
 }
