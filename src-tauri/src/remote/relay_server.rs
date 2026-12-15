@@ -2869,6 +2869,7 @@ async fn browser_socket(
         ws_splice_enabled() && state.machine_supports(&machine, DAEMON_WS_BRIDGE_CAPABILITY);
     let (data, guard, _, ws_bridge) =
         state.open_session_channel_with(&machine, None, splice).await?;
+    tracing::debug!(ws_bridge, "relay browser bridge opened");
     let session_id = guard.session_id.clone();
     let mut suspension = state.session_suspension_receiver(&session_id);
     #[cfg(test)]
