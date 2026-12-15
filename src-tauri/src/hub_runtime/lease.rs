@@ -679,6 +679,7 @@ pub(super) async fn spawn_lease_client(
     LEASE_INSTALLED.notify_waiters();
     let roles = handle.subscribe();
     let handle_roles = handle.subscribe();
+    let gate_roles = handle.subscribe();
     let gate: Arc<dyn LeaseGate> = Arc::new(handle);
     // The hub crate's holder predicate (chat sends, goal settles) follows this client; a
     // rebound client replaces the previous client's gate.
@@ -687,7 +688,28 @@ pub(super) async fn spawn_lease_client(
     BOOT_TASKS.track(&pairing);
     let archiving = tokio::spawn(archive_on_first_standby(roles, own_machine_id));
     BOOT_TASKS.track(&archiving);
+    let checks = tokio::spawn(self_check_on_lease_change(gate_roles));
+    BOOT_TASKS.track(&checks);
     (gate, task)
+}
+
+/// Runs the hub's start self-check again whenever the lease this machine sees changes (holder,
+/// standby under a named holder, unavailable), so the owner hears about a standby once and a
+/// promotion retracts a standby line nobody posted yet.
+async fn self_check_on_lease_change(mut roles: tokio::sync::watch::Receiver<crate::daemon::supervisor_lease_role::Role>) {
+    let mut seen = None;
+    while roles.changed().await.is_ok() {
+        let lease = lease_status(lease_gate().as_deref());
+        let now = Some((lease.role, lease.known_holder(), lease.lease_unavailable.is_some(), lease.no_holder_past_ttl));
+        if now == seen {
+            continue;
+        }
+        // Before the hub is published the boot check in `start_opened` still runs after this.
+        if let Some(launch) = supervisor_launch() {
+            seen = now;
+            launch.effects.self_check(&launch).await;
+        }
+    }
 }
 
 /// The holder another machine is for `role`, as the holder link knows it; `None` when this

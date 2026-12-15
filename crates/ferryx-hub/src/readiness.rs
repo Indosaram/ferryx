@@ -211,6 +211,263 @@ fn model_fallback_issue() -> Option<LivenessIssue> {
     })
 }
 
+// ---------------------------------------------------------------------------------------
+// Start self-check: what a starting hub needs, told to the owner once per change
+// ---------------------------------------------------------------------------------------
+
+/// No owner id is configured for the home platform: owner notices have nowhere to go.
+pub const BOOT_OWNER_MISSING: &str = "BOOT_OWNER_MISSING";
+/// No daemon workspace resolves for the supervisor's panes (`FERRYX_HUB_WORKSPACE`).
+pub const BOOT_WORKSPACE_UNRESOLVED: &str = "BOOT_WORKSPACE_UNRESOLVED";
+/// The hub had scheduled jobs before it stopped and has none now (a lost or swapped database).
+pub const BOOT_JOBS_MISSING: &str = "BOOT_JOBS_MISSING";
+/// The supervisor lease cannot be arbitrated, or no machine has held it past its TTL.
+pub const BOOT_LEASE_UNAVAILABLE: &str = "BOOT_LEASE_UNAVAILABLE";
+
+/// `hub_meta`: how many scheduled jobs the hub had the last time it had any (start or stop).
+pub const LAST_JOB_COUNT_KEY: &str = "last_job_count";
+/// `hub_meta`: the self-check outcome last announced ([`BootCheck::state`]; `ok` is silent).
+pub const BOOT_CHECK_STATE_KEY: &str = "boot_check_state";
+/// Report topic of the self-check line.
+pub const BOOT_CHECK_TOPIC: &str = "hub:boot-check";
+
+/// What the daemon knows at hub start that the hub database does not.
+#[derive(Debug, Clone)]
+pub struct BootFacts {
+    /// The home platform has an owner id ([`crate::hub::Hub::owner_configured`]).
+    pub owner_configured: bool,
+    /// The supervisor's pane workspace resolved, or why it did not.
+    pub workspace: std::result::Result<(), String>,
+    /// This daemon's supervisor lease; `None` for an unleased hub.
+    pub lease: Option<crate::control::LiveLease>,
+}
+
+/// The outcome of one start self-check.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BootCheck {
+    pub issues: Vec<LivenessIssue>,
+    /// The machine running the supervisor while this one stands by; only a named holder (a
+    /// standby that does not know its holder yet is still settling and says nothing).
+    pub standby_holder: Option<String>,
+}
+
+impl BootCheck {
+    /// The outcome's identity: the same outcome is announced once, a different one again.
+    pub fn state(&self) -> String {
+        let mut parts: Vec<String> = self.issues.iter().map(|issue| issue.code.to_owned()).collect();
+        if let Some(holder) = &self.standby_holder {
+            parts.push(format!("standby:{holder}"));
+        }
+        if parts.is_empty() {
+            "ok".to_owned()
+        } else {
+            parts.join("|")
+        }
+    }
+
+    /// The one home-channel line, in the owner's language; `None` for a healthy holder.
+    pub fn line(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if !self.issues.is_empty() {
+            let details: Vec<&str> = self.issues.iter().map(|issue| issue.detail.as_str()).collect();
+            parts.push(crate::locale::text(
+                &format!("⚠️ 허브 시작 점검 실패: {}", details.join("; ")),
+                &format!("⚠️ Hub start check failed: {}", details.join("; ")),
+            ));
+        }
+        if let Some(holder) = &self.standby_holder {
+            // The holder is a code span: a long machine id must not read as foreign prose.
+            parts.push(crate::locale::text(
+                &format!("대기 중: `{holder}`가 supervisor를 맡고 있어요"),
+                &format!("Standby: `{holder}` runs the supervisor"),
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join(" / "))
+    }
+}
+
+/// Scheduled jobs of every kind the hub runs.
+async fn job_count(pool: &sqlx::SqlitePool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM scheduled_jobs) + (SELECT COUNT(*) FROM cron_jobs)",
+    )
+    .fetch_one(pool)
+    .await
+}
+
+/// Remembers the job count while it is not zero, so a later start that finds none can tell a
+/// lost job table from a hub that never had jobs. `hub stop` and every self-check call it.
+pub async fn record_job_count(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
+    let count = job_count(pool).await?;
+    if count > 0 {
+        sqlx::query(
+            "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(LAST_JOB_COUNT_KEY)
+        .bind(count.to_string())
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Jobs that were there before and are gone now.
+async fn jobs_missing(pool: &sqlx::SqlitePool) -> Result<Option<LivenessIssue>, sqlx::Error> {
+    let before: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(LAST_JOB_COUNT_KEY)
+        .fetch_optional(pool)
+        .await?;
+    let before = before.and_then(|value| value.parse::<i64>().ok()).unwrap_or(0);
+    let now = job_count(pool).await?;
+    if now > 0 {
+        record_job_count(pool).await?;
+    }
+    Ok((before > 0 && now == 0).then(|| LivenessIssue {
+        code: BOOT_JOBS_MISSING,
+        count: before,
+        detail: crate::locale::text(
+            &format!("예약 작업이 0개예요(중지 전 {before}개)"),
+            &format!("no scheduled jobs (there were {before} before the stop)"),
+        ),
+    }))
+}
+
+/// The start self-check: owner, workspace, jobs and the supervisor lease. A database read that
+/// fails skips its check and is logged, like [`pipeline_issues`].
+pub async fn boot_check(pool: &sqlx::SqlitePool, facts: &BootFacts) -> BootCheck {
+    let mut check = BootCheck::default();
+    if !facts.owner_configured {
+        check.issues.push(LivenessIssue {
+            code: BOOT_OWNER_MISSING,
+            count: 1,
+            detail: crate::locale::text(
+                "오너 ID가 설정되지 않았어요(FERRYX_HUB_SLACK_OWNER)",
+                "no owner id is set (FERRYX_HUB_SLACK_OWNER)",
+            ),
+        });
+    }
+    if let Err(reason) = &facts.workspace {
+        check.issues.push(LivenessIssue {
+            code: BOOT_WORKSPACE_UNRESOLVED,
+            count: 1,
+            detail: crate::locale::text(
+                &format!("작업 공간을 찾지 못했어요: `{reason}`"),
+                &format!("no workspace resolved: `{reason}`"),
+            ),
+        });
+    }
+    match jobs_missing(pool).await {
+        Ok(issue) => check.issues.extend(issue),
+        Err(error) => tracing::warn!(%error, "readiness: start job check skipped"),
+    }
+    if let Some(lease) = &facts.lease {
+        use crate::control::LeaseRole;
+        let unavailable = lease.lease_unavailable.as_ref().map(|block| block.message.clone()).or_else(|| {
+            (lease.role == LeaseRole::Unleased).then(|| "the relay cannot arbitrate the lease".to_owned())
+        });
+        if let Some(reason) = unavailable {
+            check.issues.push(LivenessIssue {
+                code: BOOT_LEASE_UNAVAILABLE,
+                count: 1,
+                detail: crate::locale::text(
+                    &format!("supervisor lease를 확인할 수 없어요: `{reason}`"),
+                    &format!("the supervisor lease is unavailable: `{reason}`"),
+                ),
+            });
+        } else if lease.role == LeaseRole::Standby && lease.no_holder_past_ttl {
+            check.issues.push(LivenessIssue {
+                code: BOOT_LEASE_UNAVAILABLE,
+                count: 1,
+                detail: crate::locale::text(
+                    "supervisor를 맡은 머신이 없어요",
+                    "no machine holds the supervisor lease",
+                ),
+            });
+        }
+        if lease.role == LeaseRole::Standby {
+            check.standby_holder = lease.known_holder();
+        }
+    }
+    check
+}
+
+/// Runs [`boot_check`] and posts its line to `home_session` when the outcome differs from the
+/// last one announced. A healthy outcome is silent; it only resets the record so the next
+/// failure is told again. A line an earlier outcome queued and nobody posted is cancelled, so a
+/// promoted standby never flushes a stale standby line. Returns whether a line was queued.
+///
+/// A standby's chat sends wait for the lease holder, but this line is about this machine (it is
+/// the standby, or it cannot learn the lease), so it is posted under a holder gate of its own:
+/// at most once per outcome, never for anything else.
+pub async fn self_check(
+    pool: &sqlx::SqlitePool,
+    home_session: &str,
+    facts: &BootFacts,
+) -> crate::error::Result<bool> {
+    let check = boot_check(pool, facts).await;
+    let state = check.state();
+    let told: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(BOOT_CHECK_STATE_KEY)
+        .fetch_optional(pool)
+        .await?;
+    if told.as_deref() == Some(state.as_str()) {
+        return Ok(false);
+    }
+    let now = crate::storage::now_rfc3339();
+    sqlx::query(
+        "UPDATE chat_outbox SET cancelled_at = ?
+          WHERE delivered_at IS NULL AND cancelled_at IS NULL
+            AND id IN (SELECT outbox_id FROM report_delivery_parts
+                        WHERE json_extract(report_json, '$.topic_key') = ?)",
+    )
+    .bind(&now)
+    .bind(BOOT_CHECK_TOPIC)
+    .execute(pool)
+    .await?;
+    let queued = match check.line() {
+        Some(line) => {
+            tracing::warn!(state = %state, "hub start self-check: {line}");
+            // The gate state carries the report id: this function already decided the outcome
+            // is new, so an outcome that returns after a change must not read as a repeat.
+            let id = uuid::Uuid::new_v4().to_string();
+            let report = crate::report_gate::Report::new(
+                id.clone(),
+                "hub",
+                BOOT_CHECK_TOPIC,
+                crate::report_gate::Salience::Action,
+                &line,
+            )
+            .with_state(&format!("{state}@{id}"));
+            crate::report_gate::queue(pool, home_session, &report, false).await?.1.map(|id| (id, line))
+        }
+        None => None,
+    };
+    sqlx::query(
+        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(BOOT_CHECK_STATE_KEY)
+    .bind(&state)
+    .execute(pool)
+    .await?;
+    let Some((id, line)) = queued else {
+        return Ok(false);
+    };
+    let own_line: crate::holder::HolderGate = std::sync::Arc::new(|| true);
+    match crate::holder::scope(
+        own_line,
+        crate::chat::reply::deliver_stored_posted(pool, id, home_session, &line),
+    )
+    .await
+    {
+        Ok(Some(posted)) => crate::report_feedback::posted_from_outbox(pool, id, &posted).await?,
+        Ok(None) => tracing::warn!("hub start self-check line is queued; no transport took it yet"),
+        Err(error) => tracing::warn!(%error, "hub start self-check line was not posted; the outbox retry will send it"),
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +613,170 @@ mod tests {
         let issues = pipeline_issues(&pool, now).await;
         assert_eq!(codes(&issues), vec![ACTION_LOOP_UNDELIVERED]);
         assert_eq!(issues[0].count, 2);
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Start self-check
+    // -----------------------------------------------------------------------------------
+
+    struct Sent(std::sync::Mutex<Vec<String>>, bool);
+
+    #[async_trait::async_trait]
+    impl crate::chat::router::Outbound for Sent {
+        async fn send(
+            &self,
+            _session: &crate::chat::session::SessionKey,
+            text: &str,
+        ) -> crate::error::Result<()> {
+            if !self.1 {
+                return Err(crate::HubError::message("transport down"));
+            }
+            self.0.lock().unwrap().push(text.to_owned());
+            Ok(())
+        }
+    }
+
+    fn sent(up: bool) -> std::sync::Arc<Sent> {
+        std::sync::Arc::new(Sent(std::sync::Mutex::new(Vec::new()), up))
+    }
+
+    fn home() -> String {
+        crate::chat::session::SessionKey::new("slack", None::<String>, "CHOME", None::<String>, "UOWNER")
+            .storage_key()
+    }
+
+    fn healthy() -> BootFacts {
+        BootFacts { owner_configured: true, workspace: Ok(()), lease: None }
+    }
+
+    fn standby(label: Option<&str>) -> crate::control::LiveLease {
+        crate::control::LiveLease {
+            role: crate::control::LeaseRole::Standby,
+            holder_machine_id: label.map(|_| "mach-b".to_owned()),
+            holder_label: label.map(str::to_owned),
+            ..crate::control::LiveLease::default()
+        }
+    }
+
+    /// One start: the check runs with `transport` and, around it, a holder gate that says
+    /// `holder`.
+    async fn start(
+        pool: &sqlx::SqlitePool,
+        transport: &std::sync::Arc<Sent>,
+        facts: &BootFacts,
+        holder: bool,
+    ) -> bool {
+        let gate: crate::holder::HolderGate = std::sync::Arc::new(move || holder);
+        crate::chat::reply::with_transport(
+            transport.clone(),
+            crate::holder::scope(gate, self_check(pool, &home(), facts)),
+        )
+        .await
+        .expect("self-check")
+    }
+
+    async fn queued_lines(pool: &sqlx::SqlitePool) -> Vec<(String, bool)> {
+        sqlx::query_as::<_, (String, bool)>(
+            "SELECT text, cancelled_at IS NOT NULL FROM chat_outbox ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_healthy_start_is_silent() {
+        let pool = liveness_pool().await;
+        seed_job(&pool, "daily", 1, 0, "{}").await;
+        let transport = sent(true);
+        assert!(!start(&pool, &transport, &healthy(), true).await);
+        assert!(!start(&pool, &transport, &healthy(), true).await);
+        assert!(transport.0.lock().unwrap().is_empty());
+        assert!(queued_lines(&pool).await.is_empty());
+        let recorded: String = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+            .bind(LAST_JOB_COUNT_KEY)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(recorded, "1");
+    }
+
+    #[tokio::test]
+    async fn a_missing_owner_is_told_once_per_change() {
+        let pool = liveness_pool().await;
+        let transport = sent(true);
+        let no_owner = BootFacts { owner_configured: false, ..healthy() };
+
+        assert!(start(&pool, &transport, &no_owner, true).await);
+        // The same state on the next start (and the one after) says nothing more.
+        assert!(!start(&pool, &transport, &no_owner, true).await);
+        assert!(!start(&pool, &transport, &no_owner, true).await);
+        {
+            let posts = transport.0.lock().unwrap();
+            assert_eq!(posts.len(), 1, "{posts:?}");
+            assert!(posts[0].starts_with("⚠️ 허브 시작 점검 실패: 오너 ID가 설정되지 않았어요"), "{}", posts[0]);
+        }
+
+        // Fixed: silent. Broken again: told again, because the state changed in between.
+        assert!(!start(&pool, &transport, &healthy(), true).await);
+        assert!(start(&pool, &transport, &no_owner, true).await);
+        assert_eq!(transport.0.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn every_failing_check_is_one_line() {
+        let pool = liveness_pool().await;
+        seed_job(&pool, "daily", 1, 0, "{}").await;
+        let transport = sent(true);
+        assert!(!start(&pool, &transport, &healthy(), true).await);
+        sqlx::query("DELETE FROM scheduled_jobs").execute(&pool).await.unwrap();
+        let broken = BootFacts {
+            owner_configured: false,
+            workspace: Err("FERRYX_HUB_WORKSPACE is unset".into()),
+            lease: Some(crate::control::LiveLease {
+                role: crate::control::LeaseRole::Unleased,
+                ..crate::control::LiveLease::default()
+            }),
+        };
+        let check = boot_check(&pool, &broken).await;
+        assert_eq!(
+            codes(&check.issues),
+            vec![BOOT_OWNER_MISSING, BOOT_WORKSPACE_UNRESOLVED, BOOT_JOBS_MISSING, BOOT_LEASE_UNAVAILABLE]
+        );
+        assert!(start(&pool, &transport, &broken, true).await);
+        let posts = transport.0.lock().unwrap();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert_eq!(posts[0].lines().count(), 1, "{}", posts[0]);
+        assert!(posts[0].contains("예약 작업이 0개예요(중지 전 1개)"), "{}", posts[0]);
+        assert!(posts[0].contains("`FERRYX_HUB_WORKSPACE is unset`"), "{}", posts[0]);
+    }
+
+    #[tokio::test]
+    async fn a_standby_announces_its_holder_once_and_a_promotion_retracts_an_unsent_line() {
+        let pool = liveness_pool().await;
+        // A standby that does not know its holder yet is still settling: nothing to say.
+        let settling = BootFacts { lease: Some(standby(None)), ..healthy() };
+        let transport = sent(true);
+        assert!(!start(&pool, &transport, &settling, false).await);
+
+        // Its own line goes out although every other standby send waits for the holder.
+        let named = BootFacts { lease: Some(standby(Some("Laptop B"))), ..healthy() };
+        assert!(start(&pool, &transport, &named, false).await);
+        assert!(!start(&pool, &transport, &named, false).await);
+        assert_eq!(
+            *transport.0.lock().unwrap(),
+            vec!["대기 중: `Laptop B`가 supervisor를 맡고 있어요".to_owned()]
+        );
+
+        // Another holder is another state. Its line is not taken by the transport and stays
+        // queued; promoted, this machine is healthy and cancels it before any flush.
+        let other = BootFacts { lease: Some(standby(Some("Desk"))), ..healthy() };
+        assert!(start(&pool, &sent(false), &other, false).await);
+        assert!(!start(&pool, &transport, &healthy(), true).await);
+        let lines = queued_lines(&pool).await;
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].0.contains("Desk") && lines[1].1, "the unsent line is cancelled: {lines:?}");
+        assert_eq!(crate::chat::reply::flush_pending(&pool).await.unwrap(), 0);
     }
 
     #[test]

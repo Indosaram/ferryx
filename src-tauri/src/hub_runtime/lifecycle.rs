@@ -222,6 +222,8 @@ pub(super) trait GenerationEffects: Send + Sync {
     async fn launch_pane(&self, launch: &HubLaunch, cwd: &str, command: &[String]);
     /// Starts the generation's tasks.
     async fn spawn(&self, launch: &HubLaunch) -> Generation;
+    /// Runs the hub's start self-check and posts its line when the outcome changed.
+    async fn self_check(&self, _launch: &HubLaunch) {}
 }
 
 /// The daemon's real effects.
@@ -252,6 +254,29 @@ impl GenerationEffects for DaemonEffects {
 
     async fn spawn(&self, launch: &HubLaunch) -> Generation {
         spawn_generation(launch, ferryx_hub::supervisor::SupervisorRuntime::new()).await
+    }
+
+    async fn self_check(&self, launch: &HubLaunch) {
+        let cwd = launch
+            .config
+            .supervisor_cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let workspace = launch
+            .bridge
+            .lane_workspace(&cwd.to_string_lossy())
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string());
+        let facts = ferryx_hub::readiness::BootFacts {
+            owner_configured: launch.hub.owner_configured(),
+            workspace,
+            lease: lease_gate().map(|gate| lease_status(Some(gate.as_ref()))),
+        };
+        let home = launch.hub.home_session().storage_key();
+        if let Err(error) = ferryx_hub::readiness::self_check(&launch.hub.pool, &home, &facts).await {
+            tracing::warn!(%error, "hub start self-check did not run");
+        }
     }
 }
 
@@ -669,6 +694,9 @@ where
     let lease = bound.as_ref().map(|(gate, _)| Arc::clone(gate));
     set_lease_gate(lease.clone());
     let standby = lease.as_ref().is_some_and(|lease| !lease.allows_hub());
+    // Before the boot generation's flush, so a line an earlier outcome left queued is
+    // cancelled rather than posted late.
+    launch.effects.self_check(&launch).await;
     let running = boot_hub(&launch, stopped, lease.as_deref()).await;
     let follower = tokio::spawn(follow_lease(lease_decisions, Arc::clone(&running), promote_generation));
     let bind_wanted = wanted.clone();

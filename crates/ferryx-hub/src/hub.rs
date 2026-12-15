@@ -158,6 +158,15 @@ impl Hub {
     /// exactly as Slack DMs address the user id, so both platforms post the same way; a
     /// Telegram private chat's id is the user's id, so Telegram does too.
     fn owner_id(&self) -> String {
+        self.configured_owner_id().unwrap_or_else(|| "owner".into())
+    }
+
+    /// Whether the home platform has an owner id; without one owner notices have no DM.
+    pub fn owner_configured(&self) -> bool {
+        self.configured_owner_id().is_some()
+    }
+
+    fn configured_owner_id(&self) -> Option<String> {
         let platform = self.home_platform();
         let configured = if platform.eq_ignore_ascii_case("discord") {
             self.config.owner_discord_id.clone()
@@ -166,9 +175,7 @@ impl Hub {
         } else {
             self.config.owner_slack_id.clone()
         };
-        configured
-            .filter(|id| !id.trim().is_empty())
-            .unwrap_or_else(|| "owner".into())
+        configured.filter(|id| !id.trim().is_empty())
     }
 
     /// Where anything that needs the owner to act goes: approval cards, questions, auto-answer
