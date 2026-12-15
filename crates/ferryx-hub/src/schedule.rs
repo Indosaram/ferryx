@@ -3174,6 +3174,29 @@ mod tests {
 
     #[tokio::test]
     async fn a_due_job_is_claimed_once_and_a_failure_opens_an_incident() {
+        // This failure ("[크론 job] ... 오류: boom") once reached the owner's live Slack channel
+        // through the hub env file. Any post it makes now lands on the mock Slack instead.
+        #[cfg(feature = "hub-slack")]
+        {
+            let (base, calls) = crate::chat::slack_web::mock::serve("B1").await;
+            crate::chat::slack::with_test_api(
+                base,
+                "xoxb-test".into(),
+                a_due_job_failure_opens_an_incident(),
+            )
+            .await;
+            let calls = calls.lock().unwrap().clone();
+            println!("mock slack captured after the boom failure: {calls:?}");
+            assert!(
+                calls.is_empty(),
+                "no stored home channel, so nothing is posted: {calls:?}"
+            );
+        }
+        #[cfg(not(feature = "hub-slack"))]
+        a_due_job_failure_opens_an_incident().await;
+    }
+
+    async fn a_due_job_failure_opens_an_incident() {
         let pool = crate::storage::memory().await.unwrap();
         let due = (Utc::now() - TimeDelta::minutes(1)).to_rfc3339();
         sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at, delivery_json) VALUES('job','every 10m','{\"deliver\":\"slack:C1\"}',1,?, '[]')")
