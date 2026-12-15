@@ -23,7 +23,7 @@ import {
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
-import { SettingRow, SettingsGroup } from "./primitives";
+import { AlertText, SettingRow, SettingsGroup } from "./primitives";
 
 function describe(failure: unknown): string {
   return browserSyncErrorText(extractBrowserErrorCode(failure));
@@ -97,7 +97,7 @@ export function BrowserSyncGroup() {
   if (status === null) {
     return error ? (
       <SettingsGroup title="Sync">
-        <p role="alert" data-testid="sync-error" className="text-[12px] text-destructive">{error}</p>
+        <AlertText data-testid="sync-error">{error}</AlertText>
       </SettingsGroup>
     ) : null;
   }
@@ -120,7 +120,7 @@ export function BrowserSyncGroup() {
   return (
     <SettingsGroup title="Sync" description={description}>
       {error ? (
-        <p role="alert" data-testid="sync-error" className="mb-3 text-[12px] text-destructive">{error}</p>
+        <AlertText data-testid="sync-error" className="mb-3">{error}</AlertText>
       ) : null}
 
       {shownSecret ? (

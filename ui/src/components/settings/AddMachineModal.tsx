@@ -58,6 +58,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dia
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
+import { AlertText, MicroButton } from "./primitives";
 import { applySshTarget, hostnamePasteHandler, SshCommandField } from "./remote/SshCommandField";
 import { parseSshTarget, type ParsedSshTarget } from "../../lib/sshTarget";
 import { MachineApprovalCard, machineApprovalErrorMessage } from "./remote/MachineApprovalCard";
@@ -710,18 +711,16 @@ function AddMachineWizard({
                   <span className="text-[11px] font-medium text-destructive/90">
                     Action: Inventory changed.
                   </span>
-                  <Button
+                  <MicroButton
                     type="button"
                     variant="outline"
-                    size="sm"
-                    className="h-6 px-2 text-[11px]"
                     onClick={() => {
                       void inventory.refresh();
                       clearError();
                     }}
                   >
                     Refresh inventory
-                  </Button>
+                  </MicroButton>
                 </div>
               ) : null}
             </div>
@@ -1044,9 +1043,9 @@ function AddMachineWizard({
         {!showingResult && step === "details" && method === "import" ? (
           <div className="space-y-4">
             {systemConfigError ? (
-              <p role="alert" className="text-[11px] text-destructive">
+              <AlertText>
                 Could not read the system SSH configuration: {systemConfigError}
-              </p>
+              </AlertText>
             ) : null}
             <div className="flex gap-2 border-b border-border/60 pb-2">
               <Button
@@ -1130,11 +1129,9 @@ function AddMachineWizard({
                     <legend className="sr-only">Hosts to import</legend>
                     <div className="flex items-center justify-between">
                       <span className="text-[11px] font-medium text-muted-foreground">Hosts to import</span>
-                      <Button
+                      <MicroButton
                         type="button"
                         variant="ghost"
-                        size="sm"
-                        className="h-6 px-2 text-[11px]"
                         disabled={busy}
                         onClick={() =>
                           setSelectedConfigHosts(
@@ -1145,7 +1142,7 @@ function AddMachineWizard({
                         }
                       >
                         {chosenConfigHosts.length === systemConfig.hosts.length ? "Clear" : "Select All"}
-                      </Button>
+                      </MicroButton>
                     </div>
                     <ul className="max-h-48 space-y-1 overflow-y-auto">
                       {systemConfig.hosts.map(host => (

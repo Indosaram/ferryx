@@ -15,10 +15,9 @@ import {
   type VaultStatus,
 } from "../../lib/browserVault";
 import { copyTextToClipboard } from "../../lib/clipboard";
-import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { SegmentedControl } from "../ui/SegmentedControl";
-import { SettingsGroup } from "./primitives";
+import { AlertText, MicroButton, SettingsGroup } from "./primitives";
 import { VaultAuditSection } from "./vault/VaultAuditSection";
 import { VaultDevicesSection } from "./vault/VaultDevicesSection";
 import { VaultJoinDevicePanel } from "./vault/VaultJoinDevicePanel";
@@ -166,9 +165,9 @@ export function BrowserPasswordsGroup() {
       {VAULT_UNAVAILABLE_TEXT}
     </div>
   ) : (
-    <div role="alert" data-testid="vault-unavailable" className="text-[11px] text-destructive">
+    <AlertText data-testid="vault-unavailable">
       {status.error}
-    </div>
+    </AlertText>
   );
 
   const loginsBody = (
@@ -206,76 +205,68 @@ export function BrowserPasswordsGroup() {
                         </div>
                       ) : null}
                     </div>
-                    <Button
+                    <MicroButton
                       type="button"
                       variant="outline"
-                      size="sm"
                       onClick={() => toggleReveal(item.id)}
-                      className="h-7 gap-1 px-2 text-[11px]"
+                      className="gap-1"
                       data-testid="vault-reveal"
                     >
                       {item.id in revealed ? <EyeOff className="size-3" /> : <Eye className="size-3" />}
                       {item.id in revealed ? "Hide" : "Show"}
-                    </Button>
-                    <Button
+                    </MicroButton>
+                    <MicroButton
                       type="button"
                       variant="outline"
-                      size="sm"
                       onClick={() => copyPassword(item.id)}
-                      className="h-7 gap-1 px-2 text-[11px]"
+                      className="gap-1"
                       data-testid="vault-copy"
                     >
                       <Copy className="size-3" /> Copy
-                    </Button>
-                    <Button
+                    </MicroButton>
+                    <MicroButton
                       type="button"
                       variant="outline"
-                      size="sm"
                       onClick={() => startEdit(item)}
-                      className="h-7 gap-1 px-2 text-[11px]"
+                      className="gap-1"
                       data-testid="vault-edit"
                     >
                       <Pencil className="size-3" /> Edit
-                    </Button>
+                    </MicroButton>
                     {confirmingDeleteId === item.id ? (
                       <div className="flex items-center gap-1">
                         <span className="text-[11px] text-muted-foreground">Delete?</span>
-                        <Button
+                        <MicroButton
                           type="button"
                           variant="destructive"
-                          size="sm"
                           onClick={() => {
                             setConfirmingDeleteId(null);
                             remove(item.id);
                           }}
-                          className="h-7 px-2 text-[11px]"
                           data-testid="vault-delete-confirm"
                           aria-label="Confirm delete"
                         >
                           Yes
-                        </Button>
-                        <Button
+                        </MicroButton>
+                        <MicroButton
                           type="button"
                           variant="ghost"
-                          size="sm"
                           onClick={() => setConfirmingDeleteId(null)}
-                          className="h-7 px-2 text-[11px]"
                           data-testid="vault-delete-cancel"
                         >
                           No
-                        </Button>
+                        </MicroButton>
                       </div>
                     ) : (
-                      <Button
+                      <MicroButton
                         type="button"
                         variant="outline"
-                        size="sm"
                         onClick={() => setConfirmingDeleteId(item.id)}
-                        className="h-7 gap-1 px-2 text-[11px]"
+                        className="gap-1"
                         data-testid="vault-delete"
                       >
                         <Trash2 className="size-3" /> Delete
-                      </Button>
+                      </MicroButton>
                     )}
                   </div>
                   {editing ? (
@@ -298,26 +289,22 @@ export function BrowserPasswordsGroup() {
                         data-testid="vault-edit-password"
                         className="h-7 min-w-0 flex-1 text-[11px]"
                       />
-                      <Button
+                      <MicroButton
                         type="button"
                         variant="outline"
-                        size="sm"
                         onClick={() => saveEdit(item.id)}
-                        className="h-7 px-2 text-[11px]"
                         data-testid="vault-edit-save"
                       >
                         Save
-                      </Button>
-                      <Button
+                      </MicroButton>
+                      <MicroButton
                         type="button"
                         variant="ghost"
-                        size="sm"
                         onClick={() => setEditingId(null)}
-                        className="h-7 px-2 text-[11px]"
                         data-testid="vault-edit-cancel"
                       >
                         Cancel
-                      </Button>
+                      </MicroButton>
                     </div>
                   ) : null}
                 </div>
@@ -337,43 +324,40 @@ export function BrowserPasswordsGroup() {
             data-testid="vault-generate-length"
             className="h-7 w-20 text-[11px]"
           />
-          <Button
+          <MicroButton
             type="button"
             variant="outline"
-            size="sm"
             onClick={generate}
-            className="h-7 px-2 text-[11px]"
             data-testid="vault-generate"
           >
             Generate
-          </Button>
+          </MicroButton>
           {generated ? (
             <>
               <span data-testid="vault-generated" className="min-w-0 flex-1 truncate font-mono text-[11px]">
                 {generated.password}
               </span>
-              <Button
+              <MicroButton
                 type="button"
                 variant="outline"
-                size="sm"
                 onClick={() => {
                   void copyTextToClipboard(generated.password).then((ok) => {
                     if (!ok) setError("CLIPBOARD_UNAVAILABLE");
                   });
                 }}
-                className="h-7 gap-1 px-2 text-[11px]"
+                className="gap-1"
                 data-testid="vault-generated-copy"
               >
                 <Copy className="size-3" /> Copy
-              </Button>
+              </MicroButton>
             </>
           ) : null}
         </div>
 
         {error ? (
-          <span role="alert" className="text-[11px] text-destructive">
+          <AlertText>
             {error}
-          </span>
+          </AlertText>
         ) : null}
       </div>
   );

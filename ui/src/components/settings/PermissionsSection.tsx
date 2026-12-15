@@ -48,13 +48,13 @@ function StatusBadge({ item }: { item?: PermissionItemStatus }) {
   }
   if (item.granted) {
     return (
-      <Badge variant="secondary" className="bg-emerald-500/15 text-emerald-400 border-emerald-500/30">
+      <Badge variant="secondary" className="bg-status-success-container text-status-success-on border-status-success-border">
         Granted
       </Badge>
     );
   }
   return (
-    <Badge variant="destructive" className="bg-amber-500/15 text-amber-400 border-amber-500/30">
+    <Badge variant="destructive" className="bg-status-warning-container text-status-warning-on border-status-warning-border">
       Required
     </Badge>
   );
@@ -186,15 +186,15 @@ export function PermissionsSection() {
       </div>
 
       {allGranted ? (
-        <Alert className="border-emerald-500/30 bg-emerald-500/10 text-emerald-300">
-          <CheckCircle2 className="size-4 text-emerald-400" />
+        <Alert className="border-status-success-border bg-status-success-container text-status-success-on">
+          <CheckCircle2 className="size-4 text-status-success" />
           <AlertDescription className="text-xs">
             All system permissions granted. Ferryx has full access for terminal commands, subagents, and alerts.
           </AlertDescription>
         </Alert>
       ) : status?.platform === "macos" ? (
-        <Alert className="border-amber-500/30 bg-amber-500/10 text-amber-300">
-          <AlertTriangle className="size-4 text-amber-400" />
+        <Alert className="border-status-warning-border bg-status-warning-container text-status-warning-on">
+          <AlertTriangle className="size-4 text-status-warning" />
           <AlertDescription className="text-xs">
             Granting Full Disk Access stops macOS from showing alerts such as &ldquo;Ferryx would like to access your Photo Library&rdquo; or folder access prompts when subagents and terminal tools inspect files.
           </AlertDescription>
@@ -215,7 +215,7 @@ export function PermissionsSection() {
                   (loading ? "Checking permission status…" : "Allows terminal tools and git worktrees to inspect project files without folder access prompts.")}
               </p>
               {isMacHost && !status?.fullDiskAccess.granted && (
-                <div className="pt-1 flex items-center gap-1.5 text-[11px] text-amber-400/90">
+                <div className="pt-1 flex items-center gap-1.5 text-[11px] text-status-warning">
                   <Info className="size-3.5 shrink-0" />
                   <span>
                     Prevents &ldquo;Ferryx would like to access your Photo Library&rdquo; and Documents/Downloads prompts.
@@ -292,7 +292,7 @@ export function PermissionsSection() {
                   (loading ? "Checking permission status…" : "Allows desktop alerts for agent task completions and updates.")}
               </p>
               {requestError ? (
-                <p role="alert" className="text-xs text-amber-400">
+                <p role="alert" className="text-xs text-status-warning">
                   {requestError}
                 </p>
               ) : null}

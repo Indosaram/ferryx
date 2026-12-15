@@ -40,7 +40,6 @@ import {
   Select,
   SelectContent,
   SelectItem,
-  SelectTrigger,
   SelectValue,
 } from "../ui/select";
 import { Switch } from "../ui/switch";
@@ -51,7 +50,7 @@ import { BrowserAgentAccessGroup } from "./BrowserAgentAccessGroup";
 import { DefaultBrowserGroup } from "./DefaultBrowserGroup";
 import { BrowserPasswordsGroup } from "./BrowserPasswordsGroup";
 import { BrowserSyncGroup } from "./BrowserSyncGroup";
-import { SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
+import { AlertText, FieldSelectTrigger, MicroButton, SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
 import { ImportBrowserDataDialog } from "./ImportBrowserDataDialog";
 
 export function BrowserSection() {
@@ -231,10 +230,9 @@ export function BrowserSection() {
       <SettingsGroup
         title="Web & Navigation"
         action={
-          <Button
+          <MicroButton
             type="button"
             variant="outline"
-            size="sm"
             onClick={() => {
               const next = resetSettings();
               setHomeDraft(next.homePage);
@@ -252,11 +250,11 @@ export function BrowserSection() {
                   );
                 });
             }}
-            className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+            className="no-drag shrink-0 gap-1.5 text-muted-foreground hover:text-foreground"
           >
             <RotateCcw className="size-3" />
             Reset to defaults
-          </Button>
+          </MicroButton>
         }
       >
         <div className="border-b border-border">
@@ -285,7 +283,7 @@ export function BrowserSection() {
                   Save
                 </Button>
               </div>
-              {homeError ? <div id="browser-home-error" role="alert" className="mt-1 text-[11px] text-destructive">{homeError}</div> : null}
+              {homeError ? <AlertText id="browser-home-error" className="mt-1">{homeError}</AlertText> : null}
             </div>
           </SettingRow>
 
@@ -294,13 +292,12 @@ export function BrowserSection() {
               value={settings.searchEngine}
               onValueChange={(value) => void update({ searchEngine: value as BrowserSettingsState["searchEngine"] })}
             >
-              <SelectTrigger
+              <FieldSelectTrigger
                 id="browser-search-engine"
                 aria-label="Default search engine"
-                className="h-8 w-[180px] text-[11px]"
               >
                 <SelectValue placeholder="Default search engine" />
-              </SelectTrigger>
+              </FieldSelectTrigger>
               <SelectContent>
                 <SelectItem value="google">Google</SelectItem>
                 <SelectItem value="bing">Bing</SelectItem>
@@ -315,13 +312,12 @@ export function BrowserSection() {
               value={settings.defaultZoom.toString()}
               onValueChange={(value) => void update({ defaultZoom: Number(value) })}
             >
-              <SelectTrigger
+              <FieldSelectTrigger
                 id="browser-default-zoom"
                 aria-label="Default zoom level"
-                className="h-8 w-[180px] text-[11px]"
               >
                 <SelectValue placeholder="Default zoom level" />
-              </SelectTrigger>
+              </FieldSelectTrigger>
               <SelectContent>
                 {BROWSER_ZOOM_LEVELS.map((level) => (
                   <SelectItem key={level} value={level.toString()}>
@@ -398,9 +394,9 @@ export function BrowserSection() {
                 });
               }}
             >
-              <SelectTrigger id="browser-link-click-target" aria-label="Click a link" className="h-8 w-[180px] text-[11px]">
+              <FieldSelectTrigger id="browser-link-click-target" aria-label="Click a link">
                 <SelectValue />
-              </SelectTrigger>
+              </FieldSelectTrigger>
               <SelectContent>
                 <SelectItem value="builtin">Built-in browser</SelectItem>
                 <SelectItem value="external">System browser</SelectItem>
@@ -412,9 +408,9 @@ export function BrowserSection() {
               value={settings.modifierClickTarget}
               onValueChange={(value) => void update({ modifierClickTarget: value === "builtin" ? "builtin" : "external" })}
             >
-              <SelectTrigger id="browser-modifier-click-target" aria-label="Command or Ctrl-click a link" className="h-8 w-[180px] text-[11px]">
+              <FieldSelectTrigger id="browser-modifier-click-target" aria-label="Command or Ctrl-click a link">
                 <SelectValue />
-              </SelectTrigger>
+              </FieldSelectTrigger>
               <SelectContent>
                 <SelectItem value="builtin">Built-in browser</SelectItem>
                 <SelectItem value="external">System browser</SelectItem>
@@ -463,9 +459,9 @@ export function BrowserSection() {
               value={fileOpenTargets.markdown}
               onValueChange={(value) => updateFileOpenTarget("markdown", value as FileOpenTarget)}
             >
-              <SelectTrigger id="file-open-target-markdown" aria-label="Open Markdown files in" className="h-8 w-[180px] text-[11px]">
+              <FieldSelectTrigger id="file-open-target-markdown" aria-label="Open Markdown files in">
                 <SelectValue />
-              </SelectTrigger>
+              </FieldSelectTrigger>
               <SelectContent>
                 <SelectItem value="in-app">Ferryx tab</SelectItem>
                 <SelectItem value="external">External app</SelectItem>
@@ -477,9 +473,9 @@ export function BrowserSection() {
               value={fileOpenTargets.image}
               onValueChange={(value) => updateFileOpenTarget("image", value as FileOpenTarget)}
             >
-              <SelectTrigger id="file-open-target-image" aria-label="Open Image files in" className="h-8 w-[180px] text-[11px]">
+              <FieldSelectTrigger id="file-open-target-image" aria-label="Open Image files in">
                 <SelectValue />
-              </SelectTrigger>
+              </FieldSelectTrigger>
               <SelectContent>
                 <SelectItem value="in-app">Ferryx tab</SelectItem>
                 <SelectItem value="external">External app</SelectItem>
@@ -491,9 +487,9 @@ export function BrowserSection() {
               value={fileOpenTargets.pdf}
               onValueChange={(value) => updateFileOpenTarget("pdf", value as FileOpenTarget)}
             >
-              <SelectTrigger id="file-open-target-pdf" aria-label="Open PDF files in" className="h-8 w-[180px] text-[11px]">
+              <FieldSelectTrigger id="file-open-target-pdf" aria-label="Open PDF files in">
                 <SelectValue />
-              </SelectTrigger>
+              </FieldSelectTrigger>
               <SelectContent>
                 <SelectItem value="in-app">Ferryx tab</SelectItem>
                 <SelectItem value="external">External app</SelectItem>
@@ -505,9 +501,9 @@ export function BrowserSection() {
               value={fileOpenTargets.media}
               onValueChange={(value) => updateFileOpenTarget("media", value as FileOpenTarget)}
             >
-              <SelectTrigger id="file-open-target-media" aria-label="Open Video & audio files in" className="h-8 w-[180px] text-[11px]">
+              <FieldSelectTrigger id="file-open-target-media" aria-label="Open Video & audio files in">
                 <SelectValue />
-              </SelectTrigger>
+              </FieldSelectTrigger>
               <SelectContent>
                 <SelectItem value="in-app">Ferryx tab</SelectItem>
                 <SelectItem value="external">External app</SelectItem>
@@ -519,9 +515,9 @@ export function BrowserSection() {
               value={fileOpenTargets.text}
               onValueChange={(value) => updateFileOpenTarget("text", value as FileOpenTarget)}
             >
-              <SelectTrigger id="file-open-target-text" aria-label="Open Other text files in" className="h-8 w-[180px] text-[11px]">
+              <FieldSelectTrigger id="file-open-target-text" aria-label="Open Other text files in">
                 <SelectValue />
-              </SelectTrigger>
+              </FieldSelectTrigger>
               <SelectContent>
                 <SelectItem value="in-app">Ferryx tab</SelectItem>
                 <SelectItem value="external">External app</SelectItem>
@@ -607,71 +603,63 @@ export function BrowserSection() {
               {isDefault ? (
                 <Badge variant="secondary" className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium">Default</Badge>
               ) : (
-                <Button
+                <MicroButton
                   type="button"
                   variant="outline"
-                  size="sm"
                   onClick={() => void update({ defaultProfileId: profile.id })}
-                  className="h-7 shrink-0 px-2 text-[11px]"
+                  className="shrink-0"
                 >
                   Make Default
-                </Button>
+                </MicroButton>
               )}
-              <Button
+              <MicroButton
                 type="button"
                 variant="outline"
-                size="sm"
                 disabled={importingProfiles.has(profile.id)}
                 onClick={() => void importCookies(profile.id)}
-                className="h-7 shrink-0 gap-1 px-2 text-[11px]"
+                className="shrink-0 gap-1"
               >
                 <FolderOpen className="size-3" /> Import Cookies
-              </Button>
+              </MicroButton>
               {installedImportSupported ? (
                 <>
-                    <Button
+                    <MicroButton
                       type="button"
                       variant="outline"
-                      size="sm"
                       disabled={importingProfiles.has(profile.id)}
                       onClick={() => void importInstalledCookies(profile.id, "chrome")}
-                      className="h-7 shrink-0 px-2 text-[11px]"
+                      className="shrink-0"
                     >
                       Import from Chrome
-                    </Button>
-                    <Button
+                    </MicroButton>
+                    <MicroButton
                       type="button"
                       variant="outline"
-                      size="sm"
                       disabled={importingProfiles.has(profile.id)}
                       onClick={() => void importInstalledCookies(profile.id, "edge")}
-                      className="h-7 shrink-0 px-2 text-[11px]"
+                      className="shrink-0"
                     >
                       Import from Edge
-                    </Button>
+                    </MicroButton>
                 </>
               ) : null}
               {pendingDeleteProfileId === profile.id ? (
                 <div role="group" aria-label={`Confirm delete profile ${profile.name}`} className="flex items-center gap-1.5">
-                  <Button
+                  <MicroButton
                     type="button"
                     variant="destructive"
-                    size="sm"
                     aria-label={`Confirm delete profile ${profile.name}`}
                     onClick={() => deleteProfile(profile.id)}
-                    className="h-7 px-2 text-[11px]"
                   >
                     Confirm Delete
-                  </Button>
-                  <Button
+                  </MicroButton>
+                  <MicroButton
                     type="button"
                     variant="outline"
-                    size="sm"
                     onClick={() => setPendingDeleteProfileId(null)}
-                    className="h-7 px-2 text-[11px]"
                   >
                     Cancel
-                  </Button>
+                  </MicroButton>
                 </div>
               ) : (
                 <Button
@@ -705,15 +693,14 @@ export function BrowserSection() {
                   <div className="truncate text-[13px] font-medium">{browser.title || browser.url || browser.browserId}</div>
                   <div className="truncate font-mono text-[11px] text-muted-foreground">{browser.url} · profile:{browser.profileId}</div>
                   {focusErrors[browser.browserId] ? (
-                    <div role="alert" className="mt-0.5 truncate text-[11px] text-destructive">
+                    <AlertText className="mt-0.5 truncate">
                       {focusErrors[browser.browserId]}
-                    </div>
+                    </AlertText>
                   ) : null}
                 </div>
-                <Button
+                <MicroButton
                   type="button"
                   variant="outline"
-                  size="sm"
                   aria-label={`Focus browser tab ${browser.title || browser.browserId}`}
                   onClick={() => {
                     // cmd_browser_focus reports a missing webview instead of succeeding silently,
@@ -730,18 +717,17 @@ export function BrowserSection() {
                         [browser.browserId]: `Focus failed: ${extractBrowserErrorCode(error)}`,
                       })));
                   }}
-                  className="h-7 px-2 text-[11px]"
                 >
                   Focus
-                </Button>
+                </MicroButton>
               </div>
             ))
           )}
         </div>
         {tabActionError ? (
-          <div role="alert" className="mt-2 text-[11px] text-destructive">
+          <AlertText className="mt-2">
             {tabActionError}
-          </div>
+          </AlertText>
         ) : null}
       </SettingsGroup>
       <ImportBrowserDataGroup

@@ -13,7 +13,7 @@ import {
   type RemoteGatewayStatus,
 } from "../../lib/tauri";
 
-import { SettingRow, SettingsHeading } from "./primitives";
+import { AlertText, MicroButton, SettingRow, SettingsHeading } from "./primitives";
 import {
   applyRelayUrl, notifyPairingMinted, refreshStatus, revokeDevice, setAutoTrustDisabled,
   setDevicePermission, startPairingRefresh, switchToLocalNetwork, toggleRemoteAccess,
@@ -166,11 +166,11 @@ export function PairingInviteQr({ result, testId = "pairing-invite-qr" }: {
 
   if (!result.ok) {
     return (
-      <p role="alert" data-testid={`${testId}-error`} data-code={result.code} className="text-[11px] text-destructive">
+      <AlertText data-testid={`${testId}-error`} data-code={result.code}>
         {result.code === "QR_PAYLOAD_TOO_LARGE"
           ? `The pairing link is too long for a QR code (version ${result.version}, limit 12). Use a shorter relay URL, or enter the code on the phone instead.`
           : `Pairing QR unavailable: the ${QR_FIELD_LABELS[result.field]} is not valid. Enter the code on the phone instead.`}
-      </p>
+      </AlertText>
     );
   }
   return (
@@ -283,7 +283,7 @@ export function PairDeviceCard({ disabled, className = "mt-8 space-y-3", onMinte
         ) : null}
         {inviteQr ? <PairingInviteQr result={inviteQr} /> : null}
         {expired ? <p className="text-[11px] text-muted-foreground">This code has expired.</p> : null}
-        {error ? <p role="alert" className="text-[11px] text-destructive">{error}</p> : null}
+        {error ? <AlertText>{error}</AlertText> : null}
         {!pairing || expired ? (
           <Button type="button" variant="outline" size="sm" disabled={disabled || busy} onClick={() => void mint()}>
             {expired ? "New code" : "Pair a device"}
@@ -321,7 +321,7 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
     }
   };
 
-  if (loadError) return <p role="alert" className="mt-8 text-[12px]">Agent control setting unavailable. Reopen this section to retry.</p>;
+  if (loadError) return <AlertText className="mt-8">Agent control setting unavailable. Reopen this section to retry.</AlertText>;
   if (!settings) return null;
 
   const excluded = new Set(settings.excludedDeviceIds);
@@ -345,7 +345,7 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
             onCheckedChange={(checked) => void save(checked, settings.excludedDeviceIds)}
           />
         </SettingRow>
-        {saveError ? <p role="alert" className="py-2 text-[11px] text-destructive">{saveError}</p> : null}
+        {saveError ? <AlertText className="py-2">{saveError}</AlertText> : null}
         <div className="space-y-1 border-b border-border/40 py-3">
           <div className="text-[13px] font-medium text-foreground">Excluded devices</div>
           {controlDevices.length === 0 ? (
@@ -358,18 +358,16 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
                 return (
                   <li key={dev.id} className="flex items-center justify-between gap-4 text-[12px]">
                     <span>{name}{isExcluded ? " (excluded)" : ""}</span>
-                    <Button
+                    <MicroButton
                       type="button"
                       variant="outline"
-                      size="sm"
                       aria-pressed={isExcluded}
                       aria-label={`${isExcluded ? "Allow" : "Exclude"} agent control for ${name}`}
                       disabled={saving}
                       onClick={() => toggleExcluded(dev.id)}
-                      className="h-7 px-2 text-[11px]"
                     >
                       {isExcluded ? "Allow" : "Exclude"}
-                    </Button>
+                    </MicroButton>
                   </li>
                 );
               })}
@@ -679,38 +677,35 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false, pa
                 </div>
                 {confirmRevokeId === dev.id ? (
                   <div className="flex items-center gap-1.5">
-                    <Button
+                    <MicroButton
                       type="button"
                       variant="destructive"
-                      size="sm"
                       aria-label={`Confirm revoke ${dev.name || dev.id}`}
                       onClick={() => void handleRevoke(dev.id)}
-                      className="h-7 px-2 text-[11px] font-medium"
+                      className="font-medium"
                     >
                       Confirm Revoke
-                    </Button>
-                    <Button
+                    </MicroButton>
+                    <MicroButton
                       type="button"
                       variant="outline"
-                      size="sm"
                       onClick={() => setConfirmRevokeId(null)}
-                      className="h-7 px-2 text-[11px] text-muted-foreground hover:bg-accent"
+                      className="text-muted-foreground hover:bg-accent"
                     >
                       Cancel
-                    </Button>
+                    </MicroButton>
                   </div>
                 ) : (
-                  <Button
+                  <MicroButton
                     type="button"
                     variant="outline"
-                    size="sm"
                     aria-label={`Revoke device ${dev.name || dev.id}`}
                     onClick={() => setConfirmRevokeId(dev.id)}
-                    className="inline-flex h-7 items-center gap-1 px-2 text-[11px] text-muted-foreground hover:bg-accent hover:text-destructive"
+                    className="gap-1 text-muted-foreground hover:bg-accent hover:text-destructive"
                   >
                     <Trash2 className="size-3" />
                     Revoke
-                  </Button>
+                  </MicroButton>
                 )}
               </div>
             ))

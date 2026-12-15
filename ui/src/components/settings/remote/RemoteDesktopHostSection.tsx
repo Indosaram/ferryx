@@ -23,6 +23,7 @@ import { cn } from "../../../lib/cn";
 import { Button } from "../../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../../ui/dialog";
 import { Switch } from "../../ui/switch";
+import { MicroButton } from "../primitives";
 
 type ToggleKey = keyof RdHostSettings;
 
@@ -306,12 +307,12 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
               >
                 <span className="truncate font-medium">{req.clientName || "Guest device"}</span>
                 <span className="flex shrink-0 gap-1.5">
-                  <Button type="button" size="sm" variant="default" className="h-7 px-2.5 text-[11px]" disabled={busy} onClick={() => handleRespondPending(req.requestId, true)}>
+                  <MicroButton type="button" variant="default" className="px-2.5" disabled={busy} onClick={() => handleRespondPending(req.requestId, true)}>
                     Allow
-                  </Button>
-                  <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-[11px]" disabled={busy} onClick={() => handleRespondPending(req.requestId, false)}>
+                  </MicroButton>
+                  <MicroButton type="button" variant="ghost" disabled={busy} onClick={() => handleRespondPending(req.requestId, false)}>
                     Deny
-                  </Button>
+                  </MicroButton>
                 </span>
               </li>
             ))}
@@ -364,17 +365,16 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
                 className="flex items-center justify-between gap-2 rounded-lg bg-background/60 px-2.5 py-1.5 text-[12px] text-foreground"
               >
                 <span className="truncate">{device.name}</span>
-                <Button
+                <MicroButton
                   type="button"
-                  size="sm"
                   variant="ghost"
-                  className="h-6 px-2 text-[11px] text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                  className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                   disabled={busy}
                   aria-label={`Revoke ${device.name}`}
                   onClick={() => handleRevokeDevice(device.id)}
                 >
                   Revoke
-                </Button>
+                </MicroButton>
               </li>
             ))}
           </ul>

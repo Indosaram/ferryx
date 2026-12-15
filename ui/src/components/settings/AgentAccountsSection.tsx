@@ -25,7 +25,14 @@ import { cn } from "../../lib/cn";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Switch } from "../ui/switch";
-import { SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
+import {
+  AlertText,
+  FieldLabel,
+  SettingRow,
+  SettingsGroup,
+  SettingsHeading,
+  SubsectionHeading,
+} from "./primitives";
 
 const PROBE_OPT_IN_LABEL = "Allow hidden Claude /usage quota probe";
 
@@ -173,14 +180,14 @@ export function AgentAccountsSection({
       />
 
       {loadError ? (
-        <p role="alert" className="mb-4 rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive">
+        <AlertText className="mb-4 rounded-lg bg-destructive/10 px-3 py-2">
           Couldn't load agent accounts: {loadError}
-        </p>
+        </AlertText>
       ) : null}
       {actionError ? (
-        <p role="alert" data-testid="agent-accounts-error" className="mb-4 rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive">
+        <AlertText data-testid="agent-accounts-error" className="mb-4 rounded-lg bg-destructive/10 px-3 py-2">
           {actionError}
-        </p>
+        </AlertText>
       ) : null}
 
       {ACCOUNT_PROVIDERS.map((provider) => {
@@ -202,15 +209,15 @@ export function AgentAccountsSection({
                     >
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="min-w-0 truncate text-[13px] font-medium text-foreground">{profile.label}</span>
-                        <span className="font-mono text-[11px] text-muted-foreground">{profile.id}</span>
+                        <span className="font-mono text-[10px] text-muted-foreground">{profile.id}</span>
                         <QuotaStatusBadge quota={quota} />
                         {isQuotaExhausted(quota) ? (
-                          <span className="rounded-xs bg-status-warning-container px-1.5 py-0.5 text-[10px] font-medium text-status-warning-on">
+                          <span className="inline-flex shrink-0 items-center rounded-xs bg-status-warning-container px-1.5 py-0.5 text-[10px] font-medium leading-none text-status-warning-on">
                             Exhausted
                           </span>
                         ) : null}
                         {isQuotaBlocked(profile, nowMs) ? (
-                          <span className="rounded-xs bg-status-warning-container px-1.5 py-0.5 text-[10px] font-medium text-status-warning-on">
+                          <span className="inline-flex shrink-0 items-center rounded-xs bg-status-warning-container px-1.5 py-0.5 text-[10px] font-medium leading-none text-status-warning-on">
                             Auto-routing paused
                           </span>
                         ) : null}
@@ -316,7 +323,7 @@ export function AgentAccountsSection({
 
       <SettingsGroup title="Add account" description="An id of letters, digits, - and _ (up to 64). Ferryx creates the account's private folder from it.">
         <form onSubmit={submitDraft} className="flex flex-wrap items-end gap-2" aria-label="Add account">
-          <label className="flex flex-col gap-1 text-[11px] text-muted-foreground">
+          <FieldLabel className="flex flex-col gap-1">
             Provider
             <select
               aria-label="Provider"
@@ -330,8 +337,8 @@ export function AgentAccountsSection({
                 </option>
               ))}
             </select>
-          </label>
-          <label className="flex flex-col gap-1 text-[11px] text-muted-foreground">
+          </FieldLabel>
+          <FieldLabel className="flex flex-col gap-1">
             Account id
             <Input
               aria-label="Account id"
@@ -340,8 +347,8 @@ export function AgentAccountsSection({
               className="h-8 w-40 text-xs"
               aria-invalid={draftId !== "" && !draftIdValid}
             />
-          </label>
-          <label className="flex flex-col gap-1 text-[11px] text-muted-foreground">
+          </FieldLabel>
+          <FieldLabel className="flex flex-col gap-1">
             Label
             <Input
               aria-label="Label"
@@ -349,7 +356,7 @@ export function AgentAccountsSection({
               onChange={(event) => setDraftLabel(event.target.value)}
               className="h-8 w-48 text-xs"
             />
-          </label>
+          </FieldLabel>
           {draftProvider === "claude" ? (
             <label className="flex items-center gap-1.5 pb-1.5 text-[11px] text-foreground">
               <Switch
@@ -390,7 +397,7 @@ export function AgentAccountsSection({
           };
           return (
             <div key={provider} data-testid={`fallback-chain-${provider}`} className="mb-4">
-              <h4 className="text-[12px] font-medium text-foreground">{PROVIDER_LABEL[provider]}</h4>
+              <SubsectionHeading>{PROVIDER_LABEL[provider]}</SubsectionHeading>
               {chain.length === 0 ? (
                 <p data-testid={`fallback-chain-empty-${provider}`} className="mt-1 text-[11px] text-muted-foreground">
                   Empty: automatic account switching is off. The hub keeps the account a lane started with, and model pins stay unchanged.
