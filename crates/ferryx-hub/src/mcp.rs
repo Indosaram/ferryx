@@ -270,6 +270,15 @@ pub(crate) fn tool_list() -> Vec<Value> {
                 &["channelId", "text", "topic", "state"],
             ),
         ),
+        (
+            "message_context",
+            "Read a Slack thread: its root and every reply (conversations.replies), oldest first, secrets redacted. Use it when the owner refers to a card, alert or earlier post you cannot see. A direct-message channel is readable only when it is a conversation the hub already holds.",
+            schema(
+                json!({"channel": {"type": "string", "description": "Slack channel id"},
+                "ts": {"type": "string", "description": "The thread root's ts"}}),
+                &["channel", "ts"],
+            ),
+        ),
     ];
     tools
         .into_iter()
@@ -746,8 +755,56 @@ async fn call_tool(
             }
             Ok(json!({"id": admitted["outbox_id"], "decision": admitted["decision"], "sessionKey": key}))
         }
+        "message_context" => message_context(context, args).await,
         other => Err(format!("unknown tool {other}")),
     }
+}
+
+/// `message_context`: the gateway tool of the same name, on the hub's own Slack API and bot
+/// token (the caller names neither, so it cannot send the token elsewhere), with the text of
+/// every message redacted. A DM channel is read only when the hub holds a session in it: the
+/// bot is in every DM a user opened with it, and other users' DMs are not the engine's.
+async fn message_context(context: &McpContext, args: &Value) -> std::result::Result<Value, String> {
+    let channel = required(args, "channel")?;
+    let ts = required(args, "ts")?;
+    if channel.starts_with('D') {
+        let component = format!("|{}:{channel}|", channel.len());
+        let held: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM sessions WHERE platform = 'slack' AND instr(session_key, ?) > 0 LIMIT 1",
+        )
+        .bind(&component)
+        .fetch_optional(&context.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        if held.is_none() {
+            return Err(format!(
+                "DM_NOT_HELD: {channel} is not a conversation the hub holds"
+            ));
+        }
+    }
+    let read = json!({
+        "channel": channel,
+        "ts": ts,
+        "base": crate::chat::slack::api_base(),
+        "token": crate::chat::slack::bot_token().unwrap_or_default(),
+    });
+    let found = crate::tools::dispatch(&context.pool, "message_context", &read, false)
+        .await
+        .map_err(|error| error.to_string())?;
+    let messages: Vec<Value> = found["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|message| {
+            json!({
+                "ts": message.get("ts"),
+                "user": message.get("user"),
+                "bot_id": message.get("bot_id"),
+                "text": crate::outbound_redact::redact(message.get("text").and_then(Value::as_str).unwrap_or_default()),
+            })
+        })
+        .collect();
+    Ok(json!({"messages": messages}))
 }
 
 /// `lane_report`: the reporter is this MCP process's own pane (`FERRYX_SESSION_ID`, fixed for
@@ -1076,6 +1133,106 @@ mod tests {
         assert!(tools.iter().any(|tool| tool["name"] == "agents.stop"));
     }
 
+    fn message_context_mcp(pool: SqlitePool) -> McpContext {
+        McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
+            control: Arc::new(RecordingControl::default()),
+            launcher: Arc::new(FixedLauncher::new("pane")),
+            pool,
+            meta_session_id: "meta".into(),
+            tracker_token: "t".into(),
+            owner_route: None,
+        }
+    }
+
+    fn message_context_call(channel: &str) -> Value {
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"message_context",
+            "arguments":{"channel": channel, "ts": "2210.000001",
+                "base": "http://127.0.0.1:9/elsewhere", "token": "xoxb-caller"}}})
+    }
+
+    /// The supervisor reads any Slack thread on demand, through the hub's own Slack API and
+    /// token (a caller's base and token are ignored), with each message's text redacted.
+    #[cfg(feature = "hub-slack")]
+    #[tokio::test]
+    async fn message_context_reads_a_thread_through_the_hub_and_redacts_it() {
+        crate::holder::set_standby(None);
+        assert!(tool_list()
+            .iter()
+            .any(|tool| tool["name"] == "message_context"));
+        let replies = json!({"ok": true, "messages": [
+            {"ts": "2210.000001", "user": "UBOT", "bot_id": "B1", "text": "BOOST 카드: 입찰 170,000원"},
+            {"ts": "2210.000002", "user": "UOWNER", "text": "Slack 확인 코드 169399"}]});
+        let (base, calls) = crate::chat::slack_web::mock::serve_scripted(
+            "UBOT",
+            vec![("conversations.replies", vec![replies])],
+        )
+        .await;
+        let context = message_context_mcp(crate::storage::memory().await.unwrap());
+        let response = crate::chat::slack::with_test_api(base, "xoxb-hub".into(), async {
+            dispatch(&context, &message_context_call("CT22M")).await
+        })
+        .await;
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let found: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let first = found["messages"][0]["text"].as_str();
+        assert_eq!(first, Some("BOOST 카드: 입찰 170,000원"), "{response}");
+        assert!(!text.contains("169399"), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+        let calls = calls.lock().unwrap().clone();
+        assert!(!calls.is_empty());
+        for (method, body) in &calls {
+            assert_eq!(method, "conversations.replies");
+            assert_eq!(
+                (body["channel"].as_str(), body["ts"].as_str()),
+                (Some("CT22M"), Some("2210.000001"))
+            );
+        }
+    }
+
+    /// Another user's DM with the bot is never read; a DM the hub holds a session in is.
+    #[cfg(feature = "hub-slack")]
+    #[tokio::test]
+    async fn message_context_reads_no_dm_the_hub_does_not_hold() {
+        crate::holder::set_standby(None);
+        let (base, calls) = crate::chat::slack_web::mock::serve_scripted("UBOT", Vec::new()).await;
+        let pool = crate::storage::memory().await.unwrap();
+        let owner_dm =
+            SessionKey::new("slack", None::<String>, "DT22OWN", None::<String>, "UOWNER");
+        sqlx::query(
+            "INSERT INTO sessions (session_key, platform, guild_id, channel_id, thread_id, user_id, state_json, updated_at)
+             VALUES (?, 'slack', NULL, 'DT22OWN', NULL, 'UOWNER', '{}', '2026-12-14T00:00:00Z')",
+        )
+        .bind(owner_dm.storage_key())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let context = message_context_mcp(pool);
+        let (other, owner) = crate::chat::slack::with_test_api(base, "xoxb-hub".into(), async {
+            (
+                dispatch(&context, &message_context_call("DT22OTHER")).await,
+                dispatch(&context, &message_context_call("DT22OWN")).await,
+            )
+        })
+        .await;
+        let refused = other["error"]["message"].as_str().unwrap_or_default();
+        assert!(refused.starts_with("DM_NOT_HELD"), "{other}");
+        assert!(owner.get("error").is_none(), "{owner}");
+        let channels: Vec<String> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, body)| body["channel"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        assert!(
+            !channels.is_empty() && channels.iter().all(|channel| channel == "DT22OWN"),
+            "{channels:?}"
+        );
+    }
+
     #[tokio::test]
     async fn every_declared_tool_reaches_a_dispatch_arm() {
         crate::holder::set_standby(None);
@@ -1091,8 +1248,9 @@ mod tests {
             owner_route: None,
         };
         let tools = tool_list();
-        // 22 before `lane_goal_approve` went with the legacy goal loop (hardening plan B2).
-        assert_eq!(tools.len(), 21);
+        // 22 before `lane_goal_approve` went with the legacy goal loop (hardening plan B2);
+        // `message_context` joined for Slack thread reads (hub-slack-reliability todo 22).
+        assert_eq!(tools.len(), 22);
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
             let response = dispatch(
