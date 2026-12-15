@@ -720,7 +720,7 @@ pub async fn agent_memory_block(
     // A parked hub is read on a short-lived connection: a session start never opens it.
     if super::hub_parked() {
         let pool = super::existing_pool(&super::parked_database()).await?;
-        let block = memory_block_on(&pool, cwd, asking.as_ref(), None, PICTURE_FLEET_TIMEOUT).await;
+        let block = memory_block_on(&pool, cwd, asking.as_ref(), None, PICTURE_BUDGET).await;
         ferryx_hub::storage::close_fully(&pool).await;
         return block;
     }
@@ -730,14 +730,26 @@ pub async fn agent_memory_block(
         cwd,
         asking.as_ref(),
         Some(Box::pin(super::panel_autonomy::raw_fleet_sessions(state))),
-        PICTURE_FLEET_TIMEOUT,
+        PICTURE_BUDGET,
     )
     .await
 }
 
-/// How long a session start waits for the fleet read of the project picture; past it the picture
-/// carries the record lines only.
-const PICTURE_FLEET_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+/// How long a session start waits for each read of the project picture.
+#[derive(Clone, Copy)]
+struct PictureBudget {
+    /// The fleet read, which overlaps the git identity read; past it the picture carries the
+    /// record lines only.
+    fleet: std::time::Duration,
+    /// The git identity read (when only the picture needs it) and the record read, each; past
+    /// either there is no picture.
+    reads: std::time::Duration,
+}
+
+const PICTURE_BUDGET: PictureBudget = PictureBudget {
+    fleet: std::time::Duration::from_millis(200),
+    reads: std::time::Duration::from_millis(200),
+};
 
 /// The fleet read a project picture lists the project's sessions from.
 type PictureFleet<'a> = std::pin::Pin<
@@ -750,14 +762,13 @@ type PictureFleet<'a> = std::pin::Pin<
 
 /// [`agent_memory_block`] read from `pool`. `asking` is the session the block is for, left out
 /// of the picture's session lines. `fleet` is the running hub's fleet read, `None` for
-/// a parked hub, whose picture then carries the record only. Only the fleet read is bounded, by
-/// `fleet_budget`: when it runs out the picture still carries the record lines.
+/// a parked hub, whose picture then carries the record only. Its reads are bounded by `budget`.
 async fn memory_block_on(
     pool: &ferryx_hub::goals::SqlitePool,
     cwd: String,
     asking: Option<&ferryx_hub::supervisor::panel_contract::SessionRef>,
     fleet: Option<PictureFleet<'_>>,
-    fleet_budget: std::time::Duration,
+    budget: PictureBudget,
 ) -> Option<String> {
     use ferryx_hub::supervisor::project_memory;
     let notes_on = project_memory::any_injection_enabled(pool)
@@ -768,9 +779,32 @@ async fn memory_block_on(
     if !notes_on && !project_memory::any_open_record(pool).await.unwrap_or(false) {
         return None;
     }
-    let identity = crate::ipc::run_blocking(move || Ok(repo_identity_of_dir(&cwd)))
-        .await
-        .ok()??;
+    let identity = async {
+        let read = crate::ipc::run_blocking(move || Ok(repo_identity_of_dir(&cwd)));
+        if notes_on {
+            // The owner notes need the identity too and have always waited for it.
+            return read.await.ok().flatten();
+        }
+        match tokio::time::timeout(budget.reads, read).await {
+            Ok(identity) => identity.ok().flatten(),
+            Err(_) => {
+                tracing::warn!("project picture git identity read timed out");
+                None
+            }
+        }
+    };
+    let fleet = async {
+        let fleet = fleet?;
+        match tokio::time::timeout(budget.fleet, fleet).await {
+            Ok(sessions) => Some(sessions),
+            Err(_) => {
+                tracing::warn!("project picture fleet read timed out; record lines only");
+                None
+            }
+        }
+    };
+    let (identity, fleet) = tokio::join!(identity, fleet);
+    let identity = identity?;
     let notes = if notes_on {
         match project_memory::agent_memory_block(pool, &identity).await {
             Ok(block) => block,
@@ -782,22 +816,16 @@ async fn memory_block_on(
     } else {
         None
     };
-    let fleet = match fleet {
-        Some(fleet) => match tokio::time::timeout(fleet_budget, fleet).await {
-            Ok(sessions) => Some(sessions),
-            Err(_) => {
-                tracing::warn!("project picture fleet read timed out; record lines only");
-                None
-            }
-        },
-        None => None,
-    };
     let picture =
         project_memory::session_project_picture(pool, &identity, fleet.as_deref(), asking);
-    let picture = match picture.await {
-        Ok(picture) => picture,
-        Err(error) => {
+    let picture = match tokio::time::timeout(budget.reads, picture).await {
+        Ok(Ok(picture)) => picture,
+        Ok(Err(error)) => {
             tracing::warn!(code = error.code(), "project picture was not read");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("project picture record read timed out");
             None
         }
     };
@@ -1760,6 +1788,12 @@ mod tests {
     /// Where another project, Q, is checked out on `machine:mac-b`.
     const MAC_B_Q: &str = "/mac-b/q";
 
+    /// A picture budget no test run reaches: the reads finish however loaded the host is.
+    const RELAXED_PICTURE_BOUND: PictureBudget = PictureBudget {
+        fleet: std::time::Duration::from_secs(60),
+        reads: std::time::Duration::from_secs(60),
+    };
+
     /// A supervised project P checked out at `repo` on this computer and at [`MAC_B_P`] on the
     /// paired host `machine:mac-b`, with one open blocker per text in `entries`, and a second
     /// project Q checked out at [`MAC_B_Q`] on that host only. Returns the pool.
@@ -1845,7 +1879,7 @@ mod tests {
         let pool = picture_fixture(&repo, &["CI is red on main".to_owned()]).await;
         let dir = repo.to_string_lossy().into_owned();
 
-        let parked = memory_block_on(&pool, dir.clone(), None, None, PICTURE_FLEET_TIMEOUT)
+        let parked = memory_block_on(&pool, dir.clone(), None, None, RELAXED_PICTURE_BOUND)
             .await
             .expect("a record entry and no switch row serve the picture");
         let title = parked.lines().next().unwrap_or_default();
@@ -1888,7 +1922,7 @@ mod tests {
             dir,
             None,
             Some(Box::pin(std::future::ready(fleet))),
-            PICTURE_FLEET_TIMEOUT,
+            RELAXED_PICTURE_BOUND,
         )
         .await
         .expect("the running hub serves the picture");
@@ -1924,7 +1958,10 @@ mod tests {
             Some(Box::pin(std::future::pending::<
                 Vec<ferryx_hub::supervisor::panel_contract::FleetSession>,
             >())),
-            std::time::Duration::ZERO,
+            PictureBudget {
+                fleet: std::time::Duration::ZERO,
+                ..RELAXED_PICTURE_BOUND
+            },
         )
         .await
         .expect("the record is served without the fleet");
@@ -1983,7 +2020,7 @@ mod tests {
             dir.clone(),
             Some(&asking),
             Some(Box::pin(std::future::ready(fleet()))),
-            PICTURE_FLEET_TIMEOUT,
+            RELAXED_PICTURE_BOUND,
         )
         .await
         .expect("the running hub serves the picture");
@@ -2009,7 +2046,7 @@ mod tests {
             dir.clone(),
             None,
             Some(Box::pin(std::future::ready(fleet()))),
-            PICTURE_FLEET_TIMEOUT,
+            RELAXED_PICTURE_BOUND,
         )
         .await
         .expect("the running hub serves the picture");
@@ -2044,13 +2081,13 @@ mod tests {
         let foreign = foreign.to_string_lossy().into_owned();
         let dir = repo.to_string_lossy().into_owned();
         assert!(
-            memory_block_on(&pool, dir, None, None, PICTURE_FLEET_TIMEOUT)
+            memory_block_on(&pool, dir, None, None, RELAXED_PICTURE_BOUND)
                 .await
                 .is_some(),
             "the supervised checkout gets one"
         );
         assert_eq!(
-            memory_block_on(&pool, foreign.clone(), None, None, PICTURE_FLEET_TIMEOUT).await,
+            memory_block_on(&pool, foreign.clone(), None, None, RELAXED_PICTURE_BOUND).await,
             None
         );
         assert_eq!(
@@ -2061,7 +2098,7 @@ mod tests {
                 Some(Box::pin(std::future::ready(Vec::<
                     ferryx_hub::supervisor::panel_contract::FleetSession,
                 >::new()))),
-                PICTURE_FLEET_TIMEOUT,
+                RELAXED_PICTURE_BOUND,
             )
             .await,
             None
@@ -2079,7 +2116,7 @@ mod tests {
 
         let empty = picture_fixture(&repo, &[]).await;
         assert_eq!(
-            memory_block_on(&empty, dir.clone(), None, None, PICTURE_FLEET_TIMEOUT).await,
+            memory_block_on(&empty, dir.clone(), None, None, RELAXED_PICTURE_BOUND).await,
             None,
             "nothing to give"
         );
@@ -2088,7 +2125,7 @@ mod tests {
             .map(|n| format!("finding {n} {}", "x".repeat(400)))
             .collect();
         let pool = picture_fixture(&repo, &entries).await;
-        let picture = memory_block_on(&pool, dir.clone(), None, None, PICTURE_FLEET_TIMEOUT)
+        let picture = memory_block_on(&pool, dir.clone(), None, None, RELAXED_PICTURE_BOUND)
             .await
             .unwrap();
         assert!(
@@ -2098,7 +2135,7 @@ mod tests {
         );
         let short: Vec<String> = (0..15).map(|n| format!("short {n}")).collect();
         let many = picture_fixture(&repo, &short).await;
-        let picture = memory_block_on(&many, dir.clone(), None, None, PICTURE_FLEET_TIMEOUT)
+        let picture = memory_block_on(&many, dir.clone(), None, None, RELAXED_PICTURE_BOUND)
             .await
             .unwrap();
         assert_eq!(
@@ -2111,7 +2148,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            memory_block_on(&pool, dir.clone(), None, None, PICTURE_FLEET_TIMEOUT).await,
+            memory_block_on(&pool, dir.clone(), None, None, RELAXED_PICTURE_BOUND).await,
             None,
             "switched off"
         );
@@ -2119,7 +2156,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            memory_block_on(&pool, dir, None, None, PICTURE_FLEET_TIMEOUT)
+            memory_block_on(&pool, dir, None, None, RELAXED_PICTURE_BOUND)
                 .await
                 .is_some(),
             "switched on again"

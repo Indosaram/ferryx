@@ -645,7 +645,14 @@ async fn morning(
     )
     .await;
     let kind = ProjectBriefKind::Morning;
-    let section = project_section(pool, deps, kind, MORNING_JOB, &due_at, now).await?;
+    // A Projects section that cannot be read or kept is left out; the brief still goes.
+    let section = match project_section(pool, deps, kind, MORNING_JOB, &due_at, now).await {
+        Ok(section) => section,
+        Err(error) => {
+            tracing::warn!(%error, "the Projects section failed; the brief goes without it");
+            None
+        }
+    };
     let text = match &section {
         Some(section) => {
             let heading = say("프로젝트", "Projects");
