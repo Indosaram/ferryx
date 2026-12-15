@@ -166,19 +166,35 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
                 routes.mark_disconnected(host_id, epoch, Instant::now());
             }
             Ok(Err(DirectConnectError::Unsupported)) => {
-                metrics.record_failure(DirectSide::Client, host_id, DirectFailureReason::Unsupported);
-                log_attempt_failure(host_id, &DirectConnectError::Unsupported, failures.saturating_add(1));
+                metrics.record_failure(
+                    DirectSide::Client,
+                    host_id,
+                    DirectFailureReason::Unsupported,
+                );
+                log_attempt_failure(
+                    host_id,
+                    &DirectConnectError::Unsupported,
+                    failures.saturating_add(1),
+                );
                 routes.fail(host_id, epoch, Instant::now());
                 failures = failures.max(6);
             }
             Ok(Err(err)) => {
-                metrics.record_failure(DirectSide::Client, host_id, DirectFailureReason::from_connect_error(&err));
+                metrics.record_failure(
+                    DirectSide::Client,
+                    host_id,
+                    DirectFailureReason::from_connect_error(&err),
+                );
                 log_attempt_failure(host_id, &err, failures.saturating_add(1));
                 routes.fail(host_id, epoch, Instant::now());
             }
             Err(_) => {
                 metrics.record_failure(DirectSide::Client, host_id, DirectFailureReason::Timeout);
-                log_attempt_failure(host_id, &transport("whole negotiation timed out"), failures.saturating_add(1));
+                log_attempt_failure(
+                    host_id,
+                    &transport("whole negotiation timed out"),
+                    failures.saturating_add(1),
+                );
                 routes.fail(host_id, epoch, Instant::now());
             }
         }
@@ -214,8 +230,14 @@ pub(crate) async fn connect_once(
 ) -> Result<(String, DirectGuard), (DirectFailureReason, String)> {
     match tokio::time::timeout(DIRECT_ATTEMPT_BUDGET, negotiate(http, attempt)).await {
         Ok(Ok((origin, _conn, guard))) => Ok((origin, guard)),
-        Ok(Err(error)) => Err((DirectFailureReason::from_connect_error(&error), error.to_string())),
-        Err(_) => Err((DirectFailureReason::Timeout, "whole negotiation timed out".to_owned())),
+        Ok(Err(error)) => Err((
+            DirectFailureReason::from_connect_error(&error),
+            error.to_string(),
+        )),
+        Err(_) => Err((
+            DirectFailureReason::Timeout,
+            "whole negotiation timed out".to_owned(),
+        )),
     }
 }
 

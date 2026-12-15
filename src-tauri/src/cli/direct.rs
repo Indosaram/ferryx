@@ -35,8 +35,14 @@ pub enum ProbeRoute {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirectCliCommand {
-    Status { json: bool },
-    Probe { machine: String, route: ProbeRoute, samples: usize },
+    Status {
+        json: bool,
+    },
+    Probe {
+        machine: String,
+        route: ProbeRoute,
+        samples: usize,
+    },
 }
 
 /// What `probe` prints on success.
@@ -51,7 +57,12 @@ pub struct ProbeReport {
 impl ProbeReport {
     pub fn from_samples(route: ProbeRoute, samples_ms: &[f64]) -> Option<Self> {
         let (p50_ms, p95_ms) = percentiles(samples_ms)?;
-        Some(Self { p50_ms, p95_ms, samples: samples_ms.len(), route })
+        Some(Self {
+            p50_ms,
+            p95_ms,
+            samples: samples_ms.len(),
+            route,
+        })
     }
 }
 
@@ -64,7 +75,11 @@ pub struct ProbeFailure {
 }
 
 fn failure(route: ProbeRoute, reason: &str, message: impl Into<String>) -> ProbeFailure {
-    ProbeFailure { reason: reason.to_owned(), route, message: message.into() }
+    ProbeFailure {
+        reason: reason.to_owned(),
+        route,
+        message: message.into(),
+    }
 }
 
 pub fn parse_direct_cli(args: &[String]) -> Result<DirectCliCommand, String> {
@@ -91,7 +106,11 @@ pub fn parse_direct_cli(args: &[String]) -> Result<DirectCliCommand, String> {
                         .replace(match value.as_str() {
                             "relay" => ProbeRoute::Relay,
                             "direct" => ProbeRoute::Direct,
-                            other => return Err(format!("--route must be relay or direct, not `{other}`")),
+                            other => {
+                                return Err(format!(
+                                    "--route must be relay or direct, not `{other}`"
+                                ))
+                            }
                         })
                         .is_some(),
                     "--samples" => samples
@@ -100,10 +119,16 @@ pub fn parse_direct_cli(args: &[String]) -> Result<DirectCliCommand, String> {
                                 .parse::<usize>()
                                 .ok()
                                 .filter(|count| (1..=MAX_SAMPLES).contains(count))
-                                .ok_or_else(|| format!("--samples must be an integer from 1 to {MAX_SAMPLES}"))?,
+                                .ok_or_else(|| {
+                                    format!("--samples must be an integer from 1 to {MAX_SAMPLES}")
+                                })?,
                         )
                         .is_some(),
-                    other => return Err(format!("unknown direct probe option `{other}`\n{DIRECT_USAGE}")),
+                    other => {
+                        return Err(format!(
+                            "unknown direct probe option `{other}`\n{DIRECT_USAGE}"
+                        ))
+                    }
                 };
                 if slot_taken {
                     return Err(format!("duplicate {flag}\n{DIRECT_USAGE}"));
@@ -112,8 +137,14 @@ pub fn parse_direct_cli(args: &[String]) -> Result<DirectCliCommand, String> {
             let machine = machine
                 .filter(|machine: &String| !machine.trim().is_empty())
                 .ok_or_else(|| format!("missing required --machine <id>\n{DIRECT_USAGE}"))?;
-            let route = route.ok_or_else(|| format!("missing required --route <relay|direct>\n{DIRECT_USAGE}"))?;
-            Ok(DirectCliCommand::Probe { machine, route, samples: samples.unwrap_or(DEFAULT_SAMPLES) })
+            let route = route.ok_or_else(|| {
+                format!("missing required --route <relay|direct>\n{DIRECT_USAGE}")
+            })?;
+            Ok(DirectCliCommand::Probe {
+                machine,
+                route,
+                samples: samples.unwrap_or(DEFAULT_SAMPLES),
+            })
         }
         _ => Err(DIRECT_USAGE.into()),
     }
@@ -121,8 +152,14 @@ pub fn parse_direct_cli(args: &[String]) -> Result<DirectCliCommand, String> {
 
 /// `status` output: compact JSON with `--json`, indented otherwise.
 pub fn format_status(status: &DirectPathStatusResponse, json: bool) -> String {
-    let rendered = if json { serde_json::to_string(status) } else { serde_json::to_string_pretty(status) };
-    rendered.unwrap_or_else(|error| serde_json::json!({ "reason": "encode_failed", "message": error.to_string() }).to_string())
+    let rendered = if json {
+        serde_json::to_string(status)
+    } else {
+        serde_json::to_string_pretty(status)
+    };
+    rendered.unwrap_or_else(|error| {
+        serde_json::json!({ "reason": "encode_failed", "message": error.to_string() }).to_string()
+    })
 }
 
 /// The printed refusal and exit code for a failed `status` read.
@@ -132,7 +169,10 @@ fn status_failure(error: &IpcError) -> (String, i32) {
         IpcErrorCode::HostUnavailable => ("daemon_unavailable", EXIT_OTHER),
         _ => ("daemon_error", EXIT_OTHER),
     };
-    (serde_json::json!({ "reason": reason, "message": error.message }).to_string(), code)
+    (
+        serde_json::json!({ "reason": reason, "message": error.message }).to_string(),
+        code,
+    )
 }
 
 /// The printed line and exit code of a finished probe.
@@ -165,13 +205,25 @@ async fn open_relay_session(
     bearer: &str,
 ) -> Result<SecureHttpSession, ProbeFailure> {
     let attach = lease.attach().ok_or_else(|| {
-        failure(ProbeRoute::Relay, "no_e2e_attach", "this host was paired without an end-to-end attach key")
+        failure(
+            ProbeRoute::Relay,
+            "no_e2e_attach",
+            "this host was paired without an end-to-end attach key",
+        )
     })?;
     // No host id and no published origins: the relay is the only candidate, so the session can
     // never be served by a direct or LAN path.
-    SecureHttpSession::establish(http, None, &host.relay_origin, bearer, &host.machine_id, attach, &[])
-        .await
-        .map_err(|error| failure(ProbeRoute::Relay, "relay_unavailable", error.code))
+    SecureHttpSession::establish(
+        http,
+        None,
+        &host.relay_origin,
+        bearer,
+        &host.machine_id,
+        attach,
+        &[],
+    )
+    .await
+    .map_err(|error| failure(ProbeRoute::Relay, "relay_unavailable", error.code))
 }
 
 async fn probe_relay(
@@ -194,7 +246,11 @@ async fn probe_relay(
             .await
             .map_err(|(error, _)| failure(ProbeRoute::Relay, "relay_request_failed", error.code))?;
         if !(200..300).contains(&response.status) {
-            return Err(failure(ProbeRoute::Relay, "http_status", format!("capabilities answered {}", response.status)));
+            return Err(failure(
+                ProbeRoute::Relay,
+                "http_status",
+                format!("capabilities answered {}", response.status),
+            ));
         }
         rtts.push(elapsed_ms(started));
         if !reusable && index + 1 < samples {
@@ -214,7 +270,11 @@ pub(crate) async fn probe_direct(
     samples: usize,
 ) -> Result<ProbeReport, ProbeFailure> {
     let attempt = attempt.ok_or_else(|| {
-        failure(ProbeRoute::Direct, "untrusted", "no direct-trust key is pinned or attested for this host")
+        failure(
+            ProbeRoute::Direct,
+            "untrusted",
+            "no direct-trust key is pinned or attested for this host",
+        )
     })?;
     let (origin, guard) = connect_once(http, &attempt)
         .await
@@ -236,7 +296,11 @@ pub(crate) async fn probe_direct(
             .await
             .map_err(|error| failure(ProbeRoute::Direct, "transport", error.to_string()))?;
         if !status.is_success() {
-            return Err(failure(ProbeRoute::Direct, "http_status", format!("capabilities answered {status}")));
+            return Err(failure(
+                ProbeRoute::Direct,
+                "http_status",
+                format!("capabilities answered {status}"),
+            ));
         }
         rtts.push(elapsed_ms(started));
     }
@@ -245,29 +309,49 @@ pub(crate) async fn probe_direct(
         .ok_or_else(|| failure(ProbeRoute::Direct, "no_samples", "no sample was taken"))
 }
 
-async fn probe(machine: &str, route: ProbeRoute, samples: usize) -> Result<ProbeReport, ProbeFailure> {
-    let dir = crate::remote::auth::canonical_identity_dir().map_err(|error| failure(route, "no_identity", error))?;
+async fn probe(
+    machine: &str,
+    route: ProbeRoute,
+    samples: usize,
+) -> Result<ProbeReport, ProbeFailure> {
+    let dir = crate::remote::auth::canonical_identity_dir()
+        .map_err(|error| failure(route, "no_identity", error))?;
     let service = crate::paired_host::service::PairedHostService::open(dir.clone());
     let host = service
         .list()
         .await
         .map_err(|error| failure(route, "inventory_unavailable", error.message))?
         .into_iter()
-        .find(|host| host.machine_id == machine || host.host_id == machine || host.display_label == machine)
-        .ok_or_else(|| failure(route, "unknown_machine", format!("no paired host named {machine}")))?;
+        .find(|host| {
+            host.machine_id == machine || host.host_id == machine || host.display_label == machine
+        })
+        .ok_or_else(|| {
+            failure(
+                route,
+                "unknown_machine",
+                format!("no paired host named {machine}"),
+            )
+        })?;
     let (host, lease) = service
         .capture_operation(host.host_id, host.generation)
         .await
         .map_err(|error| failure(route, "host_unavailable", error.message))?;
     let bearer = lease
         .token()
-        .map_err(|_| failure(route, "stale_credential", "the paired host credential was superseded"))?
+        .map_err(|_| {
+            failure(
+                route,
+                "stale_credential",
+                "the paired host credential was superseded",
+            )
+        })?
         .to_owned();
     let http = probe_http().map_err(|error| ProbeFailure { route, ..error })?;
     match route {
         ProbeRoute::Relay => probe_relay(&http, &host, &lease, &bearer, samples).await,
         ProbeRoute::Direct => {
-            let attempt = crate::paired_host::direct_client::load_attempt(dir, &host, bearer.clone()).await;
+            let attempt =
+                crate::paired_host::direct_client::load_attempt(dir, &host, bearer.clone()).await;
             probe_direct(&http, attempt, &bearer, samples).await
         }
     }
@@ -281,10 +365,17 @@ pub fn run_direct_cli(args: &[String]) -> i32 {
             return EXIT_USAGE;
         }
     };
-    let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(error) => {
-            println!("{}", serde_json::json!({ "reason": "runtime_unavailable", "message": error.to_string() }));
+            println!(
+                "{}",
+                serde_json::json!({ "reason": "runtime_unavailable", "message": error.to_string() })
+            );
             return EXIT_OTHER;
         }
     };
@@ -296,9 +387,11 @@ pub fn run_direct_cli(args: &[String]) -> i32 {
                 Err(error) => status_failure(&error),
             }
         }
-        DirectCliCommand::Probe { machine, route, samples } => {
-            probe_outcome(&runtime.block_on(probe(&machine, route, samples)))
-        }
+        DirectCliCommand::Probe {
+            machine,
+            route,
+            samples,
+        } => probe_outcome(&runtime.block_on(probe(&machine, route, samples))),
     };
     println!("{output}");
     code
@@ -316,7 +409,8 @@ mod tests {
     #[test]
     fn cli_direct_status_formats_json() {
         let empty: serde_json::Value =
-            serde_json::from_str(&format_status(&DirectPathStatusResponse::default(), true)).unwrap();
+            serde_json::from_str(&format_status(&DirectPathStatusResponse::default(), true))
+                .unwrap();
         assert_eq!(empty, serde_json::json!({ "peers": [] }));
 
         let status = DirectPathStatusResponse {
@@ -331,7 +425,11 @@ mod tests {
         };
         for json in [true, false] {
             let printed = format_status(&status, json);
-            assert_eq!(printed.contains('\n'), !json, "--json is one line, the default is indented");
+            assert_eq!(
+                printed.contains('\n'),
+                !json,
+                "--json is one line, the default is indented"
+            );
             let parsed: serde_json::Value = serde_json::from_str(&printed).unwrap();
             assert_eq!(parsed["peers"][0]["peerId"], "m-2");
             assert_eq!(parsed["peers"][0]["side"], "host");
@@ -339,9 +437,15 @@ mod tests {
             assert!(parsed["peers"][0].get("route").is_none());
         }
 
-        let (old, code) = status_failure(&IpcError::new(IpcErrorCode::DaemonUpgradeRequired, "Malformed request"));
+        let (old, code) = status_failure(&IpcError::new(
+            IpcErrorCode::DaemonUpgradeRequired,
+            "Malformed request",
+        ));
         assert_eq!(code, EXIT_DAEMON_TOO_OLD);
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&old).unwrap()["reason"], "daemon_too_old");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&old).unwrap()["reason"],
+            "daemon_too_old"
+        );
         let (_, code) = status_failure(&IpcError::new(IpcErrorCode::HostUnavailable, "no daemon"));
         assert_eq!(code, EXIT_OTHER);
     }
@@ -350,7 +454,10 @@ mod tests {
     fn probe_reports_percentiles_from_samples() {
         let samples: Vec<f64> = (1..=100).rev().map(f64::from).collect();
         let report = ProbeReport::from_samples(ProbeRoute::Relay, &samples).unwrap();
-        assert_eq!((report.p50_ms, report.p95_ms, report.samples), (50.0, 95.0, 100));
+        assert_eq!(
+            (report.p50_ms, report.p95_ms, report.samples),
+            (50.0, 95.0, 100)
+        );
         let (printed, code) = probe_outcome(&Ok(report));
         assert_eq!(code, EXIT_OK);
         assert_eq!(
@@ -371,23 +478,55 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&printed).unwrap();
         assert_eq!(parsed["reason"], "untrusted");
         assert_eq!(parsed["route"], "direct");
-        assert!(parsed.get("p50_ms").is_none(), "a direct probe without a path never reports relay samples");
+        assert!(
+            parsed.get("p50_ms").is_none(),
+            "a direct probe without a path never reports relay samples"
+        );
     }
 
     #[test]
     fn direct_cli_parses_status_and_probe_and_refuses_the_rest() {
-        assert_eq!(parse_direct_cli(&argv(&["ferryx-cli", "direct", "status"])), Ok(DirectCliCommand::Status { json: false }));
+        assert_eq!(
+            parse_direct_cli(&argv(&["ferryx-cli", "direct", "status"])),
+            Ok(DirectCliCommand::Status { json: false })
+        );
         assert_eq!(
             parse_direct_cli(&argv(&["ferryx-cli", "direct", "status", "--json"])),
             Ok(DirectCliCommand::Status { json: true })
         );
         assert_eq!(
-            parse_direct_cli(&argv(&["ferryx-cli", "direct", "probe", "--route", "direct", "--machine", "m-1"])),
-            Ok(DirectCliCommand::Probe { machine: "m-1".into(), route: ProbeRoute::Direct, samples: DEFAULT_SAMPLES })
+            parse_direct_cli(&argv(&[
+                "ferryx-cli",
+                "direct",
+                "probe",
+                "--route",
+                "direct",
+                "--machine",
+                "m-1"
+            ])),
+            Ok(DirectCliCommand::Probe {
+                machine: "m-1".into(),
+                route: ProbeRoute::Direct,
+                samples: DEFAULT_SAMPLES
+            })
         );
         assert_eq!(
-            parse_direct_cli(&argv(&["ferryx-cli", "direct", "probe", "--machine", "m-1", "--route", "relay", "--samples", "200"])),
-            Ok(DirectCliCommand::Probe { machine: "m-1".into(), route: ProbeRoute::Relay, samples: 200 })
+            parse_direct_cli(&argv(&[
+                "ferryx-cli",
+                "direct",
+                "probe",
+                "--machine",
+                "m-1",
+                "--route",
+                "relay",
+                "--samples",
+                "200"
+            ])),
+            Ok(DirectCliCommand::Probe {
+                machine: "m-1".into(),
+                route: ProbeRoute::Relay,
+                samples: 200
+            })
         );
         for bad in [
             &["ferryx-cli", "direct"][..],
@@ -395,14 +534,65 @@ mod tests {
             &["ferryx-cli", "direct", "status", "--bogus"],
             &["ferryx-cli", "direct", "probe", "--machine", "m-1"],
             &["ferryx-cli", "direct", "probe", "--route", "relay"],
-            &["ferryx-cli", "direct", "probe", "--machine", "m-1", "--route", "auto"],
-            &["ferryx-cli", "direct", "probe", "--machine", "m-1", "--route", "relay", "--samples", "0"],
-            &["ferryx-cli", "direct", "probe", "--machine", "m-1", "--route", "relay", "--samples"],
-            &["ferryx-cli", "direct", "probe", "--machine", "a", "--machine", "b", "--route", "relay"],
-            &["ferryx-cli", "direct", "probe", "--machine", " ", "--route", "relay"],
+            &[
+                "ferryx-cli",
+                "direct",
+                "probe",
+                "--machine",
+                "m-1",
+                "--route",
+                "auto",
+            ],
+            &[
+                "ferryx-cli",
+                "direct",
+                "probe",
+                "--machine",
+                "m-1",
+                "--route",
+                "relay",
+                "--samples",
+                "0",
+            ],
+            &[
+                "ferryx-cli",
+                "direct",
+                "probe",
+                "--machine",
+                "m-1",
+                "--route",
+                "relay",
+                "--samples",
+            ],
+            &[
+                "ferryx-cli",
+                "direct",
+                "probe",
+                "--machine",
+                "a",
+                "--machine",
+                "b",
+                "--route",
+                "relay",
+            ],
+            &[
+                "ferryx-cli",
+                "direct",
+                "probe",
+                "--machine",
+                " ",
+                "--route",
+                "relay",
+            ],
         ] {
-            assert!(parse_direct_cli(&argv(bad)).is_err(), "expected a usage error for {bad:?}");
+            assert!(
+                parse_direct_cli(&argv(bad)).is_err(),
+                "expected a usage error for {bad:?}"
+            );
         }
-        assert_eq!(run_direct_cli(&argv(&["ferryx-cli", "direct", "probe"])), EXIT_USAGE);
+        assert_eq!(
+            run_direct_cli(&argv(&["ferryx-cli", "direct", "probe"])),
+            EXIT_USAGE
+        );
     }
 }

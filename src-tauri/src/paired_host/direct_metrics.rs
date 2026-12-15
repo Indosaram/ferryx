@@ -77,7 +77,9 @@ impl DirectFailureReason {
 }
 
 /// Which end of the direct negotiation this process was for the peer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "camelCase")]
 pub enum DirectSide {
     /// This process dialled the peer (desktop client / daemon acting as a paired-host client).
@@ -268,7 +270,11 @@ mod tests {
     use crate::paired_host::direct_route::{DirectGuard, DirectRoutes};
     use std::time::Instant;
 
-    fn peer<'a>(status: &'a DirectPathStatusResponse, side: DirectSide, id: &str) -> &'a DirectPeerStatus {
+    fn peer<'a>(
+        status: &'a DirectPathStatusResponse,
+        side: DirectSide,
+        id: &str,
+    ) -> &'a DirectPeerStatus {
         status
             .peers
             .iter()
@@ -287,7 +293,11 @@ mod tests {
         ];
         for error in &errors {
             metrics.record_attempt(DirectSide::Client, "host-a");
-            metrics.record_failure(DirectSide::Client, "host-a", DirectFailureReason::from_connect_error(error));
+            metrics.record_failure(
+                DirectSide::Client,
+                "host-a",
+                DirectFailureReason::from_connect_error(error),
+            );
         }
         metrics.record_attempt(DirectSide::Client, "host-a");
         metrics.record_failure(DirectSide::Client, "host-a", DirectFailureReason::Timeout);
@@ -295,18 +305,31 @@ mod tests {
         metrics.record_success(DirectSide::Client, "host-a");
         // Host-side refusals are classified by the status the offer was answered with.
         metrics.record_attempt(DirectSide::Host, "client-b");
-        metrics.record_failure(DirectSide::Host, "client-b", DirectFailureReason::from_offer_status(402));
+        metrics.record_failure(
+            DirectSide::Host,
+            "client-b",
+            DirectFailureReason::from_offer_status(402),
+        );
         metrics.record_attempt(DirectSide::Host, "client-b");
-        metrics.record_failure(DirectSide::Host, "client-b", DirectFailureReason::from_offer_status(503));
+        metrics.record_failure(
+            DirectSide::Host,
+            "client-b",
+            DirectFailureReason::from_offer_status(503),
+        );
 
         let status = metrics.snapshot();
         let client = peer(&status, DirectSide::Client, "host-a");
         assert_eq!(client.attempts, 6);
         assert_eq!(client.successes, 1);
-        let expected: BTreeMap<String, u64> = [("unsupported", 1), ("untrusted", 1), ("transport", 2), ("timeout", 1)]
-            .into_iter()
-            .map(|(reason, count)| (reason.to_owned(), count))
-            .collect();
+        let expected: BTreeMap<String, u64> = [
+            ("unsupported", 1),
+            ("untrusted", 1),
+            ("transport", 2),
+            ("timeout", 1),
+        ]
+        .into_iter()
+        .map(|(reason, count)| (reason.to_owned(), count))
+        .collect();
         assert_eq!(client.failures, expected);
         let host = peer(&status, DirectSide::Host, "client-b");
         assert_eq!(host.attempts, 2);
@@ -337,12 +360,20 @@ mod tests {
         let metrics = Arc::clone(routes.metrics());
         let route_of = || peer(&metrics.snapshot(), DirectSide::Client, "host-r").route;
 
-        let epoch = routes.begin_attempt("host-r", Instant::now()).expect("first attempt");
+        let epoch = routes
+            .begin_attempt("host-r", Instant::now())
+            .expect("first attempt");
         assert_eq!(route_of(), Some(HostRouteState::Attempting));
-        let first_change = peer(&metrics.snapshot(), DirectSide::Client, "host-r").last_change_unix_ms;
+        let first_change =
+            peer(&metrics.snapshot(), DirectSide::Client, "host-r").last_change_unix_ms;
         assert!(first_change.is_some());
 
-        assert!(routes.publish("host-r", epoch, "http://127.0.0.1:1".into(), DirectGuard::default()));
+        assert!(routes.publish(
+            "host-r",
+            epoch,
+            "http://127.0.0.1:1".into(),
+            DirectGuard::default()
+        ));
         assert_eq!(route_of(), Some(HostRouteState::Direct));
 
         routes.mark_disconnected("host-r", epoch, Instant::now());
@@ -355,7 +386,9 @@ mod tests {
         routes.mark_disconnected("host-r", epoch, Instant::now());
         assert_eq!(route_of(), Some(HostRouteState::Relay));
         // The address of a direct route never reaches the metrics.
-        assert!(!serde_json::to_string(&metrics.snapshot()).unwrap().contains("127.0.0.1"));
+        assert!(!serde_json::to_string(&metrics.snapshot())
+            .unwrap()
+            .contains("127.0.0.1"));
     }
 
     #[test]

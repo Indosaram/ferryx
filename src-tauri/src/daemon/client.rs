@@ -6519,9 +6519,11 @@ impl DaemonClient {
     ) -> Result<crate::paired_host::direct_metrics::DirectPathStatusResponse, IpcError> {
         match self.send_request(DaemonRequest::DirectPathStatus).await? {
             DaemonResponse::DirectPathStatusOk { status } => Ok(status),
-            DaemonResponse::Error { code: None, message, .. } => {
-                Err(IpcError::new(IpcErrorCode::DaemonUpgradeRequired, message))
-            }
+            DaemonResponse::Error {
+                code: None,
+                message,
+                ..
+            } => Err(IpcError::new(IpcErrorCode::DaemonUpgradeRequired, message)),
             DaemonResponse::Error { message, .. } => {
                 Err(IpcError::new(IpcErrorCode::InternalError, message))
             }

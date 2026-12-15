@@ -3893,7 +3893,9 @@ mod tests {
 
     #[test]
     fn daemon_roundtrips_direct_path_status() {
-        use crate::paired_host::direct_metrics::{DirectPathStatusResponse, DirectPeerStatus, DirectSide};
+        use crate::paired_host::direct_metrics::{
+            DirectPathStatusResponse, DirectPeerStatus, DirectSide,
+        };
         use crate::paired_host::route_view::HostRouteState;
         let request = serde_json::to_string(&DaemonRequest::DirectPathStatus).unwrap();
         assert_eq!(request, r#"{"type":"directPathStatus"}"#);
@@ -3916,7 +3918,10 @@ mod tests {
                 rtt_p95_ms: Some(12.5),
             }],
         };
-        let response = serde_json::to_value(DaemonResponse::DirectPathStatusOk { status: status.clone() }).unwrap();
+        let response = serde_json::to_value(DaemonResponse::DirectPathStatusOk {
+            status: status.clone(),
+        })
+        .unwrap();
         assert_eq!(response["type"], "directPathStatusOk");
         assert_eq!(response["peers"][0]["route"], "direct");
         match serde_json::from_value::<DaemonResponse>(response).unwrap() {
@@ -3924,8 +3929,11 @@ mod tests {
             other => panic!("unexpected response: {other:?}"),
         }
         // A daemon with nothing to report still answers a decodable, empty list.
-        let empty: DaemonResponse = serde_json::from_str(r#"{"type":"directPathStatusOk"}"#).unwrap();
-        assert!(matches!(empty, DaemonResponse::DirectPathStatusOk { status } if status.peers.is_empty()));
+        let empty: DaemonResponse =
+            serde_json::from_str(r#"{"type":"directPathStatusOk"}"#).unwrap();
+        assert!(
+            matches!(empty, DaemonResponse::DirectPathStatusOk { status } if status.peers.is_empty())
+        );
     }
 
     #[test]

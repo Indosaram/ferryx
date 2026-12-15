@@ -968,8 +968,17 @@ mod tests {
             .map(|sub| sub["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, ["status", "probe"]);
-        for code in [EXIT_OK, EXIT_USAGE, EXIT_ROUTE_UNAVAILABLE, EXIT_DAEMON_TOO_OLD, EXIT_OTHER] {
-            assert!(entry["exitCodes"][code.to_string()].is_string(), "direct exit code {code}");
+        for code in [
+            EXIT_OK,
+            EXIT_USAGE,
+            EXIT_ROUTE_UNAVAILABLE,
+            EXIT_DAEMON_TOO_OLD,
+            EXIT_OTHER,
+        ] {
+            assert!(
+                entry["exitCodes"][code.to_string()].is_string(),
+                "direct exit code {code}"
+            );
         }
         let probe = &entry["subcommands"][1]["flags"];
         assert!(probe
