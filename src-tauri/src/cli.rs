@@ -5437,6 +5437,35 @@ fn browser_command_id(command: &BrowserCliCommand) -> Option<&str> {
     }
 }
 
+/// Whether `command` acts on a daemon-owned headless tab (`remote::headless_browser_backend`).
+pub fn is_headless_browser_command(command: &BrowserCliCommand) -> bool {
+    browser_command_id(command)
+        .is_some_and(crate::remote::headless_browser_backend::is_headless_browser_id)
+}
+
+/// Runs one browser command on this machine's daemon-owned headless tab, through the daemon's
+/// own browser backend (`DaemonRequest::Browser` with no host): the same command whitelist,
+/// fences and refusal codes as on a paired host, with no desktop app needed.
+pub fn run_browser_cli_on_daemon(command: BrowserCliCommand) -> Result<(), HostRefusal> {
+    let browser_id = browser_command_id(&command).unwrap_or_default().to_string();
+    let (command_name, params) = browser_remote_command(&command)?;
+    let runtime = browser_cli_runtime().map_err(|message| HostRefusal {
+        code: "BROWSER_CLI_UNAVAILABLE",
+        message,
+    })?;
+    let response = runtime
+        .block_on(crate::daemon::browser_command::request_browser_daemon(
+            browser_id,
+            command_name,
+            params,
+            None,
+            crate::daemon::browser_command::BrowserLeaseFields::default(),
+        ))
+        .map_err(daemon_refusal)?;
+    println!("{response}");
+    Ok(())
+}
+
 /// Runs one browser command against a paired host.
 ///
 /// The command travels over the daemon socket as `DaemonRequest::Browser { host_id }`, the

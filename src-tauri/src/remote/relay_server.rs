@@ -3816,6 +3816,11 @@ pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
             // command whitelist and driver-lease guard the remote UI already goes through.
             // `browserRemoteV1` is advertised by the host and required by the caller.
             | ("POST", ["browser", "command"])
+            // A host with no desktop app attached opens, closes and installs its own headless
+            // browser; the host refuses all three for a non-Control device.
+            | ("POST", ["browser", "sessions"])
+            | ("DELETE", ["browser", "sessions", _])
+            | ("POST", ["browser", "engine", "install"])
             | ("POST", ["workspace", "select" | "selection"])
             // Paired desktop machine reads/uploads. Paste-upload and file-write chunks are
             // 32 KiB raw, which stays under the 64 KiB forwarded-body bound once base64 + JSON wrapped.
@@ -5258,7 +5263,7 @@ pub fn relay_router_with_account(
         )
         .route(
             "/host/{machine_id}/api/v1/browser/sessions",
-            get(browser_sessions_http_handler),
+            get(browser_sessions_http_handler).post(browser_sessions_http_handler),
         )
         .route(
             "/host/{machine_id}/api/v1/browser/command",
@@ -7274,6 +7279,20 @@ mod tests {
         assert!(!allowed_http_route(&Method::POST, "browser/command/extra"));
         assert!(!allowed_http_route(&Method::POST, "browser"));
         assert!(!allowed_http_route(&Method::POST, "browser/../command"));
+    }
+
+    #[test]
+    fn test_allowed_http_route_admits_headless_browser_routes() {
+        assert!(allowed_http_route(&Method::POST, "browser/sessions"));
+        assert!(allowed_http_route(&Method::GET, "browser/sessions"));
+        assert!(allowed_http_route(&Method::DELETE, "browser/sessions/headless-1"));
+        assert!(!allowed_http_route(&Method::DELETE, "browser/sessions"));
+        assert!(!allowed_http_route(&Method::GET, "browser/sessions/headless-1"));
+        assert!(!allowed_http_route(&Method::DELETE, "browser/sessions/.."));
+        assert!(allowed_http_route(&Method::POST, "browser/engine/install"));
+        assert!(!allowed_http_route(&Method::GET, "browser/engine/install"));
+        assert!(!allowed_http_route(&Method::POST, "browser/engine"));
+        assert!(!allowed_http_route(&Method::POST, "browser/engine/install/extra"));
     }
 
     #[test]

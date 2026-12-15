@@ -7871,9 +7871,15 @@ pub struct BrowserSessionsQuery {
 /// workspace lists every session on the in-process backends. The only scope that
 /// may be used is the one the desktop itself published as its active selection.
 /// Absent selection yields `None`, which fences discovery and attachment closed
-/// instead of falling back to "everything".
+/// instead of falling back to "everything". A daemon serving headless tabs
+/// ([`super::headless_browser_backend`]) shares those under their own fixed scope while no
+/// desktop selection is published, so a machine with no desktop app still has one.
 fn derive_desktop_scope(state: &RemoteGatewayState) -> Option<DesktopScope> {
-    let selection = state.active_selection()?;
+    let Some(selection) = state.active_selection() else {
+        return state
+            .headless_browser()
+            .map(|_| super::headless_browser_backend::headless_scope());
+    };
     let workspace_id = selection.workspace_id?;
     if workspace_id.is_empty() {
         return None;
@@ -8022,6 +8028,26 @@ fn browser_http_error(err: RemoteBrowserError) -> (StatusCode, String) {
                 "BROWSER_DIALOG_BLOCKING: {}: {}",
                 sanitize_public_string(&kind),
                 sanitize_public_string(&message)
+            ),
+        ),
+        // An install can fix the first; this host cannot run headless tabs at all for the second.
+        RemoteBrowserError::EngineNotInstalled { installable } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "BROWSER_ENGINE_NOT_INSTALLED: {}; {}",
+                RemoteBrowserError::EngineNotInstalled { installable },
+                if installable {
+                    "install it with POST /api/v1/browser/engine/install"
+                } else {
+                    "none is published for this platform"
+                }
+            ),
+        ),
+        RemoteBrowserError::EngineOffscreenUnsupported { installed, required } => (
+            StatusCode::NOT_IMPLEMENTED,
+            format!(
+                "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED: {}",
+                RemoteBrowserError::EngineOffscreenUnsupported { installed, required }
             ),
         ),
         other => (
@@ -8307,6 +8333,122 @@ struct BrowserCommandBody {
 /// `browser/command` request is written, so an older host never receives a route it cannot
 /// serve.
 pub const BROWSER_REMOTE_CAPABILITY: &str = "browserRemoteV1";
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenHeadlessTabBody {
+    url: String,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+}
+
+/// The daemon's headless browser, for a Control device: browser tabs are driven input.
+async fn headless_browser_for_control(
+    state: &RemoteGatewayState,
+    headers: &HeaderMap,
+) -> Result<Arc<super::headless_browser_backend::HeadlessBrowserBackend>, (StatusCode, String)> {
+    let device = authenticate_bearer_or_cookie(state, headers).await?;
+    if device.permission != DevicePermission::Control {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "BROWSER_FORBIDDEN: opening or installing a browser needs a Control device".to_string(),
+        ));
+    }
+    state.headless_browser().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "BROWSER_UNAVAILABLE: this host serves no headless browser".to_string(),
+        )
+    })
+}
+
+/// Opens a headless tab in the shared scope; it keeps the host awake while it is open.
+async fn open_headless_browser_session(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    Json(body): Json<OpenHeadlessTabBody>,
+) -> Result<Response, (StatusCode, String)> {
+    let headless = headless_browser_for_control(&state, &headers).await?;
+    let scope = derive_desktop_scope(&state).ok_or_else(|| {
+        (
+            StatusCode::CONFLICT,
+            "BROWSER_NO_ACTIVE_SCOPE: no workspace is shared by the desktop".to_string(),
+        )
+    })?;
+    let (default_width, default_height) = super::headless_browser_backend::DEFAULT_VIEWPORT;
+    let viewport = (
+        body.width.unwrap_or(default_width),
+        body.height.unwrap_or(default_height),
+    );
+    let session = headless
+        .open_tab(&scope, &body.url, viewport, state.activity_lease.attach())
+        .await
+        .map_err(browser_http_error)?;
+    Ok((StatusCode::CREATED, Json(sanitize_session_summary(session))).into_response())
+}
+
+async fn close_headless_browser_session(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    AxumPath(browser_id): AxumPath<String>,
+) -> Result<Response, (StatusCode, String)> {
+    let headless = headless_browser_for_control(&state, &headers).await?;
+    headless.close_tab(&browser_id).map_err(browser_http_error)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Installs the published browser engine, only when asked: opening a tab never downloads it.
+/// Progress and the outcome arrive on the events socket.
+async fn install_headless_browser_engine(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, String)> {
+    use super::headless_browser_backend::{ENGINE_INSTALL_FINISHED_EVENT, ENGINE_INSTALL_PROGRESS_EVENT};
+    let headless = headless_browser_for_control(&state, &headers).await?;
+    match headless.readiness().await {
+        Ok(()) => {
+            return Ok(Json(serde_json::json!({ "installed": true, "started": false }))
+                .into_response())
+        }
+        Err(RemoteBrowserError::EngineNotInstalled { installable: true }) => {}
+        Err(error) => return Err(browser_http_error(error)),
+    }
+    let progress_state = Arc::clone(&state);
+    let finished_state = Arc::clone(&state);
+    let started = headless.start_install(
+        Box::new(move |received: u64, total: u64| {
+            progress_state.emit_desktop_event(
+                ENGINE_INSTALL_PROGRESS_EVENT,
+                serde_json::json!({ "receivedBytes": received, "totalBytes": total }),
+            );
+        }),
+        Box::new(move |result: Result<(), crate::browser::engine_install::InstallError>| {
+            let payload = match result {
+                Ok(()) => serde_json::json!({ "ok": true }),
+                Err(error) => serde_json::json!({
+                    "ok": false,
+                    "code": "BROWSER_ENGINE_INSTALL_FAILED",
+                    "message": error.to_string(),
+                    "details": error,
+                }),
+            };
+            finished_state.emit_desktop_event(ENGINE_INSTALL_FINISHED_EVENT, payload);
+        }),
+    );
+    match started {
+        Ok(()) => Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "installed": false, "started": true })),
+        )
+            .into_response()),
+        Err(error) => Err((
+            StatusCode::CONFLICT,
+            format!("BROWSER_ENGINE_INSTALL_BUSY: {error}"),
+        )),
+    }
+}
 
 async fn list_browser_sessions(
     State(state): State<Arc<RemoteGatewayState>>,
@@ -14292,7 +14434,18 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route("/api/v1/socket-ticket", post(issue_socket_ticket))
         .route("/api/v1/events", get(ws_events_handler))
         .route("/api/v1/terminal/{sessionId}", get(ws_terminal_handler))
-        .route("/api/v1/browser/sessions", get(list_browser_sessions))
+        .route(
+            "/api/v1/browser/sessions",
+            get(list_browser_sessions).post(open_headless_browser_session),
+        )
+        .route(
+            "/api/v1/browser/sessions/{browserId}",
+            delete(close_headless_browser_session),
+        )
+        .route(
+            "/api/v1/browser/engine/install",
+            post(install_headless_browser_engine),
+        )
         .route("/api/v1/browser/command", post(browser_command))
         .route("/api/v1/browser/identify", get(identify_browser_session))
         .route("/api/v1/browser/{browserId}", get(ws_browser_handler))

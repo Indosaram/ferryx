@@ -876,6 +876,10 @@ pub struct RemoteGatewayState {
     /// loop or its cancellation watch twice.
     pub(crate) host_lease_wired: std::sync::atomic::AtomicBool,
     pub browser_backend: parking_lot::RwLock<Arc<dyn RemoteBrowserBackend>>,
+    /// The daemon's own off-screen browser, set once by the daemon; `None` in the desktop app's
+    /// gateway and in tests that do not ask for it.
+    headless_browser:
+        RwLock<Option<Arc<crate::remote::headless_browser_backend::HeadlessBrowserBackend>>>,
     pub admission_controller: Arc<AdmissionController>,
     /// The daemon-owned remote desktop host behind `/api/v1/remote-desktop/*`.
     #[cfg(feature = "remote-desktop")]
@@ -1281,6 +1285,7 @@ impl RemoteGatewayState {
             host_lease_required: std::sync::atomic::AtomicBool::new(false),
             host_lease_wired: std::sync::atomic::AtomicBool::new(false),
             vault: RwLock::new(None),
+            headless_browser: RwLock::new(None),
             browser_backend: parking_lot::RwLock::new(Arc::new(
                 crate::remote::browser_backend::LocalIpcBrowserBackend::new(
                     // Platform-correct endpoint, derived from the same helper the
@@ -1384,6 +1389,29 @@ impl RemoteGatewayState {
     pub fn with_browser_backend(self, backend: Arc<dyn RemoteBrowserBackend>) -> Self {
         *self.browser_backend.write() = backend;
         self
+    }
+
+    /// Serves `headless` tabs beside the desktop app's browser (see
+    /// `headless_browser_backend::DaemonBrowserBackend`). Only the daemon's gateway has one.
+    pub fn with_headless_browser(
+        self,
+        headless: Arc<crate::remote::headless_browser_backend::HeadlessBrowserBackend>,
+    ) -> Self {
+        let desktop = self.browser_backend();
+        self.set_browser_backend(Arc::new(
+            crate::remote::headless_browser_backend::DaemonBrowserBackend::new(
+                desktop,
+                Arc::clone(&headless),
+            ),
+        ));
+        *self.headless_browser.write() = Some(headless);
+        self
+    }
+
+    pub fn headless_browser(
+        &self,
+    ) -> Option<Arc<crate::remote::headless_browser_backend::HeadlessBrowserBackend>> {
+        self.headless_browser.read().clone()
     }
 
     pub(crate) async fn workspace_snapshot(

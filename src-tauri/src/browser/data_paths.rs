@@ -77,6 +77,17 @@ pub fn app_data_root<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<Pat
     .ok_or_else(|| failure.unwrap_or_else(|| "no app data dir".into()))
 }
 
+/// The app identifier: the app data dir is `<platform data dir>/<identifier>`.
+const APP_IDENTIFIER: &str = "com.ferryx.app";
+
+/// The browser data root of a process with no Tauri app (the daemon): the isolation override,
+/// else the same app data dir the desktop app resolves, so both find one engine install.
+pub fn process_data_root() -> Option<PathBuf> {
+    data_root(std::env::var_os("FERRYX_DATA_DIR").as_deref(), || {
+        dirs::data_dir().map(|dir| dir.join(APP_IDENTIFIER))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

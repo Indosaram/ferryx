@@ -483,6 +483,12 @@ pub fn remote_browser_error_details(err: &RemoteBrowserError) -> Option<serde_js
         RemoteBrowserError::DialogBlocking { kind, message } => {
             Some(serde_json::json!({ "type": kind, "message": message }))
         }
+        RemoteBrowserError::EngineNotInstalled { installable } => {
+            Some(serde_json::json!({ "installable": installable }))
+        }
+        RemoteBrowserError::EngineOffscreenUnsupported { installed, required } => Some(
+            serde_json::json!({ "installedVersion": installed, "requiredVersion": required }),
+        ),
         _ => None,
     }
 }
@@ -507,6 +513,11 @@ pub fn map_remote_browser_error(err: &RemoteBrowserError) -> (&'static str, bool
         RemoteBrowserError::RateLimited(_) => ("BROWSER_RATE_LIMITED", true, Some(500)),
         // The page is waiting on the user; the caller sets a dialog policy, then retries.
         RemoteBrowserError::DialogBlocking { .. } => ("BROWSER_DIALOG_BLOCKING", false, None),
+        // An install fixes the first; only a newer published engine fixes the second.
+        RemoteBrowserError::EngineNotInstalled { .. } => ("BROWSER_ENGINE_NOT_INSTALLED", false, None),
+        RemoteBrowserError::EngineOffscreenUnsupported { .. } => {
+            ("BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED", false, None)
+        }
     }
 }
 

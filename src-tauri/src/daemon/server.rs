@@ -6013,12 +6013,26 @@ impl DaemonServer {
             ))
         };
 
-        let remote_state = Arc::new(
-            Arc::try_unwrap(remote_state)
-                .unwrap_or_else(|_| unreachable!("gateway not published yet"))
-                .with_machine_services(Arc::clone(&session_service))
-                .with_vault(Arc::clone(&vault)),
-        );
+        let remote_state = Arc::try_unwrap(remote_state)
+            .unwrap_or_else(|_| unreachable!("gateway not published yet"))
+            .with_machine_services(Arc::clone(&session_service))
+            .with_vault(Arc::clone(&vault));
+        // Remote clients get the daemon's own off-screen browser while no desktop app serves one.
+        #[cfg(all(
+            not(test),
+            feature = "desktop",
+            any(target_os = "windows", target_os = "macos", target_os = "linux")
+        ))]
+        let remote_state = match crate::browser::data_paths::process_data_root() {
+            Some(data_root) => remote_state.with_headless_browser(
+                crate::remote::headless_browser_backend::HeadlessBrowserBackend::with_cef(data_root),
+            ),
+            None => {
+                tracing::warn!("no app data directory: the daemon serves no headless browser");
+                remote_state
+            }
+        };
+        let remote_state = Arc::new(remote_state);
         remote_state.agent_observers.attach(
             session_service.agent_state_hub(),
             Arc::clone(&session_service.workspace_service.machine_events),
