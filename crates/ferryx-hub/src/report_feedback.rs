@@ -856,15 +856,24 @@ mod tests {
         .unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
         println!("reply: {reply}\nlogin.json: {written}");
-        assert!(reply.contains("크몽 로그인 방식을 카카오로 바꿨습니다"), "{reply}");
+        assert!(
+            reply.contains("크몽 로그인 방식을 카카오로 바꿨습니다"),
+            "{reply}"
+        );
         let config: serde_json::Value = serde_json::from_str(&written).unwrap();
         assert_eq!(config, serde_json::json!({"kmong": "kakao"}));
         assert_eq!(rule_count(&pool).await, 0);
         // A message that also asks for work is never turned into a setting.
         let task = crate::owner_directives::with_test_login_config(
             path.clone(),
-            handle_owner_message(&pool, &Judge::forced("not_feedback"), "slack", DM, None,
-                "크몽 카카오로 로그인해서 메시지 확인해줘"),
+            handle_owner_message(
+                &pool,
+                &Judge::forced("not_feedback"),
+                "slack",
+                DM,
+                None,
+                "크몽 카카오로 로그인해서 메시지 확인해줘",
+            ),
         )
         .await
         .unwrap();
@@ -878,11 +887,17 @@ mod tests {
     async fn an_owner_dm_digest_directive_sets_the_digest_policy() {
         use crate::report_gate::{queue, Decision, Report, Salience};
         let pool = crate::storage::memory().await.unwrap();
-        let reply = handle_owner_message(&pool, &Judge::forced("not_an_option"), "slack", DM, None,
-            "메일 알림은 요약만 보내줘")
-            .await
-            .unwrap()
-            .unwrap();
+        let reply = handle_owner_message(
+            &pool,
+            &Judge::forced("not_an_option"),
+            "slack",
+            DM,
+            None,
+            "메일 알림은 요약만 보내줘",
+        )
+        .await
+        .unwrap()
+        .unwrap();
         println!("reply: {reply}");
         assert!(reply.contains("하루 요약에만"), "{reply}");
         let rules = report_rules::active_rules(&pool).await.unwrap();
@@ -891,14 +906,29 @@ mod tests {
         assert_eq!(rules[0].scope.source, "mail");
         assert_eq!(rules[0].scope.sender_key, None);
         assert_eq!(rules[0].owner_words, "메일 알림은 요약만 보내줘");
-        let mail = Report::new("m1", "mail", "inbox:m1", Salience::Action, "확인이 필요한 메일입니다.")
-            .with_sender("a@b.test");
+        let mail = Report::new(
+            "m1",
+            "mail",
+            "inbox:m1",
+            Salience::Action,
+            "확인이 필요한 메일입니다.",
+        )
+        .with_sender("a@b.test");
         let decision = queue(&pool, "owner", &mail, false).await.unwrap().0;
         println!("mail report m1: {decision:?}");
         assert_ne!(decision, Decision::Sent);
-        let kakao = Report::new("k1", "kakao", "inbox:k1", Salience::Action, "답장이 필요한 카톡입니다.")
-            .with_sender("room-42");
-        assert_eq!(queue(&pool, "owner", &kakao, false).await.unwrap().0, Decision::Sent);
+        let kakao = Report::new(
+            "k1",
+            "kakao",
+            "inbox:k1",
+            Salience::Action,
+            "답장이 필요한 카톡입니다.",
+        )
+        .with_sender("room-42");
+        assert_eq!(
+            queue(&pool, "owner", &kakao, false).await.unwrap().0,
+            Decision::Sent
+        );
     }
 
     #[tokio::test]

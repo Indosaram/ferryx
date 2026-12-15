@@ -1470,7 +1470,10 @@ tokio::task_local! {
 
 /// Runs `future` with [`login_config_path`] answering `path`, never the real home directory.
 #[cfg(test)]
-pub(crate) async fn with_test_login_config<F: std::future::Future>(path: PathBuf, future: F) -> F::Output {
+pub(crate) async fn with_test_login_config<F: std::future::Future>(
+    path: PathBuf,
+    future: F,
+) -> F::Output {
     TEST_LOGIN_CONFIG.scope(path, future).await
 }
 

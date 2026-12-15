@@ -1579,7 +1579,10 @@ mod tests {
             "login_method",
             "project_default",
         ] {
-            assert!(PROFILE_INSTRUCTIONS.contains(kind), "the contract must name {kind}");
+            assert!(
+                PROFILE_INSTRUCTIONS.contains(kind),
+                "the contract must name {kind}"
+            );
         }
     }
 
