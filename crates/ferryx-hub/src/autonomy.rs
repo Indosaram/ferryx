@@ -307,6 +307,11 @@ impl ActionLoop {
             let parsed = effect.parse::<Effect>().unwrap_or(class.effect);
             let yolo_on = crate::ledger::yolo(&self.pool, &session_key).await?;
             let listed = crate::ledger::is_allowed(&self.pool, &signature).await?;
+            let destructive = crate::security::destructive_or_external(
+                Some(parsed),
+                command.as_deref().unwrap_or(&summary),
+            )
+            .is_some();
             if !may_execute(
                 state.as_str(),
                 parsed,
@@ -314,6 +319,7 @@ impl ActionLoop {
                 ledger_on,
                 listed,
                 yolo_on,
+                destructive,
             ) {
                 continue;
             }
@@ -439,7 +445,12 @@ fn may_execute(
     ledger_on: bool,
     allowlisted: bool,
     yolo_on: bool,
+    destructive: bool,
 ) -> bool {
+    // A destructive or external action runs only on the owner's own approval of it.
+    if destructive {
+        return state == "approved";
+    }
     if state == "approved" || allowlisted {
         return true;
     }
@@ -821,6 +832,28 @@ pub async fn record_outcome(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn destructive_proposals_run_only_on_the_owners_approval() {
+        // (state, effect, ledger on, allowlisted, yolo, destructive, runs): allowlisted, yolo
+        // and auto_allowed never run a destructive action; other actions are unchanged.
+        let send = Effect::ExternalSend;
+        let unknown = Effect::Unknown;
+        let local = Effect::WriteLocal;
+        let cases = [
+            ("auto_allowed", send, true, false, false, true, false),
+            ("auto_allowed", unknown, false, false, false, true, false),
+            ("pending", send, true, true, false, true, false),
+            ("pending", send, true, false, true, true, false),
+            ("approved", send, true, false, false, true, true),
+            ("pending", local, true, false, true, false, true),
+            ("pending", unknown, true, true, false, false, true),
+        ];
+        for (state, effect, ledger_on, listed, yolo, destructive, runs) in cases {
+            let decided = may_execute(state, effect, false, ledger_on, listed, yolo, destructive);
+            assert_eq!(decided, runs, "{state} {effect} {listed} {yolo}");
+        }
+    }
 
     #[test]
     fn the_two_flags_default_off() {

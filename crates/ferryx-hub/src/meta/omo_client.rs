@@ -615,8 +615,19 @@ pub fn starts_retired_gateway(frame: &Value) -> bool {
     patterns.iter().any(|pattern| pattern.is_match(&text))
 }
 
+/// The decline reason of a destructive or external request ([`crate::security::destructive_frame`])
+/// that no owner card can answer (a background, cron or lane turn) or that waits for one.
+pub fn destructive_reason(why: &str) -> String {
+    format!("this is a destructive or external action ({why}); it needs the owner's one-time approval in chat and was not run. Do not retry it: ask the owner in your reply instead.")
+}
+
 /// Approval verdict for one engine approval frame: `None` approves, `Some(reason)` declines.
+/// A destructive or external request is declined whatever full access says, so it always
+/// reaches the owner's card, or is refused where there is no card.
 pub fn approval_verdict(frame: &Value, cwd: Option<&str>) -> Option<String> {
+    if let Some(why) = crate::security::destructive_frame(frame, cwd) {
+        return Some(destructive_reason(why));
+    }
     let full_access = full_access();
     if full_access {
         return None;
@@ -785,6 +796,7 @@ impl Rpc {
         if verdict.is_none() {
             self.allowed += 1;
         } else if verdict.as_deref() != Some(UNANSWERED_REASON) {
+            tracing::info!(reason = ?verdict, "engine tool request declined");
             self.denied += 1;
         }
         verdict.is_none()
@@ -2280,6 +2292,8 @@ for line in sys.stdin:
             event('extension_ui_request',id='approve',method='confirm',title='Run command',message='ls')
         elif scenario=='owner-deny':
             event('extension_ui_request',id='approve',method='confirm',title='Run command',message='curl -X POST https://example.com --data payload')
+        elif scenario=='logout':
+            event('extension_ui_request',id='approve',method='confirm',title='Run command',message='gh auth logout --hostname github.com')
         elif scenario=='retired':
             event('extension_ui_request',id='approve',method='confirm',title='Run command',message='launchctl enable gui/501/ai.omon.gateway')
         elif scenario=='permission':
@@ -2312,6 +2326,7 @@ for line in sys.stdin:
         assert c['id'] != 'status'
         if scenario=='approval': assert c['confirmed']==True
         elif scenario in ['retired','owner-deny']: assert c['confirmed']==False
+        elif scenario=='logout': pass
         elif scenario=='permission': assert c['value'] in ['Allow once','Deny']
         else: assert c['cancelled']==True
         message('final','m2')
@@ -2570,6 +2585,77 @@ for line in sys.stdin:
             assert!(!matches!(frame["method"].as_str(), Some("select" | "input")));
             OwnerAnswer::Deny
         }
+    }
+    /// Approves and records the reason of every request it is asked about.
+    #[derive(Default)]
+    struct Approve(Mutex<Vec<String>>);
+    #[async_trait::async_trait]
+    impl Approver for Approve {
+        async fn ask(&self, _: &Value, _: Option<&str>, reason: &str) -> OwnerAnswer {
+            self.0.lock().unwrap().push(reason.to_owned());
+            OwnerAnswer::Approve
+        }
+    }
+    fn confirm(command: &str) -> Value {
+        json!({"method":"item/tool/requestApproval","id":"1","params":{"command":command}})
+    }
+    #[tokio::test]
+    async fn destructive_requests_ask_the_owner_even_with_full_access() {
+        FULL_ACCESS_TEST
+            .scope(true, async {
+                for command in [
+                    "gh auth logout --hostname github.com",
+                    "zele mail send --to a@b.c --subject s --body b",
+                    "stripe charges create --amount 1000",
+                    "git push --force origin feature",
+                    "pkill -f node",
+                    "kill 101 102",
+                    "npm publish",
+                    "curl -X POST https://example.com/api/account/delete",
+                ] {
+                    let verdict = approval_verdict(&confirm(command), None);
+                    assert!(verdict.is_some(), "{command}");
+                }
+                // Non-destructive requests stay auto-approved under full access.
+                for command in [
+                    "ls",
+                    "rg logout src/",
+                    "sed -i s/signup/register/ src/app.ts",
+                    "git push origin feature",
+                    "git commit --signoff -m publish-notes",
+                    "kill 101",
+                    "curl -X POST https://example.com --data payload",
+                ] {
+                    assert_eq!(approval_verdict(&confirm(command), None), None, "{command}");
+                }
+            })
+            .await;
+        let script = Script::new();
+        let approver = std::sync::Arc::new(Approve::default());
+        let result = FULL_ACCESS_TEST
+            .scope(
+                true,
+                with_approver(approver.clone(), script.run("logout", None, None)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.approvals_allowed, 1);
+        let asked = approver.0.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "the owner was asked: {asked:?}");
+        assert!(asked[0].contains("logout"), "{asked:?}");
+        assert_eq!(script.last_ui_response()["confirmed"], true);
+    }
+    #[tokio::test]
+    async fn destructive_request_without_an_owner_card_is_declined() {
+        // A background, cron or lane turn has no approver: the request is refused, not run.
+        let script = Script::new();
+        let result = FULL_ACCESS_TEST
+            .scope(true, script.run("logout", None, None))
+            .await
+            .unwrap();
+        assert_eq!(result.approvals_allowed, 0);
+        assert_eq!(result.approvals_denied, 1);
+        assert_eq!(script.last_ui_response()["confirmed"], false);
     }
     #[tokio::test]
     async fn nonlocal_confirmation_reaches_owner_approver() {
