@@ -1214,7 +1214,13 @@ mod tests {
         .unwrap();
         let sessions = [
             SessionKey::new("slack", None::<String>, "DT22OWN", None::<String>, "UOWNER"),
-            SessionKey::new("slack", None::<String>, "DT22USER2", None::<String>, "UOTHER"),
+            SessionKey::new(
+                "slack",
+                None::<String>,
+                "DT22USER2",
+                None::<String>,
+                "UOTHER",
+            ),
             SessionKey::new("slack", Some("T1"), "GT22GROUP", None::<String>, "UOWNER"),
         ];
         for key in &sessions {

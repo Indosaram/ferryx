@@ -411,9 +411,13 @@ mod tests {
             background: false,
         };
         // A later turn of an existing session: ingress did not quote the root this time.
-        super::super::save_state(&pool, &reply.key, &crate::chat::session::SessionState::default())
-            .await
-            .unwrap();
+        super::super::save_state(
+            &pool,
+            &reply.key,
+            &crate::chat::session::SessionState::default(),
+        )
+        .await
+        .unwrap();
         let (dm_url, dm_log) = crate::meta::rpc_mock::serve(answering_engine()).await;
         let dm = super::super::SessionTurn {
             key: SessionKey::new("slack", None::<String>, "DT22F", None::<String>, "UOWNER"),
@@ -508,7 +512,10 @@ mod tests {
         })
         .await;
         assert!(same.is_none(), "the same engine already saw it");
-        assert!(restarted.is_some(), "a restarted engine sees it on its first turn");
+        assert!(
+            restarted.is_some(),
+            "a restarted engine sees it on its first turn"
+        );
         assert_eq!(replies_calls(&calls), 1);
     }
 
@@ -516,7 +523,8 @@ mod tests {
     #[tokio::test]
     async fn the_ingress_root_quote_is_redacted_and_capped() {
         let root = format!("Slack 확인 코드 169399 {}", "가".repeat(900));
-        let replies = json!({"ok": true, "messages": [{"ts": "2209.000001", "user": "UBOT", "text": root}]});
+        let replies =
+            json!({"ok": true, "messages": [{"ts": "2209.000001", "user": "UBOT", "text": root}]});
         let (base, _calls) =
             serve_scripted("UBOT", vec![("conversations.replies", vec![replies])]).await;
         let event = json!({"type": "message", "user": "UOWNER", "channel": "DT22I",
