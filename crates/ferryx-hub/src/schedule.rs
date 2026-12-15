@@ -5672,4 +5672,47 @@ mod tests {
             Duration::from_secs(3600)
         );
     }
+
+    /// A digest the report gate held back reached nobody: its listed inbox items stay pending
+    /// and uncounted. Once a digest is sent, they are acknowledged.
+    #[tokio::test]
+    async fn a_digest_held_back_by_the_report_gate_is_not_acknowledged() {
+        let pool = crate::storage::memory().await.unwrap();
+        let at = "2026-12-14T00:00:00+00:00";
+        sqlx::query(
+            "INSERT INTO inbox_items(id, source, source_ref, snippet, received_at, raw_hash, collected_at)
+             VALUES('i1', 'mail', 'i1', 'sign', ?, 'i1', ?)",
+        )
+        .bind(at)
+        .bind(at)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO inbox_decisions(item_id, class, reason, status, decided_at, digest_pending_key)
+             VALUES('i1', 'owner', 'r', 'open', ?, 'k')",
+        )
+        .bind(at)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let state = || async {
+            sqlx::query_as::<_, (Option<String>, i64, Option<String>)>(
+                "SELECT digest_pending_key, digest_listed, digest_seen_at FROM inbox_decisions",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        record_delivery(&pool, crate::inbox::DIGEST_JOB_ID, None, false)
+            .await
+            .unwrap();
+        assert_eq!(state().await, (Some("k".into()), 0, None));
+        record_delivery(&pool, crate::inbox::DIGEST_JOB_ID, None, true)
+            .await
+            .unwrap();
+        let (pending, listed, seen) = state().await;
+        assert_eq!((pending, listed), (None, 1));
+        assert!(seen.is_some());
+    }
 }

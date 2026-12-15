@@ -658,8 +658,9 @@ macro_rules! digest_item_key {
 ///   its decision) are dismissed with [`BOT_EXPIRED_SUFFIX`] on their reason;
 /// - open owner items the owner already answered are done: a Slack or Discord item whose thread
 ///   got an owner reply after it, or an item whose owner alert got an owner reply in its thread
-///   after both the alert and the item (an item coalesced into a posted alert is not closed by
-///   a reply written before it arrived). Only the owner's replies count: his Slack transcript
+///   after the alert, the item and the item's joining the alert (its obligation's updated_at;
+///   unknown keeps it open), so an item coalesced into a posted alert is not closed by a reply
+///   written before it joined. Only the owner's replies count: his Slack transcript
 ///   messages and the turns admitted for the installation's supervisor owner.
 ///   Rows are never deleted.
 pub async fn settle_digest_items(pool: &SqlitePool, now: DateTime<Utc>) -> Result<(u64, u64)> {
@@ -694,7 +695,7 @@ pub async fn settle_digest_items(pool: &SqlitePool, now: DateTime<Utc>) -> Resul
               WHERE i.source IN ('slack', 'discord') AND COALESCE(i.thread_ref, '') != ''
              UNION ALL
              SELECT i.id, o.platform, o.posted_ts,
-                    MAX(julianday(o.created_at), julianday(i.received_at))
+                    MAX(julianday(o.created_at), julianday(i.received_at), julianday(b.updated_at))
                FROM delivery_obligations b
                JOIN inbox_items i ON i.id = substr(b.id, length(?1) + 1)
                JOIN report_delivery_parts p ON p.report_id = b.report_id
@@ -2555,15 +2556,27 @@ mod tests {
             "open",
         )
         .await;
-        for (outbox, item) in [
-            (1, "mail-alerted"),
-            (2, "mail-quiet"),
-            (3, "mail-admitted"),
-            (1, "mail-later"),
+        // kakao-held arrived before the reply but was held and joined alert 1800.5 only after it.
+        owner_row(
+            &pool,
+            "kakao-held",
+            "kakao",
+            "room-k",
+            ("Lee", "see you at 7"),
+            &hours_ago(6),
+            "open",
+        )
+        .await;
+        for (outbox, item, joined) in [
+            (1, "mail-alerted", alert_at.clone()),
+            (2, "mail-quiet", alert_at.clone()),
+            (3, "mail-admitted", alert_at.clone()),
+            (1, "mail-later", alert_at.clone()),
+            (1, "kakao-held", hours_ago(3)),
         ] {
             let report = format!("r-{item}");
             sqlx::query("INSERT INTO delivery_obligations(id, state, body, updated_at, report_id) VALUES(?, 'delivered', '{}', ?, ?)")
-                .bind(format!("{}{item}", crate::owner_alert::OBLIGATION_PREFIX)).bind(&alert_at).bind(&report)
+                .bind(format!("{}{item}", crate::owner_alert::OBLIGATION_PREFIX)).bind(&joined).bind(&report)
                 .execute(&pool).await.unwrap();
             sqlx::query("INSERT INTO report_delivery_parts(outbox_id, report_id, report_json) VALUES(?, ?, '{}')")
                 .bind(outbox).bind(&report).execute(&pool).await.unwrap();
@@ -2576,7 +2589,7 @@ mod tests {
         assert_eq!(settle_digest_items(&pool, now).await.unwrap(), (0, 3));
         assert_eq!(
             open_ids(&pool).await,
-            vec!["mail-later", "mail-quiet", "slack-early"]
+            vec!["kakao-held", "mail-later", "mail-quiet", "slack-early"]
         );
     }
 
