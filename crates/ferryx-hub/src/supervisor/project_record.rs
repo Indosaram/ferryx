@@ -358,19 +358,38 @@ pub const PICTURE_CLOSED_DAYS: i64 = 14;
 /// Most projects one owner message gets a picture of.
 pub const MAX_PICTURES: usize = 3;
 
-/// Owner words that dismiss an item (closed as declined). English words match whole words,
-/// Korean stems match anywhere (particles attach to them).
-const DISMISS_EN: [&str; 3] = ["ignore", "dismiss", "not needed"];
+/// English verbs that dismiss the id list right after them (`Ignore R3`), closed as declined.
+const DISMISS_VERBS_EN: [&str; 5] = ["ignore", "dismiss", "drop", "skip", "close"];
+/// English copulas allowed between an id list and its predicate (`R3 is done`).
+const COPULAS_EN: [&str; 4] = ["is", "are", "was", "were"];
+/// English predicates of an id list (`R3 done`, `R3 is not needed`) and the reason each
+/// closes with.
+const PREDICATES_EN: [(&str, CloseReason); 8] = [
+    ("done", CloseReason::Done),
+    ("resolved", CloseReason::Done),
+    ("fixed", CloseReason::Done),
+    ("finished", CloseReason::Done),
+    ("complete", CloseReason::Done),
+    ("completed", CloseReason::Done),
+    ("not needed", CloseReason::Declined),
+    ("obsolete", CloseReason::Declined),
+];
+/// Korean stems that dismiss an id list (closed as declined), held by the one word after it
+/// (`R3 무시해`, `R3는 필요없어`).
 const DISMISS_KO: [&str; 2] = ["무시", "필요없"];
-/// "Never mind": it dismisses only as the whole sentence besides the ids (`R3 됐어`), since
-/// `해결됐어` and `어떻게 됐어` end the same way.
+/// "Never mind": it dismisses only as that whole word (`R3 됐어`), since `해결됐어` ends the
+/// same way.
 const DISMISS_KO_ALONE: [&str; 2] = ["됐어", "됐어요"];
-/// Owner words that say an item is finished (closed as done): past or settled forms only, so
+/// Korean stems that say an id list is finished (closed as done): past or settled forms only, so
 /// a request such as `R3 해결해줘` closes nothing.
-const DONE_EN: [&str; 2] = ["done", "resolved"];
 const DONE_KO: [&str; 5] = ["해결됐", "해결 됐", "해결했", "해결 했", "끝났"];
+/// The one Korean particle an id list may take before its close word (`R3는 무시해`).
+const PARTICLES_KO: [char; 7] = ['은', '는', '이', '가', '도', '을', '를'];
+/// What may join the ids of one list (`R3, R4 and R5`, `R3랑 R4`); nothing else may sit
+/// between them.
+const LIST_JOINERS: [&str; 8] = [",", "and", "or", "와", "과", "랑", "하고", "및"];
 /// Words that negate a sentence, so it closes nothing (`R3 is not done`, `R3 무시하지 마`).
-/// English words match whole words; `not needed` is a dismiss phrase, not a negation.
+/// English words match whole words; `not needed` is a close predicate, not a negation.
 const NEGATION_EN: [&str; 15] = [
     "not",
     "no",
@@ -394,44 +413,15 @@ const NEGATION_KO: [&str; 6] = ["않", "지 마", "지마", "지 말", "지말",
 const NEGATION_KO_WORDS: [&str; 7] = ["안", "못", "마", "마라", "마요", "말고", "말아"];
 /// A word that starts with 안/못 negates when one of these follows (`안됐어`, `못끝냈어`).
 const NEGATED_KO_VERBS: [&str; 5] = ["됐", "돼", "되", "끝", "해"];
-/// An English sentence that starts with one of these asks (`is R3 done`).
-const QUESTION_EN: [&str; 15] = [
-    "is", "are", "was", "were", "did", "does", "do", "has", "have", "had", "can", "could",
-    "should", "will", "would",
+/// English question, conditional and temporal words: a sentence holding one anywhere closes
+/// nothing (`tell me when R3 is done`, `Ignore R3 if CI passes`).
+const VETO_EN: [&str; 14] = [
+    "what", "how", "why", "when", "where", "which", "who", "whether", "if", "once", "until",
+    "unless", "after", "before",
 ];
-/// English question words: a sentence holding one anywhere asks (`tell me when R3 is done`,
-/// `R4 depends on R3 which is done`).
-const QUESTION_WH_EN: [&str; 9] = [
-    "how", "what", "why", "when", "where", "which", "who", "whom", "whose",
-];
-/// English words that make a later close word conditional (`let me know once R3 is resolved`).
-const CONDITIONAL_EN: [&str; 7] = ["if", "when", "once", "until", "after", "whether", "unless"];
-/// Korean conditional and wish endings: after a close stem in its own word (`끝났으면`,
-/// `해결했으면 좋겠어`, `무시하거든`, `해결됐기를`) or ending an earlier word (`R3 끝나면, R4 무시해`).
-const CONDITIONAL_KO: [&str; 3] = ["면", "거든", "기를"];
-/// English separators that end a clause (`Ignore R3 and look at R4 first`); one inside a pure
-/// list of ids (`R1, R2 and R3 are done`) does not.
-const CLAUSE_EN: [&str; 4] = [",", " and ", " but ", " then "];
-/// Korean connective endings that end a clause (`R3 무시하고 R4 먼저 해`).
-const CLAUSE_KO: [&str; 5] = ["고", "서", "는데", "지만", "면서"];
-/// Korean particles that join ids into one list (`R3와 R4 끝났어`).
-const LIST_KO: [&str; 4] = ["와", "과", "랑", "하고"];
-/// Korean question words matched anywhere (`R3 어떻게 됐어`).
-const QUESTION_KO: [&str; 10] = [
-    "어떻게",
-    "어때",
-    "왜",
-    "언제",
-    "어디",
-    "뭐",
-    "무슨",
-    "누가",
-    "얼마",
-    "혹시",
-];
-/// Korean interrogative endings of a sentence's last word (`R3 끝났나`, `해결됐니`).
-const QUESTION_KO_ENDINGS: [&str; 9] =
-    ["나", "니", "냐", "까", "나요", "까요", "는지", "지요", "죠"];
+/// Korean conditional, wish and question endings: a sentence with a word ending in one closes
+/// nothing (`R3 끝났으면`, `무시하거든`, `해결됐기를`, `끝났나요`, `해결됐니`).
+const VETO_KO_ENDINGS: [&str; 5] = ["면", "거든", "기를", "나요", "니"];
 
 /// Record changes a wake reply asked for, parsed and shape-checked; [`apply`] validates them
 /// against the store.
@@ -706,13 +696,12 @@ pub async fn apply(
     Ok(applied)
 }
 
-/// Closes the open entries the owner's own words `owner_text` dismiss or call finished: a
-/// sentence names an entry by its short id (`R12`, a whole word) together with a dismiss word
-/// (closed as declined) or a done word (closed as done), as `owner_closes` reads it. Returns
-/// one line per closed entry, `Owner closed R12 (declined).` Call it only with text the hub
-/// verified the owner wrote. The open check and the close share one write transaction, so an id
-/// that is not an open entry, whether replayed or closed meanwhile by another surface, is
-/// skipped and the closes around it still return their lines.
+/// Closes the open entries the owner's own words `owner_text` close, as `owner_closes` reads
+/// them: a sentence that dismisses an id list (closed as declined) or calls it finished (closed
+/// as done). Returns one line per closed entry, `Owner closed R12 (declined).` Call it only
+/// with text the hub verified the owner wrote. The open check and the close share one write
+/// transaction, so an id that is not an open entry, whether replayed or closed meanwhile by
+/// another surface, is skipped and the closes around it still return their lines.
 pub async fn owner_close(
     pool: &SqlitePool,
     owner_text: &str,
@@ -756,250 +745,161 @@ pub async fn owner_turn_message(
     }
 }
 
-/// The entries `owner_text` closes, in order, once each. A close is permanent, so it is read
-/// conservatively: a missed close costs less than a false one.
-///
-/// A sentence that asks (`R3 해결됐어?`, `R3 어떻게 됐어`, `is R3 done`, `tell me when R3 is
-/// done`) or negates (`R3 무시하지 마`, `R3 is not done`) closes nothing it names. Otherwise
-/// each clause (cut at `,`, `and`, `but`, `then` and Korean connective endings such as
-/// `무시하고`) closes the ids it names only when they form one pure list (`R1, R2 and R3`,
-/// `R3와 R4`), its close words agree on the reason, and none of them is conditional or a wish
-/// (`once R3 is done`, `R3 끝났으면`). A clause naming ids outside one list closes nothing.
+/// The entries `owner_text` closes, in order, once each. A close is permanent and has no reopen
+/// path, so only a strict whitelist closes: a missed close costs less than a false one. Each
+/// sentence (split at `.`, `!` and newlines) is judged on its own by [`sentence_closes`].
 fn owner_closes(owner_text: &str) -> Vec<(i64, CloseReason)> {
     let mut closes: Vec<(i64, CloseReason)> = Vec::new();
-    for sentence in owner_text.split_inclusive(['.', '!', '?', ';', '\n', '。', '？', '！']) {
-        // ASCII lowercasing keeps byte offsets, so positions in `lower` are positions in
-        // `sentence`.
-        let lower = sentence.to_ascii_lowercase();
-        if asks(&lower) || negates(&lower) {
-            continue;
-        }
-        let groups = id_groups(sentence);
-        let words = close_words(sentence, &lower);
-        for clause in clauses(sentence, &lower, &groups) {
-            let mut named = groups.iter().filter(|group| clause.contains(&group.start));
-            let (Some(group), None) = (named.next(), named.next()) else {
-                continue;
-            };
-            let said: Vec<&CloseWord> = words
-                .iter()
-                .filter(|word| clause.contains(&word.at))
-                .collect();
-            let Some(first) = said.first() else { continue };
-            if said.iter().any(|word| {
-                word.reason != first.reason || conditional(&lower, word)
-            }) {
-                continue;
-            }
-            for &id in &group.ids {
-                if !closes.iter().any(|(seen, _)| *seen == id) {
-                    closes.push((id, first.reason));
-                }
+    let sentences = owner_text.split(['.', '!', '\n']);
+    for (ids, reason) in sentences.filter_map(sentence_closes) {
+        for id in ids {
+            if !closes.iter().any(|(seen, _)| *seen == id) {
+                closes.push((id, reason));
             }
         }
     }
     closes
 }
 
-/// Ids that share one close word: a run of ids joined only by `,`, `and` or a Korean list
-/// particle, with the byte span from the first id to the end of the last.
-struct IdGroup {
-    start: usize,
-    end: usize,
-    ids: Vec<i64>,
+/// The id list one sentence closes and its reason. A [`vetoed`] sentence closes nothing. Any
+/// other closes only when the whole sentence is one of these shapes around one [`id_list`]:
+/// - `<verb> <ids>` with a [`DISMISS_VERBS_EN`] verb (`Ignore R3`, `dismiss R3 and R4`);
+/// - `<ids> [is|are|was|were] <predicate>` with a [`PREDICATES_EN`] predicate (`R3, R4 done`);
+/// - `<ids>[particle] <word>` where the one word holds a Korean close stem (`R3 무시해`,
+///   `R3는 끝났어`).
+fn sentence_closes(sentence: &str) -> Option<(Vec<i64>, CloseReason)> {
+    let sentence = sentence.trim();
+    // ASCII lowercasing keeps byte offsets, so positions in `lower` are positions in
+    // `sentence`.
+    let lower = sentence.to_ascii_lowercase();
+    if vetoed(&lower) {
+        return None;
+    }
+    let first = lower.split_whitespace().next()?;
+    if DISMISS_VERBS_EN.contains(&first) {
+        let after = sentence[first.len()..].trim_start();
+        let (ids, end) = id_list(after)?;
+        return after[end..]
+            .trim()
+            .is_empty()
+            .then_some((ids, CloseReason::Declined));
+    }
+    let (ids, end) = id_list(sentence)?;
+    let rest = &sentence[end..];
+    predicate_en(rest)
+        .or_else(|| close_word_ko(rest))
+        .map(|reason| (ids, reason))
 }
 
-/// The id lists named in `sentence`, in order.
-fn id_groups(sentence: &str) -> Vec<IdGroup> {
-    let mut groups: Vec<IdGroup> = Vec::new();
-    for (at, id) in named_record_ids(sentence) {
-        let end = at
-            + 1
-            + sentence[at + 1..]
-                .bytes()
-                .take_while(u8::is_ascii_digit)
-                .count();
-        match groups.last_mut() {
-            Some(group) if pure_list(&sentence[group.end..at]) => {
-                group.end = end;
-                group.ids.push(id);
+/// The id list `text` starts with and the byte length it spans: `R<n>` ids joined only by
+/// [`LIST_JOINERS`] and whitespace (`R3`, `R3, R4 and R5`, `R3랑 R4`).
+fn id_list(text: &str) -> Option<(Vec<i64>, usize)> {
+    let (first, mut end) = record_id_at(text)?;
+    let mut ids = vec![first];
+    loop {
+        let mut at = end;
+        while let Some(len) = joiner_len(&text[at..]) {
+            at += len;
+        }
+        let next = text[at..].trim_start();
+        let found = if at > end { record_id_at(next) } else { None };
+        match found {
+            Some((id, len)) => {
+                ids.push(id);
+                end = text.len() - next.len() + len;
             }
-            _ => groups.push(IdGroup {
-                start: at,
-                end,
-                ids: vec![id],
-            }),
+            None => return Some((ids, end)),
         }
     }
-    groups
 }
 
-/// Whether the text `between` two ids only joins them into a list (`, `, ` and `, `, and `,
-/// `와 `, `하고 `).
-fn pure_list(between: &str) -> bool {
-    let joiner: String = between
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != ',')
-        .collect();
-    match joiner.to_ascii_lowercase().as_str() {
-        "" => between.contains(','),
-        "and" => true,
-        joiner => LIST_KO.contains(&joiner),
+/// The byte length of the [`LIST_JOINERS`] entry `text` starts with, after any whitespace; an
+/// English one must be followed by whitespace (`and `, not `android`).
+fn joiner_len(text: &str) -> Option<usize> {
+    let joiner_text = text.trim_start();
+    let gap = text.len() - joiner_text.len();
+    LIST_JOINERS.iter().find_map(|joiner| {
+        let start = joiner_text.get(..joiner.len())?;
+        let english = joiner.bytes().all(|b| b.is_ascii_alphabetic());
+        let ends = !english || joiner_text[joiner.len()..].starts_with(char::is_whitespace);
+        let joined = start.eq_ignore_ascii_case(joiner) && ends;
+        joined.then_some(gap + joiner.len())
+    })
+}
+
+/// The short id `R<n>` (an uppercase `R`, ending at a word boundary) `text` starts with, and
+/// its byte length.
+fn record_id_at(text: &str) -> Option<(i64, usize)> {
+    let digits = text.strip_prefix('R')?;
+    let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+    let id = digits[..len].parse::<i64>().ok().filter(|id| *id > 0)?;
+    let after = digits[len..].chars().next();
+    boundary(after).then_some((id, 1 + len))
+}
+
+/// The reason of the English predicate that is all of `rest`, after an optional copula.
+fn predicate_en(rest: &str) -> Option<CloseReason> {
+    let lower = rest.to_ascii_lowercase();
+    let mut words: Vec<&str> = lower.split_whitespace().collect();
+    if words.first().is_some_and(|word| COPULAS_EN.contains(word)) {
+        words.remove(0);
     }
-}
-
-/// The byte ranges of the clauses of `sentence`, cut at [`CLAUSE_EN`] separators and after
-/// words ending in a [`CLAUSE_KO`] connective, never inside an id list of `groups`.
-fn clauses(sentence: &str, lower: &str, groups: &[IdGroup]) -> Vec<std::ops::Range<usize>> {
-    let mut cuts: Vec<(usize, usize)> = CLAUSE_EN
+    let predicate = words.join(" ");
+    PREDICATES_EN
         .iter()
-        .flat_map(|separator| {
-            lower
-                .match_indices(separator)
-                .map(|(at, separator)| (at, at + separator.len()))
-        })
-        .collect();
-    cuts.extend(
-        word_spans(sentence)
-            .filter(|(_, word)| {
-                let word = trim_word(word);
-                CLAUSE_KO.iter().any(|ending| word.ends_with(ending))
-            })
-            .map(|(at, word)| (at + word.len(), at + word.len())),
-    );
-    cuts.retain(|&(start, end)| {
-        !groups
-            .iter()
-            .any(|group| group.start < end && start < group.end)
-    });
-    cuts.sort_unstable();
-    let mut clauses = Vec::new();
-    let mut from = 0;
-    for (start, end) in cuts {
-        if start < from {
-            continue;
-        }
-        clauses.push(from..start);
-        from = end;
+        .find(|(word, _)| *word == predicate)
+        .map(|&(_, reason)| reason)
+}
+
+/// The reason of the Korean close word that is all of `rest`: at most one [`PARTICLES_KO`]
+/// particle attached to the id list, then one word holding close stems of one reason.
+fn close_word_ko(rest: &str) -> Option<CloseReason> {
+    let word = rest.strip_prefix(PARTICLES_KO).unwrap_or(rest).trim();
+    if DISMISS_KO_ALONE.contains(&word) {
+        return Some(CloseReason::Declined);
     }
-    clauses.push(from..sentence.len());
-    clauses
-}
-
-/// The whitespace-separated words of `text` with their byte positions.
-fn word_spans(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    text.split_whitespace()
-        .map(move |word| (word.as_ptr() as usize - text.as_ptr() as usize, word))
-}
-
-/// Whether the close word `word` of the sentence `lower` sits in a conditional or a wish: an
-/// English [`CONDITIONAL_EN`] word before it, an earlier word ending in a [`CONDITIONAL_KO`]
-/// ending or starting with `때`, or its own word going on with one (`끝났으면`, `무시하거든`,
-/// `해결됐기를`, `끝났을 때`).
-fn conditional(lower: &str, word: &CloseWord) -> bool {
-    let before = &lower[..word.at];
-    if CONDITIONAL_EN.iter().any(|condition| has_word(before, condition))
-        || before.split_whitespace().map(trim_word).any(|earlier| {
-            earlier.starts_with('때')
-                || CONDITIONAL_KO
-                    .iter()
-                    .any(|ending| earlier.ends_with(ending))
-        })
-    {
-        return true;
-    }
-    let rest = lower[word.end..]
-        .split(char::is_whitespace)
-        .next()
-        .unwrap_or_default();
-    let next = lower[word.end + rest.len()..]
-        .split_whitespace()
-        .next()
-        .unwrap_or_default();
-    CONDITIONAL_KO.iter().any(|ending| rest.contains(ending))
-        || rest.contains('때')
-        || (rest.chars().next_back().is_some_and(rieul_final) && next.starts_with('때'))
-}
-
-/// Whether `c` is a Hangul syllable ending in ㄹ (`을`, `할`), as before `때`.
-fn rieul_final(c: char) -> bool {
-    ('가'..='힣').contains(&c) && (u32::from(c) - u32::from('가')) % 28 == 8
-}
-
-/// A close word in a sentence: its byte span and the reason it closes with.
-struct CloseWord {
-    at: usize,
-    end: usize,
-    reason: CloseReason,
-}
-
-/// The close words in `sentence`; `lower` is `sentence` ASCII-lowercased.
-fn close_words(sentence: &str, lower: &str) -> Vec<CloseWord> {
-    let mut words = Vec::new();
-    for (list, reason) in [
-        (&DISMISS_EN[..], CloseReason::Declined),
-        (&DONE_EN[..], CloseReason::Done),
-    ] {
-        for word in list {
-            words.extend(word_starts(lower, word).map(|at| CloseWord {
-                at,
-                end: at + word.len(),
-                reason,
-            }));
-        }
-    }
-    for (list, reason) in [
+    let mut reasons = [
         (&DISMISS_KO[..], CloseReason::Declined),
         (&DONE_KO[..], CloseReason::Done),
-    ] {
-        for stem in list {
-            words.extend(lower.match_indices(stem).map(|(at, _)| CloseWord {
-                at,
-                end: at + stem.len(),
-                reason,
-            }));
-        }
+    ]
+    .into_iter()
+    .filter(|(stems, _)| stems.iter().any(|stem| holds_in_one_word(word, stem)))
+    .map(|(_, reason)| reason);
+    match (reasons.next(), reasons.next()) {
+        (Some(reason), None) => Some(reason),
+        _ => None,
     }
-    let mut rest = sentence
-        .split_whitespace()
-        .filter(|word| named_record_ids(word).is_empty());
-    if let (Some(word), None) = (rest.next(), rest.next()) {
-        let word = trim_word(word);
-        if DISMISS_KO_ALONE.contains(&word) {
-            if let Some(at) = sentence.find(word) {
-                words.push(CloseWord {
-                    at,
-                    end: at + word.len(),
-                    reason: CloseReason::Declined,
-                });
-            }
-        }
-    }
-    words
 }
 
-/// Whether the sentence `lower` asks rather than states: it ends with a question mark, starts
-/// with an English auxiliary, or carries an English question word or a Korean question word or
-/// ending anywhere.
-fn asks(lower: &str) -> bool {
-    let sentence = lower.trim();
-    if sentence.ends_with(['?', '？']) {
-        return true;
-    }
-    let mut words = sentence.split_whitespace().map(trim_word);
-    if words
-        .next()
-        .is_some_and(|first| QUESTION_EN.contains(&first))
-        || QUESTION_WH_EN.iter().any(|word| has_word(sentence, word))
-    {
-        return true;
-    }
-    QUESTION_KO.iter().any(|word| sentence.contains(word))
-        || words.next_back().is_some_and(|last| {
-            QUESTION_KO_ENDINGS
-                .iter()
-                .any(|ending| last.ends_with(ending))
+/// Whether `word` holds `stem` with no whitespace before or after it, so the stem sits in one
+/// word (a spaced stem such as `해결 됐` counts as that word).
+fn holds_in_one_word(word: &str, stem: &str) -> bool {
+    word.match_indices(stem).any(|(at, _)| {
+        !word[..at].contains(char::is_whitespace)
+            && !word[at + stem.len()..].contains(char::is_whitespace)
+    })
+}
+
+/// Whether the sentence `lower` closes nothing whatever its shape: it holds a question mark, a
+/// [`VETO_EN`] word, a word ending in a [`VETO_KO_ENDINGS`] ending or in `-(으)ㄹ까`, a word
+/// starting with `때`, or a negation.
+fn vetoed(lower: &str) -> bool {
+    lower.contains(['?', '？'])
+        || VETO_EN.iter().any(|word| has_word(lower, word))
+        || lower.split_whitespace().map(trim_word).any(|word| {
+            word.starts_with('때')
+                || VETO_KO_ENDINGS.iter().any(|ending| word.ends_with(ending))
+                || word
+                    .strip_suffix('까')
+                    .and_then(|stem| stem.chars().next_back())
+                    .is_some_and(rieul_final)
         })
+        || negates(lower)
+}
+
+/// Whether `c` is a Hangul syllable ending in ㄹ (`을`, `할`), as before `까`.
+fn rieul_final(c: char) -> bool {
+    ('가'..='힣').contains(&c) && (u32::from(c) - u32::from('가')) % 28 == 8
 }
 
 /// Whether the sentence `lower` is negated (`R3 is not done`, `R3 무시하지 마`, `R3 안 끝났어`).
@@ -1020,32 +920,6 @@ fn negates(lower: &str) -> bool {
 /// `word` without the punctuation around it.
 fn trim_word(word: &str) -> &str {
     word.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '\u{2019}')
-}
-
-/// The short ids `R<n>` (an uppercase `R`) named in `text` as whole words, with their byte
-/// positions, in order, once each.
-fn named_record_ids(text: &str) -> Vec<(usize, i64)> {
-    let mut ids: Vec<(usize, i64)> = Vec::new();
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    for (index, &(at, c)) in chars.iter().enumerate() {
-        if c != 'R' || !boundary(index.checked_sub(1).map(|i| chars[i].1)) {
-            continue;
-        }
-        let digits: String = text[at + 1..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        let after = text[at + 1 + digits.len()..].chars().next();
-        if digits.is_empty() || !boundary(after) {
-            continue;
-        }
-        if let Some(id) = digits.parse::<i64>().ok().filter(|id| *id > 0) {
-            if !ids.iter().any(|(_, seen)| *seen == id) {
-                ids.push((at, id));
-            }
-        }
-    }
-    ids
 }
 
 /// Whether `word` occurs in `lower` as a whole word (the secretary's names_proposal rule).
@@ -1791,7 +1665,8 @@ mod tests {
         let b = f.add(entry(&f.y, "blocker", "Keys", &[]), day(1)).await;
         let c = f.add(entry(&f.x, "note", "Later", &[]), day(1)).await;
 
-        // Questions and negations of a close word close nothing, nor does a lowercase id.
+        // Only a close word that governs an id list directly closes it: a question, a negation,
+        // a conditional, a lowercase id or a close word aimed at something else closes nothing.
         let nothing = [
             format!("R{a} 어떻게 됐나"),
             format!("R{a} 어떻게 됐어?"),
@@ -1799,6 +1674,7 @@ mod tests {
             format!("R{a} 해결됐어?"),
             format!("R{a} 해결됐니"),
             format!("R{a} 끝났나요"),
+            format!("R{a} 무시할까"),
             format!("R{a} 무시하지 마"),
             format!("R{a} 무시하지마"),
             format!("R{a}는 무시 말고 봐줘"),
@@ -1814,22 +1690,38 @@ mod tests {
             format!("don't ignore R{a}"),
             format!("never dismiss R{a}."),
             format!("r{a} 무시해"),
+            format!("r{c} 무시"),
             format!("r{a} is done"),
+            format!("r{a} and R{c} are done"),
             format!("PR{a} done"),
             format!("R{a}0 무시해"),
-            // A conditional or a wish is not a close.
             format!("R{a} 끝났으면 알려줘"),
             format!("R{a} 해결했으면 좋겠어"),
             format!("R{a} 끝났을 때 알려줘"),
             format!("R{a} 무시하거든 알려줘"),
             format!("R{a} 해결됐기를 바라"),
             format!("R{a} 끝나면, R{c} 무시해"),
+            format!("R{a} 무시해, 다음 릴리즈 나오면"),
             format!("tell me when R{a} is done"),
             format!("let me know once R{a} is resolved"),
             format!("once R{a} is done, ignore R{c}"),
-            // A close word belongs to its own id, not to another id in the sentence.
+            format!("R{a} is done once #42 merges"),
+            format!("Ignore R{a} if CI passes"),
+            format!("Ignore R{a} until Friday"),
             format!("R{c} depends on R{a} which is done"),
             format!("R{c} needs R{a} done"),
+            format!("R{a} is done, ignore R{c}"),
+            format!("ignore R{c}, R{a} is done"),
+            format!("R{a} 무시하고 R{c} 먼저 해"),
+            format!("R{a} 무시하고 R{c} 무시해"),
+            format!("Ignore R{a} and look at R{c} first"),
+            format!("Ignore R{a}, R{c} matters more"),
+            format!("Dismiss R{a}, R{c} needs work"),
+            format!("Ignore the lint warnings in R{a}"),
+            format!("R{a}에서 flaky 테스트는 무시하고 고쳐"),
+            format!("R{a}: ignore the flaky test and retry"),
+            "where is ferryx at?".to_string(),
+            "how are you".to_string(),
             "무시해".to_string(),
         ];
         for text in &nothing {
@@ -1873,32 +1765,37 @@ mod tests {
         assert_eq!(message, "hi");
     }
 
-    /// A close word closes only the ids of its own clause, or of one pure list of ids; an id
-    /// that is already closed is skipped without dropping the other closes.
+    /// Each allowed shape closes the id list its close word governs, and only that list; a second
+    /// sentence is judged on its own.
     #[tokio::test]
-    async fn an_owner_close_binds_to_the_ids_of_its_clause() {
+    async fn an_owner_close_binds_only_the_id_list_it_governs() {
         let f = fixture().await;
         let mut ids = Vec::new();
-        for text in ["a", "b", "c", "d", "e", "g", "h", "i", "j"] {
+        for text in [
+            "a", "b", "c", "d", "e", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p",
+        ] {
             ids.push(f.add(entry(&f.x, "risk", text, &[]), day(1)).await);
         }
-        let &[a, b, c, d, e, g, h, i, j] = ids.as_slice() else {
+        let &[a, b, c, d, e, g, h, i, j, k, l, m, n, o, p] = ids.as_slice() else {
             unreachable!()
         };
-        let cases: [(String, &[(i64, &str)]); 6] = [
-            (format!("R{a} 무시하고 R{b} 먼저 해"), &[(a, "declined")]),
+        let cases: [(String, &[(i64, &str)]); 10] = [
+            (format!("R{a} 무시해"), &[(a, "declined")]),
+            (format!("R{b} 끝났어"), &[(b, "done")]),
+            (format!("R{c} is done"), &[(c, "done")]),
+            (format!("Ignore R{d}"), &[(d, "declined")]),
             (
-                format!("Ignore R{c} and look at R{d} first"),
-                &[(c, "declined")],
+                format!("ignore R{e} and R{g}"),
+                &[(e, "declined"), (g, "declined")],
             ),
-            (format!("R{e}와 R{g} 끝났어"), &[(e, "done"), (g, "done")]),
+            (format!("R{h}, R{i} done"), &[(h, "done"), (i, "done")]),
             (
-                format!("R{h}, R{i} and R{j} are done"),
-                &[(h, "done"), (i, "done"), (j, "done")],
+                format!("R{j}랑 R{k} 무시해"),
+                &[(j, "declined"), (k, "declined")],
             ),
-            // R{a} is closed already: it is skipped and R{b} still closes.
-            (format!("R{a} 무시하고 R{b} 무시해"), &[(b, "declined")]),
-            (format!("ignore R{d}, R{c} is done"), &[(d, "declined")]),
+            (format!("Dismiss R{l}."), &[(l, "declined")]),
+            (format!("R{m}와 R{o} 끝났어"), &[(m, "done"), (o, "done")]),
+            (format!("R{n} 무시해. R{p}는 계속해"), &[(n, "declined")]),
         ];
         for (text, expected) in &cases {
             let lines = owner_close(&f.pool, text, day(2)).await.unwrap();
@@ -1908,13 +1805,13 @@ mod tests {
                 .collect();
             assert_eq!(lines, expected, "{text}");
         }
-        assert!(open_ids(&f, &f.x).await.is_empty());
+        assert_eq!(open_ids(&f, &f.x).await, [p]);
     }
 
-    /// A close is a statement or an imperative about the id: each id takes the reason of the
-    /// close word in its own clause, and a question in another sentence does not stop it.
+    /// Each sentence closes with the reason of its own close word, and a question in another
+    /// sentence does not stop it.
     #[tokio::test]
-    async fn owner_statements_close_with_their_clause_reason() {
+    async fn owner_statements_close_with_their_own_reason() {
         let f = fixture().await;
         let mut ids = Vec::new();
         for text in ["a", "b", "c", "d", "e", "g", "h"] {
@@ -1925,13 +1822,13 @@ mod tests {
         };
         let cases: [(String, &[(i64, &str)]); 5] = [
             (
-                format!("R{a} is done, ignore R{b}"),
+                format!("R{a} is done. Ignore R{b}!"),
                 &[(a, "done"), (b, "declined")],
             ),
             (format!("R{c} 해결됐어"), &[(c, "done")]),
             (format!("R{d} 됐어"), &[(d, "declined")]),
             (format!("R{e} is not needed"), &[(e, "declined")]),
-            (format!("R{g} 어떻게 됐어? R{h} 끝났어."), &[(h, "done")]),
+            (format!("R{g} 어떻게 됐어?\nR{h} 끝났어."), &[(h, "done")]),
         ];
         for (text, expected) in &cases {
             let lines = owner_close(&f.pool, text, day(2)).await.unwrap();
@@ -1948,7 +1845,7 @@ mod tests {
     async fn an_owner_message_naming_a_project_gets_its_picture() {
         let f = fixture().await;
         let open = f
-            .add(entry(&f.x, "risk", "Disk filling", &[]), day(1))
+            .add(entry(&f.x, "risk", "Disk filling", &[]), day(2))
             .await;
         let done = f.add(entry(&f.x, "goal", "Ship it", &[]), day(1)).await;
         close(&f.pool, &f.x, done, CloseReason::Done, day(2))
@@ -1982,7 +1879,7 @@ mod tests {
         );
         assert!(picture.contains(BLOCK_HEADER), "{picture}");
         assert!(
-            picture.contains(&format!("R{open} [risk|observed|2026-12-01]")),
+            picture.contains(&format!("R{open} [risk|observed|2026-12-02]")),
             "{picture}"
         );
         assert_eq!(picture.chars().count(), MAX_PICTURE_CHARS);
