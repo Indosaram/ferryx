@@ -69,7 +69,9 @@ const OWNER_MESSAGES_KEPT: usize = 64;
 /// [`OWNER_REPLY_GRACE`] are never held.
 pub fn note_owner_message(platform: &str, channel: &str, thread: Option<&str>, ts: &str) {
     let Some(at) = slack_ts_time(ts) else { return };
-    let mut messages = OWNER_MESSAGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut messages = OWNER_MESSAGES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     messages.retain(|message| at - message.at <= WINDOW);
     if messages.len() >= OWNER_MESSAGES_KEPT {
         messages.remove(0);
@@ -89,16 +91,16 @@ fn slack_ts_time(ts: &str) -> Option<DateTime<Utc>> {
 }
 
 fn replies_to_owner(conversation: &Conversation, now: DateTime<Utc>) -> bool {
-    let messages = OWNER_MESSAGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let messages = OWNER_MESSAGES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     messages.iter().any(|message| {
         message.platform == conversation.platform
             && message.channel == conversation.channel
             && (now - message.at).abs() <= OWNER_REPLY_GRACE
             && match conversation.thread.as_deref() {
                 None => true,
-                Some(thread) => {
-                    message.thread.as_deref() == Some(thread) || message.ts == thread
-                }
+                Some(thread) => message.thread.as_deref() == Some(thread) || message.ts == thread,
             }
     })
 }
@@ -133,16 +135,24 @@ type HeldRow = (i64, String, String, Option<String>, String);
 
 impl RateCap {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool, clock: Clock::System, sent: Mutex::default() }
+        Self {
+            pool,
+            clock: Clock::System,
+            sent: Mutex::default(),
+        }
     }
 
     fn sent(&self) -> std::sync::MutexGuard<'_, SentTimes> {
-        self.sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn has_room(&self, conversation: &Conversation, now: DateTime<Utc>) -> bool {
         let mut sent = self.sent();
-        let Some(times) = sent.get_mut(conversation) else { return true };
+        let Some(times) = sent.get_mut(conversation) else {
+            return true;
+        };
         while times.front().is_some_and(|at| now - *at >= WINDOW) {
             times.pop_front();
         }
@@ -150,7 +160,10 @@ impl RateCap {
     }
 
     fn count(&self, conversation: &Conversation, now: DateTime<Utc>) {
-        self.sent().entry(conversation.clone()).or_default().push_back(now);
+        self.sent()
+            .entry(conversation.clone())
+            .or_default()
+            .push_back(now);
     }
 
     async fn has_held(&self, conversation: &Conversation) -> Result<bool> {
@@ -209,7 +222,11 @@ impl RateCap {
         .await?;
         let mut held: Vec<(Conversation, i64, Vec<String>)> = Vec::new();
         for (id, platform, channel, thread, text) in rows {
-            let conversation = Conversation { platform, channel, thread };
+            let conversation = Conversation {
+                platform,
+                channel,
+                thread,
+            };
             match held.iter_mut().find(|(known, _, _)| *known == conversation) {
                 Some((_, last, texts)) => {
                     *last = id;
@@ -249,7 +266,11 @@ impl RateCap {
 }
 
 fn first_line(text: &str) -> String {
-    let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
     if line.chars().count() > LINE_CHARS {
         format!("{}...", line.chars().take(LINE_CHARS).collect::<String>())
     } else {
@@ -271,7 +292,10 @@ pub fn collapse_text(texts: &[String]) -> String {
     }
     if count > COLLAPSE_LINES {
         let more = count - COLLAPSE_LINES;
-        text.push_str(&crate::locale::text(&format!("\n- 외 {more}개"), &format!("\n- and {more} more")));
+        text.push_str(&crate::locale::text(
+            &format!("\n- 외 {more}개"),
+            &format!("\n- and {more} more"),
+        ));
     }
     text.push_str(&crate::locale::text(
         &format!("\n전체 내용은 대시보드({DASHBOARD_ROUTE})에서 볼 수 있어요."),
@@ -297,7 +321,10 @@ fn current() -> Option<Arc<RateCap>> {
     }
     #[cfg(not(test))]
     {
-        GLOBAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        GLOBAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -305,7 +332,9 @@ fn current() -> Option<Arc<RateCap>> {
 /// A later call (a new hub generation) replaces the cap; aborting the task stops the flushing.
 pub async fn serve(pool: SqlitePool) {
     let cap = Arc::new(RateCap::new(pool));
-    *GLOBAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cap.clone());
+    *GLOBAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cap.clone());
     let mut every = tokio::time::interval(FLUSH_EVERY);
     loop {
         every.tick().await;
@@ -338,11 +367,16 @@ pub(crate) async fn hold_slack_post(method: &str, body: &serde_json::Value) -> b
         return false;
     }
     let Some(cap) = current() else { return false };
-    let Some(channel) = body.get("channel").and_then(Value::as_str) else { return false };
+    let Some(channel) = body.get("channel").and_then(Value::as_str) else {
+        return false;
+    };
     let conversation = Conversation {
         platform: "slack".to_owned(),
         channel: channel.to_owned(),
-        thread: body.get("thread_ts").and_then(Value::as_str).map(str::to_owned),
+        thread: body
+            .get("thread_ts")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     };
     let text = body.get("text").and_then(Value::as_str).unwrap_or_default();
     match cap.admit(&conversation, text, kept()).await {
@@ -384,7 +418,9 @@ mod tests {
 
     #[test]
     fn collapse_text_names_the_count_and_quotes_five_first_lines() {
-        let texts: Vec<String> = (0..8).map(|i| format!("cron line {i}\nsecond line")).collect();
+        let texts: Vec<String> = (0..8)
+            .map(|i| format!("cron line {i}\nsecond line"))
+            .collect();
         let text = collapse_text(&texts);
         println!("collapse line: {text}");
         assert!(text.starts_with("8개 메시지를 묶었어요"), "{text}");
@@ -395,7 +431,9 @@ mod tests {
         assert!(!text.contains("second line"), "{text}");
         assert!(text.contains("외 3개"), "{text}");
         assert!(text.contains(DASHBOARD_ROUTE), "{text}");
-        let english = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || collapse_text(&texts));
+        let english = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
+            collapse_text(&texts)
+        });
         assert!(english.starts_with("Collapsed 8 messages"), "{english}");
         assert!(!english.contains("묶었어요"), "{english}");
     }
@@ -415,17 +453,39 @@ mod tests {
             clock: Clock::Manual(clock.clone()),
             sent: Mutex::default(),
         };
-        let other = Conversation { platform: "slack".into(), channel: "C-OTHER-8".into(), thread: None };
-        let thread = Conversation { thread: Some("1800000000.000100".into()), ..other.clone() };
+        let other = Conversation {
+            platform: "slack".into(),
+            channel: "C-OTHER-8".into(),
+            thread: None,
+        };
+        let thread = Conversation {
+            thread: Some("1800000000.000100".into()),
+            ..other.clone()
+        };
         for _ in 0..11 {
             assert!(!cap.admit(&other, "x", false).await.unwrap());
         }
-        assert!(!cap.admit(&other, "holding line", true).await.unwrap(), "a kept post is sent");
-        assert!(cap.admit(&other, "13th", false).await.unwrap(), "the kept post counted");
-        assert!(!cap.admit(&other, "kept", true).await.unwrap(), "a kept post is never held");
-        assert!(!cap.admit(&thread, "another thread has its own cap", false).await.unwrap());
+        assert!(
+            !cap.admit(&other, "holding line", true).await.unwrap(),
+            "a kept post is sent"
+        );
+        assert!(
+            cap.admit(&other, "13th", false).await.unwrap(),
+            "the kept post counted"
+        );
+        assert!(
+            !cap.admit(&other, "kept", true).await.unwrap(),
+            "a kept post is never held"
+        );
+        assert!(!cap
+            .admit(&thread, "another thread has its own cap", false)
+            .await
+            .unwrap());
         *clock.lock().unwrap() = at(11 * 60);
-        assert!(cap.admit(&other, "waits behind the held post", false).await.unwrap());
+        assert!(cap
+            .admit(&other, "waits behind the held post", false)
+            .await
+            .unwrap());
     }
 
     #[cfg(feature = "hub-slack")]
@@ -505,10 +565,21 @@ mod tests {
                 .filter(|text| text.starts_with("cron line"))
                 .collect();
             assert_eq!(plain.len(), 12, "{plain:?}");
-            assert!(posts.iter().any(|body| body.get("blocks").is_some()), "the approval card was sent");
-            assert!(posts.iter().any(|body| text_of(body) == "holding line under flood"));
-            assert!(posts.iter().any(|body| text_of(body) == "reply to the owner within 60 s"));
-            assert!(calls.lock().unwrap().iter().any(|(method, _)| method == "chat.update"));
+            assert!(
+                posts.iter().any(|body| body.get("blocks").is_some()),
+                "the approval card was sent"
+            );
+            assert!(posts
+                .iter()
+                .any(|body| text_of(body) == "holding line under flood"));
+            assert!(posts
+                .iter()
+                .any(|body| text_of(body) == "reply to the owner within 60 s"));
+            assert!(calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(method, _)| method == "chat.update"));
             let collapse = text_of(posts.last().unwrap());
             assert!(collapse.starts_with("28개 메시지를 묶었어요"), "{collapse}");
             assert!(collapse.contains("- cron line 12"), "{collapse}");
@@ -522,7 +593,11 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-            assert_eq!((held, unflushed, raw), (28, 0, 0), "held rows are stored redacted and flushed");
+            assert_eq!(
+                (held, unflushed, raw),
+                (28, 0, 0),
+                "held rows are stored redacted and flushed"
+            );
         }
     }
 }
