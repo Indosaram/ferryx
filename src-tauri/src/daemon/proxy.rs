@@ -1911,10 +1911,11 @@ mod dead_predecessor_listing_tests {
         let (dir, daemon) = fixture();
         let peer = Arc::new(LegacyPeer::new(
             dead_predecessor_socket(dir.path()),
-            Vec::new(),
+            vec!["not-restored".into()],
         ));
         daemon.session_router.add_legacy_peer(Arc::clone(&peer));
 
+        daemon.session_router.list_sessions().await;
         daemon.session_router.list_sessions().await;
 
         // Its session can still be recovered from the route, so the route stays.
