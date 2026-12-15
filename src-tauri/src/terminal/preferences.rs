@@ -642,9 +642,7 @@ fn theme_name_for_appearance(raw: &str, appearance: TerminalAppearance) -> Optio
         TerminalAppearance::Light => (light, dark),
         TerminalAppearance::Dark => (dark, light),
     };
-    preferred
-        .or(fallback)
-        .or_else(|| Some(trimmed.to_string()))
+    preferred.or(fallback).or_else(|| Some(trimmed.to_string()))
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -882,16 +880,22 @@ pub fn load_terminal_preferences_from_path_for(
 ) -> TerminalPreferences {
     match fs::read_to_string(path) {
         Ok(contents) => match parse_ghostty_config(&contents) {
-            Ok(config) => imported_for(resolve_theme(config, appearance), path.to_path_buf(), appearance),
+            Ok(config) => imported_for(
+                resolve_theme(config, appearance),
+                path.to_path_buf(),
+                appearance,
+            ),
             Err(_) => defaults_for(
                 TerminalPreferencesStatus::Malformed,
                 Some(path.to_path_buf()),
                 appearance,
             ),
         },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            defaults_for(TerminalPreferencesStatus::Absent, Some(path.to_path_buf()), appearance)
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => defaults_for(
+            TerminalPreferencesStatus::Absent,
+            Some(path.to_path_buf()),
+            appearance,
+        ),
         Err(_) => defaults_for(
             TerminalPreferencesStatus::Malformed,
             Some(path.to_path_buf()),
@@ -978,7 +982,11 @@ pub fn load_terminal_preferences_for(appearance: TerminalAppearance) -> Terminal
         return load_terminal_preferences_from_path_for(path, appearance);
     }
 
-    defaults_for(TerminalPreferencesStatus::Absent, candidates.into_iter().next(), appearance)
+    defaults_for(
+        TerminalPreferencesStatus::Absent,
+        candidates.into_iter().next(),
+        appearance,
+    )
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1019,6 +1027,18 @@ struct PreferenceCache {
 }
 
 static PREFERENCE_CACHE: Mutex<Option<PreferenceCache>> = Mutex::new(None);
+
+/// Serializes the Ghostty import so two callers cannot race a stale disk read into the
+/// cache, while keeping that subprocess off `PREFERENCE_CACHE`: render and input paths
+/// read the cache per frame and per keystroke, and must never wait on `ghostty
+/// +show-config`.
+static PREFERENCE_IMPORT: Mutex<()> = Mutex::new(());
+
+fn import_guard() -> std::sync::MutexGuard<'static, ()> {
+    PREFERENCE_IMPORT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 pub fn apply_terminal_preference_overrides(
     imported: &TerminalPreferences,
@@ -1069,14 +1089,29 @@ fn apply_theme_palette_override(
     let Some(palette) = palette else {
         return;
     };
-    if let Some(bg) = palette.background.as_deref().map(str::trim).filter(|v| is_valid_hex_color(v)) {
+    if let Some(bg) = palette
+        .background
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| is_valid_hex_color(v))
+    {
         effective.theme.background = bg.to_string();
         effective.theme.cursor_accent = bg.to_string();
     }
-    if let Some(fg) = palette.foreground.as_deref().map(str::trim).filter(|v| is_valid_hex_color(v)) {
+    if let Some(fg) = palette
+        .foreground
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| is_valid_hex_color(v))
+    {
         effective.theme.foreground = fg.to_string();
     }
-    if let Some(cursor) = palette.cursor.as_deref().map(str::trim).filter(|v| is_valid_hex_color(v)) {
+    if let Some(cursor) = palette
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| is_valid_hex_color(v))
+    {
         effective.theme.cursor = cursor.to_string();
     }
     if let Some(sel) = palette
@@ -1147,7 +1182,11 @@ pub fn cached_imported_terminal_preferences() -> Arc<TerminalPreferences> {
 ///
 /// Returns the freshly imported preferences so callers can surface the on-disk state.
 pub fn reload_terminal_preferences() -> Arc<TerminalPreferences> {
-    let appearance = terminal_appearance();
+    let _import = import_guard();
+    let appearance = cache_guard()
+        .as_ref()
+        .map(|cache| cache.appearance)
+        .unwrap_or_default();
     let imported = Arc::new(load_terminal_preferences_for(appearance));
     let mut guard = cache_guard();
     let (overrides, appearance, theme_palette) = guard
@@ -1160,7 +1199,12 @@ pub fn reload_terminal_preferences() -> Arc<TerminalPreferences> {
             )
         })
         .unwrap_or((TerminalPreferenceOverrides::default(), appearance, None));
-    let cache = guard.insert(rebuild_cache(imported, overrides, appearance, theme_palette));
+    let cache = guard.insert(rebuild_cache(
+        imported,
+        overrides,
+        appearance,
+        theme_palette,
+    ));
     Arc::clone(&cache.imported)
 }
 
@@ -1177,7 +1221,12 @@ pub fn set_terminal_preference_overrides(
             None,
         ),
     };
-    let cache = guard.insert(rebuild_cache(imported, overrides, appearance, theme_palette));
+    let cache = guard.insert(rebuild_cache(
+        imported,
+        overrides,
+        appearance,
+        theme_palette,
+    ));
     Arc::clone(&cache.effective)
 }
 
@@ -1200,7 +1249,12 @@ pub fn set_terminal_theme_palette_override(
             TerminalAppearance::default(),
         ),
     };
-    *guard = Some(rebuild_cache(imported, overrides, appearance, theme_palette));
+    *guard = Some(rebuild_cache(
+        imported,
+        overrides,
+        appearance,
+        theme_palette,
+    ));
     true
 }
 
@@ -1218,23 +1272,28 @@ pub fn terminal_appearance() -> TerminalAppearance {
 /// cache untouched. Reads the Ghostty config from disk on change, so callers on async runtimes
 /// must run it through `crate::ipc::run_blocking`.
 pub fn set_terminal_appearance(appearance: TerminalAppearance) -> bool {
-    if terminal_appearance() == appearance {
-        return false;
-    }
-    let imported = Arc::new(load_terminal_preferences_for(appearance));
-    let mut guard = cache_guard();
-    let current = guard
+    // Import under the import lock (never under the cache lock) so an older disk read
+    // cannot win, without blocking per-frame and per-keystroke cache readers.
+    let _import = import_guard();
+    let current = cache_guard()
         .as_ref()
         .map(|cache| cache.appearance)
         .unwrap_or_default();
     if current == appearance {
         return false;
     }
+    let imported = Arc::new(load_terminal_preferences_for(appearance));
+    let mut guard = cache_guard();
     let (overrides, theme_palette) = guard
         .as_ref()
         .map(|cache| (cache.overrides.clone(), cache.theme_palette.clone()))
         .unwrap_or((TerminalPreferenceOverrides::default(), None));
-    *guard = Some(rebuild_cache(imported, overrides, appearance, theme_palette));
+    *guard = Some(rebuild_cache(
+        imported,
+        overrides,
+        appearance,
+        theme_palette,
+    ));
     true
 }
 
@@ -1263,8 +1322,47 @@ mod tests {
     }
 
     #[test]
+    fn palette_reset_restores_imported_ghostty_background_and_other_overrides() {
+        let _lock = cache_test_lock();
+        let previous = cache_guard().take();
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("config");
+        fs::write(&config, "background = #123456\nforeground = #abcdef\n").unwrap();
+        let imported = Arc::new(load_terminal_preferences_from_path_for(
+            &config,
+            TerminalAppearance::Dark,
+        ));
+        *cache_guard() = Some(rebuild_cache(
+            imported,
+            TerminalPreferenceOverrides {
+                font_size: Some(19.0),
+                ..Default::default()
+            },
+            TerminalAppearance::Dark,
+            None,
+        ));
+        let palette = TerminalThemePaletteOverride {
+            background: Some("#654321".to_string()),
+            ..Default::default()
+        };
+        assert!(set_terminal_theme_palette_override(Some(palette.clone())));
+        assert!(!set_terminal_theme_palette_override(Some(palette)));
+        assert_eq!(cached_terminal_preferences().theme.background, "#654321");
+        assert!(set_terminal_theme_palette_override(None));
+        assert!(!set_terminal_theme_palette_override(None));
+        let restored = cached_terminal_preferences();
+        assert_eq!(restored.theme.background, "#123456");
+        assert_eq!(restored.theme.foreground, "#abcdef");
+        assert_eq!(restored.font_size, 19.0);
+        *cache_guard() = previous;
+    }
+
+    #[test]
     fn light_dark_pair_resolves_per_appearance() {
-        for raw in ["light:Bright Day,dark:Deep Night", "dark:Deep Night,light:Bright Day"] {
+        for raw in [
+            "light:Bright Day,dark:Deep Night",
+            "dark:Deep Night,light:Bright Day",
+        ] {
             assert_eq!(
                 theme_name_for_appearance(raw, TerminalAppearance::Light).as_deref(),
                 Some("Bright Day"),
@@ -1457,9 +1555,14 @@ mod tests {
         };
 
         let config_dirs = roots.config_dirs();
-        assert_eq!(config_dirs, vec![local_app_data.join("ghostty"), app_data.join("ghostty")]);
+        assert_eq!(
+            config_dirs,
+            vec![local_app_data.join("ghostty"), app_data.join("ghostty")]
+        );
         assert!(
-            config_dirs[0].to_string_lossy().starts_with(r"C:\Users\ferryx\AppData\Local"),
+            config_dirs[0]
+                .to_string_lossy()
+                .starts_with(r"C:\Users\ferryx\AppData\Local"),
             "candidate {:?} should be a Windows-shaped path",
             config_dirs[0]
         );
@@ -1476,7 +1579,10 @@ mod tests {
         }
 
         let theme_candidates = theme_candidates_from_roots(&roots, "tokyonight");
-        let expected_theme = local_app_data.join("ghostty").join("themes").join("tokyonight");
+        let expected_theme = local_app_data
+            .join("ghostty")
+            .join("themes")
+            .join("tokyonight");
         assert!(
             theme_candidates.contains(&expected_theme),
             "candidates {theme_candidates:?} should contain {expected_theme:?}"
@@ -1493,7 +1599,9 @@ mod tests {
             unix_roots.config_dirs(),
             vec![
                 PathBuf::from("/home/ferryx/.config").join("ghostty"),
-                PathBuf::from("/home/ferryx").join(".config").join("ghostty"),
+                PathBuf::from("/home/ferryx")
+                    .join(".config")
+                    .join("ghostty"),
             ]
         );
     }
@@ -1546,7 +1654,10 @@ scrollback-limit-lines = 25000
         let absent = parse_ghostty_config("font-size = 14\n").expect("parse config");
         assert_eq!(absent.scrollback_compression, None);
         let imported = TerminalPreferences::imported(absent, PathBuf::from("/tmp/config"));
-        assert!(imported.scrollback_compression, "Ghostty defaults compression to true");
+        assert!(
+            imported.scrollback_compression,
+            "Ghostty defaults compression to true"
+        );
 
         let off = parse_ghostty_config("scrollback-compression = false\n").expect("parse config");
         assert_eq!(off.scrollback_compression, Some(false));
@@ -1579,7 +1690,10 @@ scrollback-limit-lines = 25000
         ))
         .unwrap();
         assert_eq!(value["scrollbackCompression"], serde_json::json!(true));
-        value.as_object_mut().unwrap().remove("scrollbackCompression");
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("scrollbackCompression");
         let restored: TerminalPreferences = serde_json::from_value(value).unwrap();
         assert!(restored.scrollback_compression);
     }
@@ -1594,7 +1708,10 @@ scrollback-limit-lines = 25000
         assert_eq!(imported.scrollback, 50_000);
         let saved = parse_ghostty_config("scrollback-limit = 10000\n").expect("parse config");
         let imported_saved = TerminalPreferences::imported(saved, PathBuf::from("/tmp/config"));
-        assert_eq!(imported_saved.scrollback, 10000, "an explicit 10000 survives the default change");
+        assert_eq!(
+            imported_saved.scrollback, 10000,
+            "an explicit 10000 survives the default change"
+        );
     }
 
     #[test]
@@ -1671,7 +1788,10 @@ scrollback-limit-lines = 25000
         // The parsed-pair entry point and the env parser must never disagree: a hub built through
         // one and a log line printed through the other would otherwise name different limits.
         let defaults = (DEFAULT_SCROLLBACK_BUDGET_BYTES, MIN_SESSION_HISTORY_BYTES);
-        assert_eq!(validated_scrollback_budget(0, MIN_SESSION_HISTORY_BYTES), defaults);
+        assert_eq!(
+            validated_scrollback_budget(0, MIN_SESSION_HISTORY_BYTES),
+            defaults
+        );
         assert_eq!(
             validated_scrollback_budget(
                 DEFAULT_SCROLLBACK_BUDGET_BYTES,
