@@ -2,7 +2,8 @@
 use super::tests::FakeEngine;
 use super::*;
 use crate::remote::auth::DevicePermission;
-use crate::remote::server::create_remote_router;
+use crate::remote::protocol::RemoteActiveDesktopSelection;
+use crate::remote::server::{browser_scope_of, create_remote_router};
 use crate::remote::state::RemoteGatewayState;
 use crate::terminal::TerminalService;
 use crate::worktree::WorkspaceRegistry;
@@ -108,6 +109,42 @@ impl Gateway {
             response.text().await.unwrap(),
         )
     }
+
+    async fn engine_status(&self, token: &str) -> serde_json::Value {
+        self.client
+            .get(format!("{}/api/v1/browser/engine", self.base))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    async fn close(&self, token: &str, browser_id: &str) -> (StatusCode, String) {
+        let response = self
+            .client
+            .delete(format!("{}/api/v1/browser/sessions/{browser_id}", self.base))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        (
+            StatusCode::from_u16(response.status().as_u16()).unwrap(),
+            response.text().await.unwrap(),
+        )
+    }
+}
+
+/// A headless browser route's structured refusal: its `(code, details)`.
+fn refusal(body: &str) -> (String, serde_json::Value) {
+    let parsed: serde_json::Value = serde_json::from_str(body).expect("a JSON refusal");
+    let error = &parsed["error"];
+    (
+        error["code"].as_str().expect("a typed code").to_owned(),
+        error["details"].clone(),
+    )
 }
 
 #[tokio::test]
@@ -120,7 +157,7 @@ async fn opening_a_headless_tab_needs_a_control_device() {
     let viewer = gateway.token(DevicePermission::View);
     let (status, body) = gateway.open(Some(&viewer), "https://example.com").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(body.starts_with("BROWSER_FORBIDDEN:"), "{body}");
+    assert_eq!(refusal(&body).0, "BROWSER_FORBIDDEN", "{body}");
     assert_eq!(gateway.install(&viewer).await.0, StatusCode::FORBIDDEN);
 }
 
@@ -132,10 +169,11 @@ async fn a_remote_caller_cannot_open_a_local_or_script_url() {
     for url in ["file:///etc/passwd", "javascript:alert(1)"] {
         let (status, body) = gateway.open(Some(&control), url).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{url}");
-        assert!(body.starts_with("BROWSER_URL_SCHEME_DENIED:"), "{body}");
+        assert_eq!(refusal(&body).0, "BROWSER_URL_SCHEME_DENIED", "{body}");
     }
     let (status, body) = gateway.open(Some(&control), "not a url").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(refusal(&body).0, "BROWSER_INVALID_REQUEST", "{body}");
     assert!(engine.opened.lock().is_empty());
     assert_eq!(gateway.state.activity_lease.sockets(), 0);
 }
@@ -246,8 +284,15 @@ async fn a_missing_engine_is_refused_until_the_explicit_install_finishes() {
     let control = gateway.token(DevicePermission::Control);
     let (status, body) = gateway.open(Some(&control), "https://example.com").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(body.starts_with("BROWSER_ENGINE_NOT_INSTALLED:"), "{body}");
+    let (code, details) = refusal(&body);
+    assert_eq!(code, "BROWSER_ENGINE_NOT_INSTALLED", "{body}");
+    assert_eq!(details["installable"], true, "{body}");
     assert!(body.contains("/api/v1/browser/engine/install"), "{body}");
+    let status = gateway.engine_status(&control).await;
+    assert_eq!(
+        status,
+        serde_json::json!({ "ready": false, "installing": false, "lastInstall": null })
+    );
 
     let mut events = gateway.state.event_tx.subscribe();
     let (status, body) = gateway.install(&control).await;
@@ -266,6 +311,12 @@ async fn a_missing_engine_is_refused_until_the_explicit_install_finishes() {
         }
     }
     assert_eq!(progress.last().unwrap()["receivedBytes"], 100);
+    // A phone whose events socket missed all of it reads the same outcome.
+    let status = gateway.engine_status(&control).await;
+    assert_eq!(
+        status,
+        serde_json::json!({ "ready": true, "installing": false, "lastInstall": { "ok": true } })
+    );
 
     let (status, body) = gateway.open(Some(&control), "https://example.com").await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -287,9 +338,15 @@ async fn an_engine_that_cannot_paint_off_screen_is_a_typed_refusal() {
     let control = gateway.token(DevicePermission::Control);
     let (status, body) = gateway.open(Some(&control), "https://example.com").await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    assert!(
-        body.starts_with("BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED:"),
-        "{body}"
+    let (code, details) = refusal(&body);
+    assert_eq!(code, "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED", "{body}");
+    assert_eq!(
+        details,
+        serde_json::json!({
+            "installable": false,
+            "installedVersion": "156.2.0-ferryx.2",
+            "requiredVersion": "156.2.0-ferryx.3",
+        })
     );
     assert!(
         body.contains("requires engine >= 156.2.0-ferryx.3"),
@@ -306,5 +363,192 @@ async fn a_gateway_without_a_headless_browser_refuses_to_open_one() {
     let control = gateway.token(DevicePermission::Control);
     let (status, body) = gateway.open(Some(&control), "https://example.com").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(body.starts_with("BROWSER_UNAVAILABLE:"), "{body}");
+    assert_eq!(refusal(&body).0, "BROWSER_UNAVAILABLE", "{body}");
+}
+
+/// A desktop app that attaches publishes its own workspace scope. Headless tabs opened before it
+/// keep their own scope: they stay listed, and closing one still ends its engine tab and lease.
+#[tokio::test]
+async fn headless_tabs_stay_listed_and_closable_once_a_desktop_publishes_its_scope() {
+    let engine = FakeEngine::ready();
+    let gateway = Gateway::start(Some(engine.clone())).await;
+    let control = gateway.token(DevicePermission::Control);
+    let (status, body) = gateway.open(Some(&control), "https://example.com").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let opened: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let browser_id = opened["browserId"].as_str().unwrap().to_string();
+    assert_eq!(gateway.state.activity_lease.sockets(), 1);
+
+    let selection = RemoteActiveDesktopSelection {
+        workspace_id: Some("ws-1".into()),
+        worktree_slug: Some("main".into()),
+        ..Default::default()
+    };
+    gateway.state.set_active_selection(selection);
+    let desktop = DesktopScope {
+        workspace_id: "ws-1".into(),
+        worktree_slug: "main".into(),
+    };
+    assert_eq!(browser_scope_of(&gateway.state, "gui-1"), Some(desktop));
+    assert_eq!(
+        browser_scope_of(&gateway.state, &browser_id),
+        Some(headless_scope())
+    );
+    let listed = gateway.list(&control).await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["browserId"], browser_id.as_str());
+
+    let (status, body) = gateway.close(&control, &browser_id).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let tab = engine.opened.lock()[0].0.clone();
+    assert_eq!(*engine.closed.lock(), [tab]);
+    assert_eq!(gateway.state.activity_lease.sockets(), 0);
+    assert!(gateway.list(&control).await.is_empty());
+}
+
+/// The close route takes only the id of a tab the headless browser opened.
+#[tokio::test]
+async fn closing_a_tab_the_headless_browser_does_not_own_is_not_found() {
+    let engine = FakeEngine::ready();
+    let gateway = Gateway::start(Some(engine.clone())).await;
+    let control = gateway.token(DevicePermission::Control);
+    for browser_id in ["gui-1", "headless-unknown"] {
+        let (status, body) = gateway.close(&control, browser_id).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{browser_id}: {body}");
+        assert_eq!(refusal(&body).0, "BROWSER_NOT_FOUND", "{body}");
+    }
+    assert!(engine.closed.lock().is_empty());
+}
+
+type EventsSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Reads the next event of an events socket, within a bounded wait.
+async fn next_event(socket: &mut EventsSocket) -> serde_json::Value {
+    use futures_util::StreamExt;
+    let message = tokio::time::timeout(std::time::Duration::from_secs(10), socket.next())
+        .await
+        .expect("an event within the deadline")
+        .expect("the events socket stays open")
+        .unwrap();
+    serde_json::from_str(message.to_text().unwrap()).unwrap()
+}
+
+/// An account phone is a Machine-scope device: its `/api/v1/events` socket carries the machine
+/// event domain only, never the mirror's `event_tx`. The engine install's progress and outcome
+/// must reach it there, or its install card would wait forever.
+#[tokio::test]
+async fn a_machine_scope_events_socket_hears_the_engine_install() {
+    use crate::remote::auth::DeviceAccessScope;
+    let (root, owner, token) = crate::ipc::run_blocking(|| {
+        let root = tempfile::tempdir().unwrap();
+        let owner = crate::daemon::server::DaemonServer::new_with_paths(
+            Some(root.path().join("config")),
+            Some(root.path().join("auth")),
+        );
+        let auth = &owner.remote_state().auth_manager;
+        let pin = auth
+            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .unwrap();
+        let (token, _) = auth.exchange_pairing_code(&pin, "account-phone").unwrap();
+        Ok((root, owner, token))
+    })
+    .await
+    .unwrap();
+    let state = owner.remote_state().clone();
+    let engine = FakeEngine::with_readiness(Err(RemoteBrowserError::EngineNotInstalled {
+        installable: true,
+    }));
+    state.set_headless_browser(HeadlessBrowserBackend::new(engine));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    let router = create_remote_router(state.clone());
+    tasks.spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let ticket: serde_json::Value = client
+        .post(format!("http://{address}/api/v1/socket-ticket"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "target": "/api/v1/events" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ticket = ticket["ticket"].as_str().expect("a socket ticket");
+    let url = format!("ws://{address}/api/v1/events?ticket={ticket}");
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    // The subscription boundary: the socket forwards every event published after it.
+    next_event(&mut socket).await;
+
+    let installed = client
+        .post(format!("http://{address}/api/v1/browser/engine/install"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(installed.status().as_u16(), 202);
+    let mut progress = Vec::new();
+    let finished = loop {
+        let event = next_event(&mut socket).await;
+        match event["type"].as_str() {
+            Some(ENGINE_INSTALL_PROGRESS_EVENT) => progress.push(event["payload"].clone()),
+            Some(ENGINE_INSTALL_FINISHED_EVENT) => break event,
+            _ => {}
+        }
+    };
+    assert_eq!(finished["payload"], serde_json::json!({ "ok": true }));
+    assert_eq!(progress.last().unwrap()["receivedBytes"], 100);
+
+    drop(socket);
+    let events = state.machine_services.as_ref().unwrap();
+    let mut subscriptions = events.workspaces.machine_events.subscription_count();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        subscriptions.wait_for(|count| *count == 0),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    owner.tunnel_dispatch.stop_background_tasks().await;
+    drop((state, owner));
+    crate::ipc::run_blocking(move || {
+        root.close().unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+/// The phone offers a new tab only when the host advertises it: to a Control device of a daemon
+/// that serves headless tabs, never to a viewer nor where no headless browser exists.
+#[tokio::test]
+async fn only_a_control_device_of_a_headless_host_is_offered_new_tabs() {
+    async fn advertised(gateway: &Gateway, token: &str) -> bool {
+        let body: serde_json::Value = gateway
+            .client
+            .get(format!("{}/api/v1/capabilities", gateway.base))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        body["capabilities"]
+            .as_array()
+            .expect("a capability list")
+            .iter()
+            .any(|name| name == HEADLESS_BROWSER_CAPABILITY)
+    }
+    let headless = Gateway::start(Some(FakeEngine::ready())).await;
+    assert!(advertised(&headless, &headless.token(DevicePermission::Control)).await);
+    assert!(!advertised(&headless, &headless.token(DevicePermission::View)).await);
+    let plain = Gateway::start(None).await;
+    assert!(!advertised(&plain, &plain.token(DevicePermission::Control)).await);
 }

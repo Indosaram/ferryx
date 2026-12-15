@@ -15,6 +15,12 @@
 //!
 //! [`DaemonBrowserBackend`] is what the daemon's gateway serves: the desktop app's browser while
 //! one is attached, and the headless tabs, told apart by their id prefix.
+//!
+//! Headless tabs live outside the desktop's sharing scope. Every one is registered under the
+//! fixed [`headless_scope`], and the daemon lists, commands and closes them under that scope
+//! whatever workspace the desktop publishes. A desktop app that attaches later therefore neither
+//! hides nor closes them: they keep running on their own profile until a remote client (or the
+//! engine) closes them, and with them their engine tab and awake lease.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -33,7 +39,7 @@ use crate::browser::snapshot_source::{
     BrowserSnapshot, BrowserSnapshotSource, SnapshotFormat, SnapshotOptions, MAX_CAPTURE_EDGE,
 };
 use crate::ipc::error::IpcError;
-use crate::remote::activity_lease::SocketLease;
+use crate::remote::activity_lease::{ActivityLease, SocketLease};
 use crate::remote::browser_backend::{
     BoxFuture, BrowserCapabilities, BrowserCommandContext, BrowserCommandResult,
     BrowserRemoteState, BrowserSubscribeIdentity, DesktopScope, FrameStreamReceiver,
@@ -55,6 +61,10 @@ pub const ENGINE_INSTALL_PROGRESS_EVENT: &str = "browserEngineInstallProgress";
 /// Emitted on the events socket when an engine install ends: `{ok: true}`, or
 /// `{ok: false, code, message, details}` with the typed `engine_install::InstallError`.
 pub const ENGINE_INSTALL_FINISHED_EVENT: &str = "browserEngineInstallFinished";
+
+/// Advertised in `/api/v1/capabilities` to a Control device of a host that opens headless tabs
+/// (`POST /api/v1/browser/sessions`) and installs their engine.
+pub const HEADLESS_BROWSER_CAPABILITY: &str = "browserHeadlessV1";
 
 /// The viewport a headless tab opens with when the caller names none.
 pub const DEFAULT_VIEWPORT: (u32, u32) = (1280, 800);
@@ -192,12 +202,22 @@ struct HeadlessTab {
     _awake: Option<SocketLease>,
 }
 
+/// Where the engine install stands, for a client that missed its events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineInstallStatus {
+    /// An install runs now.
+    pub installing: bool,
+    /// The outcome of the last install this daemon ran, if one ended.
+    pub last: Option<Result<(), InstallError>>,
+}
+
 struct Shared {
     engine: Arc<dyn HeadlessEngine>,
     manager: Arc<BrowserManager>,
     /// Engine tab id (the session's webview label) -> tab.
     tabs: Mutex<HashMap<String, HeadlessTab>>,
     installing: AtomicBool,
+    last_install: Mutex<Option<Result<(), InstallError>>>,
 }
 
 impl Shared {
@@ -299,9 +319,9 @@ impl Shared {
 
     async fn readiness(&self) -> Result<(), RemoteBrowserError> {
         let engine = Arc::clone(&self.engine);
-        tokio::task::spawn_blocking(move || engine.readiness())
+        crate::ipc::run_blocking(move || Ok(engine.readiness()))
             .await
-            .unwrap_or_else(|error| Err(RemoteBrowserError::ExecutionFailed(error.to_string())))
+            .unwrap_or_else(|error| Err(RemoteBrowserError::ExecutionFailed(error.message)))
     }
 }
 
@@ -330,6 +350,7 @@ impl HeadlessBrowserBackend {
             manager,
             tabs: Mutex::new(HashMap::new()),
             installing: AtomicBool::new(false),
+            last_install: Mutex::new(None),
         });
         #[cfg(feature = "desktop")]
         service.set_executor(Arc::new(HeadlessCommandExecutor {
@@ -357,17 +378,18 @@ impl HeadlessBrowserBackend {
     }
 
     /// Opens a headless tab at `url` (a remote caller's: `file:` and other schemes are refused)
-    /// in the desktop `scope`. `awake`, when given, is held while the tab lives.
+    /// in the [`headless_scope`]. When `awake` is given, the tab takes a lease of it once it has
+    /// opened, and holds it while it lives; a refused or failed open never takes one.
     pub async fn open_tab(
         &self,
-        scope: &DesktopScope,
         url: &str,
         viewport: (u32, u32),
-        awake: Option<SocketLease>,
+        awake: Option<&ActivityLease>,
     ) -> Result<RemoteBrowserSessionSummary, RemoteBrowserError> {
         let url = validate_url_with_context(url, BrowserSecurityContext::Remote)
             .map_err(manager_error)?;
         self.shared.readiness().await?;
+        let scope = headless_scope();
         let (width, height) = clamp_viewport(viewport);
         let state = self
             .shared
@@ -393,24 +415,31 @@ impl HeadlessBrowserBackend {
             })
             .map_err(manager_error)?;
         let tab = state.webview_label.clone();
+        // Registered before the engine opens it, so the events of its first load are routed.
         self.shared.tabs.lock().insert(
             tab.clone(),
             HeadlessTab {
                 browser_id: state.browser_id.clone(),
-                _awake: awake,
+                _awake: None,
             },
         );
         let engine = Arc::clone(&self.shared.engine);
         let events = self.shared.events();
         let (open_tab, open_url) = (tab.clone(), url.clone());
-        let opened = tokio::task::spawn_blocking(move || {
-            engine.open(&open_tab, &open_url, (width, height), events)
+        let opened = crate::ipc::run_blocking(move || {
+            Ok(engine.open(&open_tab, &open_url, (width, height), events))
         })
         .await
-        .unwrap_or_else(|error| Err(RemoteBrowserError::ExecutionFailed(error.to_string())));
+        .unwrap_or_else(|error| Err(RemoteBrowserError::ExecutionFailed(error.message)));
         if let Err(error) = opened {
+            // The engine may have created its side of the tab before the failure: close it too.
+            self.shared.engine.close(&tab);
             self.shared.forget(&tab);
             return Err(error);
+        }
+        // A tab the engine already closed again holds nothing.
+        if let Some(open) = self.shared.tabs.lock().get_mut(&tab) {
+            open._awake = awake.map(ActivityLease::attach);
         }
         Ok(RemoteBrowserSessionSummary {
             browser_id: state.browser_id,
@@ -420,11 +449,12 @@ impl HeadlessBrowserBackend {
         })
     }
 
-    /// Closes a headless tab and lets go of its awake lease.
+    /// Closes a headless tab this backend owns and lets go of its awake lease. Any other id,
+    /// a desktop tab's included, is [`RemoteBrowserError::NotFound`].
     pub fn close_tab(&self, browser_id: &str) -> Result<(), RemoteBrowserError> {
-        let tab = self
-            .shared
-            .tab_of(browser_id)
+        let tab = is_headless_browser_id(browser_id)
+            .then(|| self.shared.tab_of(browser_id))
+            .flatten()
             .ok_or_else(|| RemoteBrowserError::NotFound(browser_id.to_string()))?;
         self.shared.engine.close(&tab);
         self.shared.forget(&tab);
@@ -448,9 +478,17 @@ impl HeadlessBrowserBackend {
         }
     }
 
+    /// Whether an install runs, and how the last one ended.
+    pub fn install_status(&self) -> EngineInstallStatus {
+        EngineInstallStatus {
+            installing: self.shared.installing.load(Ordering::Acquire),
+            last: self.shared.last_install.lock().clone(),
+        }
+    }
+
     /// Starts installing the published engine in the background. `on_progress` hears the
-    /// download, `on_finished` its outcome. A second install while one runs is refused with
-    /// [`InstallError::Busy`].
+    /// download, `on_finished` its outcome, which [`Self::install_status`] keeps. A second
+    /// install while one runs is refused with [`InstallError::Busy`].
     pub fn start_install(
         &self,
         on_progress: Box<dyn FnMut(u64, u64) + Send>,
@@ -464,9 +502,12 @@ impl HeadlessBrowserBackend {
         {
             return Err(InstallError::Busy);
         }
+        *self.shared.last_install.lock() = None;
         let shared = Arc::clone(&self.shared);
         tokio::spawn(async move {
             let result = shared.engine.install(on_progress).await;
+            // The outcome is kept before the flag drops, so a status read never sees neither.
+            *shared.last_install.lock() = Some(result.clone());
             shared.installing.store(false, Ordering::Release);
             on_finished(result);
         });
@@ -514,9 +555,7 @@ impl BrowserSnapshotSource for HeadlessFrameSource {
                     "headless tab {webview_label} has painted no frame yet"
                 ))
             })?;
-            tokio::task::spawn_blocking(move || encode_frame(&frame, options))
-                .await
-                .map_err(|error| IpcError::internal(format!("frame encoding failed: {error}")))?
+            crate::ipc::run_blocking(move || encode_frame(&frame, options)).await
         })
     }
 }
@@ -812,14 +851,14 @@ mod cef {
                 )
                 .await?;
                 #[cfg(target_os = "windows")]
-                tokio::task::spawn_blocking(move || cef_engine::grant_sandbox_read(&dir))
-                    .await
-                    .map_err(|error| InstallError::Io {
-                        detail: error.to_string(),
-                    })?
-                    .map_err(|error| InstallError::Io {
-                        detail: error.to_string(),
-                    })?;
+                crate::ipc::run_blocking(move || {
+                    cef_engine::grant_sandbox_read(&dir)
+                        .map_err(|error| IpcError::internal(error.to_string()))
+                })
+                .await
+                .map_err(|error| InstallError::Io {
+                    detail: error.message,
+                })?;
                 #[cfg(not(target_os = "windows"))]
                 let _ = dir;
                 Ok(())
@@ -902,6 +941,18 @@ impl DaemonBrowserBackend {
         }
     }
 
+    /// The scope a call on `browser_id` runs in: a headless tab's own, never the desktop's.
+    fn scope_for<'a>(
+        browser_id: &str,
+        desktop: &'a DesktopScope,
+    ) -> std::borrow::Cow<'a, DesktopScope> {
+        if is_headless_browser_id(browser_id) {
+            std::borrow::Cow::Owned(headless_scope())
+        } else {
+            std::borrow::Cow::Borrowed(desktop)
+        }
+    }
+
     fn route_subscription(&self, subscription_id: &str) -> Arc<dyn RemoteBrowserBackend> {
         if self.headless_subscriptions.lock().contains(subscription_id) {
             self.headless.service()
@@ -926,7 +977,8 @@ impl RemoteBrowserBackend for DaemonBrowserBackend {
                     Err(error) => return Err(error),
                 }
             }
-            sessions.extend(self.headless.service().list_sessions(scope).await?);
+            // Headless tabs are listed whatever scope the desktop publishes (module docs).
+            sessions.extend(self.headless.service().list_sessions(&headless_scope()).await?);
             Ok(sessions)
         })
     }
@@ -943,7 +995,10 @@ impl RemoteBrowserBackend for DaemonBrowserBackend {
                     Err(error) => return Err(error),
                 }
             }
-            self.headless.service().identify_session(scope).await
+            self.headless
+                .service()
+                .identify_session(&headless_scope())
+                .await
         })
     }
 
@@ -952,7 +1007,10 @@ impl RemoteBrowserBackend for DaemonBrowserBackend {
         browser_id: &'a str,
         scope: &'a DesktopScope,
     ) -> BoxFuture<'a, Result<BrowserRemoteState, RemoteBrowserError>> {
-        Box::pin(async move { self.route(browser_id).get_state(browser_id, scope).await })
+        Box::pin(async move {
+            let scope = Self::scope_for(browser_id, scope);
+            self.route(browser_id).get_state(browser_id, &scope).await
+        })
     }
 
     fn execute_command(

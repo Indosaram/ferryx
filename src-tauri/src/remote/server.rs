@@ -2784,6 +2784,7 @@ async fn ws_terminal_handler(
                 GatewaySocketContext {
                     device,
                     state: Arc::clone(&state),
+                    remote,
                 },
                 TerminalSocketOptions {
                     render_grid,
@@ -3039,6 +3040,7 @@ async fn machine_terminal_upgrade(
                 GatewaySocketContext {
                     device,
                     state: Arc::clone(&state),
+                    remote,
                 },
                 MachineSocketScope {
                     generation,
@@ -3310,6 +3312,9 @@ where
 struct GatewaySocketContext {
     device: DeviceInfo,
     state: Arc<RemoteGatewayState>,
+    /// A paired device's bearer opened the socket ([`RequestCredential::is_remote_device`]);
+    /// only then does its input keep the host awake. The loopback browser session is local use.
+    remote: bool,
 }
 
 /// The admitted machine socket's identity and options: the generations it speaks for, the fence
@@ -3337,7 +3342,11 @@ async fn handle_machine_terminal_socket(
         resized,
         render_grid,
     } = scope;
-    let GatewaySocketContext { device, state } = context;
+    let GatewaySocketContext {
+        device,
+        state,
+        remote,
+    } = context;
     use crate::remote::protocol::MachineTerminalControl;
     use crate::remote::terminal_wire::{encode_frame, Metadata, ReplayGap};
     use crate::scoped_contracts::Epoch;
@@ -3785,7 +3794,7 @@ async fn handle_machine_terminal_socket(
                 }
                 match message {
                     Message::Binary(bytes) if bytes.len() <= 64 * 1024 => {
-                        note_remote_input(&state, &bytes);
+                        note_remote_input(&state, remote, &bytes);
                         // Typing here makes this viewer the size driver, so its size takes over.
                         if !crate::daemon::session_service::is_terminal_report(&bytes)
                             && services.sessions.claim_remote_size(
@@ -4133,7 +4142,11 @@ async fn handle_terminal_socket(
     context: GatewaySocketContext,
     options: TerminalSocketOptions,
 ) {
-    let GatewaySocketContext { device, state } = context;
+    let GatewaySocketContext {
+        device,
+        state,
+        remote,
+    } = context;
     let TerminalSocketOptions {
         render_grid,
         requested_geometry,
@@ -4199,7 +4212,11 @@ async fn handle_terminal_socket(
             socket,
             session_id,
             attachment,
-            GatewaySocketContext { device, state },
+            GatewaySocketContext {
+                device,
+                state,
+                remote,
+            },
             recovery,
             recovery_state,
             TerminalSocketOptions {
@@ -4307,7 +4324,7 @@ async fn handle_terminal_socket(
                         )
                     });
                     if can_control && !is_outage && !is_ssh {
-                        note_remote_input(&read_state, &bytes);
+                        note_remote_input(&read_state, remote, &bytes);
                         agent_control_service::note_raw_write(&input_marks, &session_id_clone);
                         agent_control_service::note_human_keystrokes_bytes(
                             &session_id_clone,
@@ -4326,7 +4343,7 @@ async fn handle_terminal_socket(
                         if is_ssh {
                             if let ClientControlMessage::RemoteWrite { data, .. } = &ctrl {
                                 if can_control {
-                                    note_remote_input(&read_state, data.as_bytes());
+                                    note_remote_input(&read_state, remote, data.as_bytes());
                                     agent_control_service::note_raw_write(
                                         &input_marks,
                                         &session_id_clone,
@@ -4387,8 +4404,13 @@ async fn handle_terminal_socket(
                             && can_control
                             && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
                         {
-                            if let Some(answer) =
-                                local_remote_write(&read_state, &session_id_clone, &ctrl).await
+                            if let Some(answer) = local_remote_write(
+                                &read_state,
+                                &session_id_clone,
+                                &ctrl,
+                                remote,
+                            )
+                            .await
                             {
                                 if input_answer_tx.send(answer).await.is_err() {
                                     break;
@@ -4513,10 +4535,11 @@ async fn next_recovery(stream: &mut Option<RecoveryStream>) -> Option<RemoteReco
     }
 }
 
-/// Records remote keyboard input on the awake lease. A terminal report (a focus, cursor or colour
+/// Records remote keyboard input on the awake lease. Only a paired device's input (`remote`)
+/// counts: the loopback browser session is local use. A terminal report (a focus, cursor or colour
 /// answer) is the client's terminal replying to the pane, not the user typing, so it does not.
-fn note_remote_input(state: &RemoteGatewayState, bytes: &[u8]) {
-    if !crate::daemon::session_service::is_terminal_report(bytes) {
+fn note_remote_input(state: &RemoteGatewayState, remote: bool, bytes: &[u8]) {
+    if remote && !crate::daemon::session_service::is_terminal_report(bytes) {
         state.activity_lease.touch();
     }
 }
@@ -4812,6 +4835,7 @@ async fn local_remote_write(
     state: &RemoteGatewayState,
     session_id: &str,
     control: &ClientControlMessage,
+    remote: bool,
 ) -> Option<Message> {
     use super::input_ack::RemoteWriteRoute;
     let (data, sequenced) = match super::input_ack::route_remote_write(control, session_id)? {
@@ -4845,7 +4869,7 @@ async fn local_remote_write(
     };
     agent_control_service::note_raw_write(&state.agent_events, session_id);
     agent_control_service::note_human_keystrokes_bytes(session_id, data.as_bytes());
-    note_remote_input(state, data.as_bytes());
+    note_remote_input(state, remote, data.as_bytes());
     let answer = match &sequenced {
         None => {
             let _ = state
@@ -4944,7 +4968,11 @@ async fn handle_terminal_grid_socket(
     recovery_state: Arc<parking_lot::RwLock<Option<RemoteRecoveryStatus>>>,
     options: TerminalSocketOptions,
 ) {
-    let GatewaySocketContext { device, state } = context;
+    let GatewaySocketContext {
+        device,
+        state,
+        remote,
+    } = context;
     let TerminalSocketOptions {
         input_ack, resized, ..
     } = options;
@@ -5386,7 +5414,7 @@ async fn handle_terminal_grid_socket(
                         )
                     });
                     if can_control && !is_outage && !is_ssh {
-                        note_remote_input(&read_state, &bytes);
+                        note_remote_input(&read_state, remote, &bytes);
                         agent_control_service::note_raw_write(&input_marks, &session_id_clone);
                         agent_control_service::note_human_keystrokes_bytes(
                             &session_id_clone,
@@ -5405,7 +5433,7 @@ async fn handle_terminal_grid_socket(
                         if is_ssh {
                             if let ClientControlMessage::RemoteWrite { data, .. } = &ctrl {
                                 if can_control {
-                                    note_remote_input(&read_state, data.as_bytes());
+                                    note_remote_input(&read_state, remote, data.as_bytes());
                                     agent_control_service::note_raw_write(
                                         &input_marks,
                                         &session_id_clone,
@@ -5480,8 +5508,13 @@ async fn handle_terminal_grid_socket(
                             && can_control
                             && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
                         {
-                            if let Some(answer) =
-                                local_remote_write(&read_state, &session_id_clone, &ctrl).await
+                            if let Some(answer) = local_remote_write(
+                                &read_state,
+                                &session_id_clone,
+                                &ctrl,
+                                remote,
+                            )
+                            .await
                             {
                                 if !send_bounded_grid_message(&recv_tx, answer).await {
                                     break;
@@ -6482,6 +6515,17 @@ mod gateway_capability_name_tests {
     }
 }
 
+/// [`super::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY`] for a device that may open
+/// headless tabs: a Control device of a gateway that serves them. A phone without it keeps the
+/// plain "no browser open" view instead of offering a tab the host cannot open.
+fn headless_browser_capability(
+    serves_headless: bool,
+    permission: DevicePermission,
+) -> Option<&'static str> {
+    (serves_headless && permission == DevicePermission::Control)
+        .then_some(super::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY)
+}
+
 async fn get_capabilities(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -6510,6 +6554,9 @@ async fn get_capabilities(
             .is_some_and(|services| services.workspaces.catalog().is_ok()),
         crate::hub_runtime::supervisor_available(),
     );
+    // A Control device may open headless tabs on a daemon that serves them.
+    let headless = state.headless_browser().is_some();
+    capability_names.extend(headless_browser_capability(headless, device.permission));
     // Sealed remote leases are offered only by a master that holds the vault writer lock, and
     // only to a machine peer that may control it. A peer that does not see this answers
     // `VAULT_REMOTE_UNSUPPORTED` before building any lease request.
@@ -7890,6 +7937,20 @@ fn derive_desktop_scope(state: &RemoteGatewayState) -> Option<DesktopScope> {
     })
 }
 
+/// The scope a socket or call on `browser_id` is admitted under: a headless tab's own fixed
+/// scope, which no desktop selection changes, and the desktop's published scope for its tabs.
+pub(super) fn browser_scope_of(
+    state: &RemoteGatewayState,
+    browser_id: &str,
+) -> Option<DesktopScope> {
+    if state.headless_browser().is_some()
+        && super::headless_browser_backend::is_headless_browser_id(browser_id)
+    {
+        return Some(super::headless_browser_backend::headless_scope());
+    }
+    derive_desktop_scope(state)
+}
+
 /// The shared inventory the current desktop scope authorizes, as browser IDs.
 async fn authorized_browser_inventory(
     state: &RemoteGatewayState,
@@ -7961,81 +8022,90 @@ fn sanitize_session_summary(
     }
 }
 
-/// Maps a backend error onto a sanitized public HTTP response (R4-17).
-fn browser_http_error(err: RemoteBrowserError) -> (StatusCode, String) {
+/// A backend error as the public surface names it (R4-17): the HTTP status, the typed code
+/// (`None` for an untyped fault) and the sanitized message.
+fn browser_error_parts(err: RemoteBrowserError) -> (StatusCode, Option<&'static str>, String) {
+    use RemoteBrowserError as E;
     match err {
-        RemoteBrowserError::Unavailable(msg) => (
+        E::Unavailable(msg) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("BROWSER_UNAVAILABLE: {}", sanitize_public_string(&msg)),
+            Some("BROWSER_UNAVAILABLE"),
+            sanitize_public_string(&msg),
         ),
-        RemoteBrowserError::Forbidden(msg) => (
+        E::Forbidden(msg) => (
             StatusCode::FORBIDDEN,
-            format!("BROWSER_FORBIDDEN: {}", sanitize_public_string(&msg)),
+            Some("BROWSER_FORBIDDEN"),
+            sanitize_public_string(&msg),
         ),
-        RemoteBrowserError::NotFound(msg) => (
+        E::NotFound(msg) => (
             StatusCode::NOT_FOUND,
-            format!("BROWSER_NOT_FOUND: {}", sanitize_public_string(&msg)),
+            Some("BROWSER_NOT_FOUND"),
+            sanitize_public_string(&msg),
         ),
-        RemoteBrowserError::InvalidRequest(msg) => (
+        E::InvalidRequest(msg) => (
             StatusCode::BAD_REQUEST,
-            format!("BROWSER_INVALID_REQUEST: {}", sanitize_public_string(&msg)),
+            Some("BROWSER_INVALID_REQUEST"),
+            sanitize_public_string(&msg),
         ),
         // A typed input refusal is a client-side capability limit, never a server fault.
-        RemoteBrowserError::InputRefused(explanation) => (
+        E::InputRefused(explanation) => (
             StatusCode::BAD_REQUEST,
-            format!(
-                "UNSUPPORTED: {}",
-                sanitize_public_string(&explanation.reason)
-            ),
+            Some("UNSUPPORTED"),
+            sanitize_public_string(&explanation.reason),
         ),
         // Both are retryable refusals of the driver lease, never server faults.
-        RemoteBrowserError::DriverBusy(msg) => (
+        E::DriverBusy(msg) => (
             StatusCode::CONFLICT,
-            format!("BROWSER_DRIVER_BUSY: {}", sanitize_public_string(&msg)),
+            Some("BROWSER_DRIVER_BUSY"),
+            sanitize_public_string(&msg),
         ),
         // The caller's lease names a recreated tab or an old document: a conflict, not a fault.
-        RemoteBrowserError::StaleIdentity(msg) => (
+        E::StaleIdentity(msg) => (
             StatusCode::CONFLICT,
-            format!("BROWSER_STALE_IDENTITY: {}", sanitize_public_string(&msg)),
+            Some("BROWSER_STALE_IDENTITY"),
+            sanitize_public_string(&msg),
         ),
         // The page navigated since the caller read its generation; the lease still holds.
-        RemoteBrowserError::StaleGeneration(msg) => (
+        E::StaleGeneration(msg) => (
             StatusCode::CONFLICT,
-            format!("BROWSER_STALE_GENERATION: {}", sanitize_public_string(&msg)),
+            Some("BROWSER_STALE_GENERATION"),
+            sanitize_public_string(&msg),
         ),
         // The page changed after the caller's snapshot; the lease still holds.
-        RemoteBrowserError::StaleRef(msg) => (
+        E::StaleRef(msg) => (
             StatusCode::CONFLICT,
-            format!("BROWSER_STALE_REF: {}", sanitize_public_string(&msg)),
+            Some("BROWSER_STALE_REF"),
+            sanitize_public_string(&msg),
         ),
         // A URL policy refusal of one command, not of the lease.
-        RemoteBrowserError::SchemeDenied(msg) => (
+        E::SchemeDenied(msg) => (
             StatusCode::FORBIDDEN,
-            format!(
-                "BROWSER_URL_SCHEME_DENIED: {}",
-                sanitize_public_string(&msg)
-            ),
+            Some("BROWSER_URL_SCHEME_DENIED"),
+            sanitize_public_string(&msg),
         ),
-        RemoteBrowserError::RateLimited(msg) => (
+        E::RateLimited(msg) => (
             StatusCode::TOO_MANY_REQUESTS,
-            format!("RATE_LIMITED: {}", sanitize_public_string(&msg)),
+            Some("RATE_LIMITED"),
+            sanitize_public_string(&msg),
         ),
         // A native dialog holds the page: the caller sets a dialog policy, then retries. The
-        // second segment is the dialog type, so a paired client can keep it without the text.
-        RemoteBrowserError::DialogBlocking { kind, message } => (
+        // first segment is the dialog type, so a paired client can keep it without the text.
+        E::DialogBlocking { kind, message } => (
             StatusCode::CONFLICT,
+            Some("BROWSER_DIALOG_BLOCKING"),
             format!(
-                "BROWSER_DIALOG_BLOCKING: {}: {}",
+                "{}: {}",
                 sanitize_public_string(&kind),
                 sanitize_public_string(&message)
             ),
         ),
         // An install can fix the first; this host cannot run headless tabs at all for the second.
-        RemoteBrowserError::EngineNotInstalled { installable } => (
+        E::EngineNotInstalled { installable } => (
             StatusCode::SERVICE_UNAVAILABLE,
+            Some("BROWSER_ENGINE_NOT_INSTALLED"),
             format!(
-                "BROWSER_ENGINE_NOT_INSTALLED: {}; {}",
-                RemoteBrowserError::EngineNotInstalled { installable },
+                "{}; {}",
+                E::EngineNotInstalled { installable },
                 if installable {
                     "install it with POST /api/v1/browser/engine/install"
                 } else {
@@ -8043,23 +8113,25 @@ fn browser_http_error(err: RemoteBrowserError) -> (StatusCode, String) {
                 }
             ),
         ),
-        RemoteBrowserError::EngineOffscreenUnsupported {
-            installed,
-            required,
-        } => (
+        unsupported @ E::EngineOffscreenUnsupported { .. } => (
             StatusCode::NOT_IMPLEMENTED,
-            format!(
-                "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED: {}",
-                RemoteBrowserError::EngineOffscreenUnsupported {
-                    installed,
-                    required
-                }
-            ),
+            Some("BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED"),
+            unsupported.to_string(),
         ),
         other => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            None,
             sanitize_public_string(&other.to_string()),
         ),
+    }
+}
+
+/// Maps a backend error onto a sanitized public `CODE: message` text response (R4-17), the
+/// form `ferryx-cli browser` and paired hosts read.
+fn browser_http_error(err: RemoteBrowserError) -> (StatusCode, String) {
+    match browser_error_parts(err) {
+        (status, Some(code), message) => (status, format!("{code}: {message}")),
+        (status, None, message) => (status, message),
     }
 }
 
@@ -8350,37 +8422,74 @@ struct OpenHeadlessTabBody {
     height: Option<u32>,
 }
 
+/// A headless browser route's refusal as the gateway's structured machine error envelope
+/// (`{error: {code, message, retryable, requestId, details}}`), never `CODE: message` text. An
+/// engine refusal's details say whether an install can fix it (`installable`) and which engine
+/// versions are involved (`installedVersion`, `requiredVersion`).
+fn headless_browser_refusal(err: RemoteBrowserError) -> Refusal {
+    let mut details = serde_json::Map::new();
+    match &err {
+        RemoteBrowserError::EngineNotInstalled { installable } => {
+            details.insert("installable".into(), serde_json::json!(installable));
+            details.insert("installedVersion".into(), serde_json::Value::Null);
+        }
+        RemoteBrowserError::EngineOffscreenUnsupported {
+            installed,
+            required,
+        } => {
+            details.insert("installable".into(), serde_json::json!(false));
+            details.insert("installedVersion".into(), serde_json::json!(installed));
+            details.insert("requiredVersion".into(), serde_json::json!(required));
+        }
+        _ => {}
+    }
+    let (status, code, message) = browser_error_parts(err);
+    let code = code.unwrap_or("BROWSER_EXECUTION_FAILED");
+    machine_error_with_details(status, code, &message, details).into()
+}
+
+/// A structured refusal of a headless browser route that is not a backend error.
+fn headless_route_refusal(status: StatusCode, code: &str, message: &str) -> Refusal {
+    machine_error_with_details(status, code, message, serde_json::Map::new()).into()
+}
+
 /// The daemon's headless browser, for a Control device: browser tabs are driven input.
 async fn headless_browser_for_control(
     state: &RemoteGatewayState,
     headers: &HeaderMap,
-) -> Result<Arc<super::headless_browser_backend::HeadlessBrowserBackend>, (StatusCode, String)> {
-    let device = authenticate_bearer_or_cookie(state, headers).await?;
+) -> Result<Arc<super::headless_browser_backend::HeadlessBrowserBackend>, Refusal> {
+    let device = authenticate_bearer_or_cookie(state, headers)
+        .await
+        .map_err(|(status, message)| headless_route_refusal(status, "UNAUTHORIZED", &message))?;
     if device.permission != DevicePermission::Control {
-        return Err((
+        return Err(headless_route_refusal(
             StatusCode::FORBIDDEN,
-            "BROWSER_FORBIDDEN: opening or installing a browser needs a Control device".to_string(),
+            "BROWSER_FORBIDDEN",
+            "opening or installing a browser needs a Control device",
         ));
     }
     state.headless_browser().ok_or_else(|| {
-        (
+        headless_route_refusal(
             StatusCode::SERVICE_UNAVAILABLE,
-            "BROWSER_UNAVAILABLE: this host serves no headless browser".to_string(),
+            "BROWSER_UNAVAILABLE",
+            "this host serves no headless browser",
         )
     })
 }
 
-/// Opens a headless tab in the shared scope; it keeps the host awake while it is open.
+/// Opens a headless tab, shared whatever scope the desktop publishes. A paired device's tab keeps
+/// the host awake while it is open; the lease is taken only once the tab has opened.
 async fn open_headless_browser_session(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
-    Json(body): Json<OpenHeadlessTabBody>,
-) -> Result<Response, (StatusCode, String)> {
+    body: Result<Json<OpenHeadlessTabBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Response, Refusal> {
     let headless = headless_browser_for_control(&state, &headers).await?;
-    let scope = derive_desktop_scope(&state).ok_or_else(|| {
-        (
-            StatusCode::CONFLICT,
-            "BROWSER_NO_ACTIVE_SCOPE: no workspace is shared by the desktop".to_string(),
+    let Json(body) = body.map_err(|rejection| {
+        headless_route_refusal(
+            StatusCode::BAD_REQUEST,
+            "BROWSER_INVALID_REQUEST",
+            &rejection.body_text(),
         )
     })?;
     let (default_width, default_height) = super::headless_browser_backend::DEFAULT_VIEWPORT;
@@ -8389,34 +8498,67 @@ async fn open_headless_browser_session(
         body.height.unwrap_or(default_height),
     );
     // Only a paired device's tab keeps the host awake; the loopback session is desktop use.
-    let awake = RequestCredential::of(&headers)
-        .is_some_and(|credential| credential.is_remote_device())
-        .then(|| state.activity_lease.attach());
+    let awake = request_is_remote_device(&headers).then_some(&state.activity_lease);
     let session = headless
-        .open_tab(&scope, &body.url, viewport, awake)
+        .open_tab(&body.url, viewport, awake)
         .await
-        .map_err(browser_http_error)?;
+        .map_err(headless_browser_refusal)?;
     Ok((StatusCode::CREATED, Json(sanitize_session_summary(session))).into_response())
 }
 
+/// Closes a headless tab. Only the id of a tab the headless browser opened is accepted: any other
+/// id, a desktop tab's included, is `BROWSER_NOT_FOUND`.
 async fn close_headless_browser_session(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     AxumPath(browser_id): AxumPath<String>,
-) -> Result<Response, (StatusCode, String)> {
+) -> Result<Response, Refusal> {
     let headless = headless_browser_for_control(&state, &headers).await?;
     headless
         .close_tab(&browser_id)
-        .map_err(browser_http_error)?;
+        .map_err(headless_browser_refusal)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// Installs the published browser engine, only when asked: opening a tab never downloads it.
-/// Progress and the outcome arrive on the events socket.
+/// The `browserEngineInstallFinished` payload of an install outcome.
+fn engine_install_finished_payload(
+    result: Result<(), crate::browser::engine_install::InstallError>,
+) -> serde_json::Value {
+    match result {
+        Ok(()) => serde_json::json!({ "ok": true }),
+        Err(error) => serde_json::json!({
+            "ok": false,
+            "code": "BROWSER_ENGINE_INSTALL_FAILED",
+            "message": error.to_string(),
+            "details": error,
+        }),
+    }
+}
+
+/// Where the engine install stands: `{ready, installing, lastInstall}`, where `lastInstall` is the
+/// last install's `browserEngineInstallFinished` payload or `null`. A client whose events socket
+/// dropped, or never carried the install events, reads the outcome here.
+async fn headless_browser_engine_status(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let headless = headless_browser_for_control(&state, &headers).await?;
+    let ready = headless.readiness().await.is_ok();
+    let status = headless.install_status();
+    Ok(Json(serde_json::json!({
+        "ready": ready,
+        "installing": status.installing,
+        "lastInstall": status.last.map(engine_install_finished_payload),
+    }))
+    .into_response())
+}
+
+/// Installs the published engine, only when asked: opening a tab never downloads it.
+/// Progress and the outcome arrive on the events socket, both the mirror's and the machine one.
 async fn install_headless_browser_engine(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
-) -> Result<Response, (StatusCode, String)> {
+) -> Result<Response, Refusal> {
     use super::headless_browser_backend::{
         ENGINE_INSTALL_FINISHED_EVENT, ENGINE_INSTALL_PROGRESS_EVENT,
     };
@@ -8428,29 +8570,23 @@ async fn install_headless_browser_engine(
             )
         }
         Err(RemoteBrowserError::EngineNotInstalled { installable: true }) => {}
-        Err(error) => return Err(browser_http_error(error)),
+        Err(error) => return Err(headless_browser_refusal(error)),
     }
     let progress_state = Arc::clone(&state);
     let finished_state = Arc::clone(&state);
     let started = headless.start_install(
         Box::new(move |received: u64, total: u64| {
-            progress_state.emit_desktop_event(
+            progress_state.emit_remote_event(
                 ENGINE_INSTALL_PROGRESS_EVENT,
                 serde_json::json!({ "receivedBytes": received, "totalBytes": total }),
             );
         }),
         Box::new(
             move |result: Result<(), crate::browser::engine_install::InstallError>| {
-                let payload = match result {
-                    Ok(()) => serde_json::json!({ "ok": true }),
-                    Err(error) => serde_json::json!({
-                        "ok": false,
-                        "code": "BROWSER_ENGINE_INSTALL_FAILED",
-                        "message": error.to_string(),
-                        "details": error,
-                    }),
-                };
-                finished_state.emit_desktop_event(ENGINE_INSTALL_FINISHED_EVENT, payload);
+                finished_state.emit_remote_event(
+                    ENGINE_INSTALL_FINISHED_EVENT,
+                    engine_install_finished_payload(result),
+                );
             },
         ),
     );
@@ -8460,9 +8596,10 @@ async fn install_headless_browser_engine(
             Json(serde_json::json!({ "installed": false, "started": true })),
         )
             .into_response()),
-        Err(error) => Err((
+        Err(error) => Err(headless_route_refusal(
             StatusCode::CONFLICT,
-            format!("BROWSER_ENGINE_INSTALL_BUSY: {error}"),
+            "BROWSER_ENGINE_INSTALL_BUSY",
+            &error.to_string(),
         )),
     }
 }
@@ -8585,6 +8722,7 @@ async fn ws_browser_handler(
                 GatewaySocketContext {
                     device,
                     state: auth_state,
+                    remote,
                 },
                 service_epoch,
                 backend,
@@ -8617,12 +8755,18 @@ async fn run_browser_ws_session(
     admission: Arc<AdmissionController>,
     mut revocation: tokio::sync::watch::Receiver<bool>,
 ) {
-    let GatewaySocketContext { device, state } = context;
+    let GatewaySocketContext {
+        device,
+        state,
+        remote,
+    } = context;
     let connection_id = format!("conn_{}", uuid::Uuid::new_v4());
     // The scope this socket was admitted under. A later desktop scope change
-    // invalidates the socket rather than silently re-targeting it (R4-4).
-    let admitted_scope = derive_desktop_scope(&state);
+    // invalidates the socket rather than silently re-targeting it (R4-4). A headless tab's
+    // scope is its own, so a desktop app attaching never cuts a phone off one.
+    let admitted_scope = browser_scope_of(&state, &browser_id);
     let state_scope_checker = Arc::clone(&state);
+    let scope_browser_id = browser_id.clone();
     let admitted_scope_val = admitted_scope.clone();
     let mut session = BrowserWsSession::new(
         connection_id,
@@ -8633,7 +8777,7 @@ async fn run_browser_ws_session(
     )
     .with_sharing_registry(admission.sharing_registry())
     .with_scope_validator(Arc::new(move || {
-        derive_desktop_scope(&state_scope_checker) == admitted_scope_val
+        browser_scope_of(&state_scope_checker, &scope_browser_id) == admitted_scope_val
     }));
 
     admission.ensure_connected_remote_service();
@@ -8716,7 +8860,7 @@ async fn run_browser_ws_session(
         if *revocation.borrow() {
             break;
         }
-        let current_scope = derive_desktop_scope(&state);
+        let current_scope = browser_scope_of(&state, &browser_id);
         if current_scope != admitted_scope {
             let revoked_epoch = session.mark_driver_revoked("desktop_scope_changed");
             let _ = server_msg_tx
@@ -8754,7 +8898,7 @@ async fn run_browser_ws_session(
                 }
             }
             _ = selection_rx.changed() => {
-                let current_scope = derive_desktop_scope(&state);
+                let current_scope = browser_scope_of(&state, &browser_id);
                 if current_scope != admitted_scope {
                     session.cancel_token.cancel();
                     session.abort_all_command_tasks();
@@ -8794,7 +8938,7 @@ async fn run_browser_ws_session(
                     None => std::future::pending().await,
                 }
             } => {
-                let current_scope = derive_desktop_scope(&state);
+                let current_scope = browser_scope_of(&state, &browser_id);
                 if current_scope != admitted_scope {
                     session.cancel_token.cancel();
                     session.abort_all_command_tasks();
@@ -8865,7 +9009,7 @@ async fn run_browser_ws_session(
             }
             ws_msg = ws_stream.next() => {
                 let Some(msg) = ws_msg else { break; };
-                let current_scope = derive_desktop_scope(&state);
+                let current_scope = browser_scope_of(&state, &browser_id);
                 if current_scope != admitted_scope {
                     session.cancel_token.cancel();
                     session.abort_all_command_tasks();
@@ -8880,13 +9024,13 @@ async fn run_browser_ws_session(
                 }
                 match msg {
                     Ok(Message::Text(text)) => {
-                        if browser_frame_is_client_input(&text) {
+                        if remote && browser_frame_is_client_input(&text) {
                             state.activity_lease.touch();
                         }
                         let cancel_token = session.cancel_token.clone();
                         let (scope_interrupted, dispatch_res) = tokio::select! {
                             _ = selection_rx.changed() => {
-                                let current_scope = derive_desktop_scope(&state);
+                                let current_scope = browser_scope_of(&state, &browser_id);
                                 (current_scope != admitted_scope, None)
                             }
                             _ = revocation.changed() => {
@@ -8920,7 +9064,7 @@ async fn run_browser_ws_session(
                         }
 
                         // R6-4: Post-await scope revalidation across all paths
-                        let current_scope = derive_desktop_scope(&state);
+                        let current_scope = browser_scope_of(&state, &browser_id);
                         if current_scope != admitted_scope {
                             session.cancel_token.cancel();
                             session.abort_all_command_tasks();
@@ -14476,6 +14620,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             "/api/v1/browser/sessions/{browserId}",
             delete(close_headless_browser_session),
         )
+        .route("/api/v1/browser/engine", get(headless_browser_engine_status))
         .route(
             "/api/v1/browser/engine/install",
             post(install_headless_browser_engine),
@@ -14629,14 +14774,15 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
 /// Response header carrying the replacement bearer token after a transparent rotation.
 pub const ROTATED_TOKEN_HEADER: &str = "x-ferryx-rotated-token";
 
-/// The routes a client calls when it (re)connects; only these rotate a token near its expiry.
 /// Whether a remote device's request is the user acting, which extends the awake lease.
 ///
 /// Reads (GET, HEAD, OPTIONS) never count: the phone polls chat history and prompts every few
 /// seconds and refreshes capabilities on its own, so counting them would keep the host awake for
-/// as long as the app stays open. Writes count, except the ones the client sends by itself: the
+/// as long as the app stays open. Writes count, except the ones a client sends by itself: the
 /// reconnect socket ticket, push registration and the panel-presence heartbeat, device log
-/// uploads and read acknowledgements. Open sockets are counted by their attach and their input.
+/// uploads, read acknowledgements, and the supervisor traffic machines exchange on their own (a
+/// new lease holder's fence, a standby's observation reports and its reads of the holder's
+/// supervisor). Open sockets are counted by their attach and their input.
 fn is_user_activity(method: &axum::http::Method, path: &str) -> bool {
     use axum::http::Method;
     let writes = matches!(
@@ -14647,12 +14793,49 @@ fn is_user_activity(method: &axum::http::Method, path: &str) -> bool {
         || path.starts_with("/api/v1/push/")
         || path.starts_with("/api/push/")
         || path == super::device_logs::DEVICE_LOGS_PATH
-        || path.ends_with("/acknowledge-outcome");
+        || path.ends_with("/acknowledge-outcome")
+        || is_automatic_supervisor_route(path);
     writes && !automatic
 }
 
+/// The supervisor POSTs a machine sends without its user (`paired_host::client::Operation`): a
+/// new lease holder raising its fence (`SupervisorFence`), a standby's observation reports
+/// (`SupervisorObserve`, from `hub_runtime::lease`) and its reads of the holder's supervisor
+/// (`SupervisorRead`, from `hub_runtime::holder_forward`).
+fn is_automatic_supervisor_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/v1/supervisor/fence"
+            | "/api/v1/supervisor/observe"
+            | "/api/v1/supervisor/peer/read"
+    )
+}
+
+/// The routes a client calls when it (re)connects; only these rotate a token near its expiry.
 fn is_reconnect_route(path: &str) -> bool {
     matches!(path, "/api/v1/capabilities" | "/api/v1/socket-ticket")
+}
+
+#[cfg(test)]
+mod user_activity_tests {
+    use super::is_user_activity;
+    use axum::http::Method;
+
+    #[test]
+    fn supervisor_traffic_a_machine_sends_by_itself_is_not_user_activity() {
+        for path in [
+            "/api/v1/supervisor/fence",
+            "/api/v1/supervisor/observe",
+            "/api/v1/supervisor/peer/read",
+        ] {
+            assert!(!is_user_activity(&Method::POST, path), "{path}");
+        }
+        // The user's own supervisor requests still keep the host awake.
+        for path in ["/api/v1/supervisor/request", "/api/v1/supervisor/peer/converse"] {
+            assert!(is_user_activity(&Method::POST, path), "{path}");
+        }
+        assert!(!is_user_activity(&Method::GET, "/api/v1/supervisor"));
+    }
 }
 
 /// A request the gateway middleware authenticated by the loopback browser session cookie, with

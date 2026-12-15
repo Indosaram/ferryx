@@ -3821,6 +3821,8 @@ pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
             | ("POST", ["browser", "sessions"])
             | ("DELETE", ["browser", "sessions", _])
             | ("POST", ["browser", "engine", "install"])
+            // ... and reads how that install stands, for a phone whose events socket missed it.
+            | ("GET", ["browser", "engine"])
             | ("POST", ["workspace", "select" | "selection"])
             // Paired desktop machine reads/uploads. Paste-upload and file-write chunks are
             // 32 KiB raw, which stays under the 64 KiB forwarded-body bound once base64 + JSON wrapped.
@@ -7298,6 +7300,7 @@ mod tests {
         assert!(allowed_http_route(&Method::POST, "browser/engine/install"));
         assert!(!allowed_http_route(&Method::GET, "browser/engine/install"));
         assert!(!allowed_http_route(&Method::POST, "browser/engine"));
+        assert!(allowed_http_route(&Method::GET, "browser/engine"));
         assert!(!allowed_http_route(
             &Method::POST,
             "browser/engine/install/extra"

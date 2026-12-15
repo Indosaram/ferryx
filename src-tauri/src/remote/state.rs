@@ -1397,6 +1397,15 @@ impl RemoteGatewayState {
         self,
         headless: Arc<crate::remote::headless_browser_backend::HeadlessBrowserBackend>,
     ) -> Self {
+        self.set_headless_browser(headless);
+        self
+    }
+
+    /// [`Self::with_headless_browser`] on a gateway already shared.
+    pub fn set_headless_browser(
+        &self,
+        headless: Arc<crate::remote::headless_browser_backend::HeadlessBrowserBackend>,
+    ) {
         let desktop = self.browser_backend();
         self.set_browser_backend(Arc::new(
             crate::remote::headless_browser_backend::DaemonBrowserBackend::new(
@@ -1405,7 +1414,6 @@ impl RemoteGatewayState {
             ),
         ));
         *self.headless_browser.write() = Some(headless);
-        self
     }
 
     pub fn headless_browser(
@@ -2407,6 +2415,17 @@ impl RemoteGatewayState {
 
     pub fn emit_event(&self, event_json: String) {
         let _ = self.event_tx.send(event_json);
+    }
+
+    /// An event for every remote client: the desktop sink and the legacy mirror's `event_tx`
+    /// (`{event, payload}`), and the machine event domain (`{type, payload}`) that Machine-scope
+    /// sockets read, which never see `event_tx` (an account phone over the relay is one).
+    pub fn emit_remote_event(&self, event: &str, payload: serde_json::Value) {
+        if let Some(services) = &self.machine_services {
+            let machine_events = &services.workspaces.machine_events;
+            machine_events.publish(event, None, None, payload.clone());
+        }
+        self.emit_desktop_event(event, payload);
     }
 
     fn emit_active_selection_changed(&self, payload: serde_json::Value) {
