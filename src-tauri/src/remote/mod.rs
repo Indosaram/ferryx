@@ -57,6 +57,7 @@ pub(crate) mod theme_api;
 pub(crate) mod vault_sync_api;
 pub mod workspace_api;
 pub mod workspace_catalog;
+pub(crate) mod worktree_file_read;
 
 pub use auth::*;
 pub use backend::*;
@@ -120,6 +121,10 @@ mod machine_grid_tests;
 #[cfg(test)]
 #[path = "holder_label_http_tests.rs"]
 mod holder_label_http_tests;
+
+#[cfg(test)]
+#[path = "worktree_file_read_tests.rs"]
+mod worktree_file_read_tests;
 
 #[cfg(test)]
 #[path = "machine_grant_admission_tests.rs"]
