@@ -155,9 +155,11 @@ describe("RemoteFileViewerSheet", () => {
     const line = await screen.findByText("a");
     // The gesture is installed by an effect; let React finish the commit before swiping.
     await act(async () => {});
-    line.dispatchEvent(pointer("pointerdown", 10));
-    for (let x = 30; x <= 150; x += 20) line.dispatchEvent(pointer("pointermove", x));
-    line.dispatchEvent(pointer("pointerup", 150));
+    act(() => {
+      line.dispatchEvent(pointer("pointerdown", 10));
+      for (let x = 30; x <= 150; x += 20) line.dispatchEvent(pointer("pointermove", x));
+      line.dispatchEvent(pointer("pointerup", 150));
+    });
     expect(screen.getByTestId("harness-open")).toHaveTextContent("closed");
   });
 
@@ -167,9 +169,11 @@ describe("RemoteFileViewerSheet", () => {
     const line = await screen.findByText("a");
     // The gesture is installed by an effect; let React finish the commit before swiping.
     await act(async () => {});
-    line.dispatchEvent(pointer("pointerdown", 10));
-    for (let x = 30; x <= 150; x += 20) line.dispatchEvent(pointer("pointermove", x));
-    line.dispatchEvent(pointer("pointerup", 150));
+    act(() => {
+      line.dispatchEvent(pointer("pointerdown", 10));
+      for (let x = 30; x <= 150; x += 20) line.dispatchEvent(pointer("pointermove", x));
+      line.dispatchEvent(pointer("pointerup", 150));
+    });
     expect(screen.getByTestId("harness-open")).toHaveTextContent("open");
   });
 
