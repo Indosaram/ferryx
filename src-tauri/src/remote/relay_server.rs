@@ -2423,19 +2423,9 @@ impl RelayState {
     }
 
     /// Reserve the relay's HTTP half before notifying the daemon, so even an
-    /// immediate data connection hands its socket directly to this request.
-    async fn open_session_channel(
-        &self,
-        machine: &str,
-        expected_generation: Option<u64>,
-    ) -> Result<(WebSocket, SessionGuard), StatusCode> {
-        self.open_session_channel_at(machine, expected_generation)
-            .await
-            .map(|(socket, guard, _)| (socket, guard))
-    }
-
-    /// Like [`Self::open_session_channel`], also returning the control generation
-    /// the channel was issued under so it can be pooled against that fence.
+    /// immediate data connection hands its socket directly to this request. Also returns
+    /// the control generation the channel was issued under so it can be pooled against that
+    /// fence.
     async fn open_session_channel_at(
         &self,
         machine: &str,
@@ -7413,14 +7403,14 @@ mod tests {
             }
             let mut waiting = Vec::new();
             for _ in 0..MAX_PENDING_SESSIONS_PER_MACHINE {
-                let mut request = Box::pin(state.open_session_channel("load", Some(generation)));
+                let mut request = Box::pin(state.open_session_channel_at("load", Some(generation)));
                 tokio::select! {
                     result = &mut request => panic!("unexpected completion: {:?}", result.err()),
                     notice = timeout(Duration::from_secs(5), notices.recv()) => { notice.unwrap().unwrap(); }
                 }
                 waiting.push(request);
             }
-            assert_eq!(state.open_session_channel("load", Some(generation)).await.err(), Some(StatusCode::SERVICE_UNAVAILABLE));
+            assert_eq!(state.open_session_channel_at("load", Some(generation)).await.err(), Some(StatusCode::SERVICE_UNAVAILABLE));
             drop(waiting);
             assert!(state.inner.pending_sessions.lock().is_empty());
             state.unregister_control_channel("load", generation);
@@ -9779,7 +9769,7 @@ mod tests {
         // A claim carrying a superseded generation must be refused outright.
         assert_eq!(
             state
-                .open_session_channel(machine, Some(4))
+                .open_session_channel_at(machine, Some(4))
                 .await
                 .err(),
             Some(StatusCode::GONE),
@@ -9792,7 +9782,7 @@ mod tests {
         ));
         assert!(state.inner.pending_sessions.lock().is_empty());
         // Observe the exact dispatch boundary, then cancel the pending request.
-        let mut dispatch = Box::pin(state.open_session_channel(machine, Some(5)));
+        let mut dispatch = Box::pin(state.open_session_channel_at(machine, Some(5)));
         let notice = tokio::select! {
             result = &mut dispatch => panic!("dispatch returned before its data half: {:?}", result.err()),
             notice = timeout(Duration::from_secs(5), rx.recv()) => notice.unwrap().unwrap(),
