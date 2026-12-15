@@ -576,8 +576,15 @@ async fn cli_ssh_grant_line_joins_the_desk_grant_parser_for_enrolled_and_empty_e
             enrollment_epoch: grant.enrollment_epoch,
         };
         assert_eq!(attach.enrollment_epoch, epoch);
-        assert!(attach.is_valid_ssh_grant(), "epoch {epoch:?} is a valid SSH attach");
-        assert_eq!(attach.is_valid(), !epoch.is_empty(), "relay/account stay strict");
+        assert!(
+            attach.is_valid_ssh_grant(),
+            "epoch {epoch:?} is a valid SSH attach"
+        );
+        assert_eq!(
+            attach.is_valid(),
+            !epoch.is_empty(),
+            "relay/account stay strict"
+        );
 
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("data");
@@ -598,7 +605,10 @@ async fn cli_ssh_grant_line_joins_the_desk_grant_parser_for_enrolled_and_empty_e
         let reloaded = crate::paired_host::inventory::Inventory::open_test_loopback(&data)
             .expect("the paired row reloads");
         assert_eq!(
-            reloaded.paired_machine_epochs().get(&machine_id).map(String::as_str),
+            reloaded
+                .paired_machine_epochs()
+                .get(&machine_id)
+                .map(String::as_str),
             Some(epoch)
         );
         let rows = reloaded.list();

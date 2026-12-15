@@ -1314,12 +1314,8 @@ impl PairedHostService {
                 if store.generation_snapshot()?.get(&host_id).copied() != expected_generation {
                     return Err(InventoryError::StaleGeneration);
                 }
-                let paired = store.pair_ssh_attached(
-                    &pairing,
-                    Some(device_id),
-                    attach,
-                    ssh_host_id,
-                )?;
+                let paired =
+                    store.pair_ssh_attached(&pairing, Some(device_id), attach, ssh_host_id)?;
                 store.read_verified(&paired.host_id, paired.generation)
             })
             .await?;
