@@ -20,8 +20,7 @@ pub const MAX_EVIDENCE_REF_CHARS: usize = 512;
 /// How long a closed entry keeps a matching new finding from being raised again.
 pub const CLOSED_LIKE_DAYS: i64 = 30;
 /// The first line of every [`render_block`].
-pub const BLOCK_HEADER: &str =
-    "Notes, not facts: the live section of this message overrides them.";
+pub const BLOCK_HEADER: &str = "Notes, not facts: the live section of this message overrides them.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -33,7 +32,13 @@ pub enum Kind {
 }
 
 impl Kind {
-    const ALL: [Kind; 5] = [Kind::Goal, Kind::Decision, Kind::Blocker, Kind::Risk, Kind::Note];
+    const ALL: [Kind; 5] = [
+        Kind::Goal,
+        Kind::Decision,
+        Kind::Blocker,
+        Kind::Risk,
+        Kind::Note,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -362,7 +367,9 @@ fn validate(entry: &NewEntry<'_>, origin: Origin) -> Result<Valid, SupervisorErr
     }
     let text = entry.text.trim();
     if text.is_empty() {
-        return Err(SupervisorError::Invalid("record text is required".to_string()));
+        return Err(SupervisorError::Invalid(
+            "record text is required".to_string(),
+        ));
     }
     if text.chars().count() > MAX_TEXT_CHARS {
         return Err(SupervisorError::Invalid(format!(
@@ -370,7 +377,9 @@ fn validate(entry: &NewEntry<'_>, origin: Origin) -> Result<Valid, SupervisorErr
         )));
     }
     if text.chars().any(|c| c.is_control() && c != '\n') {
-        return Err(SupervisorError::Invalid("record text has control characters".to_string()));
+        return Err(SupervisorError::Invalid(
+            "record text has control characters".to_string(),
+        ));
     }
     if entry.evidence.len() > MAX_EVIDENCE_REFS {
         return Err(SupervisorError::Invalid(format!(
@@ -532,7 +541,10 @@ fn entry_from(row: EntryRow) -> Result<Entry, SupervisorError> {
         observed_at: parse_stamp(id, &observed_at)?,
         follow_up_at: follow_up_at.map(|at| parse_stamp(id, &at)).transpose()?,
         closed_at: closed_at.map(|at| parse_stamp(id, &at)).transpose()?,
-        close_reason: close_reason.as_deref().map(CloseReason::parse).transpose()?,
+        close_reason: close_reason
+            .as_deref()
+            .map(CloseReason::parse)
+            .transpose()?,
         superseded_by,
     })
 }
@@ -575,8 +587,12 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let identity = ensure_identity(&pool, "desktop:owner").await.unwrap();
         let sid = identity.supervisor_id;
-        let x = create_project(&pool, &sid, "x", "github.com/example/x").await.unwrap();
-        let y = create_project(&pool, &sid, "y", "github.com/example/y").await.unwrap();
+        let x = create_project(&pool, &sid, "x", "github.com/example/x")
+            .await
+            .unwrap();
+        let y = create_project(&pool, &sid, "y", "github.com/example/y")
+            .await
+            .unwrap();
         Fixture {
             pool,
             x: x.project_id,
@@ -612,7 +628,9 @@ mod tests {
     }
 
     async fn closed_like(f: &Fixture, kind: Kind, text: &str, key: Option<&str>) -> bool {
-        is_closed_like(&f.pool, &f.x, kind, text, key, day(3)).await.unwrap()
+        is_closed_like(&f.pool, &f.x, kind, text, key, day(3))
+            .await
+            .unwrap()
     }
 
     fn unknown_kind(error: SupervisorError) -> &'static str {
@@ -633,9 +651,15 @@ mod tests {
     async fn a_closed_entry_leaves_the_open_block() {
         let f = fixture().await;
         let pr = vec!["pr:ex/x#12".to_string()];
-        let done = f.add(entry(&f.x, "goal", "Ship the record", &[]), day(1)).await;
-        let open = f.add(entry(&f.x, "risk", "CI on\nPR 12  red", &pr), day(2)).await;
-        close(&f.pool, &f.x, done, CloseReason::Done, day(3)).await.unwrap();
+        let done = f
+            .add(entry(&f.x, "goal", "Ship the record", &[]), day(1))
+            .await;
+        let open = f
+            .add(entry(&f.x, "risk", "CI on\nPR 12  red", &pr), day(2))
+            .await;
+        close(&f.pool, &f.x, done, CloseReason::Done, day(3))
+            .await
+            .unwrap();
 
         let block = render_block(&f.pool, &f.x).await.unwrap();
         let line = format!("R{open} [risk|observed|2026-12-02] CI on PR 12 red (pr:ex/x#12)");
@@ -664,7 +688,9 @@ mod tests {
             source: "guessed",
             ..entry(&f.x, "note", "A note", &[])
         };
-        let error = add(&f.pool, &guessed, Origin::Hub, day(1)).await.unwrap_err();
+        let error = add(&f.pool, &guessed, Origin::Hub, day(1))
+            .await
+            .unwrap_err();
         assert_eq!(unknown_kind(error), "record source");
 
         let owner = NewEntry {
@@ -675,7 +701,9 @@ mod tests {
         assert!(matches!(error, SupervisorError::Invalid(_)), "{error:?}");
         assert_eq!(rows(&f.pool).await, 0);
 
-        let id = add(&f.pool, &owner, Origin::OwnerAuthored, day(1)).await.unwrap();
+        let id = add(&f.pool, &owner, Origin::OwnerAuthored, day(1))
+            .await
+            .unwrap();
         let open = open_entries(&f.pool, &f.x).await.unwrap();
         assert_eq!((open[0].id, open[0].source), (id, Source::Owner));
     }
@@ -684,7 +712,9 @@ mod tests {
     async fn invalid_text_evidence_or_project_writes_nothing() {
         let f = fixture().await;
         let long = "a".repeat(MAX_TEXT_CHARS + 1);
-        let many: Vec<String> = (0..=MAX_EVIDENCE_REFS).map(|n| format!("goal:{n}")).collect();
+        let many: Vec<String> = (0..=MAX_EVIDENCE_REFS)
+            .map(|n| format!("goal:{n}"))
+            .collect();
         let blank = vec!["  ".to_string()];
         for bad in [
             entry(&f.x, "note", "   ", &[]),
@@ -705,9 +735,13 @@ mod tests {
     #[tokio::test]
     async fn supersede_closes_the_old_entry_and_links_the_replacement() {
         let f = fixture().await;
-        let old = f.add(entry(&f.x, "decision", "Use plan A", &[]), day(1)).await;
+        let old = f
+            .add(entry(&f.x, "decision", "Use plan A", &[]), day(1))
+            .await;
         let plan_b = entry(&f.x, "decision", "Use plan B", &[]);
-        let new = supersede(&f.pool, old, &plan_b, Origin::Hub, day(2)).await.unwrap();
+        let new = supersede(&f.pool, old, &plan_b, Origin::Hub, day(2))
+            .await
+            .unwrap();
 
         let open = open_entries(&f.pool, &f.x).await.unwrap();
         assert_eq!(open.iter().map(|e| e.id).collect::<Vec<_>>(), [new]);
@@ -720,10 +754,14 @@ mod tests {
 
         let before = rows(&f.pool).await;
         let plan_c = entry(&f.x, "decision", "Use plan C", &[]);
-        let again = supersede(&f.pool, old, &plan_c, Origin::Hub, day(3)).await.unwrap_err();
+        let again = supersede(&f.pool, old, &plan_c, Origin::Hub, day(3))
+            .await
+            .unwrap_err();
         assert!(matches!(again, SupervisorError::Invalid(_)), "{again:?}");
         let elsewhere = entry(&f.y, "decision", "Use plan C", &[]);
-        let error = supersede(&f.pool, new, &elsewhere, Origin::Hub, day(3)).await.unwrap_err();
+        let error = supersede(&f.pool, new, &elsewhere, Origin::Hub, day(3))
+            .await
+            .unwrap_err();
         assert_eq!(not_found(error), "record entry");
         assert_eq!(rows(&f.pool).await, before);
     }
@@ -731,15 +769,25 @@ mod tests {
     #[tokio::test]
     async fn closing_twice_another_projects_entry_or_as_superseded_is_refused() {
         let f = fixture().await;
-        let id = f.add(entry(&f.x, "blocker", "Waiting on keys", &[]), day(1)).await;
-        let error = close(&f.pool, &f.y, id, CloseReason::Done, day(2)).await.unwrap_err();
+        let id = f
+            .add(entry(&f.x, "blocker", "Waiting on keys", &[]), day(1))
+            .await;
+        let error = close(&f.pool, &f.y, id, CloseReason::Done, day(2))
+            .await
+            .unwrap_err();
         assert_eq!(not_found(error), "record entry");
-        let error = close(&f.pool, &f.x, id, CloseReason::Superseded, day(2)).await.unwrap_err();
+        let error = close(&f.pool, &f.x, id, CloseReason::Superseded, day(2))
+            .await
+            .unwrap_err();
         assert!(matches!(error, SupervisorError::Invalid(_)), "{error:?}");
         assert_eq!(open_entries(&f.pool, &f.x).await.unwrap().len(), 1);
 
-        close(&f.pool, &f.x, id, CloseReason::Declined, day(2)).await.unwrap();
-        let error = close(&f.pool, &f.x, id, CloseReason::Done, day(3)).await.unwrap_err();
+        close(&f.pool, &f.x, id, CloseReason::Declined, day(2))
+            .await
+            .unwrap();
+        let error = close(&f.pool, &f.x, id, CloseReason::Done, day(3))
+            .await
+            .unwrap_err();
         assert!(matches!(error, SupervisorError::Invalid(_)), "{error:?}");
         let closed = recently_closed(&f.pool, &f.x, 7, day(3)).await.unwrap();
         assert_eq!(closed[0].close_reason, Some(CloseReason::Declined));
@@ -768,10 +816,14 @@ mod tests {
     async fn a_reworded_finding_on_the_same_evidence_counts_as_closed() {
         let f = fixture().await;
         let refs = vec!["PR:Example/X#0012".to_string(), "goal:abc".to_string()];
-        let id = f.add(entry(&f.x, "blocker", "PR 12 fails CI.", &refs), day(1)).await;
+        let id = f
+            .add(entry(&f.x, "blocker", "PR 12 fails CI.", &refs), day(1))
+            .await;
         let open = open_entries(&f.pool, &f.x).await.unwrap();
         assert_eq!(open[0].evidence_key.as_deref(), Some("pr:example/x#12"));
-        close(&f.pool, &f.x, id, CloseReason::Done, day(2)).await.unwrap();
+        close(&f.pool, &f.x, id, CloseReason::Done, day(2))
+            .await
+            .unwrap();
 
         let pr12 = evidence_key("pr:example/x#12");
         let key = pr12.as_deref();
@@ -790,8 +842,12 @@ mod tests {
     async fn a_closed_entry_stops_counting_after_thirty_days() {
         let f = fixture().await;
         let goal = vec!["goal:G1".to_string()];
-        let id = f.add(entry(&f.x, "risk", "Disk is filling", &goal), day(1)).await;
-        close(&f.pool, &f.x, id, CloseReason::Done, day(2)).await.unwrap();
+        let id = f
+            .add(entry(&f.x, "risk", "Disk is filling", &goal), day(1))
+            .await;
+        close(&f.pool, &f.x, id, CloseReason::Done, day(2))
+            .await
+            .unwrap();
         let g1 = evidence_key("goal:g1");
         let key = g1.as_deref();
 
