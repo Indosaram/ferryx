@@ -344,19 +344,37 @@ async fn only_a_project_question_arms_the_next_answer() {
     assert_eq!(asked_project(&pool).await, None);
 }
 
+/// One owner message of the app conversation, for the todo 21 tests.
+fn t21_turn(request_id: &str, text: &str) -> AppTurnGuard {
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    AppTurnGuard::begin(runtime.turns(), request_id, text)
+}
+
+fn t21_tools(pool: &SqlitePool) -> AppWorkTools {
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    AppWorkTools::new(pool.clone(), runtime)
+}
+
+/// The model's submit in the turn of `request_id` answering `text`.
+async fn t21_submit(tools: &AppWorkTools, request_id: &str, text: &str) -> Value {
+    let turn = t21_turn(request_id, text);
+    tools
+        .handle(app(Some(turn.token()), submit()))
+        .await
+        .unwrap()
+}
+
 /// Todo 21: a reply to the project question with a typo of exactly one project's name
 /// (`feryx`) answers it; the owner named it, so the reply does not announce a choice.
 #[tokio::test]
 async fn a_typo_of_one_project_name_answers_the_question() {
     let pool = many_project_pool().await;
     let projects = projects(&pool).await;
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
-    let asked = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-t21-1", "고쳐줘");
-    let outcome = tools.handle(app(Some(asked.token()), submit())).await.unwrap();
+    let tools = t21_tools(&pool);
+    let outcome = t21_submit(&tools, "req-t21-1", "고쳐줘").await;
     assert_eq!(outcome["missing"], "project");
 
-    let answer = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-t21-2", "feryx");
-    let admitted = tools.handle(app(Some(answer.token()), submit())).await.unwrap();
+    let admitted = t21_submit(&tools, "req-t21-2", "feryx").await;
     assert_eq!(admitted["outcome"], "admitted", "{admitted}");
     let (project_id, _) = goal_target(&pool).await;
     assert_eq!(project_id, project_id_of(&projects, "ferryx"));
@@ -370,15 +388,13 @@ async fn a_typo_of_one_project_name_answers_the_question() {
 async fn an_option_number_answers_the_question_with_that_option() {
     let pool = many_project_pool().await;
     let projects = projects(&pool).await;
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
-    let asked = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-t21-3", "고쳐줘");
-    let outcome = tools.handle(app(Some(asked.token()), submit())).await.unwrap();
+    let tools = t21_tools(&pool);
+    let outcome = t21_submit(&tools, "req-t21-3", "고쳐줘").await;
     assert_eq!(outcome["missing"], "project");
     let detail = outcome["detail"].as_str().unwrap();
     assert!(detail.contains("2. other"), "{detail}");
 
-    let answer = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-t21-4", "2");
-    let admitted = tools.handle(app(Some(answer.token()), submit())).await.unwrap();
+    let admitted = t21_submit(&tools, "req-t21-4", "2").await;
     assert_eq!(admitted["outcome"], "admitted", "{admitted}");
     let (project_id, _) = goal_target(&pool).await;
     assert_eq!(project_id, project_id_of(&projects, "other"));
@@ -395,16 +411,17 @@ async fn an_option_number_answers_the_question_with_that_option() {
 #[tokio::test]
 async fn an_ambiguous_reply_is_asked_again_with_numbered_options() {
     let pool = many_project_pool().await;
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
-    let asked = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-t21-5", "고쳐줘");
-    tools.handle(app(Some(asked.token()), submit())).await.unwrap();
+    let tools = t21_tools(&pool);
+    t21_submit(&tools, "req-t21-5", "고쳐줘").await;
 
-    let answer = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-t21-6", "ferryx pane");
-    let outcome = tools.handle(app(Some(answer.token()), submit())).await.unwrap();
+    let outcome = t21_submit(&tools, "req-t21-6", "ferryx pane").await;
     assert_eq!(outcome["outcome"], "needs_choice", "{outcome}");
     assert_eq!(outcome["missing"], "project");
     let detail = outcome["detail"].as_str().unwrap();
-    assert!(detail.contains("1. ferryx") && detail.contains("2. pane"), "{detail}");
+    assert!(
+        detail.contains("1. ferryx") && detail.contains("2. pane"),
+        "{detail}"
+    );
     assert_eq!(goals(&pool).await, 0);
 }
 
@@ -414,17 +431,18 @@ async fn an_ambiguous_reply_is_asked_again_with_numbered_options() {
 async fn a_pending_answer_containing_one_name_is_inferred_and_announced() {
     let pool = many_project_pool().await;
     let projects = projects(&pool).await;
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
-    let asked = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-t21-7", "고쳐줘");
-    tools.handle(app(Some(asked.token()), submit())).await.unwrap();
+    let tools = t21_tools(&pool);
+    t21_submit(&tools, "req-t21-7", "고쳐줘").await;
 
-    let answer = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-t21-8", "ferryxhub");
-    let admitted = tools.handle(app(Some(answer.token()), submit())).await.unwrap();
+    let admitted = t21_submit(&tools, "req-t21-8", "ferryxhub").await;
     assert_eq!(admitted["outcome"], "admitted", "{admitted}");
     let (project_id, _) = goal_target(&pool).await;
     assert_eq!(project_id, project_id_of(&projects, "ferryx"));
     let acknowledgment = admitted["acknowledgment"].as_str().unwrap();
-    assert!(acknowledgment.starts_with("프로젝트: ferryx로 진행\n"), "{acknowledgment}");
+    assert!(
+        acknowledgment.starts_with("프로젝트: ferryx로 진행\n"),
+        "{acknowledgment}"
+    );
 }
 
 /// Todo 21: a thread whose lane belongs to a goal names that goal's project, without asking;
@@ -433,20 +451,16 @@ async fn a_pending_answer_containing_one_name_is_inferred_and_announced() {
 async fn a_thread_bound_to_a_lane_names_its_project() {
     let pool = many_project_pool().await;
     let projects = projects(&pool).await;
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
-    let first = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-t21-9", "fix the pane README");
-    tools.handle(app(Some(first.token()), submit())).await.unwrap();
+    let tools = t21_tools(&pool);
+    t21_submit(&tools, "req-t21-9", "fix the pane README").await;
     let lane_key: String = sqlx::query_scalar("SELECT lane_key FROM supervisor_goals")
         .fetch_one(&pool)
         .await
         .unwrap();
-    crate::lanes::threads::remember_thread_ref(
-        &pool,
-        &lane_key,
-        &crate::lanes::threads::thread_ref("D1", "1700.000001"),
-    )
-    .await
-    .unwrap();
+    let thread = crate::lanes::threads::thread_ref("D1", "1700.000001");
+    crate::lanes::threads::remember_thread_ref(&pool, &lane_key, &thread)
+        .await
+        .unwrap();
     let supervisor_id = crate::supervisor::identity_of(&pool, OWNER)
         .await
         .unwrap()
@@ -468,7 +482,9 @@ async fn a_thread_bound_to_a_lane_names_its_project() {
         thread: Some(("D1", "1800.000001")),
         ..TurnContext::default()
     };
-    let unbound = resolve_project(&pool, &supervisor_id, "고쳐줘", "", &other).await.unwrap();
+    let unbound = resolve_project(&pool, &supervisor_id, "고쳐줘", "", &other)
+        .await
+        .unwrap();
     assert_eq!(unbound, None);
 }
 
@@ -478,27 +494,28 @@ async fn a_thread_bound_to_a_lane_names_its_project() {
 #[tokio::test]
 async fn the_only_project_is_announced_and_confirmed_before_a_destructive_request() {
     let pool = owner_pool().await;
-    let tools = AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
-    let plain = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-t21-10", WORK);
-    let admitted = tools.handle(app(Some(plain.token()), submit())).await.unwrap();
+    let tools = t21_tools(&pool);
+    let admitted = t21_submit(&tools, "req-t21-10", WORK).await;
     let acknowledgment = admitted["acknowledgment"].as_str().unwrap();
-    assert!(acknowledgment.starts_with("프로젝트: ferryx로 진행\n"), "{acknowledgment}");
+    assert!(
+        acknowledgment.starts_with("프로젝트: ferryx로 진행\n"),
+        "{acknowledgment}"
+    );
     assert_eq!(goals(&pool).await, 1);
 
-    let risky = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-t21-11", "npm publish 해줘");
-    let outcome = tools.handle(app(Some(risky.token()), submit())).await.unwrap();
+    let outcome = t21_submit(&tools, "req-t21-11", "npm publish 해줘").await;
     assert_eq!(outcome["outcome"], "needs_choice", "{outcome}");
     assert_eq!(outcome["missing"], "project");
     let detail = outcome["detail"].as_str().unwrap();
-    assert!(detail.contains("publish") && detail.contains("1. ferryx"), "{detail}");
-    assert_eq!(goals(&pool).await, 1, "nothing ran before the confirmation");
-
-    let confirm = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-t21-12", "1");
-    let confirmed = tools.handle(app(Some(confirm.token()), submit())).await.unwrap();
     assert!(
-        matches!(confirmed["outcome"].as_str(), Some("admitted" | "awaiting_owner")),
-        "{confirmed}"
+        detail.contains("publish") && detail.contains("1. ferryx"),
+        "{detail}"
     );
+    assert_eq!(goals(&pool).await, 1, "nothing ran before confirming");
+
+    let confirmed = t21_submit(&tools, "req-t21-12", "1").await;
+    let state = confirmed["outcome"].as_str().unwrap_or_default();
+    assert!(["admitted", "awaiting_owner"].contains(&state), "{state}");
     assert_eq!(goals(&pool).await, 2);
 }
 

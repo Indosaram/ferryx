@@ -388,7 +388,9 @@ impl WorkToolHandler for AppWorkTools {
                         if let (true, Ok(admitted), Some(project_id)) =
                             (inferred, outcome.as_mut(), work.project_id.as_deref())
                         {
-                            if let Err(error) = announce_inferred(&self.pool, project_id, admitted).await {
+                            if let Err(error) =
+                                announce_inferred(&self.pool, project_id, admitted).await
+                            {
                                 tracing::warn!(%error, "the inferred project was not named in the reply");
                             }
                         }

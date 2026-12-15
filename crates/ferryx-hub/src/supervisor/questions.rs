@@ -308,7 +308,9 @@ pub async fn answer_question(
         })
         .or_else(|| {
             // A typo of exactly one option's name (`feryx` for `ferryx`); several are refused.
-            let mut close = options.iter().filter(|option| names_closely(answer, &option.name));
+            let mut close = options
+                .iter()
+                .filter(|option| names_closely(answer, &option.name));
             match (close.next(), close.next()) {
                 (Some(only), None) => Some(only),
                 _ => None,

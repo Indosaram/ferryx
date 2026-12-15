@@ -84,7 +84,9 @@ async fn named_or_inferred(
     title: &str,
     turn: &TurnContext<'_>,
 ) -> Result<Option<(String, bool)>, AdmissionError> {
-    if let Some(project_id) = project_of_names_or_disk(pool, supervisor_id, owner_text, title).await? {
+    if let Some(project_id) =
+        project_of_names_or_disk(pool, supervisor_id, owner_text, title).await?
+    {
         return Ok(Some((project_id, false)));
     }
     if let Some(project_id) = project_of_thread(pool, supervisor_id, turn.thread).await? {
@@ -276,12 +278,15 @@ pub(crate) fn inferred_needs_confirmation(
     owner_text: &str,
     work: &SubmitWork,
 ) -> Option<&'static str> {
-    let declared = work.operations.iter().find_map(|operation| match operation {
-        OperationClass::Publish => Some("publish"),
-        OperationClass::Spend => Some("payment"),
-        OperationClass::Destructive => Some("destructive"),
-        _ => None,
-    });
+    let declared = work
+        .operations
+        .iter()
+        .find_map(|operation| match operation {
+            OperationClass::Publish => Some("publish"),
+            OperationClass::Spend => Some("payment"),
+            OperationClass::Destructive => Some("destructive"),
+            _ => None,
+        });
     declared.or_else(|| {
         let text = format!("{owner_text}\n{}", proposal_text(work));
         crate::security::destructive_or_external(None, &text)

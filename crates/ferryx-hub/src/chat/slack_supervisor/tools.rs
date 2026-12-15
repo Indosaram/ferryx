@@ -142,8 +142,18 @@ impl WorkToolHandler for SlackWorkTools {
                     } else {
                         // The open project question this message may answer, and the thread
                         // whose goals may name the project.
-                        let channel_id = request.scope.channel_key.split(':').nth(3).unwrap_or_default();
-                        let thread_id = request.scope.channel_key.split(':').nth(4).unwrap_or_default();
+                        let channel_id = request
+                            .scope
+                            .channel_key
+                            .split(':')
+                            .nth(3)
+                            .unwrap_or_default();
+                        let thread_id = request
+                            .scope
+                            .channel_key
+                            .split(':')
+                            .nth(4)
+                            .unwrap_or_default();
                         let question_id = crate::supervisor::app_work::open_project_question(
                             &self.pool,
                             &actor.principal,
@@ -152,7 +162,9 @@ impl WorkToolHandler for SlackWorkTools {
                             None,
                         )
                         .await
-                        .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
+                        .map_err(|error| {
+                            WorkToolRejection::new(error.code(), &error.to_string())
+                        })?;
                         let context = crate::supervisor::app_work::TurnContext {
                             mentions: &[],
                             sessions: self.sessions.as_deref(),
@@ -182,7 +194,10 @@ impl WorkToolHandler for SlackWorkTools {
                     work.cwd = crate::supervisor::app_work::validate_cwd_hint(&self.pool, project_id, &cwd).await;
                 }
                 let confirm = if inferred {
-                    crate::supervisor::app_work::inferred_needs_confirmation(&actor.source_body, &work)
+                    crate::supervisor::app_work::inferred_needs_confirmation(
+                        &actor.source_body,
+                        &work,
+                    )
                 } else {
                     None
                 };
@@ -192,7 +207,8 @@ impl WorkToolHandler for SlackWorkTools {
                     (Some(why), Some(project_id)) => {
                         work.project_id = None;
                         work.host_id = None;
-                        crate::supervisor::app_work::confirm_inferred(&self.pool, &project_id, why).await
+                        crate::supervisor::app_work::confirm_inferred(&self.pool, &project_id, why)
+                            .await
                     }
                     _ => {
                         let mut admitted = admission::handle_message(
@@ -206,8 +222,10 @@ impl WorkToolHandler for SlackWorkTools {
                         if let (true, Ok(outcome), Some(project_id)) =
                             (inferred, admitted.as_mut(), work.project_id.as_deref())
                         {
-                            if let Err(error) =
-                                crate::supervisor::app_work::announce_inferred(&self.pool, project_id, outcome).await
+                            if let Err(error) = crate::supervisor::app_work::announce_inferred(
+                                &self.pool, project_id, outcome,
+                            )
+                            .await
                             {
                                 tracing::warn!(%error, "the inferred project was not named in the reply");
                             }
