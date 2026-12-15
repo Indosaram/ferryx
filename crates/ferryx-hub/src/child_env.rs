@@ -62,20 +62,43 @@ pub fn child_path() -> &'static OsStr {
 
 /// `tokio::process::Command` for `program` with the hub child PATH and the hub env file
 /// entries the daemon does not set ([`crate::hub_env::child_env`]). A bare program name is
-/// looked up in that PATH (std searches the PATH set on the command, not the daemon's).
+/// looked up in that PATH ([`spawn_program`]), not the daemon's.
 pub fn command(program: impl AsRef<OsStr>) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(program);
+    let path = spawn_path();
+    let mut command = tokio::process::Command::new(spawn_program(program.as_ref(), &path));
     command.envs(crate::hub_env::child_env());
-    command.env("PATH", spawn_path());
+    command.env("PATH", &path);
     command
 }
 
 /// Blocking variant of [`command`].
 pub fn std_command(program: impl AsRef<OsStr>) -> Command {
-    let mut command = Command::new(program);
+    let path = spawn_path();
+    let mut command = Command::new(spawn_program(program.as_ref(), &path));
     command.envs(crate::hub_env::child_env());
-    command.env("PATH", spawn_path());
+    command.env("PATH", &path);
     command
+}
+
+/// The program a hub child runs: on unix a bare name is resolved on `path` here instead of by the
+/// child. std spawns with `posix_spawn` only when the program needs no PATH search under a
+/// changed PATH; a command that sets PATH and names a bare program falls back to `fork` +
+/// `execvp`. On macOS that `fork` of the multi-threaded daemon runs libSystem's atfork child
+/// handlers, and on 2026-12-15 one faulted in `xpc_atfork_child`, std's SIGSEGV handler faulted
+/// again with the signal masked, and the child spun forever without exec while holding every
+/// daemon listener (the remote gateway, hub HTTP and the daemon lock). A name found nowhere on
+/// `path` stays bare, so the spawn still fails with `NotFound`.
+fn spawn_program(program: &OsStr, path: &OsStr) -> OsString {
+    if cfg!(unix) {
+        if let Some(resolved) = program
+            .to_str()
+            .filter(|name| !name.contains('/'))
+            .and_then(|name| which_in(name, path))
+        {
+            return resolved.into_os_string();
+        }
+    }
+    program.to_owned()
 }
 
 #[cfg(test)]
@@ -529,5 +552,27 @@ mod tests {
         command.env("PATH", &path);
         let output = command.output().await.unwrap();
         assert_eq!(output.stdout, b"ok");
+    }
+
+    #[test]
+    fn a_bare_program_is_resolved_on_the_child_path_before_the_spawn() {
+        let dir = TempDir::new();
+        let tool = script(dir.path(), "ferryx-spawn-probe", "exit 0");
+        let path = std::env::join_paths([Path::new("/nonexistent"), dir.path()]).unwrap();
+        // Resolved here, so std can `posix_spawn` instead of forking the daemon to search PATH.
+        assert_eq!(
+            spawn_program(OsStr::new("ferryx-spawn-probe"), &path),
+            tool.into_os_string()
+        );
+        // A name found nowhere stays bare and still fails the spawn with `NotFound`.
+        assert_eq!(
+            spawn_program(OsStr::new("ferryx-spawn-missing"), &path),
+            OsString::from("ferryx-spawn-missing")
+        );
+        // A program given as a path is run as given.
+        assert_eq!(
+            spawn_program(OsStr::new("./ferryx-spawn-probe"), &path),
+            OsString::from("./ferryx-spawn-probe")
+        );
     }
 }
