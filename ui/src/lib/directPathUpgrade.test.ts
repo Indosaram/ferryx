@@ -1,4 +1,22 @@
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import * as attachTunnelModule from "../remote/attachTunnel";
+import type { TunnelResponse, TunnelTransport, TunnelWebSocket } from "../remote/attachTunnel";
+import {
+  createAccountConnection,
+  ROUTE_SWITCH_CLOSE_CODE,
+  ROUTE_SWITCH_CLOSE_REASON,
+  type AccountConnection,
+  type AccountMachineView,
+} from "../remote/accountSession";
+import { createNoisePrimitives } from "../remote/noisePrimitives";
+import { remoteFetch } from "../remote/relayE2E";
+import { RemoteTerminal } from "../remote/RemoteTerminal";
+import { WEBRTC_OFFER_PATH } from "../remote/webrtcCarrier";
+import { FakeDirectHost, fakePeerFactory, httpJson, type FakePeerConnection } from "../remote/__fixtures__/fakeDirectHost";
+import { REMOTE_DIRECT_PATH_STORAGE_KEY } from "./storageKeys";
 
 import {
   availableTransports,
@@ -16,6 +34,10 @@ import {
   type EndpointRefreshVisibility,
   type ProbeRoute,
   type PublishedOriginRecord,
+  DIRECT_RELAY_STANDBY_MS,
+  DIRECT_RETRY_INITIAL_MS,
+  type DirectLink,
+  type DirectRouteStats,
 } from "./directPathUpgrade";
 
 const LAN: CandidateEndpoint = {
@@ -637,5 +659,378 @@ describe("createEndpointRefreshController", () => {
 
     const denied = vi.fn(async () => ({ status: 401, body: "" }));
     await expect(fetchCapabilitiesPublishedOrigins(denied, new AbortController().signal)).rejects.toThrow("CAPABILITIES_UNAVAILABLE");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// WebRTC direct upgrade
+// ---------------------------------------------------------------------------------------------
+
+const RELAY_URL = "https://relay.example.test";
+const MACHINE_ID = "machine-direct";
+const DIRECT_SESSION_ID = "fxw1|0d7f5c2a-6f3e-4a51-8d2b-9c1e4f7a3b20";
+const STUN = ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"];
+/** A new host's capabilities, as `/api/v1/capabilities` serves them with WebRTC on. */
+const NEW_HOST_CAPABILITIES = {
+  machineId: MACHINE_ID,
+  publishedOrigins: [{ kind: "lan", origin: "http://192.168.1.20:8080", observedAt: 1 }],
+  directOfferV2: true,
+  directNatClass: "endpoint_independent",
+  directWebRtcV1: true,
+  stunServers: STUN,
+};
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+function jsonBody(status: number, body: unknown): TunnelResponse {
+  return { status, headers: { "content-type": "application/json" }, body: new TextEncoder().encode(JSON.stringify(body)) };
+}
+
+function decodeJson(response: TunnelResponse): unknown {
+  return JSON.parse(new TextDecoder().decode(response.body));
+}
+
+interface RecordedRequest {
+  path: string;
+  headers: Record<string, string>;
+  body: unknown;
+}
+
+function fakeRelay(capabilities: unknown, sessionId = DIRECT_SESSION_ID) {
+  const requests: RecordedRequest[] = [];
+  const transport: TunnelTransport = {
+    fetchLike: vi.fn(async (path: string, init?: attachTunnelModule.FetchLikeInit) => {
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : null;
+      requests.push({ path, headers: init?.headers ?? {}, body });
+      if (path === "/api/v1/capabilities") return jsonBody(200, capabilities);
+      if (path === WEBRTC_OFFER_PATH) return jsonBody(200, { sdp: "v=0\r\ns=fake-answer\r\n", sessionId });
+      return jsonBody(200, { route: "relay" });
+    }),
+    openWebSocket: vi.fn(),
+    close: vi.fn(),
+    isClosed: false,
+  };
+  return { transport, requests, paths: () => requests.map((request) => request.path) };
+}
+
+function routeReaches(conn: AccountConnection, route: DirectRouteStats["route"]): Promise<DirectRouteStats> {
+  return new Promise((resolve) => {
+    const current = conn.routeStats();
+    if (current?.route === route) {
+      resolve(current);
+      return;
+    }
+    const unsubscribe = conn.subscribeRoute((stats) => {
+      if (stats.route !== route) return;
+      unsubscribe();
+      resolve(stats);
+    });
+  });
+}
+
+async function directFixture(options: { capabilities?: unknown } = {}) {
+  const primitives = createNoisePrimitives();
+  const hostKeys = await primitives.generateEphemeralKey();
+  const deviceKeys = await primitives.generateEphemeralKey();
+  const machine: AccountMachineView = {
+    machineRecordId: "rec-direct",
+    machineId: MACHINE_ID,
+    displayName: "Desk",
+    publicKey: "pub",
+    attachPublicKey: toBase64(hostKeys.publicKey),
+    relayOrigin: RELAY_URL,
+    platform: "linux",
+    online: true,
+    enrollmentEpoch: "5",
+    lastSeenAt: 0,
+  };
+  // One host session per offer, as the host issues a fresh session for each.
+  const hosts: FakeDirectHost[] = [];
+  const peers: FakePeerConnection[] = [];
+  const relay = fakeRelay(options.capabilities ?? NEW_HOST_CAPABILITIES);
+  const httpClose = vi.fn();
+  const conn = createAccountConnection({
+    relayUrl: RELAY_URL,
+    accountSessionToken: "account-token",
+    machine,
+    deviceToken: "device-token",
+    httpTransport: relay.transport,
+    httpClose,
+    attachKey: { publicKey: toBase64(deviceKeys.publicKey), privateKey: toBase64(deviceKeys.privateKey) },
+    directPath: {
+      createPeerConnection: fakePeerFactory((peer) => {
+        peers.push(peer);
+        peer.onAnswer = () => {
+          const host = new FakeDirectHost({
+            machineId: MACHINE_ID,
+            enrollmentEpoch: "5",
+            sessionId: DIRECT_SESSION_ID,
+            keys: hostKeys,
+            respond: (request) => httpJson(200, { route: "direct", line: request.split("\r\n")[0] }),
+          });
+          hosts.push(host);
+          host.attach(peer.channel!);
+          queueMicrotask(() => peer.channel!.open());
+        };
+      }),
+    },
+  });
+  return { conn, hosts, peers, relay, httpClose, deviceKeys };
+}
+
+describe("WebRTC direct upgrade", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    localStorage.removeItem(REMOTE_DIRECT_PATH_STORAGE_KEY);
+  });
+
+  it("upgrade switches new requests to direct after attach", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const { conn, hosts, peers, relay, httpClose, deviceKeys } = await directFixture();
+    const host = () => hosts[0];
+
+    const direct = await routeReaches(conn, "direct");
+    expect(direct).toMatchObject({ machineId: MACHINE_ID, reason: null, attempts: 1, successes: 1 });
+    expect(window.__ferryxRouteStats).toMatchObject({ route: "direct", machineId: MACHINE_ID });
+
+    // Signalling rode the relay tunnel with the device bearer and the host's STUN servers.
+    expect(relay.paths()).toEqual(["/api/v1/capabilities", WEBRTC_OFFER_PATH]);
+    const offer = relay.requests[1];
+    expect(offer.headers.Authorization).toBe("Bearer device-token");
+    expect(Object.keys(offer.body as object).sort()).toEqual(["sdp", "sessionNonce"]);
+    expect(peers[0].configuration.iceServers).toEqual([{ urls: STUN }]);
+    expect(peers[0].channel).toMatchObject({ label: "ferryx", ordered: true });
+    // The DataChannel attach proved this device's key against the pinned machine key.
+    expect(host().initiatorKey).toEqual(deviceKeys.publicKey);
+    expect(host().muxed).toBe(true);
+
+    const response = await conn.transport.fetchLike("/api/v1/health", { headers: { Authorization: "Bearer device-token" } });
+    expect(decodeJson(response)).toEqual({ route: "direct", line: "GET /api/v1/health HTTP/1.1" });
+    expect(relay.paths()).not.toContain("/api/v1/health");
+
+    // The relay tunnel is a hot standby for 60 s, then closes.
+    await vi.advanceTimersByTimeAsync(DIRECT_RELAY_STANDBY_MS - 1);
+    expect(httpClose).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(httpClose).toHaveBeenCalledTimes(1);
+    expect(conn.isClosed).toBe(false);
+    conn.close();
+  });
+
+  it("ice failure falls back to relay within 3s using fake timers", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const { conn, peers, relay, httpClose } = await directFixture();
+    await routeReaches(conn, "direct");
+
+    const failedAt = Date.now();
+    const fellBack = routeReaches(conn, "relay");
+    peers[0].setIceState("failed");
+    await vi.advanceTimersByTimeAsync(3000);
+    const relayed = await fellBack;
+    expect(relayed.changedAtMs - failedAt).toBeLessThanOrEqual(3000);
+    expect(relayed).toMatchObject({ reason: "ice_failed", failures: { ice_failed: 1 } });
+    expect(conn.routeStats()?.nextRetryAtMs).toBe(relayed.changedAtMs + DIRECT_RETRY_INITIAL_MS);
+    expect(peers[0].closed).toBe(true);
+
+    // The standby relay was still open, so new requests go straight back to it.
+    const response = await conn.transport.fetchLike("/api/v1/health");
+    expect(decodeJson(response)).toEqual({ route: "relay" });
+    expect(relay.paths()).toContain("/api/v1/health");
+    expect(httpClose).not.toHaveBeenCalled();
+
+    // The direct path is retried after the backoff, on the same relay tunnel.
+    await vi.advanceTimersByTimeAsync(DIRECT_RETRY_INITIAL_MS);
+    await routeReaches(conn, "direct");
+    expect(peers).toHaveLength(2);
+    expect(conn.routeStats()).toMatchObject({ attempts: 2, successes: 2 });
+    conn.close();
+  });
+
+  it("no offer when capability absent", async () => {
+    const legacy: Record<string, unknown> = { ...NEW_HOST_CAPABILITIES };
+    delete legacy.directWebRtcV1;
+    delete legacy.stunServers;
+    const { conn, peers, relay } = await directFixture({ capabilities: legacy });
+    await vi.waitFor(() => expect(conn.routeStats()?.reason).toBe("unsupported"));
+    expect(relay.paths()).toEqual(["/api/v1/capabilities"]);
+    expect(peers).toHaveLength(0);
+    expect(conn.routeStats()?.route).toBe("relay");
+    conn.close();
+  });
+
+  it("setting off disables upgrade", async () => {
+    localStorage.setItem(REMOTE_DIRECT_PATH_STORAGE_KEY, "0");
+    const { conn, peers, relay } = await directFixture();
+    expect(conn.routeStats()).toMatchObject({ route: "relay", reason: "disabled" });
+    expect(relay.paths()).toEqual([]);
+    expect(peers).toHaveLength(0);
+
+    // Turning it back on upgrades the live connection; turning it off again drops to the relay.
+    localStorage.removeItem(REMOTE_DIRECT_PATH_STORAGE_KEY);
+    conn.refreshDirectPath();
+    await routeReaches(conn, "direct");
+    localStorage.setItem(REMOTE_DIRECT_PATH_STORAGE_KEY, "0");
+    conn.refreshDirectPath();
+    expect(conn.routeStats()).toMatchObject({ route: "relay", reason: "disabled" });
+    expect(peers[0].closed).toBe(true);
+    conn.close();
+  });
+
+  it("no offer for PIN-paired client", async () => {
+    // A PIN-paired client talks plaintext to the host; even a host advertising WebRTC never
+    // gets an offer from it, and no peer connection is created.
+    const PeerConnection = vi.fn();
+    vi.stubGlobal("RTCPeerConnection", PeerConnection);
+    const fetched: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      fetched.push(String(input));
+      return new Response(JSON.stringify(NEW_HOST_CAPABILITIES), { status: 200, headers: { "content-type": "application/json" } });
+    }));
+    const base = "http://192.168.1.20:8080";
+    const response = await remoteFetch(base, "/api/v1/capabilities", { headers: { Authorization: "Bearer pin-token" } });
+    expect(await response.json()).toMatchObject({ directWebRtcV1: true });
+    await remoteFetch(base, "/api/v1/sessions", { headers: { Authorization: "Bearer pin-token" } });
+    expect(fetched.every((url) => !url.includes(WEBRTC_OFFER_PATH))).toBe(true);
+    expect(PeerConnection).not.toHaveBeenCalled();
+  });
+
+  it("legacy capabilities parser ignores directWebRtcV1 and stunServers", async () => {
+    // The released parser reads a new host's capabilities and the attach proceeds as before.
+    const origins = await fetchCapabilitiesPublishedOrigins(
+      async () => ({ status: 200, body: JSON.stringify(NEW_HOST_CAPABILITIES) }),
+      new AbortController().signal,
+    );
+    expect(origins).toEqual([{ kind: "lan", origin: "http://192.168.1.20:8080", observedAt: 1 }]);
+  });
+});
+
+describe("terminal reconnect across a route switch", () => {
+  const RELAY_ORIGIN = "https://relay.example.test";
+
+  class FakeSocket {
+    readyState = 0;
+    readonly closes: [number | undefined, string | undefined][] = [];
+    binaryType = "arraybuffer";
+    onopen: ((event?: unknown) => void) | null = null;
+    onmessage: ((event: { data: unknown }) => void) | null = null;
+    onerror: ((event?: unknown) => void) | null = null;
+    onclose: ((event?: unknown) => void) | null = null;
+    send = vi.fn();
+    close(code?: number, reason?: string) {
+      this.closes.push([code, reason]);
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.onclose?.({ code: code ?? 1000, reason: reason ?? "", wasClean: true });
+    }
+  }
+
+  type WriteFrame = { type: "remoteWrite"; generation: string; data: string; inputSeq?: number };
+
+  function writes(ws: FakeSocket): WriteFrame[] {
+    return ws.send.mock.calls
+      .map(([data]) => (typeof data === "string" ? JSON.parse(data) : null))
+      .filter((frame): frame is WriteFrame => frame?.type === "remoteWrite");
+  }
+
+  function attach(ws: FakeSocket, generation: string) {
+    act(() => {
+      ws.readyState = 1;
+      ws.onopen?.();
+      ws.onmessage?.({ data: JSON.stringify({ type: "remoteStatus", state: "connected", generation, capabilities: ["inputAckV1"], ptyIncarnation: "inc-1", inputEpoch: 1 }) });
+      ws.onmessage?.({ data: JSON.stringify({ type: "grid", cols: 80, rows: 20, cursor: { x: 0, y: 0, visible: false, blinking: false, wideTail: false, visualStyle: "block" }, lines: [] }) });
+    });
+  }
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("terminal sockets reconnect with last seq on switch", async () => {
+    vi.useFakeTimers();
+    // The relay path: one allocated session and one tunnel per socket.
+    let sessions = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ sessionId: `sess-${++sessions}` }), { status: 200 })));
+    const relaySockets: { path: string; socket: FakeSocket }[] = [];
+    vi.spyOn(attachTunnelModule, "openAccountTunnel").mockImplementation(async () => ({
+      transport: {
+        fetchLike: vi.fn(),
+        openWebSocket: vi.fn(async (path: string) => {
+          const socket = new FakeSocket();
+          relaySockets.push({ path, socket });
+          return socket as unknown as TunnelWebSocket;
+        }),
+        close: vi.fn(),
+      },
+      close: vi.fn(),
+    }));
+
+    const directSockets: { path: string; headers?: Record<string, string>; socket: FakeSocket }[] = [];
+    let openLink!: (link: DirectLink) => void;
+    const link: DirectLink = {
+      transport: fakeRelay(null).transport,
+      openWebSocket: vi.fn(async (path: string, headers?: Record<string, string>) => {
+        const socket = new FakeSocket();
+        directSockets.push({ path, headers, socket });
+        return socket as unknown as TunnelWebSocket;
+      }),
+      closed: new Promise<string>(() => {}),
+      close: vi.fn(),
+    };
+    const conn = createAccountConnection({
+      relayUrl: RELAY_ORIGIN,
+      accountSessionToken: "account-token",
+      machine: {
+        machineRecordId: "rec", machineId: MACHINE_ID, displayName: "Desk", publicKey: "pub",
+        attachPublicKey: "attach-pub", relayOrigin: RELAY_ORIGIN, platform: "linux", online: true,
+        enrollmentEpoch: "1", lastSeenAt: 0,
+      },
+      deviceToken: "device-token",
+      httpTransport: fakeRelay(NEW_HOST_CAPABILITIES).transport,
+      httpClose: vi.fn(),
+      attachKey: { publicKey: "device-pub", privateKey: "device-priv" },
+      directPath: { openDirect: () => new Promise<DirectLink>((resolve) => { openLink = resolve; }) },
+    });
+
+    render(createElement(RemoteTerminal, {
+      sessionId: "seq",
+      token: "unused",
+      createWebSocket: (path: string) => conn.openWebSocket(path),
+    }));
+    await act(async () => {
+      await vi.waitFor(() => expect(relaySockets).toHaveLength(1));
+    });
+    const relayed = relaySockets[0];
+    attach(relayed.socket, "g1");
+    fireEvent.keyDown(screen.getByTestId("remote-terminal-grid"), { key: "a" });
+    const sent = writes(relayed.socket);
+    expect(sent).toMatchObject([{ data: "a", inputSeq: 1 }]);
+
+    // The direct path authenticates: the relayed terminal socket is closed for a redial...
+    await act(async () => {
+      openLink(link);
+      await vi.waitFor(() => expect(relayed.socket.closes).toEqual([[ROUTE_SWITCH_CLOSE_CODE, ROUTE_SWITCH_CLOSE_REASON]]));
+    });
+    // ...and the terminal's own backoff redial reaches the direct path with the same socket path.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+      await vi.waitFor(() => expect(directSockets).toHaveLength(1));
+    });
+    expect(directSockets[0].path).toBe(relayed.path);
+    expect(directSockets[0].headers).toEqual({ Authorization: "Bearer device-token" });
+
+    // The unacknowledged input replays on the direct socket with its original sequence number.
+    attach(directSockets[0].socket, "g2");
+    expect(writes(directSockets[0].socket)).toEqual(sent.map((frame) => ({ ...frame, generation: "g2" })));
+    expect(relaySockets).toHaveLength(1);
+    conn.close();
   });
 });
