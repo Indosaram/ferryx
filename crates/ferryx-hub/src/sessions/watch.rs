@@ -560,11 +560,17 @@ mod tests {
         done.last_assistant =
             "ULTRAWORK MODE ENABLED!\n\nAsk: x - wanted: y.\nFor you: tests pass.\nNow: none.\nNext: none.".into();
         let notices = session_notices(&done, Some(true));
-        let completion = notices.iter().find(|notice| notice.kind == "completion").unwrap();
+        let completion = notices
+            .iter()
+            .find(|notice| notice.kind == "completion")
+            .unwrap();
         assert!(completion.text.ends_with("\n↳ tests pass."), "{}", completion.text);
         done.last_assistant = "I read this as a check.\n[SILENT]".into();
         let notices = session_notices(&done, Some(true));
-        let completion = notices.iter().find(|notice| notice.kind == "completion").unwrap();
+        let completion = notices
+            .iter()
+            .find(|notice| notice.kind == "completion")
+            .unwrap();
         assert!(!completion.text.contains('↳'), "{}", completion.text);
     }
 

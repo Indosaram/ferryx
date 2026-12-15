@@ -3236,7 +3236,11 @@ mod lifecycle_tests {
         .unwrap();
         assert_eq!(reply.as_deref(), Some("배포했어요."));
         // Scaffolding only: nothing is posted, the same as a silence token.
-        let silent = final_reply(&outcome("I read this as a check.\nNow: wait.\nNext: report.", 2, 0));
+        let silent = final_reply(&outcome(
+            "I read this as a check.\nNow: wait.\nNext: report.",
+            2,
+            0,
+        ));
         assert_eq!(silent.unwrap(), None);
         let plain = "Next week the invoice is due.";
         assert_eq!(final_reply(&outcome(plain, 0, 0)).unwrap().as_deref(), Some(plain));

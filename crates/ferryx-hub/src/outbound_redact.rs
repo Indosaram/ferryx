@@ -362,8 +362,11 @@ pub fn redact_slack_body(method: &str, body: &mut Value) {
 }
 
 /// Line openings that are agent mode banners or routing preambles, never part of an answer.
-const SCAFFOLD_LINE_PREFIXES: [&str; 3] =
-    ["ULTRAWORK MODE ENABLED", "ULW-PLAN MODE ENABLED", "I read this as "];
+const SCAFFOLD_LINE_PREFIXES: [&str; 3] = [
+    "ULTRAWORK MODE ENABLED",
+    "ULW-PLAN MODE ENABLED",
+    "I read this as ",
+];
 /// `<thinking>` / `<analysis>` blocks; an unclosed one runs to the end of the text.
 static SCAFFOLD_BLOCKS: LazyLock<Regex> = LazyLock::new(|| {
     regex(r"(?is)<\s*(?:thinking|analysis)\b[^>]*>.*?(?:<\s*/\s*(?:thinking|analysis)\s*>|$)")
@@ -407,7 +410,9 @@ fn strip_scaffold_paragraph(paragraph: &str) -> String {
         .split('\n')
         .filter(|line| {
             let line = line.trim_start();
-            !SCAFFOLD_LINE_PREFIXES.iter().any(|prefix| line.starts_with(prefix))
+            !SCAFFOLD_LINE_PREFIXES
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
         })
         .collect();
     let block_start = lines.iter().position(|line| {

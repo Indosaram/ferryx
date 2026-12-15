@@ -642,7 +642,9 @@ pub fn is_leak(body: &str) -> bool {
     let body = body.trim();
     let opening = body.to_lowercase().replace('\u{2019}', "'");
     if TOOL_NAMES.iter().any(|name| body.contains(name))
-        || NARRATION_OPENINGS.iter().any(|marker| opening.starts_with(marker))
+        || NARRATION_OPENINGS
+            .iter()
+            .any(|marker| opening.starts_with(marker))
         || stack_trace().is_match(body)
         || raw_log_prefix().is_match(body)
         || [&KOREAN_NARRATION, &ENGLISH_NARRATION]
