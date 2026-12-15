@@ -74,10 +74,15 @@ const PAYMENT_SETTLED: &[&str] = &[
     "completed",
     "processed",
 ];
+/// Words that turn a settled word back into a problem ("not received", "could not be processed").
+const NEGATIONS: &[&str] = &["not", "never", "failed", "declined", "unable", "cannot", "unpaid"];
+/// Korean pieces that negate a settled word ("되지 않았습니다", "못", "실패", "미납").
+const KOREAN_NEGATIONS: &[&str] = &["않", "못", "실패", "거절", "미납"];
 
 /// Whether `text` names a deadline today or money about to leave, read word by word so that
 /// "오늘날", "오늘의 추천", "무기한", "마감되었습니다", "결제 완료" and "payment received" do not
-/// count. No model is asked.
+/// count, while a negated settled word ("결제되지 않았습니다", "not received") still does.
+/// No model is asked.
 fn names_deadline_or_payment(text: &str) -> bool {
     let lower = text.to_lowercase();
     let words: Vec<&str> = lower
@@ -85,6 +90,15 @@ fn names_deadline_or_payment(text: &str) -> bool {
         .filter(|word| !word.is_empty())
         .collect();
     let is_settled = |word: &str| SETTLED_ENDINGS.iter().any(|done| word.starts_with(done));
+    // "couldn't" splits into "couldn" and "t".
+    let negated_at = |at: usize| {
+        let word = words[at];
+        NEGATIONS.contains(&word)
+            || (word.ends_with('n') && words.get(at + 1) == Some(&"t"))
+            || word == "안"
+            || KOREAN_NEGATIONS.iter().any(|piece| word.contains(piece))
+    };
+    let negated = |from: usize, to: usize| (from..to.min(words.len())).any(&negated_at);
     words.iter().enumerate().any(|(at, word)| {
         let next = words.get(at + 1).copied().unwrap_or_default();
         if let Some(ending) = word.strip_prefix("오늘") {
@@ -98,19 +112,34 @@ fn names_deadline_or_payment(text: &str) -> bool {
             }
         }
         for stem in ["마감", "결제", "송금"] {
-            if let Some((_, ending)) = word.split_once(stem) {
-                if !is_settled(ending) && !is_settled(next) {
+            if let Some((before, ending)) = word.split_once(stem) {
+                let settled = is_settled(ending) || is_settled(next);
+                if !settled || before.ends_with('미') || negated(at, at + 3) {
                     return true;
                 }
             }
         }
+        if let Some(ending) = word.strip_prefix("돈") {
+            let leaves = ["나가", "나간", "나갑", "나갈"];
+            if ["", "이", "은", "도"].contains(&ending)
+                && leaves.iter().any(|verb| next.starts_with(verb))
+            {
+                return true;
+            }
+        }
         match *word {
-            "돈" => next.starts_with("나가") || next.starts_with("나간"),
             "overdue" => true,
             "due" => next == "today",
             "payment" | "payments" => {
-                let mut around = words[at.saturating_sub(4)..].iter().take(8);
-                !around.any(|word| PAYMENT_SETTLED.contains(word) || word.starts_with("thank"))
+                let from = at.saturating_sub(4);
+                let before = &words[from..at];
+                // A request to "complete" a payment comes before it; a receipt says so after.
+                let receipt = before
+                    .iter()
+                    .any(|word| *word != "complete" && PAYMENT_SETTLED.contains(word))
+                    || words[at + 1..].iter().take(4).any(|word| PAYMENT_SETTLED.contains(word))
+                    || before.iter().any(|word| word.starts_with("thank"));
+                !receipt || negated(from, at + 5)
             }
             _ => false,
         }
@@ -1841,6 +1870,16 @@ mod urgent {
             "Payment failed",
             "payment due today",
             "The report is due today",
+            "Your payment could not be processed",
+            "We have not received your payment",
+            "Please complete your payment by Friday",
+            "Your payment couldn't be processed",
+            "결제되지 않았습니다",
+            "결제가 완료되지 않았습니다",
+            "송금이 완료되지 않았습니다",
+            "결제가 안 되었습니다",
+            "돈 나갑니다",
+            "돈이 나가요",
         ];
         let not_urgent = [
             "오늘날의 기술 동향",
