@@ -2390,12 +2390,12 @@ pub(crate) async fn note_run_health(
     // new cause. It is confirmed on a later run than the one that opened the problem.
     // A job with no next run (a one-shot, or one past its retry limit) is never observed again,
     // so its failure is confirmed now.
-    let last =
-        sqlx::query_scalar::<_, bool>("SELECT next_run_at IS NULL FROM scheduled_jobs WHERE id = ?")
-            .bind(job_id)
-            .fetch_optional(pool)
-            .await?
-            .unwrap_or(false);
+    const NO_NEXT_RUN: &str = "SELECT next_run_at IS NULL FROM scheduled_jobs WHERE id = ?";
+    let last = sqlx::query_scalar::<_, bool>(NO_NEXT_RUN)
+        .bind(job_id)
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or(false);
     let notice =
         crate::outages::observe_final(pool, job_id, &signature, true, last, Utc::now()).await?;
     if notice.is_some() {
