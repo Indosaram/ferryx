@@ -8388,8 +8388,12 @@ async fn open_headless_browser_session(
         body.width.unwrap_or(default_width),
         body.height.unwrap_or(default_height),
     );
+    // Only a paired device's tab keeps the host awake; the loopback session is desktop use.
+    let awake = RequestCredential::of(&headers)
+        .is_some_and(|credential| credential.is_remote_device())
+        .then(|| state.activity_lease.attach());
     let session = headless
-        .open_tab(&scope, &body.url, viewport, state.activity_lease.attach())
+        .open_tab(&scope, &body.url, viewport, awake)
         .await
         .map_err(browser_http_error)?;
     Ok((StatusCode::CREATED, Json(sanitize_session_summary(session))).into_response())
@@ -13113,9 +13117,26 @@ static WEB_LOGIN_SERVICE: std::sync::OnceLock<Arc<super::web_login::WebLoginServ
 
 /// The web login service whose tickets and cookies this process's gateway honours, once the
 /// gateway has loaded it. A ticket is redeemable only if it was minted here.
-#[cfg(any(test, feature = "desktop"))]
+#[cfg(feature = "desktop")]
 pub(crate) fn shared_web_login_service() -> Option<Arc<super::web_login::WebLoginService>> {
     WEB_LOGIN_SERVICE.get().map(Arc::clone)
+}
+
+/// The process's web login service for a test, loaded from a key under `data_dir` unless an
+/// earlier test already loaded one: the service is process-wide, as in the gateway.
+#[cfg(test)]
+pub(crate) fn install_test_web_login_service(
+    data_dir: &std::path::Path,
+) -> Arc<super::web_login::WebLoginService> {
+    Arc::clone(WEB_LOGIN_SERVICE.get_or_init(|| {
+        Arc::new(
+            super::web_login::WebLoginService::load_or_create(
+                super::web_login::web_login_hmac_path(data_dir),
+                Arc::new(super::web_login::SystemWebLoginClock),
+            )
+            .expect("web login key"),
+        )
+    }))
 }
 
 /// Loads the web login service once from the signing key in the Ferryx data directory, the same
@@ -20188,21 +20209,9 @@ mod tests {
     /// needed for a read, a write still needs the CSRF header, and revoking the device ends it.
     #[tokio::test]
     async fn web_login_cookie_authenticates_handlers_as_its_live_device() {
-        use crate::remote::web_login::{
-            session_cookie_name, web_login_hmac_path, SystemWebLoginClock, WebLoginService,
-            WEB_EXCHANGE_PATH,
-        };
+        use crate::remote::web_login::{session_cookie_name, WEB_EXCHANGE_PATH};
         let dir = tempfile::tempdir().unwrap();
-        WEB_LOGIN_SERVICE.get_or_init(|| {
-            Arc::new(
-                WebLoginService::load_or_create(
-                    web_login_hmac_path(dir.path()),
-                    Arc::new(SystemWebLoginClock),
-                )
-                .expect("web login key"),
-            )
-        });
-        let service = shared_web_login_service().expect("the gateway's web login service");
+        let service = install_test_web_login_service(dir.path());
         let state = Arc::new(RemoteGatewayState::new_with_paths(
             Arc::new(TerminalService::default()),
             WorkspaceRegistry::new(),
@@ -20591,21 +20600,9 @@ mod tests {
     /// same credentials; a revoked device's ticket fails closed.
     #[tokio::test]
     async fn web_session_socket_tickets_redeem_on_machine_sockets_as_the_live_device() {
-        use crate::remote::web_login::{
-            session_cookie_name, web_login_hmac_path, SystemWebLoginClock, WebLoginService,
-            CSRF_HEADER, WEB_EXCHANGE_PATH,
-        };
+        use crate::remote::web_login::{session_cookie_name, CSRF_HEADER, WEB_EXCHANGE_PATH};
         let dir = tempfile::tempdir().unwrap();
-        WEB_LOGIN_SERVICE.get_or_init(|| {
-            Arc::new(
-                WebLoginService::load_or_create(
-                    web_login_hmac_path(dir.path()),
-                    Arc::new(SystemWebLoginClock),
-                )
-                .expect("web login key"),
-            )
-        });
-        let service = shared_web_login_service().expect("the gateway's web login service");
+        let service = install_test_web_login_service(dir.path());
         let state = Arc::new(RemoteGatewayState::new_with_paths(
             Arc::new(TerminalService::default()),
             WorkspaceRegistry::new(),

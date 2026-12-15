@@ -186,10 +186,10 @@ pub trait HeadlessEngine: Send + Sync {
     ) -> BoxFuture<'_, Result<(), InstallError>>;
 }
 
-/// One open headless tab. It holds the gateway's awake lease while it lives.
+/// One open headless tab. A remote device's tab holds the gateway's awake lease while it lives.
 struct HeadlessTab {
     browser_id: String,
-    _awake: SocketLease,
+    _awake: Option<SocketLease>,
 }
 
 struct Shared {
@@ -357,13 +357,13 @@ impl HeadlessBrowserBackend {
     }
 
     /// Opens a headless tab at `url` (a remote caller's: `file:` and other schemes are refused)
-    /// in the desktop `scope`. `awake` is held while the tab lives.
+    /// in the desktop `scope`. `awake`, when given, is held while the tab lives.
     pub async fn open_tab(
         &self,
         scope: &DesktopScope,
         url: &str,
         viewport: (u32, u32),
-        awake: SocketLease,
+        awake: Option<SocketLease>,
     ) -> Result<RemoteBrowserSessionSummary, RemoteBrowserError> {
         let url = validate_url_with_context(url, BrowserSecurityContext::Remote)
             .map_err(manager_error)?;

@@ -214,7 +214,7 @@ async fn a_remote_url_policy_refusal_opens_no_tab() {
     let lease = ActivityLease::new();
     for url in ["file:///etc/passwd", "javascript:alert(1)"] {
         let refused = backend
-            .open_tab(&scope(), url, DEFAULT_VIEWPORT, lease.attach())
+            .open_tab(&scope(), url, DEFAULT_VIEWPORT, Some(lease.attach()))
             .await;
         assert!(
             matches!(refused, Err(RemoteBrowserError::SchemeDenied(_))),
@@ -246,7 +246,7 @@ async fn a_missing_or_unfit_engine_is_refused_before_any_tab_opens() {
                 &scope(),
                 "https://example.com",
                 DEFAULT_VIEWPORT,
-                lease.attach(),
+                Some(lease.attach()),
             )
             .await;
         assert_eq!(opened, Err(refusal));
@@ -267,7 +267,12 @@ async fn a_live_headless_tab_holds_the_awake_lease_until_it_closes() {
     let backend = HeadlessBrowserBackend::new(engine.clone());
     let lease = ActivityLease::new();
     let opened = backend
-        .open_tab(&scope(), "https://example.com", (100, 5000), lease.attach())
+        .open_tab(
+            &scope(),
+            "https://example.com",
+            (100, 5000),
+            Some(lease.attach()),
+        )
         .await
         .expect("tab opens");
     assert!(is_headless_browser_id(&opened.browser_id));
@@ -310,7 +315,7 @@ async fn an_engine_close_ends_the_tab_and_its_lease() {
             &scope(),
             "https://example.com",
             DEFAULT_VIEWPORT,
-            lease.attach(),
+            Some(lease.attach()),
         )
         .await
         .unwrap();
@@ -347,7 +352,7 @@ async fn a_read_command_runs_without_a_lease_and_a_mutation_needs_its_fences() {
             &scope(),
             "https://example.com",
             DEFAULT_VIEWPORT,
-            lease.attach(),
+            Some(lease.attach()),
         )
         .await
         .unwrap();
@@ -539,7 +544,7 @@ async fn the_daemon_serves_the_desktop_browser_while_attached_and_headless_tabs_
             &scope(),
             "https://example.com",
             DEFAULT_VIEWPORT,
-            lease.attach(),
+            Some(lease.attach()),
         )
         .await
         .unwrap();
