@@ -672,6 +672,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "supervisorFenceV1",
             "agentControlSpawnV1",
             "panelSessionEventsV1",
+            "machineEventsHeartbeatV1",
             "browserRemoteV1",
         ];
         #[cfg(feature = "remote-desktop")]
