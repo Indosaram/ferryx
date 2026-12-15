@@ -1740,7 +1740,10 @@ fn ws_bridge_target_allowed(target: &str) -> bool {
         None => (target, None),
     };
     if !crate::remote::relay_server::valid_socket_target(path)
-        || path.rsplit('/').next().is_some_and(|id| id == "." || id == "..")
+        || path
+            .rsplit('/')
+            .next()
+            .is_some_and(|id| id == "." || id == "..")
     {
         return false;
     }
@@ -3237,7 +3240,9 @@ mod tests {
             .unwrap();
         assert!(off.headers().get(DAEMON_CAPABILITIES_HEADER).is_none());
         assert_eq!(off.headers()["x-ferryx-machine-id"], "machine-1");
-        let on = client.control_upgrade_request(ws_bridge_enabled(None)).unwrap();
+        let on = client
+            .control_upgrade_request(ws_bridge_enabled(None))
+            .unwrap();
         assert_eq!(
             on.headers()[DAEMON_CAPABILITIES_HEADER],
             DAEMON_WS_BRIDGE_CAPABILITY
@@ -3440,12 +3445,18 @@ mod tests {
         });
         let (mut relay, daemon) = bridge_data_pair().await;
         let bridge = spawn_bridge(daemon, gateway_addr);
-        relay.send(bridge_open("/api/v1/browser/b-1")).await.unwrap();
+        relay
+            .send(bridge_open("/api/v1/browser/b-1"))
+            .await
+            .unwrap();
         assert!(next_ready(&mut relay).await.1.ready);
         match next_relay_frame(&mut relay).await {
             Message::Binary(bytes) => {
                 assert_eq!(bytes.len(), expected.len());
-                assert!(bytes.as_ref() == expected.as_slice(), "payload changed in transit");
+                assert!(
+                    bytes.as_ref() == expected.as_slice(),
+                    "payload changed in transit"
+                );
             }
             other => panic!("expected one 4 MiB binary message, got {other:?}"),
         }
@@ -3500,7 +3511,10 @@ mod tests {
                 status: Some(403)
             }
         );
-        assert!(matches!(next_relay_frame(&mut relay).await, Message::Close(_)));
+        assert!(matches!(
+            next_relay_frame(&mut relay).await,
+            Message::Close(_)
+        ));
         let error = bridge_result(bridge).await.unwrap_err();
         assert!(error.to_string().contains("403"), "{error}");
         let accepted = gateway.accept();
@@ -3525,7 +3539,10 @@ mod tests {
                 head.push(byte[0]);
             }
             let head = String::from_utf8(head).unwrap();
-            assert!(head.starts_with("GET /api/v1/events HTTP/1.1\r\n"), "{head}");
+            assert!(
+                head.starts_with("GET /api/v1/events HTTP/1.1\r\n"),
+                "{head}"
+            );
             tcp.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n")
                 .await
                 .unwrap();
@@ -3536,7 +3553,10 @@ mod tests {
         let (text, ready) = next_ready(&mut relay).await;
         assert_eq!(text, r#"{"v":1,"ready":false,"status":401}"#);
         assert!(!ready.ready);
-        assert!(matches!(next_relay_frame(&mut relay).await, Message::Close(_)));
+        assert!(matches!(
+            next_relay_frame(&mut relay).await,
+            Message::Close(_)
+        ));
         let error = bridge_result(bridge).await.unwrap_err();
         assert!(error.to_string().contains("401"), "{error}");
         gateway_task.await.unwrap();
