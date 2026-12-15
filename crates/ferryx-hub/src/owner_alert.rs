@@ -488,7 +488,11 @@ async fn coalesce(
     report: &crate::report_gate::Report,
     obligation: &str,
 ) -> Result<bool> {
-    let text = format!("{}\n{}", anchor.text, continuation_line(alert, anchor.first_sender.as_deref()));
+    let text = crate::outbound_redact::redact(&format!(
+        "{}\n{}",
+        anchor.text,
+        continuation_line(alert, anchor.first_sender.as_deref())
+    ));
     if crate::chat::slack::outbox_chunks(&text).len() != 1 {
         return Ok(false);
     }

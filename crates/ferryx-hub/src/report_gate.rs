@@ -1369,6 +1369,7 @@ pub(crate) async fn prepare_delivery_with(
                 text.push_str(&quote);
             }
         }
+        text = crate::outbound_redact::redact(&text);
         sqlx::query("UPDATE chat_outbox SET text = ? WHERE id = ?")
             .bind(&text).bind(id).execute(&mut *tx).await?;
     }

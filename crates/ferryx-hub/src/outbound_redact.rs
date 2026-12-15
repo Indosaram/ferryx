@@ -4,6 +4,7 @@
 //! owner still sees what arrived. Inbox rows are never touched: agent tools read the raw mail.
 //!
 //! [`redact`] is idempotent: redacting a redacted text changes nothing.
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
@@ -24,57 +25,94 @@ const SLACK_POST_METHODS: [&str; 4] = [
 
 /// How many characters away from a code label (`코드`, `OTP`, ...) a digit run is still a code.
 const CODE_LABEL_REACH: usize = 24;
+/// The same for the split `169-399` / `169 399` shape, which is specific enough to count with
+/// a label anywhere in the paragraph: Slack's sign-in mail puts it a sentence after "code".
+const SPLIT_CODE_LABEL_REACH: usize = 160;
 
 fn regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("outbound redaction pattern compiles")
 }
 
-/// Token shapes masked whole; `Bearer` keeps its scheme word.
+/// Token shapes masked whole. Their edges are checked against ASCII words only (see
+/// [`replace_ascii_bounded`]), so a token right next to Hangul (`토큰xoxb-…`) is still found.
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     regex(concat!(
-        r"(?i)\b(?:xox[abdeprs]-[A-Za-z0-9-]{8,}",
-        r"|sk-[A-Za-z0-9_-]{8,}",
-        r"|ghp_[A-Za-z0-9]{8,}",
+        r"xox[a-z]-[A-Za-z0-9-]{8,}",
+        r"|gh[pousr]_[A-Za-z0-9]{8,}",
         r"|github_pat_[A-Za-z0-9_]{8,}",
-        r"|glpat-[A-Za-z0-9_-]{8,})",
-        r"|\bAKIA[0-9A-Z]{16}\b",
-        r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+        r"|sk-[A-Za-z0-9_-]{8,}",
+        r"|glpat-[A-Za-z0-9_-]{8,}",
+        r"|AKIA[0-9A-Z]{16}",
+        r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
     ))
 });
+/// `Bearer <token>`: the scheme word stays.
 static BEARER: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"));
-/// `NAME_TOKEN=`, `NAME_KEY=`, `NAME_SECRET=` env assignments (quoted or bare values).
+    LazyLock::new(|| regex(r"(?i)(bearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}"));
+/// `NAME_TOKEN=`, `NAME_KEY: `, `NAME_SECRET=` assignments (quoted or bare values).
 static ENV_SECRETS: LazyLock<Regex> = LazyLock::new(|| {
-    regex(r#"\b([A-Z][A-Z0-9_]*_(?:TOKEN|KEY|SECRET)\s*=\s*)("[^"\n]*"|'[^'\n]*'|[^\s"'`]+)"#)
+    regex(r#"([A-Z][A-Z0-9_]*_(?:TOKEN|KEY|SECRET)[ \t]*[=:][ \t]*)("[^"\n]*"|'[^'\n]*'|[^\s"'`\[][^\s"'`]*)"#)
+});
+/// JSON members holding a secret (`"machine_token":"…"`, `"password": "…"`).
+static JSON_SECRETS: LazyLock<Regex> = LazyLock::new(|| {
+    regex(concat!(
+        r#"(?i)("[a-z0-9_]*(?:token|secret|api_?key|access_?key|private_?key|password|passwd)""#,
+        r#"[ \t]*:[ \t]*")([^"\\\[][^"\\]*)(")"#,
+    ))
 });
 /// A `Cookie:` / `Set-Cookie:` header: the whole header value.
 static COOKIE_HEADER: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"(?i)\b((?:set-)?cookie\s*:\s*)[^\n]+"));
+    LazyLock::new(|| regex(r"(?i)((?:set-)?cookie[ \t]*:[ \t]*)[^\n]+"));
 /// Session cookies outside a header (`d=xoxd-…; d-s=…`, `sessionid=…`).
 static SESSION_COOKIES: LazyLock<Regex> =
     LazyLock::new(|| regex(r"(?i)(^|[\s;,])((?:d|d-s|sid|[a-z_]*session[a-z_]*)=)([^;\s&,]{12,})"));
-/// Secret-bearing URL query parameters.
+/// The password of `scheme://user:password@host`.
+static URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r"(?i)([a-z][a-z0-9+.-]*://[^\s/:@<>|\[\]()]+:)([^\s/@<>|\[\]()]+)(@)")
+});
+/// Slack incoming-webhook URLs: everything after the kind is the secret.
+static SLACK_WEBHOOK: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r#"(?i)(https?://hooks\.slack\.com/(?:services|workflows|triggers)/)([^\s<>|)"'\[]+)"#)
+});
+/// Secret-bearing URL query parameters; a value ends before `)` so a markdown link survives.
 static URL_PARAMS: LazyLock<Regex> = LazyLock::new(|| {
     regex(concat!(
         r"(?i)([?&](?:[a-z_]*token|code|[a-z_]*key|sig|signature|auth|session|magic|otp",
-        r"|payment_key|[a-z_]*secret|auto_?login)=)([^&#\s>|]+)",
+        r#"|payment_key|[a-z_]*secret|auto_?login)=)([^&#\s<>|)"'\[]+)"#,
     ))
 });
-/// Password-like labels and their value: the value needs a digit or symbol, so prose such as
+/// Password-like labels, an optional particle or label word (`비밀번호가`, `비밀번호 안내:`,
+/// `password is`), and the value. The value needs a digit or symbol, so prose such as
 /// "비밀번호를 변경하세요" or "password reset link" is left alone.
 static PASSWORDS: LazyLock<Regex> = LazyLock::new(|| {
     regex(concat!(
-        r"(?i)((?:임시\s*)?비밀\s*번호|패스워드|password|passwd|passcode|pass\s+code)",
-        r"(\s*(?:is|은|는|:|=|：)\s*|\s+)([^\s가-힣<>,]{4,})",
+        r"(?i)((?:임시[ \t]*)?비밀[ \t]*번호|패스워드|password|passwd|passcode|pass[ \t]+code)",
+        r"((?:[ \t]*(?:이|가|은|는|을|를|도))?(?:[ \t]*(?:안내|정보|확인|알림|발급|재설정|초기화))?",
+        r"(?:[ \t]*(?:is|was|:|=|：|은|는|이|가|을|를))?[ \t]*)",
+        r"([^\s가-힣<>,\[][^\s가-힣<>,]{3,})",
     ))
 });
-/// Korean mobile numbers (`010-1234-5678`, `01012345678`, `+82 10-1234-5678`).
+/// Korean mobile numbers (`010-1234-5678`, `01012345678`, `010.1234.5678`, `+82 10-1234-5678`).
 static MOBILE: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"(?:\+82[- ]?|0)1[016789][- ]?[0-9]{3,4}[- ]?[0-9]{4}"));
-/// A candidate code: 4-8 digits, or the `123-456` form a code is often shown in.
-static CODE_DIGITS: LazyLock<Regex> = LazyLock::new(|| regex(r"[0-9]{3}-[0-9]{3}|[0-9]{4,8}"));
-static CODE_LABELS: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"(?i)code|코드|인증|otp|verification|verify|보안|passcode"));
+    LazyLock::new(|| regex(r"(?:\+82[- ]?|0)1[016789][-. ]?[0-9]{3,4}[-. ]?[0-9]{4}"));
+/// A candidate code: 4-8 digits, or the `123-456` / `123 456` form a code is often shown in.
+static CODE_DIGITS: LazyLock<Regex> = LazyLock::new(|| regex(r"[0-9]{3}[- ][0-9]{3}|[0-9]{4,8}"));
+static CODE_LABELS: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r"(?i)passcode|verification|verify|otp|2fa|code|코드|인증|보안")
+});
+/// `code` / `코드` that names software, not a code: "Claude Code", "소스 코드", "코드 리뷰".
+static SOFTWARE_CODE_BEFORE: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"(?i)(?:^|[^a-z])(?:claude|source|vs)[ \t]*$|소스[ \t]*$"));
+static SOFTWARE_CODE_AFTER: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"(?i)^[ \t]*(?:review|base|리뷰|베이스)"));
+/// A month name right before a number: `Dec 2026` is a year.
+static MONTH_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r"(?i)(?:^|[^a-z])(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?[ \t]+$")
+});
+/// A currency right after a number: `1500 USD` is an amount.
+static CURRENCY_AFTER: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r"(?i)^[ \t]?(?:usd|krw|eur|jpy|gbp|won|dollars?|원|달러|엔|유로)(?:[^a-z]|$)")
+});
 
 /// [`redact`] with the owner's literals read from [`PII_LITERALS_ENV`].
 pub fn redact(text: &str) -> String {
@@ -91,54 +129,96 @@ pub fn redact_with(text: &str, literals: &str) -> String {
         .map(str::trim)
         .filter(|literal| !literal.is_empty())
     {
-        out = out.replace(literal, REDACTED);
+        out = replace_outside_redactions(&out, literal);
     }
-    out = COOKIE_HEADER
-        .replace_all(&out, format!("${{1}}{REDACTED}"))
-        .into_owned();
+    let keep_label = format!("${{1}}{REDACTED}");
+    let keep_both = format!("${{1}}{REDACTED}${{3}}");
+    out = replace_ascii_bounded(&out, &COOKIE_HEADER, |caps| format!("{}{REDACTED}", &caps[1]));
     out = SESSION_COOKIES
-        .replace_all(&out, format!("${{1}}${{2}}{REDACTED}"))
-        .into_owned();
-    out = BEARER
-        .replace_all(&out, format!("${{1}}{REDACTED}"))
-        .into_owned();
-    out = TOKENS.replace_all(&out, REDACTED).into_owned();
-    out = ENV_SECRETS
-        .replace_all(&out, format!("${{1}}{REDACTED}"))
-        .into_owned();
-    out = URL_PARAMS
-        .replace_all(&out, format!("${{1}}{REDACTED}"))
-        .into_owned();
-    out = PASSWORDS
         .replace_all(&out, |caps: &Captures| {
-            let value = &caps[3];
-            if value
-                .chars()
-                .any(|c| c.is_ascii_digit() || c.is_ascii_punctuation())
-                && value != REDACTED
-            {
-                format!("{}{}{REDACTED}", &caps[1], &caps[2])
-            } else {
+            // `d=2026-12-14T03:06:00Z` is a timestamp, not a cookie.
+            if caps[3].chars().all(|c| c.is_ascii_digit() || ":.TZ+-".contains(c)) {
                 caps[0].to_owned()
+            } else {
+                format!("{}{}{REDACTED}", &caps[1], &caps[2])
             }
         })
         .into_owned();
-    out = replace_bounded(&out, &MOBILE, |_, _| true);
-    replace_bounded(&out, &CODE_DIGITS, near_code_label)
+    out = SLACK_WEBHOOK.replace_all(&out, keep_label.as_str()).into_owned();
+    out = URL_USERINFO.replace_all(&out, keep_both.as_str()).into_owned();
+    out = replace_ascii_bounded(&out, &BEARER, |caps| format!("{}{REDACTED}", &caps[1]));
+    out = replace_ascii_bounded(&out, &TOKENS, |_| REDACTED.to_owned());
+    out = replace_ascii_bounded(&out, &ENV_SECRETS, |caps| format!("{}{REDACTED}", &caps[1]));
+    out = JSON_SECRETS.replace_all(&out, keep_both.as_str()).into_owned();
+    out = URL_PARAMS.replace_all(&out, keep_label.as_str()).into_owned();
+    out = replace_ascii_bounded(&out, &PASSWORDS, |caps| {
+        let value = &caps[3];
+        let has_separator = !caps[2].is_empty();
+        if has_separator
+            && value
+                .chars()
+                .any(|c| c.is_ascii_digit() || c.is_ascii_punctuation())
+        {
+            format!("{}{}{REDACTED}", &caps[1], &caps[2])
+        } else {
+            caps[0].to_owned()
+        }
+    });
+    out = replace_numbers(&out, &MOBILE, standalone_number);
+    let labels = code_labels(&out);
+    replace_numbers(&out, &CODE_DIGITS, |text, range| is_code(text, range, &labels))
 }
 
-/// Replaces matches of `pattern` that stand alone as a number (not part of a longer number,
-/// a word, a date, a time, a decimal or an amount) and that `keep` accepts.
-fn replace_bounded(
+/// Replaces `literal` everywhere except inside an existing [`REDACTED`] marker, so a literal
+/// that is part of the marker (`red`) cannot break it on a second pass.
+fn replace_outside_redactions(text: &str, literal: &str) -> String {
+    text.split(REDACTED)
+        .map(|segment| segment.replace(literal, REDACTED))
+        .collect::<Vec<_>>()
+        .join(REDACTED)
+}
+
+/// Replaces each match of `pattern` that does not run on into an ASCII word on either side with
+/// `replace(captures)`. Unlike `\b`, Hangul next to the match does not hide it.
+fn replace_ascii_bounded(
     text: &str,
     pattern: &Regex,
-    keep: impl Fn(&str, std::ops::Range<usize>) -> bool,
+    replace: impl Fn(&Captures) -> String,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for caps in pattern.captures_iter(text) {
+        let whole = caps.get(0).expect("group 0 always matches");
+        let joined_before = text[..whole.start()]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let joined_after = text[whole.end()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+        if joined_before || joined_after {
+            continue;
+        }
+        out.push_str(&text[last..whole.start()]);
+        out.push_str(&replace(&caps));
+        last = whole.end();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// Replaces the matches of `pattern` that `keep` accepts with [`REDACTED`].
+fn replace_numbers(
+    text: &str,
+    pattern: &Regex,
+    keep: impl Fn(&str, Range<usize>) -> bool,
 ) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     for found in pattern.find_iter(text) {
         let range = found.range();
-        if standalone_number(text, range.clone()) && keep(text, range.clone()) {
+        if keep(text, range.clone()) {
             out.push_str(&text[last..range.start]);
             out.push_str(REDACTED);
             last = range.end;
@@ -148,12 +228,15 @@ fn replace_bounded(
     out
 }
 
-fn standalone_number(text: &str, range: std::ops::Range<usize>) -> bool {
+/// The number at `range` stands alone: not part of a longer number, a word, a path segment
+/// (`pull/3786`), a date, a time, a decimal or an amount.
+fn standalone_number(text: &str, range: Range<usize>) -> bool {
     let mut before = text[..range.start].chars().rev();
     let mut after = text[range.end..].chars();
     let joins_number = |c: char| matches!(c, '-' | ':' | '.' | ',' | '/');
     let ok_before = match before.next() {
         None => true,
+        Some('/') => false,
         Some(c) if c.is_ascii_alphanumeric() || matches!(c, '$' | '₩' | '#' | '_' | '+') => false,
         Some(c) if joins_number(c) => !before.next().is_some_and(|c| c.is_ascii_digit()),
         Some(_) => true,
@@ -169,18 +252,76 @@ fn standalone_number(text: &str, range: std::ops::Range<usize>) -> bool {
     ok_before && ok_after
 }
 
-/// A code label within [`CODE_LABEL_REACH`] characters before or after the digits.
-fn near_code_label(text: &str, range: std::ops::Range<usize>) -> bool {
-    let before: String = {
-        let chars: Vec<char> = text[..range.start]
-            .chars()
-            .rev()
-            .take(CODE_LABEL_REACH)
-            .collect();
-        chars.into_iter().rev().collect()
+/// The byte ranges of the code labels in `text`. English labels count only as whole words
+/// (`codex` is not one), and `code`/`코드` naming software ("Claude Code", "코드 리뷰") is skipped.
+fn code_labels(text: &str) -> Vec<Range<usize>> {
+    CODE_LABELS
+        .find_iter(text)
+        .filter(|label| {
+            let word = label.as_str();
+            let before = &text[..label.start()];
+            let after = &text[label.end()..];
+            let ascii_joined = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+            if word.is_ascii()
+                && (ascii_joined(before.chars().next_back()) || ascii_joined(after.chars().next()))
+            {
+                return false;
+            }
+            let names_software = (word.eq_ignore_ascii_case("code") || word == "코드")
+                && (SOFTWARE_CODE_BEFORE.is_match(tail(before, 12))
+                    || SOFTWARE_CODE_AFTER.is_match(after));
+            !names_software
+        })
+        .map(|label| label.range())
+        .collect()
+}
+
+/// The digits at `range` are a code: a standalone number that is not a port, a year or an
+/// amount, with a code label close enough.
+fn is_code(text: &str, range: Range<usize>, labels: &[Range<usize>]) -> bool {
+    if !standalone_number(text, range.clone()) {
+        return false;
+    }
+    let digits = &text[range.clone()];
+    let before = &text[..range.start];
+    // `localhost:8080` is a port; only a label right before the colon (`코드:123456`) makes a code.
+    if before.ends_with(':') && !labels.iter().any(|label| label.end + 1 == range.start) {
+        return false;
+    }
+    if digits.len() == 4
+        && (digits.starts_with("19") || digits.starts_with("20"))
+        && MONTH_BEFORE.is_match(tail(before, 16))
+    {
+        return false;
+    }
+    if CURRENCY_AFTER.is_match(&text[range.end..]) {
+        return false;
+    }
+    let reach = if digits.contains(['-', ' ']) {
+        SPLIT_CODE_LABEL_REACH
+    } else {
+        CODE_LABEL_REACH
     };
-    let after: String = text[range.end..].chars().take(CODE_LABEL_REACH).collect();
-    CODE_LABELS.is_match(&before) || CODE_LABELS.is_match(&after)
+    labels.iter().any(|label| {
+        let gap = if label.end <= range.start {
+            &text[label.end..range.start]
+        } else if label.start >= range.end {
+            &text[range.end..label.start]
+        } else {
+            return false;
+        };
+        gap.chars().count() <= reach
+    })
+}
+
+/// The last `chars` characters of `text`.
+fn tail(text: &str, chars: usize) -> &str {
+    let start = text
+        .char_indices()
+        .rev()
+        .nth(chars.saturating_sub(1))
+        .map_or(0, |(index, _)| index);
+    &text[start..]
 }
 
 /// Redacts every `text` string of a Slack write body (`text`, `blocks[*].text.text`, rich-text
@@ -211,7 +352,109 @@ mod tests {
     use super::*;
 
     fn masked(text: &str) -> String {
-        redact_with(text, "")
+        let once = redact_with(text, "");
+        println!("redact: {text:?} => {once:?}");
+        once
+    }
+
+    /// Every sample is checked once and again on its own output, so idempotency is covered too.
+    fn check(cases: &[(&str, &str)]) {
+        for (raw, want) in cases {
+            let once = masked(raw);
+            assert_eq!(once, *want, "{raw}");
+            assert_eq!(redact_with(&once, ""), once, "second pass of {raw}");
+        }
+    }
+
+    #[test]
+    fn korean_password_values_after_particles_and_labels_are_masked() {
+        check(&[
+            (
+                "임시 비밀번호가 3786349로 발급되었습니다",
+                "임시 비밀번호가 [redacted]로 발급되었습니다",
+            ),
+            ("비밀번호가 3786349로 바뀌었어요", "비밀번호가 [redacted]로 바뀌었어요"),
+            ("비밀번호를 3786349로 변경했어요", "비밀번호를 [redacted]로 변경했어요"),
+            ("비밀번호 안내: 3786349", "비밀번호 안내: [redacted]"),
+            ("password: sgq3Lap!v.", "password: [redacted]"),
+            ("the password is hunter2", "the password is [redacted]"),
+        ]);
+    }
+
+    #[test]
+    fn credentials_in_urls_headers_and_json_are_masked() {
+        check(&[
+            (
+                "Slack 세션 토큰 xoxc-1234567890-abcdefghijkl",
+                "Slack 세션 토큰 [redacted]",
+            ),
+            ("토큰xoxb-1234567890-abcdefgh", "토큰[redacted]"),
+            ("키 AKIAIOSFODNN7EXAMPLE를 사용", "키 [redacted]를 사용"),
+            (
+                "clone https://x-access-token:ghs_abcdefghijklmnop1234@github.com/o/r.git",
+                "clone https://x-access-token:[redacted]@github.com/o/r.git",
+            ),
+            (
+                "https://user:Sup3rSecret99@git.example.com/r.git",
+                "https://user:[redacted]@git.example.com/r.git",
+            ),
+            (
+                "<https://hooks.slack.com/services/T000/B000/XXXXXXXXXXXXXXXXXXXXXXXX|webhook>",
+                "<https://hooks.slack.com/services/[redacted]|webhook>",
+            ),
+            ("FERRYX_MACHINE_TOKEN: abc123def456", "FERRYX_MACHINE_TOKEN: [redacted]"),
+            (
+                r#"{"machine_token":"abc123def456"}"#,
+                r#"{"machine_token":"[redacted]"}"#,
+            ),
+            (
+                "[링크](https://x.com/magic?token=abc123)",
+                "[링크](https://x.com/magic?token=[redacted])",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn split_codes_and_dotted_phones_are_masked() {
+        check(&[
+            ("Slack 확인 코드 169399", "Slack 확인 코드 [redacted]"),
+            ("코드: 169 399", "코드: [redacted]"),
+            (
+                "Your Slack confirmation code is below. Enter it in your open browser window \
+                 and we will help you get signed in. 169-399",
+                "Your Slack confirmation code is below. Enter it in your open browser window \
+                 and we will help you get signed in. [redacted]",
+            ),
+            ("+82-10-1234-5678 / 010.1234.5678", "[redacted] / [redacted]"),
+            ("인증번호 [123456]를 입력하세요", "인증번호 [[redacted]]를 입력하세요"),
+        ]);
+    }
+
+    #[test]
+    fn numbers_that_are_not_codes_are_left_alone() {
+        for text in [
+            "인증 1234건",
+            "PR 3786 코드 리뷰 완료",
+            "PR https://github.com/Indosaram/ferryx/pull/3786 코드 리뷰 요청",
+            "codex lane 48213 시작",
+            "Claude Code 세션 4821 종료",
+            "Dec 2026 verification report",
+            "1500 USD verification fee",
+            "d=2026-12-14T03:06:00Z 갱신",
+            "localhost:8080 code",
+            "<@U0C9ST69M8B> 2026-12-14 03:06 170,000원 ts 1700000000.000001 code",
+        ] {
+            assert_eq!(masked(text), text);
+        }
+    }
+
+    #[test]
+    fn literals_inside_the_marker_stay_intact() {
+        let once = redact_with("a red car", "red");
+        println!("redact literal red: \"a red car\" => {once:?}");
+        assert_eq!(once, "a [redacted] car");
+        assert_eq!(redact_with(&once, "red"), once);
+        assert_eq!(redact_with("a [redacted] car", "red,acted"), "a [redacted] car");
     }
 
     #[test]
@@ -270,9 +513,13 @@ mod tests {
         );
         for token in [
             "xoxb-1234567890-abcdefgh",
+            "xoxc-1234567890-abcdefgh",
             "xoxd-AbCdEf123456789",
             "sk-proj-abcdefghijkl",
             "ghp_abcdefghijklmnop1234",
+            "gho_abcdefghijklmnop1234",
+            "ghu_abcdefghijklmnop1234",
+            "ghs_abcdefghijklmnop1234",
             "github_pat_11ABCDEFG_abcdefghijk",
             "AKIAIOSFODNN7EXAMPLE",
             "glpat-abcdefghij12345",
@@ -457,6 +704,45 @@ mod tests {
                 .unwrap();
             println!("stored outbox text: {stored}");
             assert_eq!(stored, "메일: 인증번호 [redacted] (Atlassian)");
+            assert_masked(&posted_texts(&calls));
+        }
+
+        /// A row written before redaction existed (or by a path that skipped it) is still cut
+        /// into masked chunks, and the stored chunk JSON a retry replays holds no raw value.
+        #[tokio::test]
+        async fn a_raw_stored_row_is_chunked_and_posted_masked() {
+            let pool = crate::storage::memory().await.unwrap();
+            let session = SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner");
+            let key = session.storage_key();
+            let raw = "임시 비밀번호가 3786349로 발급되었습니다";
+            let id = sqlx::query(
+                "INSERT INTO chat_outbox(session_key, platform, text, created_at)
+                 VALUES(?, 'slack', ?, ?)",
+            )
+            .bind(&key)
+            .bind(raw)
+            .bind(crate::storage::now_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap()
+            .last_insert_rowid();
+            let (base, calls) = mock::serve("B1").await;
+            let delivered = crate::chat::slack::with_test_api(
+                base,
+                "xoxb-test".into(),
+                crate::chat::reply::deliver_stored(&pool, id, &key, raw),
+            )
+            .await
+            .unwrap();
+            assert!(delivered);
+            let chunks: String =
+                sqlx::query_scalar("SELECT send_chunks_json FROM chat_outbox WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            println!("stored chunk json: {chunks}");
+            assert!(chunks.contains("[redacted]") && !chunks.contains("3786349"), "{chunks}");
             assert_masked(&posted_texts(&calls));
         }
     }
