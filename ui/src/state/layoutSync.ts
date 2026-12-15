@@ -925,7 +925,14 @@ export async function publishPersistedLayouts(
         layoutsByTabId[tab.id] = {
           root: pane.paneTree,
           sessionIdsByLeafId: pane.sessionIdsByLeafId,
-          contentsByLeafId: pane.contentsByLeafId,
+          // A retired Changes leaf is dropped on restore, so it is never published either.
+          contentsByLeafId: pane.contentsByLeafId
+            ? Object.fromEntries(
+              Object.entries(pane.contentsByLeafId).filter(
+                (entry): entry is [string, PaneContent] => entry[1].kind !== RETIRED_CHANGES_KIND,
+              ),
+            )
+            : undefined,
           activeLeafId: pane.activeLeafId ?? null,
           expandedLeafId: pane.expandedLeafId ?? null,
         };
