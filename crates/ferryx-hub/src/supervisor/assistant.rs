@@ -71,6 +71,9 @@ pub const WAKE_TAG: &str = "[PROJECT_WAKE]";
 pub const WAKE_CAUSE: &str = "project_wake";
 /// Longest "Changed since last wake" section of a wake message.
 pub const MAX_CHANGE_CHARS: usize = 4_000;
+/// How many times [`deliver`] tries to end a wake whose interrupt was sent once its brief
+/// write failed.
+const FINISH_ATTEMPTS: u32 = 3;
 /// How often [`AssistantLoop::serve`] ticks without a [`nudge`].
 pub const FALLBACK_TICK: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -381,7 +384,8 @@ impl Finding {
         matches!(self.tag, "blocker" | "risk")
     }
 
-    /// The record kind a closed entry must have to silence this finding by its text.
+    /// The record kind a closed entry must have to silence this finding by its text, or by a
+    /// ref when it was closed as done or superseded.
     fn record_kind(&self) -> Kind {
         match self.tag {
             "blocker" => Kind::Blocker,
@@ -451,7 +455,7 @@ fn tagged(line: &str) -> Option<(&'static str, &str)> {
 fn evidence_in(text: &str) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
-        let word = word.trim_matches(|c: char| "()[]{}<>,.;!?`'\"".contains(c));
+        let word = word.trim_matches(|c: char| "()[]{}<>,.:;!?`'\"".contains(c));
         let Some(key) = project_record::evidence_key(word) else {
             continue;
         };
@@ -465,9 +469,39 @@ fn evidence_in(text: &str) -> Vec<String> {
     keys
 }
 
-/// Whether an entry of `project_id`, of any kind, closed in the
+/// Whether `finding` of `project_id` was already closed in the
+/// [`project_record::CLOSED_LIKE_DAYS`] before `now`: an entry of any kind the owner declined
+/// cites one of its evidence refs, or an entry of its own kind has its text or, closed as done
+/// or superseded, one of its refs ([`project_record::is_closed_like`]).
+async fn is_closed(
+    pool: &SqlitePool,
+    project_id: &str,
+    finding: &Finding,
+    now: DateTime<Utc>,
+) -> Result<bool, SupervisorError> {
+    let keys = evidence_in(&finding.text);
+    if cites_declined(pool, project_id, &keys, now).await? {
+        return Ok(true);
+    }
+    let kind = finding.record_kind();
+    if keys.is_empty() {
+        return project_record::is_closed_like(pool, project_id, kind, &finding.text, None, now)
+            .await;
+    }
+    for key in &keys {
+        let closed =
+            project_record::is_closed_like(pool, project_id, kind, &finding.text, Some(key), now)
+                .await?;
+        if closed {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether an entry of `project_id`, of any kind, that the owner declined in the
 /// [`project_record::CLOSED_LIKE_DAYS`] before `now` has one of `keys` as its evidence key.
-async fn cites_closed(
+async fn cites_declined(
     pool: &SqlitePool,
     project_id: &str,
     keys: &[String],
@@ -477,7 +511,8 @@ async fn cites_closed(
     for key in keys {
         let closed: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM supervisor_project_record
-                 WHERE project_id = ? AND evidence_key = ? AND closed_at >= ?)",
+                 WHERE project_id = ? AND evidence_key = ? AND closed_at >= ?
+                   AND close_reason = 'declined')",
         )
         .bind(project_id)
         .bind(key)
@@ -494,16 +529,18 @@ async fn cites_closed(
 /// Applies the speak policy to the (record-block-free) `reply` of the in-flight wake `wake_id`
 /// of `project_id` and ends the wake with the outcome.
 ///
-/// An explicit silence or an empty reply says nothing. A finding is dropped when a recently
-/// closed entry of its kind has the same text ([`project_record::is_closed_like`]) or a recently
-/// closed entry of any kind cites one of its evidence refs. Blockers and risks are sent at once,
+/// An explicit silence or an empty reply says nothing. A finding is dropped when the record
+/// recently closed it (`is_closed`): an entry of any kind the owner declined cites one of its
+/// evidence refs, or an entry of its own kind has its text or one of its refs. Blockers and risks are sent at once,
 /// as one message, through the secretary delivery to the brief targets (`home_session` is the
 /// owner's home chat session) under occurrence `assistant-<wake id>`, unless it is quiet hours
 /// or the day's interrupts are spent. Every other finding becomes a brief item.
 ///
 /// The brief items and the outcome are written together after the send. Once any target got
-/// the message the wake ends as [`Outcome::Interrupt`], even when another target or the brief
-/// write fails (logged), so the day's cap counts what the owner was sent.
+/// the message the result is [`Outcome::Interrupt`], never an error, even when another target
+/// or the brief write fails (logged), so the caller never fails a wake the owner was sent and
+/// the day's cap counts it. Ending the wake is then tried [`FINISH_ATTEMPTS`] times; a wake that
+/// still cannot end is logged and stays in flight, which [`wake_cause`] backs off from.
 pub async fn deliver(
     pool: &SqlitePool,
     wake_id: i64,
@@ -524,17 +561,7 @@ pub async fn deliver(
     let mut held = Vec::new();
     if !reply.is_empty() && !is_explicit_silence(reply) {
         for finding in findings(reply) {
-            let closed = project_record::is_closed_like(
-                pool,
-                project_id,
-                finding.record_kind(),
-                &finding.text,
-                None,
-                now,
-            )
-            .await?;
-            let keys = evidence_in(&finding.text);
-            if closed || cites_closed(pool, project_id, &keys, now).await? {
+            if is_closed(pool, project_id, &finding, now).await? {
                 continue;
             }
             if finding.is_urgent() {
@@ -574,9 +601,30 @@ pub async fn deliver(
             return Err(error);
         }
         tracing::warn!(%error, wake_id, "an interrupting wake's brief items were not written");
-        finish_wake(pool, wake_id, Outcome::Interrupt, reply_hash, now).await?;
+        end_interrupted(pool, wake_id, reply_hash, now).await;
     }
     Ok(outcome)
+}
+
+/// Ends wake `wake_id`, whose interrupt a target already got, as [`Outcome::Interrupt`], trying
+/// [`FINISH_ATTEMPTS`] times; every failure is logged, and the wake is never failed.
+async fn end_interrupted(
+    pool: &SqlitePool,
+    wake_id: i64,
+    reply_hash: Option<&str>,
+    now: DateTime<Utc>,
+) {
+    for attempt in 1..=FINISH_ATTEMPTS {
+        match finish_wake(pool, wake_id, Outcome::Interrupt, reply_hash, now).await {
+            Ok(()) => return,
+            Err(error) => tracing::warn!(
+                %error,
+                wake_id,
+                attempt,
+                "an interrupting wake did not end; it stays in flight, never failed"
+            ),
+        }
+    }
 }
 
 /// Writes `held` as brief items of `project_id` and ends wake `wake_id` with `outcome`, in one
@@ -1304,6 +1352,11 @@ mod tests {
             ["session:mac/s9", "pr:example/x#12"]
         );
         assert!(evidence_in("on branch:x/main only").is_empty());
+        assert_eq!(
+            evidence_in("session:mac/s1: waiting for input"),
+            ["session:mac/s1"],
+            "a ref ending its clause with a colon"
+        );
         assert!(findings("  \n").is_empty());
     }
 
@@ -1393,6 +1446,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_korean_blocker_reaches_the_app_and_the_home_chat() {
+        let (pool, _, project) = fixture().await;
+        let home = app_and_home(&pool).await;
+        let now = at(3, 0);
+        let reply = "[blocker] ferryx 세션이 입력을 기다리고 있어요.";
+        let outcome = crate::locale::scope(OwnerLocale::korean(), async {
+            let wake = begin(&pool, &project, now).await;
+            deliver(&pool, wake, &project, reply, now, Some(&home))
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(outcome, Outcome::Interrupt);
+        assert_eq!(transcript(&pool).await, [reply]);
+        assert_eq!(queued(&pool, &home).await, [reply]);
+        assert!(brief_items(&pool).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn the_fifth_interrupt_waits_for_the_brief() {
         let (pool, _, project) = fixture().await;
         for minute in 0..4 {
@@ -1454,7 +1526,7 @@ mod tests {
         let reply = "[blocker] Checks on pr:Example/X#12 still fail.";
         let outcome = wake_with(&pool, &project, reply, at(3, 0)).await;
         assert_eq!(outcome, Outcome::Silent);
-        // The closed blocker's evidence silences any kind of finding, wherever the ref sits.
+        // The declined blocker's evidence silences any kind of finding, wherever the ref sits.
         let reworded = [
             "[risk] pr:example/x#12 may slip the release",
             "[opportunity] after session:mac/s9 ends, retry pr:example/x#12",
@@ -1465,6 +1537,114 @@ mod tests {
         }
         assert!(transcript(&pool).await.is_empty());
         assert!(brief_items(&pool).await.is_empty());
+    }
+
+    /// Adds an open `kind` entry of `project` citing `evidence` at 01:00 and returns its id.
+    async fn add_entry(pool: &SqlitePool, project: &str, kind: &str, evidence: &str) -> i64 {
+        let refs = vec![evidence.to_owned()];
+        project_record::add(
+            pool,
+            &project_record::NewEntry {
+                project_id: project,
+                kind,
+                text: &format!("{kind} on {evidence}"),
+                source: "observed",
+                evidence: &refs,
+                follow_up_at: None,
+            },
+            project_record::Origin::Hub,
+            at(1, 0),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_finished_entry_silences_only_its_own_kind() {
+        let (pool, _, project) = fixture().await;
+        // The supervisor's own record directive supersedes a note on session:mac/s1.
+        let note = add_entry(&pool, &project, "note", "session:mac/s1").await;
+        let block = format!(
+            "{}\n{{\"close\":[{{\"id\":\"R{note}\",\"reason\":\"superseded\"}}]}}\n```",
+            project_record::RECORD_FENCE
+        );
+        let (_, directives) = project_record::take_directives(&block);
+        project_record::apply(&pool, &project, &directives.unwrap(), at(2, 0))
+            .await
+            .unwrap();
+        let reply = "[blocker] session:mac/s1 is waiting for input";
+        assert_eq!(
+            wake_with(&pool, &project, reply, at(3, 0)).await,
+            Outcome::Interrupt,
+            "a superseded note does not silence a new blocker on its session"
+        );
+        assert_eq!(transcript(&pool).await, [reply]);
+
+        // A blocker finished as done silences a blocker on its ref, not a risk.
+        let blocker = add_entry(&pool, &project, "blocker", "session:mac/s2").await;
+        project_record::close(
+            &pool,
+            &project,
+            blocker,
+            project_record::CloseReason::Done,
+            at(2, 0),
+        )
+        .await
+        .unwrap();
+        let done = "[blocker] session:mac/s2: no input yet";
+        let outcome = wake_with(&pool, &project, done, at(3, 1)).await;
+        assert_eq!(outcome, Outcome::Silent);
+        let risk = "[risk] session:mac/s2 may lose its work";
+        let outcome = wake_with(&pool, &project, risk, at(3, 2)).await;
+        assert_eq!(outcome, Outcome::Interrupt);
+        assert_eq!(transcript(&pool).await, [reply, risk]);
+    }
+
+    #[tokio::test]
+    async fn a_sent_interrupt_never_fails_its_wake() {
+        let (pool, _, project) = fixture().await;
+        // The send goes out, but the wake can then end in no way other than failed.
+        sqlx::query(
+            "CREATE TRIGGER test_refuse_interrupt_end BEFORE UPDATE ON supervisor_assistant_wakes
+             WHEN NEW.outcome <> 'failed'
+             BEGIN SELECT RAISE(ABORT, 'the wake cannot end'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let now = at(3, 0);
+        let wake = begin(&pool, &project, now).await;
+        let reply = "[blocker] session:mac/s1 is waiting for input";
+        let outcome = deliver(&pool, wake, &project, reply, now, None).await;
+        assert_eq!(outcome.unwrap(), Outcome::Interrupt);
+        assert_eq!(transcript(&pool).await, [reply]);
+        let last = last_wake(&pool, &project).await.unwrap().unwrap();
+        assert_eq!(
+            (last.id, last.finished_at, last.outcome),
+            (wake, None, None),
+            "the wake stays in flight, never failed"
+        );
+
+        // Once the write works again, a sent interrupt ends its wake as an interrupt.
+        sqlx::query("DROP TRIGGER test_refuse_interrupt_end")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER test_refuse_brief_item BEFORE INSERT ON supervisor_assistant_brief_items
+             BEGIN SELECT RAISE(ABORT, 'the brief item cannot be written'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let later = at(3, 5);
+        let wake = begin(&pool, &project, later).await;
+        let reply = "[risk] disk is nearly full\n[opportunity] PR 7 could merge";
+        let outcome = deliver(&pool, wake, &project, reply, later, None).await;
+        assert_eq!(outcome.unwrap(), Outcome::Interrupt);
+        let last = last_wake(&pool, &project).await.unwrap().unwrap();
+        assert_eq!((last.id, last.outcome), (wake, Some(Outcome::Interrupt)));
+        assert_eq!(interrupts_today(&pool, later).await.unwrap(), 1);
     }
 
     #[tokio::test]
@@ -2013,8 +2193,8 @@ mod loop_tests {
             .unwrap();
         assert_eq!(
             notes,
-            ["n", "n"],
-            "every wake's directives apply; only the repeated text is not delivered"
+            ["n"],
+            "every wake's directives apply, but an entry already open is not added twice"
         );
     }
 
@@ -2149,6 +2329,8 @@ mod loop_tests {
         rig.fleet.set(vec![session("waiting", "HANG task", None)]);
         let first = rig.assistant.tick(at(1, 0));
         tokio::pin!(first);
+        // The second tick comes once the held wake's own backoff (FIRST_RETRY from its start)
+        // has passed, so only the in-process lock keeps it from a second assistant turn.
         let second = async {
             rig.harness
                 .peer
@@ -2156,14 +2338,14 @@ mod loop_tests {
                     frames.iter().any(|frame| frame["type"] == "prompt")
                 })
                 .await;
-            rig.assistant.tick(at(1, 1)).await
+            rig.assistant.tick(at(1, 0) + FIRST_RETRY).await
         };
         tokio::select! {
             ended = &mut first => panic!("the held wake ended: {ended:?}"),
             second = second => assert_eq!(second.unwrap(), None),
         }
         assert_eq!(wake_prompts(&rig.harness).len(), 1);
-        assert_eq!(wakes_today(&rig.pool, at(1, 1)).await.unwrap(), 1);
+        assert_eq!(wakes_today(&rig.pool, at(1, 5)).await.unwrap(), 1);
         let last = last_wake(&rig.pool, &rig.project).await.unwrap().unwrap();
         assert_eq!(last.finished_at, None, "the first wake is still in flight");
     }
