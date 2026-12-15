@@ -29,7 +29,9 @@ use tokio::time::{sleep_until, Instant};
 
 const HOLDING_AFTER_SECS: i64 = 60;
 const REMINDER_LIMIT: i64 = 3;
-const REMINDER_WINDOW_SECS: i64 = 30 * 60;
+/// The holding window: a request still unanswered after it is past its SLA
+/// (`role_health::owner_turns` alerts the owner about it).
+pub(crate) const REMINDER_WINDOW_SECS: i64 = 30 * 60;
 /// Dori: while work runs, its thread gets a progress line every 15 minutes.
 const PROGRESS_EVERY_SECS: i64 = 15 * 60;
 /// A progress phase is re-armed after a restart only for requests this recent.
