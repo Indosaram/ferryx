@@ -797,6 +797,14 @@ describe("Sidebar navigation", () => {
     expect(screen.getByRole("separator", { name: "Resize sidebar" })).toHaveClass("no-drag");
   });
 
+  it("shows the context chip on its own row under the titlebar, above the project tree", () => {
+    renderSidebar({ projects, activeProjectId: "maho-workspace", contextChip: <span data-testid="context-chip">maho-workspace</span> });
+
+    const chip = screen.getByTestId("context-chip");
+    expect(screen.getByTestId("sidebar-drag-region")).not.toContainElement(chip);
+    expect(chip.compareDocumentPosition(screen.getByText("Projects")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it("restores, drags, clamps, and persists sidebar width", () => {
     localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, "390");
     renderSidebar();

@@ -1282,3 +1282,44 @@ describe("TerminalSplitView pane broadcast selection", () => {
     expect([...paneBroadcastStore.getSnapshot().selectedLeafIds]).toEqual(["leaf-2"]);
   });
 });
+
+describe("TerminalSplitView tab strip leading content", () => {
+  it("shows the leading content once, in the first tab group of a split", () => {
+    const layout: LayoutState = {
+      tabs: [tab("tab-a", "session-1"), tab("tab-b", "session-2")],
+      activeTabId: "tab-a",
+      tabGroups: {
+        "group-a": { id: "group-a", tabIds: ["tab-a"], activeTabId: "tab-a" },
+        "group-b": { id: "group-b", tabIds: ["tab-b"], activeTabId: "tab-b" },
+      },
+      tabGroupLayout: {
+        type: "split",
+        direction: "horizontal",
+        first: { type: "group", groupId: "group-a" },
+        second: { type: "group", groupId: "group-b" },
+        ratio: 0.5,
+      },
+      focusedGroupId: "group-a",
+      layoutsByTabId: {
+        "tab-a": {
+          root: { type: "leaf", leafId: "leaf-a" },
+          activeLeafId: "leaf-a",
+          expandedLeafId: null,
+          sessionIdsByLeafId: { "leaf-a": "session-1" },
+        },
+        "tab-b": {
+          root: { type: "leaf", leafId: "leaf-b" },
+          activeLeafId: "leaf-b",
+          expandedLeafId: null,
+          sessionIdsByLeafId: { "leaf-b": "session-2" },
+        },
+      },
+    };
+
+    render(<TerminalSplitView layout={layout} sessions={splitSessions()} tabStripLeading={<span data-testid="strip-leading" />} />);
+
+    const leading = screen.getAllByTestId("strip-leading");
+    expect(leading).toHaveLength(1);
+    expect(leading[0]!.closest("[data-tab-group-id]")).toHaveAttribute("data-tab-group-id", "group-a");
+  });
+});

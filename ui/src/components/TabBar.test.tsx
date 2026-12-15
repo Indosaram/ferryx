@@ -580,6 +580,26 @@ describe("TabBar", () => {
     expect(nativeWindow.startDragging).toHaveBeenCalledOnce();
   });
 
+  it("puts leading content before the tabs and keeps it out of window dragging", () => {
+    render(
+      <TabBar
+        tabs={[terminalTab("tab-a", "main")]}
+        activeTabId="tab-a"
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onAdd={vi.fn()}
+        leading={<span data-testid="strip-leading">ferryx</span>}
+      />,
+    );
+
+    const leading = screen.getByTestId("strip-leading");
+    expect(leading.compareDocumentPosition(screen.getByRole("tablist")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByRole("tablist")).not.toContainElement(leading);
+
+    fireEvent.pointerDown(leading, { button: 0 });
+    expect(nativeWindow.startDragging).not.toHaveBeenCalled();
+  });
+
   it("renders new tab trigger and popover outside the horizontal overflow tablist container to avoid vertical clipping", () => {
     render(
       <TabBar
