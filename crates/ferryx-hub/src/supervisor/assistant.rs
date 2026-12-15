@@ -25,6 +25,10 @@
 //! or disabled, and a project whose last wake failed (or never ended) waits out its backoff.
 //! The wake converses in [`assistant_scope`]
 //! through [`AssistantWorkTools`], so its tool calls get the hub-event restrictions.
+//!
+//! [`AssistantBrief`] writes the Projects section of the owner's briefs (todo 9) with one
+//! `[PROJECT_BRIEF]` turn in the same conversation, from the open record and the held brief
+//! items, and only when there is something to say; the secretary timer sends it.
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -48,6 +52,7 @@ use crate::meta::mhc_supervisor::{
 };
 use crate::report_gate::state_hash;
 use crate::secretary::deliver::{self as secretary_deliver, Delivery};
+use crate::secretary::{ProjectBrief, ProjectBriefKind, ProjectSection};
 use crate::storage::WriteTx;
 
 /// The conversation channel of project wakes.
@@ -76,6 +81,12 @@ pub const MAX_CHANGE_CHARS: usize = 4_000;
 const FINISH_ATTEMPTS: u32 = 3;
 /// How often [`AssistantLoop::serve`] ticks without a [`nudge`].
 pub const FALLBACK_TICK: std::time::Duration = std::time::Duration::from_secs(60);
+/// The first word of every brief message (the "Project assistant" prompt section).
+pub const BRIEF_TAG: &str = "[PROJECT_BRIEF]";
+/// The usage cause of a brief's engine call.
+pub const BRIEF_CAUSE: &str = "project_brief";
+/// Most held brief items one brief carries; the rest wait for the next.
+pub const MAX_BRIEF_ITEMS: usize = 30;
 
 /// The process-wide wake of [`AssistantLoop::serve`]; a nudge with no tick waiting is kept for
 /// the next one.
@@ -948,6 +959,175 @@ impl AssistantLoop {
         )
         .await
     }
+}
+
+/// The Projects section of the owner's briefs ([`ProjectBrief`]): one assistant-scope
+/// `[PROJECT_BRIEF]` turn over every project with a held brief item or an open blocker or risk
+/// ([`brief_message`]). It costs no model call when there is no such project, or while the
+/// supervisor is paused or disabled or the assistant is off.
+pub struct AssistantBrief {
+    pool: SqlitePool,
+    supervisor: MhcSupervisor,
+    /// The owner home the supervisor's enablement is checked against
+    /// ([`settings::is_enabled`]).
+    owner_home: Option<String>,
+}
+
+impl AssistantBrief {
+    pub fn new(pool: SqlitePool, supervisor: MhcSupervisor, owner_home: Option<String>) -> Self {
+        Self {
+            pool,
+            supervisor,
+            owner_home,
+        }
+    }
+
+    /// The section, or `None` when nothing may or needs to be said. The reply comes through
+    /// [`MhcSupervisor::converse_in_turn`], so it never carries a record block; an explicit
+    /// silence, an empty reply or a failed turn (logged) is `None`.
+    async fn section(
+        &self,
+        kind: ProjectBriefKind,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ProjectSection>, SupervisorError> {
+        let storage = |error: crate::error::HubError| SupervisorError::Storage(error.to_string());
+        if crate::control::is_paused(&self.pool)
+            .await
+            .map_err(storage)?
+        {
+            return Ok(None);
+        }
+        if !settings::is_enabled(&self.pool, self.owner_home.as_deref())
+            .await
+            .map_err(storage)?
+        {
+            return Ok(None);
+        }
+        if !settings::load(&self.pool)
+            .await
+            .map_err(storage)?
+            .assistant
+            .enabled
+        {
+            return Ok(None);
+        }
+        let Some((message, item_ids)) = brief_message(&self.pool, kind).await? else {
+            return Ok(None);
+        };
+        let turn = AppTurnGuard::begin_on(
+            &self.supervisor.turns(),
+            ASSISTANT_TURNS,
+            &format!("brief-{}", stamp(now)),
+            &message,
+        );
+        let reply = crate::usage::with_cause(
+            crate::usage::CallCause::new(BRIEF_CAUSE),
+            self.supervisor
+                .converse_in_turn(&assistant_scope(), Some(turn.token()), &message),
+        )
+        .await;
+        drop(turn);
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(fault) => {
+                tracing::warn!(%fault, "the project brief turn failed; no Projects section");
+                return Ok(None);
+            }
+        };
+        let text = reply.trim();
+        if text.is_empty() || is_explicit_silence(text) {
+            return Ok(None);
+        }
+        Ok(Some(ProjectSection {
+            text: text.to_owned(),
+            item_ids,
+        }))
+    }
+}
+
+#[async_trait]
+impl ProjectBrief for AssistantBrief {
+    async fn projects(&self, kind: ProjectBriefKind, now: DateTime<Utc>) -> Option<ProjectSection> {
+        match self.section(kind, now).await {
+            Ok(section) => section,
+            Err(error) => {
+                tracing::warn!(%error, "the Projects section was not written");
+                None
+            }
+        }
+    }
+
+    async fn delivered(&self, item_ids: &[i64], now: DateTime<Utc>) -> crate::error::Result<()> {
+        if item_ids.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin_write().await?;
+        for id in item_ids {
+            sqlx::query(
+                "UPDATE supervisor_assistant_brief_items SET delivered_at = ?
+                  WHERE id = ? AND delivered_at IS NULL",
+            )
+            .bind(stamp(now))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+/// The `[PROJECT_BRIEF]` message of a brief of `kind` and the ids of the held items it carries,
+/// or `None` when no project has a held brief item or an open blocker or risk. Per such project,
+/// in name order: its open record block, then its held items, oldest first, at most
+/// [`MAX_BRIEF_ITEMS`] in all (the rest wait for a later brief).
+async fn brief_message(
+    pool: &SqlitePool,
+    kind: ProjectBriefKind,
+) -> Result<Option<(String, Vec<i64>)>, SupervisorError> {
+    let projects: Vec<(String, String)> = sqlx::query_as(
+        "SELECT p.project_id, p.name FROM supervisor_projects p
+          WHERE EXISTS(SELECT 1 FROM supervisor_assistant_brief_items i
+                        WHERE i.project_id = p.project_id AND i.delivered_at IS NULL)
+             OR EXISTS(SELECT 1 FROM supervisor_project_record r
+                        WHERE r.project_id = p.project_id AND r.closed_at IS NULL
+                          AND r.kind IN ('blocker', 'risk'))
+          ORDER BY p.name, p.project_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    if projects.is_empty() {
+        return Ok(None);
+    }
+    let window = match kind {
+        ProjectBriefKind::Morning => "morning".to_owned(),
+        ProjectBriefKind::Extra(at) => at.format("%H:%M").to_string(),
+    };
+    let mut message = format!("{BRIEF_TAG}\nWindow: {window} brief");
+    let mut item_ids = Vec::new();
+    for (project_id, name) in projects {
+        let room = MAX_BRIEF_ITEMS - item_ids.len();
+        let items: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT id, kind, text FROM supervisor_assistant_brief_items
+              WHERE project_id = ? AND delivered_at IS NULL
+              ORDER BY id
+              LIMIT ?",
+        )
+        .bind(&project_id)
+        .bind(room as i64)
+        .fetch_all(pool)
+        .await?;
+        let record = project_record::render_block(pool, &project_id).await?;
+        message.push_str(&format!("\n## {name}\n{record}"));
+        if !items.is_empty() {
+            message.push_str("\nHeld for this brief:");
+        }
+        for (id, kind, text) in items {
+            message.push_str(&format!("\n- [{kind}] {text}"));
+            item_ids.push(id);
+        }
+    }
+    Ok(Some((message, item_ids)))
 }
 
 /// Why `digest`'s project should be woken at `now`, with its last settled wake (the baseline
@@ -2462,5 +2642,445 @@ mod loop_tests {
         );
         assert!(changed.ends_with(" more lines)"), "{changed}");
         assert!(changed.starts_with("+ line 0\n+ line 1\n"));
+    }
+}
+
+/// The Projects section of the briefs (todo 9): the secretary timer over [`AssistantBrief`] on
+/// the scripted engine, with injected time.
+#[cfg(test)]
+mod brief_tests {
+    use chrono::TimeZone;
+
+    use super::*;
+    use crate::meta::mhc_supervisor::tests::{all_capabilities, Harness};
+    use crate::secretary::runner;
+    use crate::secretary::watch::tests::FakeProbe;
+    use crate::secretary::{BriefTarget, Deps, Settings};
+    use crate::supervisor::system_work::tests::owner_pool;
+
+    const HOME: &str = "/home/owner/.omo";
+
+    fn at(hour: u32, minute: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 15, hour, minute, 0).unwrap()
+    }
+
+    /// 13:00 in Seoul on the 15th, the first default extra brief time.
+    fn one_pm() -> DateTime<Utc> {
+        at(4, 0)
+    }
+
+    /// 17:00 in Seoul on the 15th, the second default extra brief time.
+    fn five_pm() -> DateTime<Utc> {
+        at(8, 0)
+    }
+
+    /// 08:30 in Seoul on the 15th, the default morning brief time.
+    fn morning() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 14, 23, 30, 0).unwrap()
+    }
+
+    /// Only the project brief windows run, and they go to the app.
+    fn windows_only() -> Settings {
+        Settings {
+            brief_enabled: false,
+            away_enabled: false,
+            brief_target: BriefTarget::App,
+            ..Settings::default()
+        }
+    }
+
+    /// The morning brief and the project brief windows, to the app.
+    fn with_morning() -> Settings {
+        Settings {
+            away_enabled: false,
+            brief_target: BriefTarget::App,
+            ..Settings::default()
+        }
+    }
+
+    struct Rig {
+        pool: SqlitePool,
+        project: String,
+        harness: Harness,
+    }
+
+    /// An enabled supervisor with the ferryx project and a scripted engine.
+    async fn rig(tag: &str) -> Rig {
+        let pool = owner_pool().await;
+        settings::set_enabled(&pool, true, HOME).await.unwrap();
+        let project: String = sqlx::query_scalar("SELECT project_id FROM supervisor_projects")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        Rig {
+            pool,
+            project,
+            harness: Harness::new(tag, all_capabilities()),
+        }
+    }
+
+    /// The secretary's dependencies with a brief writer on `harness`'s engine; a restarted hub is
+    /// a new harness over the same store.
+    fn deps(pool: &SqlitePool, harness: &Harness) -> Deps {
+        let supervisor = harness.supervisor();
+        let runtime = SupervisorRuntime::of_test_thread();
+        supervisor.set_work_handler(
+            Arc::new(AssistantWorkTools::new(pool.clone(), Arc::clone(&runtime))),
+            runtime,
+        );
+        let brief = AssistantBrief::new(pool.clone(), supervisor, Some(HOME.to_owned()));
+        Deps {
+            probe: Arc::new(FakeProbe::default()),
+            projects: Some(Arc::new(brief)),
+            ..Deps::default()
+        }
+    }
+
+    async fn tick(
+        pool: &SqlitePool,
+        deps: &Deps,
+        settings: &Settings,
+        now: DateTime<Utc>,
+    ) -> crate::error::Result<()> {
+        runner::tick(
+            pool,
+            &SupervisorRuntime::of_test_thread(),
+            None,
+            settings,
+            deps,
+            now,
+            chrono_tz::Asia::Seoul,
+        )
+        .await
+    }
+
+    /// Every prompt the engine received; each is a brief's.
+    fn prompts(harness: &Harness) -> Vec<String> {
+        let prompts: Vec<String> = harness
+            .peer
+            .of_type("prompt")
+            .into_iter()
+            .filter_map(|prompt| prompt["message"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            prompts.iter().all(|prompt| prompt.starts_with(BRIEF_TAG)),
+            "{prompts:?}"
+        );
+        prompts
+    }
+
+    /// Holds a `kind` finding of `project` for the next brief.
+    async fn hold(pool: &SqlitePool, project: &str, kind: &str, text: &str) {
+        sqlx::query(
+            "INSERT INTO supervisor_assistant_brief_items(project_id, kind, text, created_at)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(project)
+        .bind(kind)
+        .bind(text)
+        .bind(stamp(at(0, 0)))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn undelivered(pool: &SqlitePool) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT text FROM supervisor_assistant_brief_items
+              WHERE delivered_at IS NULL ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn app_lines(pool: &SqlitePool) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT text FROM supervisor_app_transcript WHERE role = 'supervisor' ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn claimed(pool: &SqlitePool) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT job_id FROM secretary_occurrences ORDER BY job_id, due_at",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn refuse_app_lines(pool: &SqlitePool) {
+        sqlx::query(
+            "CREATE TRIGGER test_refuse_app_line BEFORE INSERT ON supervisor_app_transcript
+             BEGIN SELECT RAISE(ABORT, 'the app line cannot be written'); END",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn allow_app_lines(pool: &SqlitePool) {
+        sqlx::query("DROP TRIGGER test_refuse_app_line")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_brief_window_with_items_sends_one_brief() {
+        let rig = rig("brief-window").await;
+        let pool = &rig.pool;
+        hold(pool, &rig.project, "opportunity", "PR 7 could merge").await;
+        hold(pool, &rig.project, "dependency", "waits on the API change").await;
+        let deps = deps(pool, &rig.harness);
+        let settings = windows_only();
+        tick(pool, &deps, &settings, one_pm() - TimeDelta::seconds(1))
+            .await
+            .unwrap();
+        assert!(prompts(&rig.harness).is_empty(), "not before its time");
+        tick(pool, &deps, &settings, one_pm()).await.unwrap();
+        tick(pool, &deps, &settings, one_pm() + TimeDelta::seconds(30))
+            .await
+            .unwrap();
+        let asked = prompts(&rig.harness);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        let prompt = &asked[0];
+        let head = format!(
+            "[PROJECT_BRIEF]\nWindow: 13:00 brief\n## ferryx\n{}",
+            project_record::BLOCK_HEADER
+        );
+        assert!(prompt.starts_with(&head), "{prompt}");
+        assert!(
+            prompt.contains(
+                "\nHeld for this brief:\n- [opportunity] PR 7 could merge\n\
+                 - [dependency] waits on the API change"
+            ),
+            "{prompt}"
+        );
+        let lines = app_lines(pool).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        eprintln!("QA project brief window line:\n{}", lines[0]);
+        assert!(
+            lines[0].starts_with("프로젝트 브리핑 — 13:00\nanswer:[PROJECT_BRIEF]\n"),
+            "{lines:?}"
+        );
+        assert!(undelivered(pool).await.is_empty());
+
+        // A restarted hub (a new engine over the same store) never sends that window again.
+        let restarted = Harness::new("brief-window-restart", all_capabilities());
+        let again = deps(pool, &restarted);
+        hold(pool, &rig.project, "opportunity", "a later finding").await;
+        tick(pool, &again, &settings, one_pm() + TimeDelta::seconds(45))
+            .await
+            .unwrap();
+        assert!(prompts(&restarted).is_empty());
+        assert_eq!(app_lines(pool).await.len(), 1);
+
+        // The next window carries only what came after.
+        tick(pool, &again, &settings, five_pm()).await.unwrap();
+        let later = prompts(&restarted);
+        assert_eq!(later.len(), 1, "{later:?}");
+        let head = "[PROJECT_BRIEF]\nWindow: 17:00 brief\n";
+        assert!(later[0].starts_with(head), "{}", later[0]);
+        assert!(later[0].contains("- [opportunity] a later finding"));
+        assert!(!later[0].contains("PR 7 could merge"), "{}", later[0]);
+        assert_eq!(app_lines(pool).await.len(), 2);
+        assert!(undelivered(pool).await.is_empty());
+        assert_eq!(
+            claimed(pool).await,
+            ["brief-projects-1300-app", "brief-projects-1700-app"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_brief_window_sends_nothing() {
+        let rig = rig("brief-empty").await;
+        let pool = &rig.pool;
+        // An open note is no reason for a brief; held items and open blockers or risks are.
+        let refs: Vec<String> = Vec::new();
+        project_record::add(
+            pool,
+            &project_record::NewEntry {
+                project_id: &rig.project,
+                kind: "note",
+                text: "the release is on Friday",
+                source: "observed",
+                evidence: &refs,
+                follow_up_at: None,
+            },
+            project_record::Origin::Hub,
+            at(0, 0),
+        )
+        .await
+        .unwrap();
+        let deps = deps(pool, &rig.harness);
+        let settings = windows_only();
+        for now in [one_pm(), one_pm() + TimeDelta::seconds(30), five_pm()] {
+            tick(pool, &deps, &settings, now).await.unwrap();
+        }
+        assert!(prompts(&rig.harness).is_empty(), "no model call");
+        assert!(app_lines(pool).await.is_empty());
+        assert!(claimed(pool).await.is_empty());
+
+        // Held items the supervisor finds nothing in: one prompt, nothing sent, items kept.
+        hold(pool, &rig.project, "opportunity", "SAY_NOTHING about this").await;
+        let next = one_pm() + TimeDelta::days(1);
+        for now in [
+            next,
+            next + TimeDelta::seconds(30),
+            next + TimeDelta::minutes(5),
+        ] {
+            tick(pool, &deps, &settings, now).await.unwrap();
+        }
+        assert_eq!(prompts(&rig.harness).len(), 1, "a window asks once");
+        assert!(app_lines(pool).await.is_empty());
+        assert!(claimed(pool).await.is_empty());
+        assert_eq!(undelivered(pool).await, ["SAY_NOTHING about this"]);
+    }
+
+    #[tokio::test]
+    async fn the_morning_brief_ends_with_the_projects_section() {
+        let rig = rig("brief-morning").await;
+        let pool = &rig.pool;
+        let refs = vec!["session:host-a/s1".to_owned()];
+        let blocker = project_record::add(
+            pool,
+            &project_record::NewEntry {
+                project_id: &rig.project,
+                kind: "blocker",
+                text: "s1 waits for the owner's answer",
+                source: "observed",
+                evidence: &refs,
+                follow_up_at: None,
+            },
+            project_record::Origin::Hub,
+            morning() - TimeDelta::hours(1),
+        )
+        .await
+        .unwrap();
+        hold(pool, &rig.project, "opportunity", "PR 7 could merge").await;
+        let deps = deps(pool, &rig.harness);
+        let settings = with_morning();
+        tick(pool, &deps, &settings, morning()).await.unwrap();
+        tick(pool, &deps, &settings, morning() + TimeDelta::seconds(20))
+            .await
+            .unwrap();
+        let asked = prompts(&rig.harness);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(
+            asked[0].starts_with("[PROJECT_BRIEF]\nWindow: morning brief\n## ferryx\n"),
+            "{}",
+            asked[0]
+        );
+        assert!(
+            asked[0].contains(&format!("R{blocker} [blocker|observed|")),
+            "{}",
+            asked[0]
+        );
+        let lines = app_lines(pool).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let brief = &lines[0];
+        eprintln!("QA morning brief with Projects:\n{brief}");
+        assert!(brief.starts_with("아침 브리핑 — 12/15"), "{brief}");
+        // The existing sections stay.
+        assert!(brief.contains("오늘 일정"), "{brief}");
+        assert!(
+            brief.contains("\n프로젝트\nanswer:[PROJECT_BRIEF]\n"),
+            "{brief}"
+        );
+        assert!(undelivered(pool).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_keeps_the_items_for_a_later_brief() {
+        let rig = rig("brief-failed-send").await;
+        let pool = &rig.pool;
+        hold(pool, &rig.project, "opportunity", "PR 7 could merge").await;
+        let deps = deps(pool, &rig.harness);
+        let settings = windows_only();
+        refuse_app_lines(pool).await;
+        assert!(tick(pool, &deps, &settings, one_pm()).await.is_err());
+        assert_eq!(undelivered(pool).await, ["PR 7 could merge"]);
+        // A retry inside the window sends the section it was given: no second prompt.
+        allow_app_lines(pool).await;
+        tick(pool, &deps, &settings, one_pm() + TimeDelta::seconds(20))
+            .await
+            .unwrap();
+        assert_eq!(prompts(&rig.harness).len(), 1);
+        assert_eq!(app_lines(pool).await.len(), 1);
+        assert!(undelivered(pool).await.is_empty());
+
+        // A send still failing when its window passes leaves the items for a later brief.
+        hold(pool, &rig.project, "dependency", "waits on the API change").await;
+        refuse_app_lines(pool).await;
+        assert!(tick(pool, &deps, &settings, five_pm()).await.is_err());
+        allow_app_lines(pool).await;
+        tick(pool, &deps, &settings, five_pm() + TimeDelta::minutes(2))
+            .await
+            .unwrap();
+        assert_eq!(prompts(&rig.harness).len(), 2);
+        assert_eq!(app_lines(pool).await.len(), 1);
+        assert_eq!(undelivered(pool).await, ["waits on the API change"]);
+        tick(pool, &deps, &settings, one_pm() + TimeDelta::days(1))
+            .await
+            .unwrap();
+        let asked = prompts(&rig.harness);
+        assert_eq!(asked.len(), 3);
+        assert!(asked[2].contains("- [dependency] waits on the API change"));
+        assert!(undelivered(pool).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_paused_or_disabled_assistant_makes_no_brief_prompt() {
+        let rig = rig("brief-off").await;
+        let pool = &rig.pool;
+        hold(pool, &rig.project, "opportunity", "PR 7 could merge").await;
+        let deps = deps(pool, &rig.harness);
+        let settings = with_morning();
+        let day = TimeDelta::days(1);
+        // Day 0 paused, day 1 the assistant off, day 2 the supervisor disabled.
+        for offset in 0..3 {
+            match offset {
+                0 => crate::control::set_paused(pool, true).await.unwrap(),
+                1 => {
+                    crate::control::set_paused(pool, false).await.unwrap();
+                    let off = settings::AssistantSettings {
+                        enabled: false,
+                        ..Default::default()
+                    };
+                    settings::set_assistant(pool, off).await.unwrap();
+                }
+                _ => {
+                    settings::set_assistant(pool, settings::AssistantSettings::default())
+                        .await
+                        .unwrap();
+                    settings::set_enabled(pool, false, HOME).await.unwrap();
+                }
+            }
+            let shift = day * offset;
+            for now in [morning() + shift, one_pm() + shift, five_pm() + shift] {
+                tick(pool, &deps, &settings, now).await.unwrap();
+            }
+        }
+        assert!(prompts(&rig.harness).is_empty(), "zero model calls");
+        let lines = app_lines(pool).await;
+        // The morning brief itself still goes, without the section.
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines.iter().all(|line| !line.contains("\n프로젝트\n")),
+            "{lines:?}"
+        );
+        assert_eq!(undelivered(pool).await, ["PR 7 could merge"]);
+
+        // Back on, the next window carries the item.
+        settings::set_enabled(pool, true, HOME).await.unwrap();
+        tick(pool, &deps, &settings, one_pm() + day * 3)
+            .await
+            .unwrap();
+        assert_eq!(prompts(&rig.harness).len(), 1);
+        assert!(undelivered(pool).await.is_empty());
     }
 }

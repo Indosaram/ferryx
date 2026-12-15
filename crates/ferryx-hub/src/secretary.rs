@@ -17,6 +17,8 @@
 //!   installed and enabled).
 //! - Calendar writes happen only after the owner approves a proposal in a later message of his
 //!   own that names it ([`handle`]); the model can propose, never write.
+//! - With a [`ProjectBrief`] installed, the morning brief ends with a Projects section, and the
+//!   project assistant's extra brief windows send that section alone, only when it has one.
 pub mod brief;
 pub mod cli;
 pub mod deliver;
@@ -29,7 +31,7 @@ pub mod watch;
 
 use std::sync::{Arc, LazyLock, RwLock};
 
-use chrono::NaiveTime;
+use chrono::{DateTime, NaiveTime, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -193,12 +195,42 @@ pub fn apply_settings_flags(current: &Settings, flags: &[String]) -> Result<Sett
     Ok(next)
 }
 
-/// What the secretary reads with: probes, the calendars, the optional brief phraser.
+/// Which brief a Projects section is written for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectBriefKind {
+    /// The end of the morning brief.
+    Morning,
+    /// An extra project brief window at this owner-local time.
+    Extra(NaiveTime),
+}
+
+/// The Projects section of one brief and the held brief items it carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSection {
+    pub text: String,
+    pub item_ids: Vec<i64>,
+}
+
+/// Writes the Projects section of a brief (the project assistant,
+/// [`crate::supervisor::assistant::AssistantBrief`]).
+#[async_trait::async_trait]
+pub trait ProjectBrief: Send + Sync {
+    /// The section for a brief of `kind` at `now`, or `None` when there is nothing to say (or it
+    /// could not be written).
+    async fn projects(&self, kind: ProjectBriefKind, now: DateTime<Utc>) -> Option<ProjectSection>;
+    /// Marks `item_ids` as carried by a brief the owner was sent at `now`.
+    async fn delivered(&self, item_ids: &[i64], now: DateTime<Utc>) -> crate::error::Result<()>;
+}
+
+/// What the secretary reads with: probes, the calendars, the optional brief phraser, the
+/// optional Projects section writer.
 #[derive(Clone)]
 pub struct Deps {
     pub probe: Arc<dyn watch::Probe>,
     pub calendar: Option<Arc<ferryx_calendar::Registry>>,
     pub phraser: Option<Arc<dyn brief::BriefPhraser>>,
+    pub projects: Option<Arc<dyn ProjectBrief>>,
 }
 
 impl Default for Deps {
@@ -207,6 +239,7 @@ impl Default for Deps {
             probe: Arc::new(watch::SystemProbe::default()),
             calendar: None,
             phraser: None,
+            projects: None,
         }
     }
 }
