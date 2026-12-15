@@ -7295,7 +7295,9 @@ async fn file_read_boundary(
 /// Serves one text file from a session's or managed worktree's root to any live paired device
 /// (View or Control, mirror or machine scope), so a phone can open the file links its chat shows.
 /// The read is jailed and text-only (`worktree_file_read`); `file_read_boundary` stays
-/// machine-only.
+/// machine-only. A Mirror device must be able to see the root: a session root must be
+/// mirror-exposed, and a worktree root needs Control permission or a mirror-exposed session
+/// running in it; anything else is answered like an unknown session.
 async fn worktree_file_read_boundary(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -7369,7 +7371,7 @@ async fn worktree_file_read_boundary(
                 return Err(E::UnsupportedRemote.into());
             }
             let registry = state.workspace_registry.clone();
-            crate::ipc::run_blocking(move || {
+            let resolved = crate::ipc::run_blocking(move || {
                 Ok(crate::ipc::worktree::remote_worktree_path(
                     &registry,
                     &workspace_id,
@@ -7377,8 +7379,20 @@ async fn worktree_file_read_boundary(
                 ))
             })
             .await
-            .map_err(|_| E::Unavailable)?
-            .map_err(|_| E::WorktreeNotFound)?
+            .map_err(|_| E::Unavailable)?;
+            if device.access_scope == DeviceAccessScope::Mirror
+                && device.permission != DevicePermission::Control
+            {
+                // A missing worktree and one this device cannot see get the same answer, so the
+                // route is no existence oracle for worktrees either.
+                let root = resolved.map_err(|_| E::SessionNotFound)?;
+                if !worktree_has_visible_session(&state, &device, &root).await {
+                    return Err(E::SessionNotFound.into());
+                }
+                root
+            } else {
+                resolved.map_err(|_| E::WorktreeNotFound)?
+            }
         }
     };
     let read = crate::ipc::run_blocking(move || Ok(wfr::read_in_root(&root, &req.path, req.line)));
@@ -7393,6 +7407,60 @@ async fn worktree_file_read_boundary(
         .map_err(|_| gateway_timeout())?
         .map_err(|_| E::Unavailable)??;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(file)).into_response())
+}
+
+/// Whether some session `device` can see runs in the worktree at `root` on this host, the
+/// Mirror gate of the worktree root of `worktree_file_read_boundary`.
+async fn worktree_has_visible_session(
+    state: &RemoteGatewayState,
+    device: &DeviceInfo,
+    root: &Path,
+) -> bool {
+    let mut candidates = Vec::new();
+    for id in state.session_backend.list_sessions().await {
+        if crate::terminal::paired_runtime::Runtime::owns(&id) {
+            continue;
+        }
+        let Ok(details) = state.session_backend.describe_session(&id).await else {
+            continue;
+        };
+        if details
+            .workspace_id
+            .as_deref()
+            .is_some_and(workspace_runs_off_host)
+        {
+            continue;
+        }
+        if let Some(path) = details.worktree_path {
+            candidates.push((id, path));
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+    let root = root.to_path_buf();
+    let Ok(inside) = crate::ipc::run_blocking(move || {
+        let canonical = |path: PathBuf| std::fs::canonicalize(&path).unwrap_or(path);
+        let root = canonical(root);
+        Ok(candidates
+            .into_iter()
+            .filter(|(_, path)| canonical(path.clone()) == root)
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>())
+    })
+    .await
+    else {
+        return false;
+    };
+    for id in inside {
+        if reference_chat_ensure_visible(state, device, &id)
+            .await
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// A workspace whose terminals run on an SSH remote or behind another daemon: paths its

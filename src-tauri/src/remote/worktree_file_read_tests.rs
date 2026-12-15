@@ -18,24 +18,26 @@ use std::time::Duration;
 const ROUTE: &str = "/api/v1/workspace/worktree-file-read";
 
 /// `local` and `shared` run in `root`; `remote` is the same session projected into an SSH
-/// workspace.
+/// workspace; `feat` runs in the managed worktree `ws1/feat`.
 struct Sessions {
     root: PathBuf,
+    worktree: PathBuf,
 }
 
 impl RemoteSessionBackend for Sessions {
     fn list_sessions(&self) -> BoxFuture<'_, Vec<String>> {
-        Box::pin(async { vec!["local".into(), "remote".into()] })
+        Box::pin(async { vec!["local".into(), "remote".into(), "feat".into()] })
     }
     fn describe_session<'a>(
         &'a self,
         session_id: &'a str,
     ) -> BoxFuture<'a, Result<RemoteSessionDetails, String>> {
-        let root = self.root.clone();
+        let (root, worktree) = (self.root.clone(), self.worktree.clone());
         Box::pin(async move {
-            let workspace_id = match session_id {
-                "local" | "shared" => "ws-local",
-                "remote" => "ssh:build-box",
+            let (workspace_id, root) = match session_id {
+                "local" | "shared" => ("ws-local", root),
+                "remote" => ("ssh:build-box", root),
+                "feat" => ("ws1", worktree),
                 _ => return Err("unknown session".into()),
             };
             Ok(RemoteSessionDetails {
@@ -75,11 +77,13 @@ struct Tree {
     dir: tempfile::TempDir,
     root: PathBuf,
     outside: PathBuf,
+    worktree: PathBuf,
     registry: WorkspaceRegistry,
 }
 
 /// The session root holds `src/a.rs` (60 lines), a binary `logo.png` and an oversize log; a
-/// sibling directory holds the secret every escape aims at; `ws1/feat` is a managed worktree.
+/// sibling directory holds the secret every escape aims at; `ws1/feat` and `ws1/bare` are
+/// managed worktrees, and only `ws1/feat` has a session running in it.
 fn tree() -> Tree {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("session-root");
@@ -113,10 +117,15 @@ fn tree() -> Tree {
     manager
         .create_worktree(CreateWorktreeOptions::new("ws1", "feat", &path))
         .unwrap();
+    let bare = manager.worktree_path_for("ws1", "bare").unwrap();
+    manager
+        .create_worktree(CreateWorktreeOptions::new("ws1", "bare", &bare))
+        .unwrap();
     Tree {
         dir,
         root,
         outside,
+        worktree: path,
         registry,
     }
 }
@@ -156,6 +165,7 @@ async fn fixture_with(
     let mut state = Arc::new(RemoteGatewayState::new_with_paths_backend(
         Arc::new(Sessions {
             root: tree.root.clone(),
+            worktree: tree.worktree.clone(),
         }),
         tree.registry.clone(),
         Some(tree.dir.path().join("gateway/config.json")),
@@ -202,6 +212,21 @@ impl Fixture {
             .unwrap();
         assert_eq!(device.access_scope, DeviceAccessScope::Mirror);
         (token, device.id)
+    }
+
+    /// A phone paired with Control permission at the default mirror scope.
+    fn control_phone(&self) -> String {
+        let pin = self
+            .state
+            .auth_manager
+            .create_pairing_code(DevicePermission::Control);
+        let (token, device) = self
+            .state
+            .auth_manager
+            .exchange_pairing_code(&pin, "control phone")
+            .unwrap();
+        assert_eq!(device.access_scope, DeviceAccessScope::Mirror);
+        token
     }
 
     async fn post(&self, route: &str, token: &str, body: Value) -> (u16, Option<String>, Value) {
@@ -321,13 +346,57 @@ async fn a_managed_worktree_is_addressed_by_workspace_and_slug() {
         (body["relPath"].as_str(), body["text"].as_str()),
         (Some("a.txt"), Some("base\n"))
     );
-    fixture
-        .refused(
+    let control = fixture.control_phone();
+    let (status, _, body) = fixture
+        .post(
+            ROUTE,
+            &control,
             json!({ "worktreeId": "ws1/missing", "path": "a.txt" }),
-            404,
-            "WORKTREE_NOT_FOUND",
         )
         .await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"]["code"], "WORKTREE_NOT_FOUND");
+    fixture.close().await;
+}
+
+/// A View Mirror phone reads a worktree root only through a mirror-exposed session running in
+/// it: a worktree with no session, one whose only session is machine-only, and a missing one
+/// all answer like an unknown session, while a Control Mirror phone still reads the worktree.
+#[tokio::test]
+async fn a_mirror_view_phone_cannot_read_a_worktree_it_has_no_visible_session_in() {
+    let fixture = fixture_with_machine_services().await;
+    let (_, unknown) = fixture
+        .read(json!({ "sessionId": "gone", "path": "a.txt" }))
+        .await;
+    for worktree in ["ws1/bare", "ws1/missing"] {
+        let (status, body) = fixture
+            .read(json!({ "worktreeId": worktree, "path": "a.txt" }))
+            .await;
+        assert_eq!(status, 404, "{worktree} -> {body}");
+        assert_eq!(body["error"], unknown["error"], "{worktree} -> {body}");
+    }
+    let (status, body) = fixture
+        .read(json!({ "worktreeId": "ws1/feat", "path": "a.txt" }))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    own_session(&fixture.state, "feat").await;
+    let (status, body) = fixture
+        .read(json!({ "worktreeId": "ws1/feat", "path": "a.txt" }))
+        .await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"], unknown["error"]);
+    let control = fixture.control_phone();
+    for worktree in ["ws1/feat", "ws1/bare"] {
+        let (status, _, body) = fixture
+            .post(
+                ROUTE,
+                &control,
+                json!({ "worktreeId": worktree, "path": "a.txt" }),
+            )
+            .await;
+        assert_eq!(status, 200, "{worktree} -> {body}");
+        assert_eq!(body["text"], "base\n");
+    }
     fixture.close().await;
 }
 
