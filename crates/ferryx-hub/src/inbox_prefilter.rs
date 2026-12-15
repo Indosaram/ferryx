@@ -170,8 +170,7 @@ impl PrefilterRules {
         if is_newsletter(&author) || muted_ci_failure(&author, &subject, report_rules) {
             return Some("fyi");
         }
-        if is_account_critical(&format!("{author} {subject}"))
-            && !is_repository_activity(&subject)
+        if is_account_critical(&format!("{author} {subject}")) && !is_repository_activity(&subject)
         {
             return Some("owner");
         }
@@ -401,9 +400,13 @@ pub(crate) fn is_account_critical(text: &str) -> bool {
         return true;
     }
     sender_domains(text).any(|(mailbox, domain)| {
-        CRITICAL_MAILBOXES.iter().any(|prefix| mailbox.starts_with(*prefix))
+        CRITICAL_MAILBOXES
+            .iter()
+            .any(|prefix| mailbox.starts_with(*prefix))
             || domain_is(domain, "accounts.google.com")
-            || (CRITICAL_PROVIDERS.iter().any(|provider| domain_is(domain, provider))
+            || (CRITICAL_PROVIDERS
+                .iter()
+                .any(|provider| domain_is(domain, provider))
                 && contains_any(text, PROVIDER_NOTICE_WORDS))
     })
 }
@@ -450,7 +453,10 @@ fn sender_domains(text: &str) -> impl Iterator<Item = (&str, &str)> {
 
 /// `domain` is `provider` or one of its subdomains.
 fn domain_is(domain: &str, provider: &str) -> bool {
-    domain == provider || domain.strip_suffix(provider).is_some_and(|head| head.ends_with('.'))
+    domain == provider
+        || domain
+            .strip_suffix(provider)
+            .is_some_and(|head| head.ends_with('.'))
 }
 
 /// Newsletter and inspiration mail the owner never acts on (2026-12-14 audit: newsletters and
@@ -459,8 +465,12 @@ fn domain_is(domain: &str, provider: &str) -> bool {
 /// senders are what slips past it. `sender` is lowercased.
 fn is_newsletter(sender: &str) -> bool {
     sender_domains(sender).any(|(mailbox, domain)| {
-        NEWSLETTER_MAILBOXES.iter().any(|prefix| mailbox.starts_with(*prefix))
-            || NEWSLETTER_DOMAINS.iter().any(|provider| domain_is(domain, provider))
+        NEWSLETTER_MAILBOXES
+            .iter()
+            .any(|prefix| mailbox.starts_with(*prefix))
+            || NEWSLETTER_DOMAINS
+                .iter()
+                .any(|provider| domain_is(domain, provider))
     })
 }
 
@@ -822,13 +832,31 @@ mod tests {
         };
         // Happy: security and billing notices reach the owner as `owner`.
         for (author, title) in [
-            ("Railway <team@railway.app>", "Security Incident Notification"),
-            ("GitHub <noreply@github.com>", "[GitHub] We could not charge your payment method"),
+            (
+                "Railway <team@railway.app>",
+                "Security Incident Notification",
+            ),
+            (
+                "GitHub <noreply@github.com>",
+                "[GitHub] We could not charge your payment method",
+            ),
             ("GitHub <billing@github.com>", "Your receipt"),
-            ("Vercel <noreply@vercel.com>", "Your Vercel invoice is ready"),
-            ("Cloudflare <noreply@notify.cloudflare.com>", "Your zone has been suspended"),
-            ("Amazon Web Services <no-reply@aws.amazon.com>", "AWS spending limit reached"),
-            ("Google <no-reply@accounts.google.com>", "Critical alert for your account"),
+            (
+                "Vercel <noreply@vercel.com>",
+                "Your Vercel invoice is ready",
+            ),
+            (
+                "Cloudflare <noreply@notify.cloudflare.com>",
+                "Your zone has been suspended",
+            ),
+            (
+                "Amazon Web Services <no-reply@aws.amazon.com>",
+                "AWS spending limit reached",
+            ),
+            (
+                "Google <no-reply@accounts.google.com>",
+                "Critical alert for your account",
+            ),
             ("Shop <help@shop.example>", "결제에 실패했습니다"),
             ("Host <ops@host.example>", "계정 정지 안내"),
         ] {
@@ -837,7 +865,11 @@ mod tests {
             assert_eq!(rules.direct_class(&notice, &[]), Some("owner"), "{title}");
         }
         // A provider's ordinary mail and repository work about billing code are not notices.
-        let deploy = mail("Vercel <notifications@vercel.com>", "Deployment ready", "preview");
+        let deploy = mail(
+            "Vercel <notifications@vercel.com>",
+            "Deployment ready",
+            "preview",
+        );
         assert_ne!(rules.direct_class(&deploy, &[]), Some("owner"));
         let pr = mail(
             "Kim <notifications@github.com>",
@@ -865,7 +897,11 @@ mod tests {
             "[Indosaram/ferryx-site] Run failed: CI - main (abc1234)",
             "build failed",
         );
-        assert_eq!(rules.direct_class(&ci, &[]), None, "an unmuted repository stays for triage");
+        assert_eq!(
+            rules.direct_class(&ci, &[]),
+            None,
+            "an unmuted repository stays for triage"
+        );
         fn rule(source: &str, pattern: Option<&str>, words: &str, effect: Effect) -> Rule {
             Rule {
                 id: "orr_1".into(),
@@ -900,7 +936,11 @@ mod tests {
         let other_repo = rule("github", Some("other-repo"), "x", Effect::Mute);
         assert_eq!(rules.direct_class(&ci, &[other_repo]), None);
         let send = rule("github", None, "ferryx-site", Effect::Send);
-        assert_eq!(rules.direct_class(&ci, &[send]), None, "only a mute makes it fyi");
+        assert_eq!(
+            rules.direct_class(&ci, &[send]),
+            None,
+            "only a mute makes it fyi"
+        );
     }
 
     #[test]

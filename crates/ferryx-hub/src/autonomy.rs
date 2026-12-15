@@ -741,9 +741,19 @@ impl Readback {
 /// Whether an outcome detail says the owner was told about the item.
 fn claims_owner_told(detail: &str) -> bool {
     let detail = detail.to_lowercase();
-    ["surfaced", "notified", "told", "alerted", "알렸", "보고했", "보고함", "전달했", "전달함"]
-        .iter()
-        .any(|word| detail.contains(*word))
+    [
+        "surfaced",
+        "notified",
+        "told",
+        "alerted",
+        "알렸",
+        "보고했",
+        "보고함",
+        "전달했",
+        "전달함",
+    ]
+    .iter()
+    .any(|word| detail.contains(*word))
 }
 
 /// `verified` sticks only when `{program} cal get {external_id}` prints the item key.

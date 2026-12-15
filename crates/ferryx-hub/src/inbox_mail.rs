@@ -355,7 +355,12 @@ mod tests {
                     "[GitHub] Payment failed for your account",
                     notification,
                 ),
-                sample("e3", "Weekly <newsletter@brand.example>", "This week in tools", None),
+                sample(
+                    "e3",
+                    "Weekly <newsletter@brand.example>",
+                    "This week in tools",
+                    None,
+                ),
                 sample("e4", muted, "Invoice 42", None),
             ],
             None,
@@ -434,7 +439,10 @@ mod tests {
                     "INSERT INTO delivery_obligations(id, state, body, updated_at)
                      VALUES(?, ?, 'held', ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state",
                 )
-                .bind(format!("{}mail:acc:v1", crate::owner_alert::OBLIGATION_PREFIX))
+                .bind(format!(
+                    "{}mail:acc:v1",
+                    crate::owner_alert::OBLIGATION_PREFIX
+                ))
                 .bind(state)
                 .bind(now)
                 .execute(&pool)
@@ -442,11 +450,20 @@ mod tests {
                 .unwrap();
             }
         };
-        assert!(record("surfaced to owner").await.is_err(), "no alert at all");
+        assert!(
+            record("surfaced to owner").await.is_err(),
+            "no alert at all"
+        );
         set_state("suppressed").await;
-        assert!(record("surfaced to owner").await.is_err(), "the gate held it back");
+        assert!(
+            record("surfaced to owner").await.is_err(),
+            "the gate held it back"
+        );
         set_state("pending").await;
-        assert!(record("대표에게 보고함").await.is_err(), "queued, not delivered");
+        assert!(
+            record("대표에게 보고함").await.is_err(),
+            "queued, not delivered"
+        );
         // Handled without telling anyone is not a surfacing claim.
         record("replied with the catalog").await.unwrap();
         set_state("delivered").await;
