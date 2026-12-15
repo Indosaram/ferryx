@@ -1295,7 +1295,7 @@ export const MobileChatComposer = React.forwardRef<
                   onClick={() => onRemoveAttachment?.(id)}
                   className={cn(
                     "flex shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                    isImage ? "absolute right-1 top-1 size-6 bg-chat-screen/80" : "size-11",
+                    isImage ? "absolute right-1 top-1 size-11 bg-chat-screen/80" : "size-11",
                   )}
                 >
                   <X className="size-4" aria-hidden="true" />
@@ -1710,7 +1710,7 @@ export const MobileChatComposer = React.forwardRef<
                     onChange={(event) => {
                       if (event.currentTarget.value) executionModeControl.onChange(event.currentTarget.value);
                     }}
-                    className="min-h-8 rounded-md border border-chat-border bg-chat-surface px-1 text-xs text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    className="min-h-11 rounded-md border border-chat-border bg-chat-surface px-1 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
                     {executionModeControl.current === null && (
                       <option value="" disabled>Mode</option>
@@ -1731,7 +1731,7 @@ export const MobileChatComposer = React.forwardRef<
                     onChange={(event) => {
                       if (event.currentTarget.value) agentControl.onChange(event.currentTarget.value);
                     }}
-                    className="min-h-8 rounded-md border border-chat-border bg-chat-surface px-1 text-xs text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    className="min-h-11 rounded-md border border-chat-border bg-chat-surface px-1 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
                     {agentControl.current === null && (
                       <option value="" disabled>Agent</option>
@@ -1752,7 +1752,7 @@ export const MobileChatComposer = React.forwardRef<
                     onChange={(event) => {
                       if (event.currentTarget.value) thinkingControl.onChange(event.currentTarget.value);
                     }}
-                    className="min-h-8 rounded-md border border-chat-border bg-chat-surface px-1 text-xs text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    className="min-h-11 rounded-md border border-chat-border bg-chat-surface px-1 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
                     {thinkingControl.current === null && (
                       <option value="" disabled>Thinking</option>
@@ -1770,7 +1770,7 @@ export const MobileChatComposer = React.forwardRef<
                   aria-pressed={fastModeControl.enabled}
                   onClick={() => fastModeControl.onChange(!fastModeControl.enabled)}
                   className={cn(
-                    "flex min-h-8 items-center rounded-md border px-2 text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                    "flex min-h-11 items-center rounded-md border px-2 text-base transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                     fastModeControl.enabled
                       ? "border-chat-primary bg-chat-primary/10 text-chat-foreground"
                       : "border-chat-border bg-chat-surface text-chat-foreground-secondary hover:bg-chat-surface-hover",
@@ -1793,7 +1793,7 @@ export const MobileChatComposer = React.forwardRef<
                       aria-labelledby="composer-steering-mode-label"
                       value={queueModeControl.steeringMode}
                       onChange={(event) => queueModeControl.onChangeSteering(event.currentTarget.value as QueueDeliveryMode)}
-                      className="min-h-8 rounded-md border border-chat-border bg-chat-surface px-1 text-xs text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      className="min-h-11 rounded-md border border-chat-border bg-chat-surface px-1 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                     >
                       <option value="all">all</option>
                       <option value="one-at-a-time">one-at-a-time</option>
@@ -1806,7 +1806,7 @@ export const MobileChatComposer = React.forwardRef<
                       aria-labelledby="composer-followup-mode-label"
                       value={queueModeControl.followUpMode}
                       onChange={(event) => queueModeControl.onChangeFollowUp(event.currentTarget.value as QueueDeliveryMode)}
-                      className="min-h-8 rounded-md border border-chat-border bg-chat-surface px-1 text-xs text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      className="min-h-11 rounded-md border border-chat-border bg-chat-surface px-1 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                     >
                       <option value="all">all</option>
                       <option value="one-at-a-time">one-at-a-time</option>
@@ -1824,7 +1824,7 @@ export const MobileChatComposer = React.forwardRef<
                     onChange={(event) => {
                       if (event.currentTarget.value) permissionControl.onChange(event.currentTarget.value as PermissionMode);
                     }}
-                    className="min-h-8 rounded-md border border-chat-border bg-chat-surface px-1 text-xs text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    className="min-h-11 rounded-md border border-chat-border bg-chat-surface px-1 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
                     {permissionControl.modes.map((mode) => (
                       <option key={mode} value={mode}>{mode}</option>
@@ -1853,7 +1853,7 @@ export const MobileChatComposer = React.forwardRef<
                     data-testid={`composer-additional-dir-remove-${index}`}
                     aria-label={`Remove additional directory ${dir}`}
                     onClick={() => additionalDirsControl.onRemove(dir)}
-                    className="flex size-8 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary transition-colors hover:text-chat-danger focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary transition-colors hover:text-chat-danger focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
                     <X aria-hidden="true" className="size-3.5" />
                   </button>
@@ -1873,7 +1873,7 @@ export const MobileChatComposer = React.forwardRef<
                     setNewDir("");
                   }
                 }}
-                className="min-h-8 min-w-[8rem] flex-1 rounded-md border border-chat-border bg-chat-surface px-1 font-mono text-xs text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className="min-h-11 min-w-[8rem] flex-1 rounded-md border border-chat-border bg-chat-surface px-1 font-mono text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               />
               <button
                 type="button"
@@ -1885,7 +1885,7 @@ export const MobileChatComposer = React.forwardRef<
                   additionalDirsControl.onAdd(trimmed);
                   setNewDir("");
                 }}
-                className="flex size-8 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
                 <Plus aria-hidden="true" className="size-3.5" />
               </button>
@@ -1951,7 +1951,7 @@ export const MobileChatComposer = React.forwardRef<
                         }
                         if (event.key === "Escape") setCitationEdit(null);
                       }}
-                      className="min-h-8 min-w-0 flex-1 rounded-md border border-chat-border bg-chat-screen px-1 text-xs text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      className="min-h-11 min-w-0 flex-1 rounded-md border border-chat-border bg-chat-screen px-1 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                     />
                   ) : null}
                   {citationEdit !== null && citationEdit.index === index ? (
@@ -1960,7 +1960,7 @@ export const MobileChatComposer = React.forwardRef<
                       data-testid={`citation-comment-save-${index}`}
                       aria-label="Save citation comment"
                       onClick={saveCitationComment}
-                      className="flex size-8 shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      className="flex size-11 shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                     >
                       <Check aria-hidden="true" className="size-3.5" />
                     </button>
@@ -1970,7 +1970,7 @@ export const MobileChatComposer = React.forwardRef<
                       data-testid={`citation-comment-edit-${index}`}
                       aria-label={span.comment.length > 0 ? "Edit citation comment" : "Add citation comment"}
                       onClick={() => setCitationEdit({ index, comment: span.comment })}
-                      className="flex size-8 shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      className="flex size-11 shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                     >
                       <Pencil aria-hidden="true" className="size-3.5" />
                     </button>

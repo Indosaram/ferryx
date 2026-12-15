@@ -36,11 +36,11 @@ import type {
 } from "../../../lib/structuredChatTypes";
 
 const BUTTON =
-  "flex min-h-9 items-center gap-1 rounded-md px-2 text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40";
+  "flex min-h-11 items-center gap-1 rounded-md px-2 text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40";
 const SECONDARY = cn(BUTTON, "text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground");
 const PRIMARY = cn(BUTTON, "bg-chat-surface-hover text-chat-foreground hover:bg-chat-border");
 const FIELD =
-  "min-h-9 w-full rounded-md border border-chat-border bg-chat-surface px-2 text-xs text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+  "min-h-11 w-full rounded-md border border-chat-border bg-chat-surface px-2 text-phone-input text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
 /** One node's depth: how many `parentId` hops it takes to reach a root. */
 function depthOf(node: StructuredSessionTreeNode, byId: ReadonlyMap<string, StructuredSessionTreeNode>): number {
@@ -253,7 +253,7 @@ export const SessionTreeDrawer: React.FC<SessionTreeDrawerProps> = ({
               aria-label="Refresh the branch list"
               disabled={reading}
               onClick={() => void read()}
-              className={cn(SECONDARY, "size-9 justify-center px-0")}
+              className={cn(SECONDARY, "size-11 justify-center px-0")}
             >
               {reading ? (
                 <Loader2 aria-hidden="true" className="size-4 animate-spin" />
@@ -267,7 +267,7 @@ export const SessionTreeDrawer: React.FC<SessionTreeDrawerProps> = ({
             data-testid="session-tree-close"
             aria-label="Close the branch list"
             onClick={onClose}
-            className={cn(SECONDARY, "size-9 justify-center px-0")}
+            className={cn(SECONDARY, "size-11 justify-center px-0")}
           >
             <X aria-hidden="true" className="size-4" />
           </button>
@@ -310,7 +310,7 @@ export const SessionTreeDrawer: React.FC<SessionTreeDrawerProps> = ({
                   // The leaf the session is on cannot be navigated to: it is where it already is.
                   disabled={busy !== null || active}
                   onClick={() => navigate(node.id)}
-                  className="flex min-h-9 min-w-0 flex-1 items-center gap-1 text-left text-xs text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-60"
+                  className="flex min-h-11 min-w-0 flex-1 items-center gap-1 text-left text-xs text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-60"
                 >
                   <ChevronRight aria-hidden="true" className="size-3 shrink-0 text-chat-foreground-secondary" />
                   <span className="shrink-0 text-chat-foreground-secondary">{node.role}</span>
@@ -323,7 +323,7 @@ export const SessionTreeDrawer: React.FC<SessionTreeDrawerProps> = ({
                     aria-label={`Edit the ${node.role} message at ${node.label ?? (node.preview || node.id)}`}
                     disabled={busy !== null}
                     onClick={() => setEditing({ id: node.id, text: node.preview })}
-                    className={cn(SECONDARY, "size-9 shrink-0 justify-center px-0")}
+                    className={cn(SECONDARY, "size-11 shrink-0 justify-center px-0")}
                   >
                     <Pencil aria-hidden="true" className="size-3.5" />
                   </button>
@@ -335,7 +335,7 @@ export const SessionTreeDrawer: React.FC<SessionTreeDrawerProps> = ({
                     aria-label={`Branch from ${node.label ?? (node.preview || node.id)}`}
                     disabled={busy !== null}
                     onClick={() => branch(node.id)}
-                    className={cn(SECONDARY, "size-9 shrink-0 justify-center px-0")}
+                    className={cn(SECONDARY, "size-11 shrink-0 justify-center px-0")}
                   >
                     <GitBranch aria-hidden="true" className="size-3.5" />
                   </button>
@@ -380,7 +380,7 @@ export const SessionTreeDrawer: React.FC<SessionTreeDrawerProps> = ({
             value={editing.text}
             disabled={busy !== null}
             onChange={(event) => setEditing({ id: editing.id, text: event.currentTarget.value })}
-            className="w-full resize-y rounded-md border border-chat-border bg-chat-surface px-2 py-1.5 text-xs text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="w-full resize-y rounded-md border border-chat-border bg-chat-surface px-2 py-1.5 text-phone-input text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           />
           <div className="flex items-center justify-end gap-1">
             <button
@@ -478,7 +478,7 @@ export const SessionTreeDrawer: React.FC<SessionTreeDrawerProps> = ({
             disabled={busy !== null || running}
             placeholder="What should the summary keep?"
             onChange={(event) => setInstructions(event.currentTarget.value)}
-            className="w-full resize-y rounded-md border border-chat-border bg-chat-surface px-2 py-1.5 text-xs text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="w-full resize-y rounded-md border border-chat-border bg-chat-surface px-2 py-1.5 text-phone-input text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           />
           <button
             type="submit"
@@ -493,7 +493,7 @@ export const SessionTreeDrawer: React.FC<SessionTreeDrawerProps> = ({
         </form>
       ) : null}
 
-      <label className="flex items-center justify-between gap-2 text-xs text-chat-foreground-secondary">
+      <label className="flex min-h-11 items-center justify-between gap-2 text-xs text-chat-foreground-secondary">
         <span>Auto-compaction</span>
         <input
           type="checkbox"
@@ -505,7 +505,7 @@ export const SessionTreeDrawer: React.FC<SessionTreeDrawerProps> = ({
         />
       </label>
 
-      <label className="flex items-center justify-between gap-2 text-xs text-chat-foreground-secondary">
+      <label className="flex min-h-11 items-center justify-between gap-2 text-xs text-chat-foreground-secondary">
         <span>Auto-retry</span>
         <input
           type="checkbox"
@@ -603,7 +603,7 @@ export const SessionTreeDrawer: React.FC<SessionTreeDrawerProps> = ({
                 <li key={model.id} className="flex items-center justify-between gap-2 text-xs">
                   <span className="min-w-0 flex-1 truncate text-chat-foreground">{model.label}</span>
                   {canFavorite ? (
-                    <label className="flex items-center gap-1 text-chat-foreground-secondary">
+                    <label className="flex min-h-11 items-center gap-1 text-chat-foreground-secondary">
                       <input
                         type="checkbox"
                         data-testid={`session-model-favorite-${model.id}`}
@@ -616,7 +616,7 @@ export const SessionTreeDrawer: React.FC<SessionTreeDrawerProps> = ({
                     </label>
                   ) : null}
                   {canScope ? (
-                    <label className="flex items-center gap-1 text-chat-foreground-secondary">
+                    <label className="flex min-h-11 items-center gap-1 text-chat-foreground-secondary">
                       <input
                         type="checkbox"
                         data-testid={`session-model-scoped-${model.id}`}

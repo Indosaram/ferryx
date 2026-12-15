@@ -41,13 +41,13 @@ export function WorktreesHome({ children, headerAction, contextTitle, onOpenAcco
     <div data-testid="worktrees-home" className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
       <header data-testid="phone-home-header" className="flex shrink-0 flex-col gap-0.5 px-4 pb-1.5 pt-1">
         <div className="flex min-h-11 items-center justify-between gap-2">
-          <h1 className="min-w-0 truncate pl-1 text-[20px] font-bold leading-7 tracking-[-0.015em] text-chat-foreground">
+          <h1 className="min-w-0 truncate pl-1 text-xl font-bold leading-7 tracking-[-0.015em] text-chat-foreground">
             Worktrees
           </h1>
           {trailing ? <div className="-mr-1 flex shrink-0 items-center gap-0.5">{trailing}</div> : null}
         </div>
         {context ? (
-          <p data-testid="phone-home-context" className="truncate pl-1 text-[13px] leading-snug text-chat-foreground-secondary">
+          <p data-testid="phone-home-context" className="truncate pl-1 text-phone-label leading-snug text-chat-foreground-secondary">
             {context}
           </p>
         ) : null}

@@ -283,7 +283,7 @@ import {
 import { canRestoreStoredTarget, resolveAccountContinuity, resolveWaitingLastTarget, continuityRestoreMessages, continuityRestoreFailureFor } from "./accountContinuityRestore";
 import { createPhoneContinuityPublisher, type PhoneContinuityPublication } from "./phoneContinuityPublication";
 import { PlanLimitNotice } from "./PlanLimitNotice";
-import { deleteAccount } from "./accountSession";
+import { clearCarPlayCredentials, deleteAccount, writeCarPlayCredentials } from "./accountSession";
 import { paneSupervision } from "../lib/supervisorModel";
 import { toast } from "sonner";
 import { AccountSheet, getStoredAccountEmail, storeAccountEmail } from "./home/AccountSheet";
@@ -2240,6 +2240,14 @@ export const RemoteHostConnection: React.FC<{
     ? `${relayUrl}/host/${encodeURIComponent(activeTunnelConnection.machine.machineId)}`
     : null;
   const transportBaseUrl = accountHostBaseUrl ?? hostTransportUrl(activeHost, transport.url);
+  // CarPlay reads the host it may answer from a file the phone writes. Only a direct-paired
+  // host speaks plain HTTPS to /api/v1/supervisor/*; an account tunnel is Noise IK end to end,
+  // so the car gets no credentials then and says "Sign in to Ferryx on your phone".
+  const carPlayBaseUrl = accountHostBaseUrl === null && activeHost ? transportBaseUrl : null;
+  useEffect(() => {
+    if (carPlayBaseUrl && token) writeCarPlayCredentials(carPlayBaseUrl, token);
+    else clearCarPlayCredentials();
+  }, [carPlayBaseUrl, token]);
   const chatGateway =
     chatGatewayAnswer !== null && token && chatGatewayAnswer.scope === chatGatewayScope(token, transportBaseUrl)
       ? chatGatewayAnswer.identity
