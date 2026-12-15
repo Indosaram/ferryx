@@ -1860,22 +1860,49 @@ async fn bridge_gateway_websocket(
 
 /// Forwards WebSocket messages unchanged (Text, Binary, Ping, Pong, Close with its code and
 /// reason) until a Close passes through or the source ends; an ended source closes the sink.
+///
+/// Messages are queued with `feed` and flushed only when the next one is not already waiting,
+/// as the relay's `pump_relay_direction` does, so a burst of small frames (terminal output is
+/// mostly 1 KiB messages) costs one write rather than one per message. A burst is capped so a
+/// source that never pauses is still flushed; nothing waits on a timer, so latency is unchanged.
 async fn forward_ws_messages<R, W>(mut source: R, mut sink: W)
 where
     R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
     W: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
 {
+    use futures_util::FutureExt as _;
+    const MAX_UNFLUSHED_MESSAGES: usize = 32;
+    let mut unflushed = 0usize;
     loop {
-        match source.next().await {
+        let ready = if unflushed < MAX_UNFLUSHED_MESSAGES {
+            source.next().now_or_never()
+        } else {
+            None
+        };
+        let next = match ready {
+            Some(next) => next,
+            None => {
+                if unflushed > 0 {
+                    if sink.flush().await.is_err() {
+                        return;
+                    }
+                    unflushed = 0;
+                }
+                source.next().await
+            }
+        };
+        // `send` flushes, so a Close or the final Close(None) also delivers what was queued.
+        match next {
             Some(Ok(Message::Frame(_))) => continue,
             Some(Ok(Message::Close(frame))) => {
                 let _ = sink.send(Message::Close(frame)).await;
                 return;
             }
             Some(Ok(message)) => {
-                if sink.send(message).await.is_err() {
+                if sink.feed(message).await.is_err() {
                     return;
                 }
+                unflushed += 1;
             }
             Some(Err(_)) | None => {
                 let _ = sink.send(Message::Close(None)).await;
@@ -3467,6 +3494,65 @@ mod tests {
             }
             other => panic!("expected one 4 MiB binary message, got {other:?}"),
         }
+        while let Some(Ok(_)) = relay.next().await {}
+        bridge_result(bridge).await.unwrap();
+        gateway_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_bridge_flushes_a_burst_in_order_without_waiting_for_more() {
+        // More messages than one write batch, then the gateway goes quiet with the socket open:
+        // the tail of the burst must still reach the relay, in order, before anything else.
+        const BURST: u32 = 100;
+        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_addr = gateway.local_addr().unwrap().to_string();
+        let (probe_tx, probe_rx) = oneshot::channel();
+        let gateway_task = tokio::spawn(async move {
+            let (tcp, _) = gateway.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            for seq in 0..BURST {
+                socket
+                    .feed(Message::Binary(seq.to_be_bytes().to_vec().into()))
+                    .await
+                    .unwrap();
+            }
+            socket.flush().await.unwrap();
+            let probe = socket.next().await.unwrap().unwrap();
+            let _ = probe_tx.send(probe.clone());
+            socket.send(probe).await.unwrap();
+            socket.close(None).await.unwrap();
+            while let Some(Ok(_)) = socket.next().await {}
+        });
+        let (mut relay, daemon) = bridge_data_pair().await;
+        let bridge = spawn_bridge(daemon, gateway_addr);
+        relay
+            .send(bridge_open("/api/v1/terminal/t1"))
+            .await
+            .unwrap();
+        assert!(next_ready(&mut relay).await.1.ready);
+        for seq in 0..BURST {
+            assert_eq!(
+                next_relay_frame(&mut relay).await,
+                Message::Binary(seq.to_be_bytes().to_vec().into()),
+                "message {seq} of the burst"
+            );
+        }
+        relay.send(Message::Text("p 1".into())).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), probe_rx)
+                .await
+                .expect("the probe never reached the gateway")
+                .unwrap(),
+            Message::Text("p 1".into())
+        );
+        assert_eq!(
+            next_relay_frame(&mut relay).await,
+            Message::Text("p 1".into())
+        );
+        assert!(matches!(
+            next_relay_frame(&mut relay).await,
+            Message::Close(_)
+        ));
         while let Some(Ok(_)) = relay.next().await {}
         bridge_result(bridge).await.unwrap();
         gateway_task.await.unwrap();
