@@ -842,11 +842,22 @@ async fn a_third_local_build_goal_waits_for_a_slot_without_spending_retries() {
         .map(|goal| goal.receipt.lane_key.clone())
         .find(|lane| *lane != waiting_lane)
         .unwrap();
-    sqlx::query("UPDATE supervisor_goals SET run_state = 'completed' WHERE lane_key = ?")
-        .bind(&other)
-        .execute(&pool)
-        .await
+    let finished = goals
+        .iter()
+        .find(|goal| goal.receipt.lane_key == other)
         .unwrap();
+    let current = goal_of(&pool, &finished.receipt.goal_id).await.unwrap().unwrap();
+    crate::supervisor::transition_goal(
+        &pool,
+        &runtime,
+        &current.goal_id,
+        current.revision,
+        current.run_state,
+        RunState::Paused,
+        Some("the owner paused it"),
+    )
+    .await
+    .unwrap();
     let results = dispatcher.drain().await;
     assert!(
         results.iter().any(|result| matches!(result, DispatchResult::Transmitted { .. })),
