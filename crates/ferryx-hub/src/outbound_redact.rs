@@ -361,6 +361,102 @@ pub fn redact_slack_body(method: &str, body: &mut Value) {
     }
 }
 
+/// Line openings that are agent mode banners or routing preambles, never part of an answer.
+const SCAFFOLD_LINE_PREFIXES: [&str; 3] =
+    ["ULTRAWORK MODE ENABLED", "ULW-PLAN MODE ENABLED", "I read this as "];
+/// `<thinking>` / `<analysis>` blocks; an unclosed one runs to the end of the text.
+static SCAFFOLD_BLOCKS: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r"(?is)<\s*(?:thinking|analysis)\b[^>]*>.*?(?:<\s*/\s*(?:thinking|analysis)\s*>|$)")
+});
+static SILENT_TAG: LazyLock<Regex> = LazyLock::new(|| regex(r"\[SILENT\]"));
+/// A handoff label (`Ask:`, `**For you:**`, `Now**:`), capitalized as the template writes it.
+static HANDOFF_LABEL: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"\*{0,2}\b(Ask|For you|Now|Next)\*{0,2}:\*{0,2}"));
+
+/// Removes agent scaffolding from a reply: mode banners and `I read this as ...` lines,
+/// `<thinking>`/`<analysis>` blocks, `[SILENT]` tags, and a handoff block (`Ask:` / `For you:`
+/// / `Now:` / `Next:`, at least two of them, starting a line) of which only the `For you` report
+/// is kept. A reply without scaffolding comes back unchanged; an empty result means the reply
+/// was scaffolding only and nothing should be posted.
+pub fn strip_scaffolding(text: &str) -> String {
+    let without_blocks = SCAFFOLD_BLOCKS.replace_all(text, "");
+    let without_tags = SILENT_TAG.replace_all(&without_blocks, "");
+    let mut changed = without_tags != text;
+    let mut paragraphs = Vec::new();
+    for paragraph in without_tags.split("\n\n") {
+        let stripped = strip_scaffold_paragraph(paragraph);
+        if stripped == paragraph {
+            paragraphs.push(stripped);
+        } else {
+            changed = true;
+            if !stripped.trim().is_empty() {
+                paragraphs.push(stripped);
+            }
+        }
+    }
+    if changed {
+        paragraphs.join("\n\n").trim().to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// One paragraph without banner lines and with a handoff block reduced to its `For you` report.
+fn strip_scaffold_paragraph(paragraph: &str) -> String {
+    let lines: Vec<&str> = paragraph
+        .split('\n')
+        .filter(|line| {
+            let line = line.trim_start();
+            !SCAFFOLD_LINE_PREFIXES.iter().any(|prefix| line.starts_with(prefix))
+        })
+        .collect();
+    let block_start = lines.iter().position(|line| {
+        HANDOFF_LABEL
+            .find(line.trim_start())
+            .is_some_and(|label| label.start() == 0)
+    });
+    let Some(block_start) = block_start else {
+        return lines.join("\n");
+    };
+    let block = lines[block_start..].join("\n");
+    // Labels inside prose (`see the docs:Now:`) do not count: one must follow whitespace.
+    let labels: Vec<(String, Range<usize>)> = HANDOFF_LABEL
+        .captures_iter(&block)
+        .filter_map(|caps| {
+            let whole = caps.get(0)?;
+            let starts_clean = block[..whole.start()]
+                .chars()
+                .next_back()
+                .is_none_or(char::is_whitespace);
+            starts_clean.then(|| (caps[1].to_owned(), whole.range()))
+        })
+        .collect();
+    let mut distinct: Vec<&str> = labels.iter().map(|(name, _)| name.as_str()).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if distinct.len() < 2 {
+        return lines.join("\n");
+    }
+    let report = labels
+        .iter()
+        .position(|(name, _)| name == "For you")
+        .map(|index| {
+            let start = labels[index].1.end;
+            let end = labels
+                .get(index + 1)
+                .map_or(block.len(), |(_, range)| range.start);
+            block[start..end]
+                .trim_matches(|c: char| c == '*' || c == '—' || c.is_whitespace())
+                .to_owned()
+        })
+        .unwrap_or_default();
+    let mut kept: Vec<&str> = lines[..block_start].to_vec();
+    if !report.is_empty() {
+        kept.push(&report);
+    }
+    kept.join("\n")
+}
+
 fn redact_text_fields(value: &mut Value) {
     match value {
         Value::Object(map) => {
@@ -381,6 +477,62 @@ fn redact_text_fields(value: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit samples (banners, handoff blocks, tags, reasoning blocks) lose their scaffolding,
+    /// and stripping twice changes nothing.
+    #[test]
+    fn strip_scaffolding_removes_audit_samples() {
+        for (raw, want) in [
+            ("ULTRAWORK MODE ENABLED!\n\n배포를 마쳤어요.", "배포를 마쳤어요."),
+            ("ULW-PLAN MODE ENABLED\n계획을 올렸어요.", "계획을 올렸어요."),
+            (
+                "I read this as a fix request - patch it. I'll stop when tests pass.\n\nFixed the retry.",
+                "Fixed the retry.",
+            ),
+            (
+                "Ask: x - wanted: y. For you: 사진 3장 보냈어요. Now: a. Next: b.\n\n확인은 아직이에요.",
+                "사진 3장 보냈어요.\n\n확인은 아직이에요.",
+            ),
+            (
+                "**Ask:** 저장 — **For you:** 15장 저장했어요. **Now:** 완료. **Next:** 없음.",
+                "15장 저장했어요.",
+            ),
+            (
+                "정리했어요.\nAsk: digest - wanted: short list.\nFor you: 3 items left.\nNow: none.\nNext: none.",
+                "정리했어요.\n3 items left.",
+            ),
+            ("Now: verifying.\nNext: report.", ""),
+            ("알림을 끌게요. [SILENT]", "알림을 끌게요."),
+            ("[SILENT]\n\n", ""),
+            (
+                "<thinking>Need exact count. Max 150. Good.</thinking>\n요약: 2건이에요.",
+                "요약: 2건이에요.",
+            ),
+            ("<analysis>draft\n\nmore draft</analysis>완료했어요.", "완료했어요."),
+            ("답입니다.\n<analysis>never closed", "답입니다."),
+        ] {
+            let once = strip_scaffolding(raw);
+            println!("strip_scaffolding: {raw:?} => {once:?}");
+            assert_eq!(once, want, "{raw}");
+            assert_eq!(strip_scaffolding(&once), once, "second pass of {raw}");
+        }
+    }
+
+    /// Normal answers come back byte for byte, including ones that say `Next` or use one label.
+    #[test]
+    fn strip_scaffolding_leaves_plain_answers_untouched() {
+        for raw in [
+            "Next week the invoice is due.\n\n  Indented line kept.\n",
+            "Next: deploy the fix after review.",
+            "Ask me anything.",
+            "I read the logs: the retry ran twice.",
+            "오늘 할 일 3건이에요.\n- 배포\n- 정산\n- 답장",
+            "See the docs:Now: and Next: are template words.",
+            "",
+        ] {
+            assert_eq!(strip_scaffolding(raw), raw, "{raw:?}");
+        }
+    }
 
     fn masked(text: &str) -> String {
         let once = redact_with(text, "");
