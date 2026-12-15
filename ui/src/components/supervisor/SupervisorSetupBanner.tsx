@@ -163,7 +163,7 @@ export function SupervisorSetupBanner({
       {actions && action.primary ? (
         <div className={cn("flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2", touch ? "pl-6" : "pl-[22px]")}>
           {action.primary === "run_setup" ? (
-            <label className="flex min-w-0 flex-1 basis-56 items-start gap-2 text-muted-foreground">
+            <label className={cn("flex min-w-0 flex-1 basis-56 items-start gap-2 text-muted-foreground", touch && "min-h-11 items-center")}>
               <input
                 type="checkbox"
                 data-testid="supervisor-setup-import-memory"
