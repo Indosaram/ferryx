@@ -996,7 +996,9 @@ async fn owner_turn_lanes(pool: &sqlx::SqlitePool) -> Vec<(String, String, Strin
 }
 
 /// A turn whose ACK window expires with no evidence of any kind is the one failure the hub
-/// repairs by itself: it is queued on the resume lane, so the owner is told nothing at all.
+/// repairs by itself: it is queued on the resume lane, and the owner gets only the one line
+/// (posted to Slack directly) saying the hub will resume it, never an ACK-failure notice row or
+/// an outbox notice.
 #[tokio::test]
 async fn an_ack_timeout_the_hub_can_resume_queues_no_owner_notice() {
     let (omo_url, _log) = serve(silent_script()).await;
@@ -1019,15 +1021,16 @@ async fn an_ack_timeout_the_hub_can_resume_queues_no_owner_notice() {
     assert_eq!(outbox_texts(&pool).await, Vec::<String>::new());
 }
 
-/// The resume itself failed: no lane is left, so the owner gets exactly one plain notice, with
-/// no internal name in it, and never a second one for the same owner turn.
+/// Every resume times out again: each failure queues the next rung of the ladder silently, and
+/// only the failure that spends it gives the owner one plain notice, with no internal name in
+/// it, never a second one for the same owner turn.
 #[tokio::test]
 async fn a_resume_that_times_out_again_notices_the_owner_exactly_once() {
     let (omo_url, _log) = serve(silent_script()).await;
     let mut config = config(omo_url);
     config.omo.ack_window = std::time::Duration::from_millis(200);
     let pool = crate::storage::memory().await.unwrap();
-    let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
+    let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
     // The real resume turn: the lane dispatcher builds it from the event body, so it carries
     // the marker and the owner turn id, and has no Slack ts of its own.
     let resume = SessionTurn {
@@ -1038,24 +1041,52 @@ async fn a_resume_that_times_out_again_notices_the_owner_exactly_once() {
         ),
         ..slack_turn("deploy it")
     };
-    let (first, second) = with_test_api(base, "xoxb-test".into(), async {
+    // A resume is at least the ladder's first rung: four more rungs, then the spent ladder,
+    // then one more failure of the same owner turn.
+    let rungs = super::slack_turn::RESUME_LADDER_MINUTES.len();
+    let replies = with_test_api(base, "xoxb-test".into(), async {
         FULL_ACCESS_TEST
             .scope(true, async {
-                let first = run_session_turn(&config, &pool, resume.clone()).await;
-                let second = run_session_turn(&config, &pool, resume).await;
-                (first, second)
+                let mut replies = Vec::new();
+                for _ in 0..=rungs {
+                    replies.push(run_session_turn(&config, &pool, resume.clone()).await);
+                }
+                replies
             })
             .await
     })
     .await;
-    assert_eq!(first, None);
-    assert_eq!(second, None);
-    assert_eq!(owner_turn_lanes(&pool).await, Vec::<(String, String, String)>::new());
-    assert_eq!(ack_notice_states(&pool).await, vec!["queued".to_owned()]);
-    let texts = outbox_texts(&pool).await;
-    assert_eq!(texts.len(), 1);
-    for internal in ["ack_timeout", "mhc", "owner_reply_failed", "owner_turn", "TIMEOUT"] {
-        assert!(!texts[0].contains(internal), "the notice names internals: {}", texts[0]);
+    assert!(replies.iter().all(Option::is_none), "{replies:?}");
+    let resumed = vec![
+        (
+            "owner_reply_failed".to_owned(),
+            String::new(),
+            "owner-turn:100.1".to_owned()
+        );
+        rungs - 1
+    ];
+    assert_eq!(owner_turn_lanes(&pool).await, resumed);
+    assert_eq!(ack_notice_states(&pool).await, Vec::<String>::new());
+    assert_eq!(outbox_texts(&pool).await, Vec::<String>::new());
+    let notices: Vec<String> = calls_of(&calls, "chat.postMessage")
+        .iter()
+        .filter_map(|body| body["text"].as_str().map(str::to_owned))
+        .filter(|text| text.contains('\u{26a0}'))
+        .collect();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains(&format!("{rungs}번")), "{}", notices[0]);
+    for internal in [
+        "ack_timeout",
+        "mhc",
+        "owner_reply_failed",
+        "owner_turn",
+        "TIMEOUT",
+    ] {
+        assert!(
+            !notices[0].contains(internal),
+            "the notice names internals: {}",
+            notices[0]
+        );
     }
 }
 
