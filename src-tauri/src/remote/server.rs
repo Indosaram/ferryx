@@ -7367,7 +7367,19 @@ async fn worktree_file_read_boundary(
             {
                 return Err(E::UnsupportedRemote.into());
             }
-            details.worktree_path.ok_or(E::WorktreeNotFound)?
+            let cwd = details.worktree_path.ok_or(E::WorktreeNotFound)?;
+            let registry = state.workspace_registry.clone();
+            let workspace_id = details.workspace_id;
+            crate::ipc::run_blocking(move || {
+                Ok(registered_session_root(
+                    &registry,
+                    workspace_id.as_deref(),
+                    &cwd,
+                ))
+            })
+            .await
+            .map_err(|_| E::Unavailable)?
+            .ok_or(E::WorktreeNotFound)?
         }
         ReadRoot::Worktree { workspace_id, slug } => {
             if workspace_runs_off_host(&workspace_id) {
@@ -7412,8 +7424,28 @@ async fn worktree_file_read_boundary(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(file)).into_response())
 }
 
+/// The canonical directory a session's files may be read from: its bound cwd, but only when that
+/// lies inside the repository root or a registered worktree of the workspace the session belongs
+/// to. A machine session's cwd follows the agent's live process cwd, which can leave every
+/// workspace (`$HOME`, `/`), and a session with no registered workspace has no jail at all;
+/// both answer `None`. Blocks on the filesystem and `git worktree list`.
+fn registered_session_root(
+    registry: &crate::worktree::WorkspaceRegistry,
+    workspace_id: Option<&str>,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    let manager = registry.manager(workspace_id?).ok()?;
+    if let Ok(inside_repo) = manager.canonical_allowed_path(cwd) {
+        return Some(inside_repo);
+    }
+    // An external worktree of the same repository lives outside `repo_root`.
+    manager.resolve_registered_worktree_ancestor(cwd)?;
+    std::fs::canonicalize(cwd).ok()
+}
+
 /// Whether some session `device` can see runs in the worktree at `root` on this host, the
-/// Mirror gate of the worktree root of `worktree_file_read_boundary`.
+/// Mirror gate of the worktree root of `worktree_file_read_boundary`. A session counts only
+/// through its [`registered_session_root`], the same jail its own file reads use.
 async fn worktree_has_visible_session(
     state: &RemoteGatewayState,
     device: &DeviceInfo,
@@ -7435,20 +7467,25 @@ async fn worktree_has_visible_session(
             continue;
         }
         if let Some(path) = details.worktree_path {
-            candidates.push((id, path));
+            candidates.push((id, details.workspace_id, path));
         }
     }
     if candidates.is_empty() {
         return false;
     }
     let root = root.to_path_buf();
+    let registry = state.workspace_registry.clone();
     let Ok(inside) = crate::ipc::run_blocking(move || {
-        let canonical = |path: PathBuf| std::fs::canonicalize(&path).unwrap_or(path);
-        let root = canonical(root);
+        let Ok(root) = std::fs::canonicalize(&root) else {
+            return Ok(Vec::new());
+        };
         Ok(candidates
             .into_iter()
-            .filter(|(_, path)| canonical(path.clone()) == root)
-            .map(|(id, _)| id)
+            .filter(|(_, workspace_id, cwd)| {
+                registered_session_root(&registry, workspace_id.as_deref(), cwd)
+                    .is_some_and(|session_root| session_root.starts_with(&root))
+            })
+            .map(|(id, _, _)| id)
             .collect::<Vec<_>>())
     })
     .await

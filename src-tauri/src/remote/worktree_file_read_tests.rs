@@ -18,10 +18,12 @@ use std::time::Duration;
 const ROUTE: &str = "/api/v1/workspace/worktree-file-read";
 
 /// `local` and `shared` run in `root`; `remote` is the same session projected into an SSH
-/// workspace; `feat` runs in the managed worktree `ws1/feat`.
+/// workspace; `feat` runs in the managed worktree `ws1/feat`; `stray` belongs to `ws-local`
+/// but its agent has moved to a directory outside it.
 struct Sessions {
     root: PathBuf,
     worktree: PathBuf,
+    outside: PathBuf,
 }
 
 impl RemoteSessionBackend for Sessions {
@@ -32,12 +34,17 @@ impl RemoteSessionBackend for Sessions {
         &'a self,
         session_id: &'a str,
     ) -> BoxFuture<'a, Result<RemoteSessionDetails, String>> {
-        let (root, worktree) = (self.root.clone(), self.worktree.clone());
+        let (root, worktree, outside) = (
+            self.root.clone(),
+            self.worktree.clone(),
+            self.outside.clone(),
+        );
         Box::pin(async move {
             let (workspace_id, root) = match session_id {
                 "local" | "shared" => ("ws-local", root),
                 "remote" => ("ssh:build-box", root),
                 "feat" => ("ws1", worktree),
+                "stray" => ("ws-local", outside),
                 _ => return Err("unknown session".into()),
             };
             Ok(RemoteSessionDetails {
@@ -111,6 +118,7 @@ fn tree() -> Tree {
     run_git(&repo, &["add", "a.txt"]).unwrap();
     run_git(&repo, &["commit", "-q", "-m", "base"]).unwrap();
     let registry = WorkspaceRegistry::new();
+    registry.register("ws-local", &root).unwrap();
     registry.register("ws1", &repo).unwrap();
     let manager = registry.manager("ws1").unwrap();
     let path = manager.worktree_path_for("ws1", "feat").unwrap();
@@ -166,6 +174,7 @@ async fn fixture_with(
         Arc::new(Sessions {
             root: tree.root.clone(),
             worktree: tree.worktree.clone(),
+            outside: tree.outside.clone(),
         }),
         tree.registry.clone(),
         Some(tree.dir.path().join("gateway/config.json")),
@@ -446,6 +455,23 @@ async fn an_absolute_path_outside_the_root_is_outside_the_worktree() {
             "FILE_OUTSIDE_WORKTREE",
         )
         .await;
+    fixture.close().await;
+}
+
+/// A session whose bound cwd has left its workspace (an agent that `cd`ed to `$HOME`) has no
+/// jail: even a file directly in that cwd is refused, never served from outside the workspace.
+#[tokio::test]
+async fn a_session_whose_cwd_left_its_workspace_has_no_root() {
+    let fixture = fixture().await;
+    for path in ["secret.txt", "../outside/secret.txt"] {
+        fixture
+            .refused(
+                json!({ "sessionId": "stray", "path": path }),
+                404,
+                "WORKTREE_NOT_FOUND",
+            )
+            .await;
+    }
     fixture.close().await;
 }
 
