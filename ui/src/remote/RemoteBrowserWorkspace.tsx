@@ -5,8 +5,8 @@
  * and RemoteBrowser. Wires controls, mainframe point click, and mobile IME handling.
  */
 
-import React, { useEffect, useRef, useState } from "react";
-import { ChevronLeft, Keyboard } from "lucide-react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { ChevronLeft, Download, Globe, Keyboard, X } from "lucide-react";
 import {
   BROWSER_FOCUS_RING,
   RemoteBrowser,
@@ -18,6 +18,17 @@ import { reconcileMapRevision, type BrowserSubscribeOptions } from "./browserPro
 import { useRemoteBrowser } from "./useRemoteBrowser";
 import { useRemoteBrowserDriver } from "./useRemoteBrowserDriver";
 import { userFacingError } from "./userFacingError";
+import {
+  BrowserRouteError,
+  OFFSCREEN_ENGINE_MIN_VERSION,
+  formatDownloadSize,
+  installBrowserEngine,
+  normalizeTabUrl,
+  openHeadlessTab,
+  parseEngineInstallFrame,
+  type BrowserSessionSummary,
+  type HostRequest,
+} from "./headlessBrowserApi";
 
 export interface RemoteBrowserWorkspaceProps {
   baseUrl: string;
@@ -30,6 +41,8 @@ export interface RemoteBrowserWorkspaceProps {
     pointClickSupported?: boolean;
   };
   onBack?: () => void;
+  /** Closes this tab on the host; offered for tabs the phone can close (headless tabs). */
+  onCloseTab?: () => Promise<void>;
   className?: string;
 }
 
@@ -66,6 +79,7 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
   options,
   capabilities,
   onBack,
+  onCloseTab,
   className = "",
 }) => {
   const phone = useCoarsePointer();
@@ -377,6 +391,17 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
           <span data-testid="remote-browser-page-label" className="text-chat-foreground-secondary text-xs truncate min-w-0 flex-1 text-center">
             {pageLabel(browserState?.title, browserState?.url)}
           </span>
+          {onCloseTab && (
+            <button
+              type="button"
+              data-testid="remote-browser-close-tab-btn"
+              onClick={() => surfaceAction(onCloseTab())}
+              className={`flex items-center gap-1.5 px-3 rounded border bg-chat-surface-raised border-chat-border text-chat-foreground-secondary hover:text-chat-foreground transition-colors ${touchTarget} ${focus}`}
+            >
+              <X className="size-4" aria-hidden="true" />
+              Close tab
+            </button>
+          )}
           <button
             type="button"
             data-testid="remote-browser-ime-toggle-btn"
@@ -493,6 +518,344 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
         controls={controls}
         onPointClick={handlePointClick}
       />
+    </div>
+  );
+};
+
+export interface RemoteBrowserNewTabProps {
+  /** Sends one authorized request to the host. */
+  request: HostRequest;
+  /** Hears every `/api/v1/events` frame of the host until the returned function is called. */
+  subscribeEvents: (handler: (frame: unknown) => void) => () => void;
+  onOpened: (session: BrowserSessionSummary) => void;
+  /** The host's tab list could not be read. A new tab can still be opened. */
+  listFailed?: boolean;
+  onRefresh?: () => void;
+  onBack?: () => void;
+}
+
+type NewTabPhase =
+  | { kind: "form"; error: Error | null }
+  | { kind: "opening" }
+  | { kind: "needsInstall" }
+  | { kind: "installing"; receivedBytes: number | null; totalBytes: number | null; joined: boolean }
+  | { kind: "installFailed"; reason: string | null; message: string }
+  | { kind: "offscreenUnsupported" };
+
+const INSTALL_FAILURE_COPY: Record<string, string> = {
+  diskFull: "Your computer doesn't have enough free disk space for the browser engine.",
+  network: "The engine download failed. Check your computer's internet connection.",
+  partial: "The engine download stopped before it finished.",
+  checksumMismatch: "The downloaded engine didn't pass verification, so it wasn't installed.",
+  badSignature: "The downloaded engine didn't pass verification, so it wasn't installed.",
+  unsigned: "The downloaded engine didn't pass verification, so it wasn't installed.",
+  unsupported: "No browser engine is published for your computer's platform.",
+};
+
+function routeCode(error: unknown): string | null {
+  return error instanceof BrowserRouteError ? error.code : null;
+}
+
+function openTabErrorText(error: Error): string {
+  if (error instanceof BrowserRouteError) {
+    switch (error.code) {
+      case "BROWSER_UNAVAILABLE":
+        return "This computer can't open browser tabs from your phone yet. Update Ferryx on it, then try again.";
+      case "BROWSER_FORBIDDEN":
+        return "This phone is paired view-only, so it can't open tabs. Pair it with control access from your computer.";
+      case "BROWSER_URL_SCHEME_DENIED":
+        return "Only web addresses (http or https) can be opened.";
+      case "BROWSER_INVALID_REQUEST":
+        return "That address doesn't look right.";
+    }
+  }
+  return userFacingError(error, { action: "open the tab" });
+}
+
+/**
+ * The phone's way into the browser when no tab is open on the host: opens a tab there (no
+ * desktop app needed) and, when the host has no browser engine yet, installs it with progress.
+ */
+export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
+  request,
+  subscribeEvents,
+  onOpened,
+  listFailed = false,
+  onRefresh,
+  onBack,
+}) => {
+  const phone = useCoarsePointer();
+  const [address, setAddress] = useState("");
+  const [phase, setPhaseState] = useState<NewTabPhase>({ kind: "form", error: null });
+  // Read by the events socket and by request continuations, which outlive the render they began in.
+  const phaseRef = useRef(phase);
+  const pendingUrlRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const setPhase = useCallback((next: NewTabPhase) => {
+    phaseRef.current = next;
+    if (mountedRef.current) setPhaseState(next);
+  }, []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const openTab = useCallback(
+    async (url: string) => {
+      pendingUrlRef.current = url;
+      setPhase({ kind: "opening" });
+      try {
+        const session = await openHeadlessTab(request, url);
+        pendingUrlRef.current = null;
+        setPhase({ kind: "form", error: null });
+        onOpened(session);
+      } catch (err) {
+        const code = routeCode(err);
+        if (code === "BROWSER_ENGINE_NOT_INSTALLED") setPhase({ kind: "needsInstall" });
+        else if (code === "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED") setPhase({ kind: "offscreenUnsupported" });
+        else setPhase({ kind: "form", error: err instanceof Error ? err : new Error(String(err)) });
+      }
+    },
+    [request, onOpened, setPhase],
+  );
+
+  const finishInstall = useCallback(() => {
+    const url = pendingUrlRef.current;
+    if (url) void openTab(url);
+    else setPhase({ kind: "form", error: null });
+  }, [openTab, setPhase]);
+
+  useEffect(
+    () =>
+      subscribeEvents((frame) => {
+        const update = parseEngineInstallFrame(frame);
+        if (!update) return;
+        const current = phaseRef.current;
+        if (update.kind === "progress") {
+          // An install another device started is followed too, once this phone needs the engine.
+          if (current.kind === "installing" || current.kind === "needsInstall" || current.kind === "installFailed") {
+            setPhase({
+              kind: "installing",
+              receivedBytes: update.receivedBytes,
+              totalBytes: update.totalBytes,
+              joined: current.kind === "installing" ? current.joined : true,
+            });
+          }
+          return;
+        }
+        if (current.kind !== "installing") return;
+        if (update.ok) finishInstall();
+        else setPhase({ kind: "installFailed", reason: update.reason, message: update.message });
+      }),
+    [subscribeEvents, finishInstall, setPhase],
+  );
+
+  const install = useCallback(async () => {
+    const starting: NewTabPhase = { kind: "installing", receivedBytes: null, totalBytes: null, joined: false };
+    setPhase(starting);
+    try {
+      const answer = await installBrowserEngine(request);
+      // The finished event can arrive before this answer; it has already moved the card on.
+      if (phaseRef.current.kind !== "installing") return;
+      if (answer.installed) finishInstall();
+    } catch (err) {
+      if (phaseRef.current.kind !== "installing") return;
+      const code = routeCode(err);
+      if (code === "BROWSER_ENGINE_INSTALL_BUSY") {
+        const current = phaseRef.current;
+        if (current.kind === "installing") setPhase({ ...current, joined: true });
+      } else if (code === "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED") {
+        setPhase({ kind: "offscreenUnsupported" });
+      } else if (code === "BROWSER_ENGINE_NOT_INSTALLED") {
+        setPhase({ kind: "installFailed", reason: "unsupported", message: err instanceof Error ? err.message : "" });
+      } else {
+        const message = err instanceof Error ? err.message : String(err);
+        setPhase({ kind: "installFailed", reason: null, message });
+      }
+    }
+  }, [request, finishInstall, setPhase]);
+
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const url = normalizeTabUrl(address);
+    if (!url || phase.kind === "opening") return;
+    void openTab(url);
+  };
+
+  const focus = BROWSER_FOCUS_RING;
+  const touchTarget = phone ? "min-h-11" : "min-h-9";
+  const primaryBtn = `flex items-center justify-center gap-1.5 px-4 rounded-lg bg-chat-primary text-chat-primary-foreground hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed text-sm font-medium transition-colors ${touchTarget} ${focus}`;
+  const secondaryBtn = `flex items-center justify-center px-4 rounded-lg border border-chat-border text-chat-foreground hover:bg-chat-surface-hover text-sm font-medium transition-colors ${touchTarget} ${focus}`;
+  const card = "w-full max-w-sm flex flex-col gap-3 rounded-xl border border-chat-border bg-chat-surface p-4 text-left";
+
+  let body: React.ReactNode;
+  if (phase.kind === "needsInstall") {
+    body = (
+      <section data-testid="remote-browser-engine-install-card" aria-labelledby="remote-browser-engine-title" className={card}>
+        <h2 id="remote-browser-engine-title" className="flex items-center gap-2 text-base font-semibold text-chat-foreground">
+          <Download className="size-4" aria-hidden="true" />
+          Install the browser engine
+        </h2>
+        <p className="text-sm text-chat-foreground-secondary">
+          Your computer needs the Ferryx browser engine to open tabs without the Ferryx app. It's a one-time download to your
+          computer; its size shows here once the download starts.
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" data-testid="remote-browser-engine-install-btn" onClick={() => void install()} className={primaryBtn}>
+            Install engine
+          </button>
+          <button type="button" onClick={() => setPhase({ kind: "form", error: null })} className={secondaryBtn}>
+            Cancel
+          </button>
+        </div>
+      </section>
+    );
+  } else if (phase.kind === "installing") {
+    const { receivedBytes, totalBytes } = phase;
+    const known = receivedBytes !== null && totalBytes !== null && totalBytes > 0;
+    const percent = known ? Math.min(100, Math.round((receivedBytes / totalBytes) * 100)) : null;
+    body = (
+      <section data-testid="remote-browser-engine-install-card" aria-labelledby="remote-browser-engine-title" className={card}>
+        <h2 id="remote-browser-engine-title" className="flex items-center gap-2 text-base font-semibold text-chat-foreground">
+          <Download className="size-4" aria-hidden="true" />
+          Installing the browser engine
+        </h2>
+        {phase.joined && (
+          <p data-testid="remote-browser-engine-install-joined" className="text-sm text-chat-foreground-secondary">
+            An install was already running on your computer. Following it here.
+          </p>
+        )}
+        <div
+          role="progressbar"
+          aria-label="Browser engine download"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={percent ?? undefined}
+          data-testid="remote-browser-engine-install-progress"
+          className="h-1.5 w-full overflow-hidden rounded-full bg-chat-surface-raised"
+        >
+          <div className="h-full rounded-full bg-chat-primary transition-[width] motion-reduce:transition-none" style={{ width: `${percent ?? 0}%` }} />
+        </div>
+        <p data-testid="remote-browser-engine-install-size" className="text-xs text-chat-foreground-secondary tabular-nums">
+          {known
+            ? `${formatDownloadSize(receivedBytes)} of ${formatDownloadSize(totalBytes)} (${percent}%)`
+            : "Starting the download..."}
+        </p>
+      </section>
+    );
+  } else if (phase.kind === "installFailed") {
+    const retryable = phase.reason !== "unsupported";
+    body = (
+      <section data-testid="remote-browser-engine-install-card" aria-labelledby="remote-browser-engine-title" className={card}>
+        <h2 id="remote-browser-engine-title" className="text-base font-semibold text-chat-foreground">
+          The browser engine wasn't installed
+        </h2>
+        <p role="alert" data-testid="remote-browser-engine-install-error" className="text-sm text-chat-danger">
+          {(phase.reason && INSTALL_FAILURE_COPY[phase.reason]) || "The browser engine couldn't be installed."}
+        </p>
+        {phase.message && (
+          <details className="text-xs text-chat-foreground-secondary">
+            <summary className={`cursor-pointer w-fit rounded ${focus}`}>Details</summary>
+            <span className="mt-1 block font-mono break-words">{phase.message}</span>
+          </details>
+        )}
+        <div className="flex flex-wrap gap-2">
+          {retryable && (
+            <button type="button" data-testid="remote-browser-engine-install-retry" onClick={() => void install()} className={primaryBtn}>
+              Try again
+            </button>
+          )}
+          <button type="button" onClick={() => setPhase({ kind: "form", error: null })} className={secondaryBtn}>
+            Back
+          </button>
+        </div>
+      </section>
+    );
+  } else if (phase.kind === "offscreenUnsupported") {
+    body = (
+      <section data-testid="remote-browser-engine-unsupported" aria-labelledby="remote-browser-engine-title" className={card}>
+        <h2 id="remote-browser-engine-title" className="text-base font-semibold text-chat-foreground">
+          Update the browser engine
+        </h2>
+        <p role="alert" className="text-sm text-chat-foreground-secondary">
+          The browser engine on your computer is too old to open tabs without the Ferryx app. It needs engine version{" "}
+          <span className="font-mono text-chat-foreground">{OFFSCREEN_ENGINE_MIN_VERSION}</span> or newer. Update Ferryx on
+          your computer, then try again.
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" onClick={() => setPhase({ kind: "form", error: null })} className={secondaryBtn}>
+            Back
+          </button>
+        </div>
+      </section>
+    );
+  } else {
+    const opening = phase.kind === "opening";
+    const error = phase.kind === "form" ? phase.error : null;
+    body = (
+      <form onSubmit={submit} noValidate data-testid="remote-browser-new-tab-form" aria-labelledby="remote-browser-new-tab-title" className={card}>
+        <h2 id="remote-browser-new-tab-title" className="flex items-center gap-2 text-base font-semibold text-chat-foreground">
+          <Globe className="size-4" aria-hidden="true" />
+          Open a browser tab
+        </h2>
+        <p className="text-sm text-chat-foreground-secondary">
+          {listFailed
+            ? "Couldn't load the browsers open on your computer. You can still open a new tab there."
+            : "No browser tab is open on your computer. Open one from here; it runs on your computer even when the Ferryx app is closed."}
+        </p>
+        <input
+          type="url"
+          inputMode="url"
+          data-testid="remote-browser-new-tab-url"
+          value={address}
+          onChange={(e) => setAddress(e.target.value)}
+          aria-label="Web address"
+          placeholder="example.com"
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
+          enterKeyHint="go"
+          disabled={opening}
+          className={`w-full rounded-lg bg-chat-screen border border-chat-border text-chat-foreground text-base sm:text-sm px-3 ${touchTarget} ${focus}`}
+        />
+        {error && (
+          <div role="alert" data-testid="remote-browser-new-tab-error" className="flex flex-col gap-1 text-sm text-chat-danger">
+            <span>{openTabErrorText(error)}</span>
+            <details className="text-xs text-chat-foreground-secondary">
+              <summary className={`cursor-pointer w-fit rounded ${focus}`}>Details</summary>
+              <span className="mt-1 block font-mono break-words">{error.message}</span>
+            </details>
+          </div>
+        )}
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="submit"
+            data-testid="remote-browser-new-tab-btn"
+            disabled={opening || !address.trim()}
+            className={primaryBtn}
+          >
+            {opening ? "Opening..." : "New tab"}
+          </button>
+          {onRefresh && (
+            <button type="button" data-testid="remote-fetch-browsers-btn" onClick={onRefresh} className={secondaryBtn}>
+              Check again
+            </button>
+          )}
+          {onBack && (
+            <button type="button" onClick={onBack} className={secondaryBtn}>
+              Back to chat
+            </button>
+          )}
+        </div>
+      </form>
+    );
+  }
+
+  return (
+    <div data-testid="remote-browser-new-tab" className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-chat-foreground">
+      {body}
     </div>
   );
 };

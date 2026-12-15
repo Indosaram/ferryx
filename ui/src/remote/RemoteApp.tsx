@@ -234,6 +234,9 @@ const RemoteTerminal = lazy(() =>
 const RemoteBrowserWorkspace = lazy(() =>
   import("./RemoteBrowserWorkspace").then((m) => ({ default: m.RemoteBrowserWorkspace }))
 );
+const RemoteBrowserNewTab = lazy(() =>
+  import("./RemoteBrowserWorkspace").then((m) => ({ default: m.RemoteBrowserNewTab }))
+);
 
 const MobileChatWorkspace = lazy(() =>
   import("./chat/MobileChatWorkspace").then((m) => ({ default: m.MobileChatWorkspace }))
@@ -292,6 +295,7 @@ import { toast } from "sonner";
 import { AccountSheet, getStoredAccountEmail, storeAccountEmail } from "./home/AccountSheet";
 import { createSupervisorFrameBus, useMachineEventSockets } from "./home/machineSupervisorSources";
 import { DIRECT_SIDEBAR_MACHINE, useRemoteSidebarMachines } from "./useRemoteSidebarMachines";
+import { closeHeadlessTab, isHeadlessBrowserId, type BrowserSessionSummary, type HostRequest } from "./headlessBrowserApi";
 import { directSidebarInventory } from "./directSidebarInventory";
 import { useRemoteSidebarModel } from "./useRemoteSidebarModel";
 import { AccountButton } from "./home/AccountButton";
@@ -2889,6 +2893,32 @@ export const RemoteHostConnection: React.FC<{
       setBrowserListFailed(true);
     }
   }, [token, model.context.workspaceId, model.context.worktreeSlug, transportBaseUrl, selectedBrowserId]);
+  // The phone opens and closes headless tabs on the host itself, so the browser view never
+  // depends on the desktop app having a tab open.
+  const browserHostRequest = useCallback<HostRequest>(
+    (path, init = {}) =>
+      remoteFetch(transportBaseUrl, path, {
+        ...init,
+        headers: { ...(init.headers as Record<string, string> | undefined), Authorization: `Bearer ${token}` },
+      }),
+    [token, transportBaseUrl],
+  );
+  const browserEventsMachine = activeTunnelConnection ? activeTunnelConnection.machine.machineId : DIRECT_SIDEBAR_MACHINE;
+  const subscribeBrowserEvents = useCallback(
+    (handler: (frame: unknown) => void) => supervisorBus.subscribe(browserEventsMachine, handler),
+    [supervisorBus, browserEventsMachine],
+  );
+  const handleBrowserTabOpened = useCallback((session: BrowserSessionSummary) => {
+    setBrowserSessions((current) =>
+      current.some((entry) => entry.browserId === session.browserId) ? current : [...current, session]);
+    setSelectedBrowserId(session.browserId);
+  }, []);
+  const closeBrowserTab = useCallback(async (browserId: string) => {
+    await closeHeadlessTab(browserHostRequest, browserId);
+    const remaining = browserSessions.filter((entry) => entry.browserId !== browserId);
+    setBrowserSessions(remaining);
+    setSelectedBrowserId(remaining[0]?.browserId ?? null);
+  }, [browserHostRequest, browserSessions]);
   // A host that publishes browser sessions for this worktree makes the browser view reachable.
   // Read through a ref: picking a browser must not refetch the list.
   const fetchBrowserSessionsRef = useRef(fetchBrowserSessions);
@@ -7807,7 +7837,7 @@ export const RemoteHostConnection: React.FC<{
   const offlineLastTarget = isAccountMode && !token && continuityLoaded
     ? resolveWaitingLastTarget(continuityPointer, accountDiscovery, getAccountLastSelectedTarget(relayUrl))
     : null;
-  const canOpenBrowser = Boolean(token) && browserSessions.length > 0;
+  const canOpenBrowser = Boolean(token);
   const phoneAlertsSupported = !isMobileCompanion() && typeof navigator !== "undefined" && "serviceWorker" in navigator;
   const CONNECTION_SHORT: Record<string, string> = {
     relay: "Relay",
@@ -8723,32 +8753,17 @@ export const RemoteHostConnection: React.FC<{
                   browserId={selectedBrowserId}
                   deviceToken={token}
                   onBack={() => setViewMode("chat")}
+                  onCloseTab={isHeadlessBrowserId(selectedBrowserId) ? () => closeBrowserTab(selectedBrowserId) : undefined}
                 />
               ) : (
-                <div className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center text-chat-foreground">
-                  <p className="text-sm">
-                    {browserListFailed
-                      ? "Couldn't load the browsers open on your computer."
-                      : "No browser is open in this worktree on your computer."}
-                  </p>
-                  <div className="flex flex-wrap items-center justify-center gap-2">
-                    <button
-                      type="button"
-                      data-testid="remote-fetch-browsers-btn"
-                      onClick={() => void fetchBrowserSessions()}
-                      className="flex h-11 items-center rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                    >
-                      Check again
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setViewMode("chat")}
-                      className="flex h-11 items-center rounded-lg border border-chat-border px-4 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                    >
-                      Back to chat
-                    </button>
-                  </div>
-                </div>
+                <RemoteBrowserNewTab
+                  request={browserHostRequest}
+                  subscribeEvents={subscribeBrowserEvents}
+                  onOpened={handleBrowserTabOpened}
+                  listFailed={browserListFailed}
+                  onRefresh={() => void fetchBrowserSessions()}
+                  onBack={() => setViewMode("chat")}
+                />
               )}
             </div>
           ) : viewMode === "mail" && mailSupported ? (
