@@ -14135,11 +14135,9 @@ impl DaemonServer {
             .register(workspace_id, repo_root)
     }
 
-    pub async fn handle_remote_configure(
-        &self,
-        config: RemoteGatewayConfig,
-    ) -> Result<(), String> {
-        self.configure_gateway_on_port(config, effective_gateway_port()?).await
+    pub async fn handle_remote_configure(&self, config: RemoteGatewayConfig) -> Result<(), String> {
+        self.configure_gateway_on_port(config, effective_gateway_port()?)
+            .await
     }
 
     async fn configure_gateway_on_port(
