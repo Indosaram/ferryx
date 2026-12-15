@@ -4,10 +4,14 @@
 > streams onto a direct route when it comes up, account-attested auto-trust, and the
 > Direct/Relay route chip in the machine list ship in v2026.1107.2 and later (including
 > v2026.1213.1 and v2026.1216.1), as does pinning the account public key at enrollment.
-> Verification: unit and integration tests only (see the table below). An end-to-end
-> direct connection between two real machines has not been measured.
-> The QUIC offer v2 (LAN, NAT and IPv6 candidates), NAT classification, the WebRTC path for
-> the web client and mobile webview, and the `ferryx-cli direct` group are not released yet.
+> The `ferryx-cli direct` group (`status`, `probe`, `nat`) and NAT classification ship in
+> v2026.1216.1.
+> Verification: an end-to-end v1 direct connection between two real machines was measured on
+> 2026-12-15 (see "End-to-end direct connection between two machines" in the
+> [verification table](#verification-status)).
+> The QUIC offer v2 (LAN, NAT and IPv6 candidates), the WebRTC path for the web client and
+> mobile webview, and the web route chip with relay fallback are not released yet and have not
+> been measured on real machines.
 > Relay-side performance work and the per-item rollback live in
 > [relay-performance.md](relay-performance.md).
 
@@ -293,10 +297,10 @@ capabilities read.
 | Rust compile (Windows) | pending |
 | `cargo test --lib -- cli::direct_trust` | pending |
 | Windows CLI smoke (identity / provision / revoke) | pending |
-| End-to-end direct connection between two machines | Measured 2026-12-15 on the released v2026.1216.1 (v1 QUIC offer; no host ran v2 or WebRTC): owner Mac to `bb0cbcf0d1d3` connects direct (rows below). Evidence: `.omo/evidence/relay-perf-wave2/task-11-relay-perf-wave2.json` |
-| RTT, owner Mac to `bb0cbcf0d1d3`, 200 samples per route (`ferryx-cli direct probe`) | relay p50 66.4 ms / p95 73.2 ms; direct p50 39.5 ms / p95 42.4 ms. From `omarchy` behind the same NAT: relay 45.0 / 49.1 ms, direct 38.2 / 40.2 ms. Evidence: `task-11-mac-probes.log`, `task-11-omarchy-probes.log` |
-| Direct success, owner Mac to `bb0cbcf0d1d3` (registered `udp_reachable`, expected Direct) | 20/20 fresh negotiations 15 s apart, from the Mac and from `omarchy` (100%). Back to back with no gap: 14/20; the other 6 were refused by the host with `429 CAPACITY_EXCEEDED` (8-session permit pool), reported by the client as `transport`. Evidence: `task-11-mac-probes-spaced.log`, `task-11-mac-probes.log` |
-| Direct success, owner Mac to `maho-mac` (registered `symmetric_nat`, expected Relay) | 0/40 direct (20 from the Mac, 20 from `omarchy`); every attempt stays on the relay with reason `transport` ("UDP hole punch timed out without mutual confirmation"), as registered. Relay RTT p50 15.4 ms / p95 23.8 ms. `maho-mac` re-measured `endpoint_dependent`. Evidence: `task-11-mac-probes.log`, `task-11-nat-recheck.log` |
-| Outbound UDP dropped on the client mid-measurement (`omarchy`) | A relay probe running at the same time completed 1000/1000 requests with no failure. The in-flight direct probe failed after 30.1 s (its HTTP timeout; the CLI probe does not switch routes). A fresh direct attempt while blocked failed in 0.3 s (`No STUN servers responded`) and stayed on the relay. After the rule was removed, direct worked again. Evidence: `task-11-relay-perf-wave2-failure.json` |
+| End-to-end direct connection between two machines | Measured 2026-12-15 with the v1 QUIC offer; no host ran v2 or WebRTC. Clients: `ferryx-cli` v2026.1216.1 (owner Mac install and the release asset on `omarchy`). Hosts: `bb0cbcf0d1d3` daemon 2026.1208.2, `maho-mac` app 2026.1215.1. Owner Mac to `bb0cbcf0d1d3` connects direct (rows below). Evidence: `.omo/evidence/relay-perf-wave2/task-11-relay-perf-wave2.json` |
+| RTT, owner Mac to `bb0cbcf0d1d3`, 200 samples per route (`ferryx-cli direct probe`) | relay p50 66.4 ms / p95 73.2 ms; direct p50 39.5 ms / p95 42.4 ms. From `omarchy` behind the same NAT: relay 45.0 / 49.1 ms, direct 38.2 / 40.2 ms. Evidence: `.omo/evidence/relay-perf-wave2/task-11-mac-probes.log`, `.omo/evidence/relay-perf-wave2/task-11-omarchy-probes.log` |
+| Direct success, owner Mac to `bb0cbcf0d1d3` (registered `udp_reachable`, expected Direct) | 20/20 fresh negotiations 15 s apart, from the Mac and from `omarchy` (100%). Back to back with no gap: 14/20; the other 6 failed with an observed `429 Too Many Requests` on the offer, reported by the client as `transport`. The client drops the response body (v2026.1216.1 `direct_connect.rs:463-464`), so the host's `CAPACITY_EXCEEDED` code (8-session permit pool) is attributed from source, not observed. Evidence: `.omo/evidence/relay-perf-wave2/task-11-mac-probes-spaced.log`, `.omo/evidence/relay-perf-wave2/task-11-mac-probes.log` |
+| Direct success, owner Mac to `maho-mac` (registered `symmetric_nat`, expected Relay) | 0/40 direct (20 from the Mac, 20 from `omarchy`); every attempt stays on the relay with reason `transport` ("UDP hole punch timed out without mutual confirmation"), as registered. Relay RTT p50 15.4 ms / p95 23.8 ms. `maho-mac` re-measured `endpoint_dependent`. Evidence: `.omo/evidence/relay-perf-wave2/task-11-mac-probes.log`, `.omo/evidence/relay-perf-wave2/task-11-nat-recheck.log` |
+| Outbound UDP dropped on the client mid-measurement (`omarchy`) | A relay probe running at the same time completed 1000/1000 requests with no failure. The in-flight direct probe failed after 30.1 s (its HTTP timeout; the CLI probe does not switch routes). A fresh direct attempt while blocked failed in 0.3 s (`No STUN servers responded`) and stayed on the relay. After the rule was removed, direct worked again. Evidence: `.omo/evidence/relay-perf-wave2/task-11-relay-perf-wave2-failure.json` |
 
 Update this table only with results that have been measured.
