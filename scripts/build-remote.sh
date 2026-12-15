@@ -456,7 +456,7 @@ cd "\$HOME"
 {
   echo '== provision $rev'
   bash "\$HOME/fxjob/provision.sh" '$repo_url' '$rev' "\$HOME/code/ferryx" &&
-  { echo '== command'; . "\$HOME/.cargo/env"; export PATH="\$HOME/.bun/bin:\$PATH"
+  { echo '== command'; [ ! -f "\$HOME/.cargo/env" ] || . "\$HOME/.cargo/env"; export PATH="\$HOME/.bun/bin:\$PATH"
     # Boxes have 10-14 GB of disk: debuginfo and incremental state would fill it in one test build.
     export CARGO_PROFILE_DEV_DEBUG=\${CARGO_PROFILE_DEV_DEBUG:-0} CARGO_PROFILE_TEST_DEBUG=\${CARGO_PROFILE_TEST_DEBUG:-0} CARGO_INCREMENTAL=\${CARGO_INCREMENTAL:-0}
     cd "\$HOME"; bash "\$HOME/fxjob/cmd.sh"; }
