@@ -198,7 +198,7 @@ describe("DesktopSupervisorWorkspace", () => {
   it("talks to the supervisor from a composer pinned under the main column", async () => {
     const actions = actionsMock({ converse: vi.fn(async () => ({ ok: true, reply: { text: "On it.", evidence: [] } }) as const) });
     render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actions} nowMs={NOW} />);
-    const input = screen.getByRole("combobox", { name: "Tell the supervisor anything" });
+    const input = screen.getByRole("textbox", { name: "Tell the supervisor anything" });
     fireEvent.change(input, { target: { value: "@roblox stop", selectionStart: 12 } });
     fireEvent.keyDown(input, { key: "Escape" });
     await act(async () => fireEvent.keyDown(input, { key: "Enter" }));

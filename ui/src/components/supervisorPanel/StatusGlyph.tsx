@@ -36,7 +36,7 @@ export function StatusGlyph({ state, className }: { state: GlyphState; className
           strokeWidth="2"
           fill="none"
           strokeDasharray="26 12"
-          className="origin-center motion-safe:animate-[spin_3s_linear_infinite]"
+          className="origin-center motion-safe:animate-spin-slow"
         />
       )}
       {state === 'done' && (
