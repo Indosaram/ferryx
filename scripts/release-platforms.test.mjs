@@ -35,16 +35,22 @@ import {
   packageMacosCliBundle,
   importMacosPrebuilt,
   assertMacosArm64,
+  assertMacosArch,
 } from "./lib/release-platforms.mjs";
 import { parseReceipt } from "./lib/release-contract.mjs";
 import { quoteSh } from "./lib/release-hosts.mjs";
 import { writeRdClientArtifact } from "./fixtures/rd-client-artifact.mjs";
+import { writeSshTargetCliArtifact } from "./fixtures/ssh-target-cli-artifact.mjs";
 
 test("macOS architecture gate accepts only a thin arm64 Mach-O", () => {
   const inspect = (text) => () => text;
   assert.doesNotThrow(() => assertMacosArm64("app", inspect("Mach-O 64-bit executable arm64")));
   for (const description of ["Mach-O 64-bit executable x86_64", "Mach-O universal binary with 2 architectures arm64 x86_64", "ASCII text"]) {
     assert.throws(() => assertMacosArm64("app", inspect(description)), /must contain only arm64/);
+  }
+  assert.doesNotThrow(() => assertMacosArch("cli", "x86_64", inspect("Mach-O 64-bit executable x86_64")));
+  for (const description of ["Mach-O 64-bit executable arm64", "Mach-O universal binary with 2 architectures arm64 x86_64", "ASCII text"]) {
+    assert.throws(() => assertMacosArch("cli", "x86_64", inspect(description)), /must contain only x86_64/);
   }
 });
 
@@ -337,6 +343,7 @@ test("buildHost: reuses existing host-scoped bundles when present", async () => 
       writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-arm64"), "MOCK_CLI_CONTENT");
       writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-arm64.tar.gz"), "MOCK_CLI_BUNDLE_CONTENT");
       writeRdClientArtifact(artifactsOutDir, "darwin");
+      writeSshTargetCliArtifact(artifactsOutDir, "darwin");
       return {
         exitCode: 0,
         toolchains: { node: "22.22.3", bun: "1.4.0", zig: "0.17.0", rust: "1.92.0" },
@@ -440,6 +447,7 @@ test("buildHost: creates host-scoped bundles into platform subdirectory when sha
       writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-arm64"), "MOCK_CLI_CONTENT");
       writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-arm64.tar.gz"), "MOCK_CLI_BUNDLE_CONTENT");
       writeRdClientArtifact(artifactsOutDir, "darwin");
+      writeSshTargetCliArtifact(artifactsOutDir, "darwin");
       return {
         exitCode: 0,
         toolchains: { node: "22.22.3", bun: "1.4.0", zig: "0.17.0", rust: "1.92.0" },
@@ -573,6 +581,11 @@ test("remote builders: generated scripts enforce exact isolated build and artifa
   assert.ok(windows.indexOf("fetch-mhc.mjs") < windows.indexOf("bun tauri build"), "windows fetch precedes the build");
   assert.match(windows, /\$nsisConfig\.bundle\.resources \| Add-Member -NotePropertyName 'resources\/mhc\/payload' -NotePropertyValue 'mhc' -Force/);
   assert.match(windows, /build-msix\.ps1'\) -ExePath .* -BundleMhc\n/);
+  // Windows SSH targets get a plain ferryx-cli .exe, built after the packages so no tauri build
+  // replaces it before it is copied out.
+  assert.match(windows, /cargo build --manifest-path \(Join-Path \$sourceDir 'src-tauri\/Cargo\.toml'\) --release --no-default-features --bin ferryx-cli; if \(\$LASTEXITCODE -ne 0\)/);
+  assert.ok(windows.indexOf("--bundles nsis") < windows.indexOf("--no-default-features --bin ferryx-cli"), "the CLI builds after the NSIS bundle");
+  assert.match(windows, /\$cliOut = Join-Path \$outDir 'ferryx-cli-windows-amd64\.exe'/);
 });
 
 test("buildHost: fails closed when a custom runner returns no result", async () => {
@@ -740,6 +753,7 @@ test("buildHost: executes builder fixture, stages artifacts, and writes valid re
       writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-arm64"), "MOCK_CLI_CONTENT");
       writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-arm64.tar.gz"), "MOCK_CLI_BUNDLE_CONTENT");
       writeRdClientArtifact(artifactsOutDir, "darwin");
+      writeSshTargetCliArtifact(artifactsOutDir, "darwin");
 
       return {
         exitCode: 0,
@@ -762,7 +776,7 @@ test("buildHost: executes builder fixture, stages artifacts, and writes valid re
 
     assert.equal(receipt.host, "macbook");
     assert.equal(receipt.exitCode, 0);
-    assert.deepEqual(receipt.artifacts.map(({ kind }) => kind).sort(), ["cli-bundle-darwin-arm64", "cli-darwin-arm64", "dmg", "macos-updater", "rd-client-darwin-arm64"]);
+    assert.deepEqual(receipt.artifacts.map(({ kind }) => kind).sort(), ["cli-bundle-darwin-arm64", "cli-darwin-amd64", "cli-darwin-arm64", "dmg", "macos-updater", "rd-client-darwin-arm64"]);
 
     const receiptPath = join(runDir, "receipts", "build-receipt-macbook.json");
     assert.ok(existsSync(receiptPath));
@@ -1120,6 +1134,43 @@ test("createLinuxBuildScript: refuses a ferryx-cli-linux-amd64 that links deskto
   }
 });
 
+test("createLinuxBuildScript: refuses a ferryx-cli-linux-arm64 that links more than the C runtime, and an unreadable one", () => {
+  const linux = createLinuxBuildScript({
+    workspaceDir: "/tmp/release",
+    plan: { commitSha: "5d5499806a1b207849778f488b4e3e7b821a751b", tag: "v2026.09.08.1", sourceDateEpoch: 1 },
+    hostConfig: {},
+  });
+  const start = linux.indexOf('arm64_cli_dynamic="$(objdump -p');
+  const end = linux.indexOf("fi\n", start) + 3;
+  assert.ok(start > 0 && end > start, "the linux build script must check the arm64 CLI's NEEDED entries");
+  const guard = linux.slice(start, end);
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-test-arm64-cli-needed-"));
+  try {
+    const runGuard = (libs, status = 0) => {
+      writeFileSync(
+        join(tmp, "objdump"),
+        `#!/usr/bin/env bash\nprintf '  NEEDED               %s\\n' ${libs.join(" ")}\nexit ${status}\n`,
+      );
+      chmodSync(join(tmp, "objdump"), 0o755);
+      return spawnSync("bash", ["-c", `set -euo pipefail\nout_dir=${tmp}\n${guard}`], {
+        env: { ...process.env, PATH: `${tmp}:${process.env.PATH}` },
+        encoding: "utf8",
+      });
+    };
+    const runtimeOnly = runGuard(["libgcc_s.so.1", "libm.so.6", "libc.so.6", "ld-linux-aarch64.so.1"]);
+    assert.equal(runtimeOnly.status, 0, runtimeOnly.stderr);
+    // remote-desktop is left out on aarch64, so its stack is as foreign here as the GUI stack.
+    const withRd = runGuard(["libc.so.6", "libpipewire-0.3.so.0", "libavcodec.so.63"]);
+    assert.equal(withRd.status, 1);
+    assert.match(withRd.stderr, /libpipewire-0\.3\.so\.0/);
+    assert.match(withRd.stderr, /libavcodec\.so\.63/);
+    const unreadable = runGuard(["libc.so.6"], 1);
+    assert.notEqual(unreadable.status, 0, "a failed objdump must fail closed, not pass with no NEEDED entries");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("createLinuxBuildScript: the CLI GLIBC gate accepts a 2.28 payload and fails closed otherwise", () => {
   const linux = createLinuxBuildScript({
     workspaceDir: "/tmp/release",
@@ -1302,9 +1353,10 @@ fi
     writeFileSync(
       join(binDir, "objdump"),
       `#!/usr/bin/env bash
-case "$1" in
-  -p) printf '  NEEDED               %s\\n' libgcc_s.so.1 libm.so.6 libc.so.6 ld-linux-x86-64.so.2 libpipewire-0.3.so.0 ;;
-  -T) printf '0000000000000000      DF *UND*  0000000000000000 (GLIBC_2.17) memcpy\\n' ;;
+case "$1:$2" in
+  -p:*-arm64) printf '  NEEDED               %s\\n' libgcc_s.so.1 libm.so.6 libc.so.6 ld-linux-aarch64.so.1 ;;
+  -p:*) printf '  NEEDED               %s\\n' libgcc_s.so.1 libm.so.6 libc.so.6 ld-linux-x86-64.so.2 libpipewire-0.3.so.0 ;;
+  -T:*) printf '0000000000000000      DF *UND*  0000000000000000 (GLIBC_2.17) memcpy\\n' ;;
   *) exit 1 ;;
 esac
 `,
@@ -1318,8 +1370,9 @@ if [ "$1" = "--version" ]; then
 elif [ "$1" = "zigbuild" ] || [ "$1" = "build" ]; then
   printf "%s\n" "$*" >> "$CARGO_TARGET_DIR/cargo-build-args.log"
   if [ "$1" = "zigbuild" ]; then
-    mkdir -p "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release"
-    printf 'ELF_MOCK_CLI_BYTES' > "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ferryx-cli"
+    triple="${3%.2.28}"
+    mkdir -p "$CARGO_TARGET_DIR/$triple/release"
+    printf 'ELF_MOCK_CLI_BYTES_%s' "$triple" > "$CARGO_TARGET_DIR/$triple/release/ferryx-cli"
     exit 0
   fi
   mkdir -p "$CARGO_TARGET_DIR/release"
@@ -1364,7 +1417,10 @@ fi
     assert.ok(existsSync(debFile), "Deb package must exist in output directory");
     assert.equal(readFileSync(debFile, "utf8"), "DEB_MOCK_BYTES");
     assert.ok(existsSync(cliFile), "Standalone CLI binary must exist in output directory");
-    assert.equal(readFileSync(cliFile, "utf8"), "ELF_MOCK_CLI_BYTES");
+    assert.equal(readFileSync(cliFile, "utf8"), "ELF_MOCK_CLI_BYTES_x86_64-unknown-linux-gnu");
+    // aarch64 Linux SSH targets get their own CLI, a plain binary with no remote-desktop bundle.
+    assert.equal(readFileSync(join(workspaceDir, "out", "ferryx-cli-linux-arm64"), "utf8"), "ELF_MOCK_CLI_BYTES_aarch64-unknown-linux-gnu");
+    assert.equal(existsSync(join(workspaceDir, "out", "ferryx-cli-linux-arm64.tar.gz")), false);
     assert.equal(readFileSync(join(workspaceDir, "out", "ferryx-rd-client-linux-amd64"), "utf8"), "ELF_MOCK_RD_BYTES");
     assert.equal(existsSync(tarGzFile), false, "AppImage.tar.gz must NOT be created");
     // The Linux CLI builds with remote-desktop hosting by default, without the desktop GUI stack (GTK/WebKit),
@@ -1372,6 +1428,7 @@ fi
     const cargoBuildArgs = readFileSync(join(workspaceDir, "cargo-target", "cargo-build-args.log"), "utf8");
     assert.match(cargoBuildArgs, /--release --no-default-features --features remote-desktop --bin ferryx-cli/);
     assert.match(cargoBuildArgs, /^zigbuild --target x86_64-unknown-linux-gnu\.2\.28 /m);
+    assert.match(cargoBuildArgs, /^zigbuild --target aarch64-unknown-linux-gnu\.2\.28 --manifest-path \S+ --release --no-default-features --bin ferryx-cli$/m);
     // Two FFmpeg prefixes: the native one for the desktop bundles and a zig/glibc-2.28 one for the CLI.
     const uname = execFileSync("uname", ["-m"], { encoding: "utf8" }).trim();
     const nativeReceipt = readFileSync(join(workspaceDir, "ffmpeg-cache", `lgpl-0123456789abcdef-noopenh264-${uname}`, "build-receipt.txt"), "utf8");
@@ -2730,6 +2787,8 @@ test("importMacosPrebuilt: takes a build-host compile for this plan and refuses 
       execFileSync("cc", ["-arch", "arm64", main, "-o", join(prebuilt, "release", name)]);
       mkdirSync(join(prebuilt, "dsyms", `${name}.dSYM`), { recursive: true });
     }
+    execFileSync("cc", ["-arch", "x86_64", main, "-o", join(prebuilt, "release", "ferryx-cli-x86_64")]);
+    mkdirSync(join(prebuilt, "dsyms", "ferryx-cli-x86_64.dSYM"), { recursive: true });
     mkdirSync(join(prebuilt, "bundle", "macos", "Ferryx.app", "Contents", "MacOS"), { recursive: true });
     writeFileSync(join(prebuilt, "bundle", "macos", "Ferryx.app", "Contents", "MacOS", "ferryx"), "app");
     mkdirSync(join(prebuilt, "ffmpeg-payload", "aarch64-apple-darwin", "runtime"), { recursive: true });
@@ -2738,32 +2797,41 @@ test("importMacosPrebuilt: takes a build-host compile for this plan and refuses 
     const writeReceipt = (value) => writeFileSync(join(prebuilt, "prebuilt-receipt.json"), JSON.stringify(value));
     const source = join(tmp, "source");
     const rel = join(tmp, "target", "aarch64-apple-darwin", "release");
+    const intelRel = join(tmp, "target", "x86_64-apple-darwin", "release");
 
     writeReceipt(receipt);
-    importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel });
+    importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel, x86_64Rel: intelRel });
     for (const name of ["ferryx", "ferryx-cli", "ferryx-rd-client", "ferryx-ptykeeper"]) {
       assert.ok(existsSync(join(rel, name)), `${name} is staged where the macbook stage reads it`);
     }
+    assert.ok(existsSync(join(intelRel, "ferryx-cli")), "the Intel ferryx-cli is staged where the macbook stage reads it");
     assert.equal(readFileSync(join(rel, "bundle", "macos", "Ferryx.app", "Contents", "MacOS", "ferryx"), "utf8"), "app");
     assert.ok(existsSync(join(source, "src-tauri", "resources", "ffmpeg", "payload", "aarch64-apple-darwin", "stage.json")));
 
     for (const [key, value] of [["commit", "b".repeat(40)], ["tag", "v2026.1203.2"], ["appVersion", "2026.1203.2"], ["sourceDateEpoch", 1]]) {
       writeReceipt({ ...receipt, [key]: value });
       assert.throws(
-        () => importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel }),
+        () => importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel, x86_64Rel: intelRel }),
         new RegExp(`macOS prebuilt ${key} is`),
       );
     }
     writeReceipt(receipt);
     rmSync(join(prebuilt, "dsyms", "ferryx-cli.dSYM"), { recursive: true });
     assert.throws(
-      () => importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel }),
+      () => importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel, x86_64Rel: intelRel }),
       /dSYM missing for ferryx-cli/,
     );
     mkdirSync(join(prebuilt, "dsyms", "ferryx-cli.dSYM"), { recursive: true });
+    // An arm64 build in the Intel slot is refused rather than shipped as ferryx-cli-darwin-amd64.
+    cpSync(join(prebuilt, "release", "ferryx-cli"), join(prebuilt, "release", "ferryx-cli-x86_64"));
+    assert.throws(
+      () => importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel, x86_64Rel: intelRel }),
+      /must contain only x86_64/,
+    );
+    execFileSync("cc", ["-arch", "x86_64", main, "-o", join(prebuilt, "release", "ferryx-cli-x86_64")]);
     rmSync(join(prebuilt, "ffmpeg-payload"), { recursive: true });
     assert.throws(
-      () => importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel }),
+      () => importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel, x86_64Rel: intelRel }),
       /FFmpeg payload missing/,
     );
   } finally {
