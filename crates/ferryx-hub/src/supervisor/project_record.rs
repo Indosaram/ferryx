@@ -1674,7 +1674,7 @@ mod tests {
         close(&f.pool, &f.x, done, CloseReason::Done, day(2))
             .await
             .unwrap();
-        let long = "z".repeat(MAX_TEXT_CHARS);
+        let long = "z".repeat(MAX_TEXT_CHARS - 1);
         for n in 0..3 {
             f.add(entry(&f.x, "note", &format!("{n}{long}"), &[]), day(1))
                 .await;
@@ -1682,7 +1682,7 @@ mod tests {
 
         assert_eq!(
             named_projects(&f.pool, "where is X at?").await.unwrap(),
-            [f.x.clone()]
+            std::slice::from_ref(&f.x)
         );
         assert_eq!(named_projects(&f.pool, "x and Y").await.unwrap().len(), 2);
         for text in ["x-ray", "xy", "nothing here"] {
