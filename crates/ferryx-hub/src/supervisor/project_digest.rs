@@ -168,7 +168,11 @@ pub async fn build(
         let follow_ups: Vec<String> = due
             .into_iter()
             .map(|(id, kind, due, text)| {
-                format!("R{id} {kind} | due {} | {}", prefix(&due, 10), one_line(&text))
+                format!(
+                    "R{id} {kind} | due {} | {}",
+                    prefix(&due, 10),
+                    one_line(&text)
+                )
             })
             .collect();
         let lines = render(
@@ -235,9 +239,7 @@ fn render(
         checkouts
             .into_iter()
             .filter(|(_, count)| *count > 1)
-            .map(|((host, cwd), count)| {
-                format!("same checkout in {count} sessions: {host} {cwd}")
-            }),
+            .map(|((host, cwd), count)| format!("same checkout in {count} sessions: {host} {cwd}")),
     );
     let mut pr_lines = Vec::new();
     for pr in lane_prs {
@@ -775,9 +777,14 @@ mod tests {
     #[tokio::test]
     async fn a_checkout_is_one_path_on_one_host() {
         let fixture = fixture().await;
-        bind_project_host(&fixture.pool, &fixture.project_id, "lin", "/work/ferryx/.git")
-            .await
-            .unwrap();
+        bind_project_host(
+            &fixture.pool,
+            &fixture.project_id,
+            "lin",
+            "/work/ferryx/.git",
+        )
+        .await
+        .unwrap();
         bind_project_host(&fixture.pool, &fixture.project_id, "box", "C:\\W\\F\\.git")
             .await
             .unwrap();
