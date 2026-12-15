@@ -240,7 +240,9 @@ async fn capabilities(
     let chunks = (0..len)
         .step_by(CHUNK_BYTES)
         .map(move |start| Ok(body.slice(start..(start + CHUNK_BYTES).min(len))))
-        .chain((len < BODY_BYTES).then(|| Err(std::io::Error::other("harness: host lost mid-body"))));
+        .chain(
+            (len < BODY_BYTES).then(|| Err(std::io::Error::other("harness: host lost mid-body"))),
+        );
     (head, Body::from_stream(futures_util::stream::iter(chunks))).into_response()
 }
 

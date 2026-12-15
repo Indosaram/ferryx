@@ -4182,7 +4182,16 @@ async fn proxy_http(
                 attached.store(true, Ordering::SeqCst);
                 // An idle channel can die silently (a NAT drops it): bound the wait for its
                 // first response byte, then replay this safe request on a fresh channel.
-                match http_round_trip(socket, &raw, head, max_response, Some(POOLED_FIRST_RESPONSE_TIMEOUT), stream).await {
+                match http_round_trip(
+                    socket,
+                    &raw,
+                    head,
+                    max_response,
+                    Some(POOLED_FIRST_RESPONSE_TIMEOUT),
+                    stream,
+                )
+                .await
+                {
                     Ok(RoundTrip::Complete(response, reusable)) => {
                         if let Some(socket) = reusable {
                             state.return_pooled_data(machine, control_generation, socket);
@@ -4190,7 +4199,13 @@ async fn proxy_http(
                         return Ok(response);
                     }
                     Ok(RoundTrip::Streaming(body)) => {
-                        return Ok(body.into_response(state, machine, control_generation, None, max_response));
+                        return Ok(body.into_response(
+                            state,
+                            machine,
+                            control_generation,
+                            None,
+                            max_response,
+                        ));
                     }
                     Err(RoundTripError::Unanswered) => {}
                     Err(RoundTripError::Failed(status)) => return Err(status),
@@ -4394,9 +4409,8 @@ async fn http_round_trip(
             }
             continue;
         }
-        if let Some(parsed) =
-            parse_http_response_within(&response, head, eof, max_response)
-                .map_err(RoundTripError::Failed)?
+        if let Some(parsed) = parse_http_response_within(&response, head, eof, max_response)
+            .map_err(RoundTripError::Failed)?
         {
             let reusable = !eof && response_is_reusable(&response, head);
             return Ok(RoundTrip::Complete(parsed, reusable.then_some(socket)));
@@ -4759,7 +4773,9 @@ fn reusable_response_length(raw: &[u8], head: bool) -> Option<usize> {
         let (name, value) = line.split_once(':')?;
         let (name, value) = (name.trim(), value.trim());
         if name.eq_ignore_ascii_case("connection")
-            && value.split(',').any(|v| v.trim().eq_ignore_ascii_case("close"))
+            && value
+                .split(',')
+                .any(|v| v.trim().eq_ignore_ascii_case("close"))
         {
             return None;
         }
@@ -7635,8 +7651,16 @@ mod tests {
         let path = "/api/v1/reference-chat/sess-1/files/att-1?hostId=h";
         // The body is read while the host sends it: a streamed body only flows while it is read.
         let http = async {
-            let response = proxy_http(&state, "preview-host", Some(generation), Method::GET, path,
-                HeaderMap::new(), Vec::new()).await?;
+            let response = proxy_http(
+                &state,
+                "preview-host",
+                Some(generation),
+                Method::GET,
+                path,
+                HeaderMap::new(),
+                Vec::new(),
+            )
+            .await?;
             let status = response.status();
             let body = to_bytes(response.into_body(), usize::MAX)
                 .await
@@ -7661,14 +7685,20 @@ mod tests {
             // the status assertion below reports, so a send error here only ends the upload.
             let _ = data.send(TMessage::Binary(head.into_bytes().into())).await;
             for chunk in body.chunks(MAX_MESSAGE_SIZE) {
-                if data.send(TMessage::Binary(chunk.to_vec().into())).await.is_err() {
+                if data
+                    .send(TMessage::Binary(chunk.to_vec().into()))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
             data
         };
         let (response, _data) =
-            timeout(Duration::from_secs(30), async { tokio::join!(http, peer) }).await.unwrap();
+            timeout(Duration::from_secs(30), async { tokio::join!(http, peer) })
+                .await
+                .unwrap();
         assert_eq!(
             response,
             Ok((StatusCode::OK, body.len())),
@@ -7677,7 +7707,6 @@ mod tests {
         state.unregister_control_channel("preview-host", generation);
         server.abort();
     }
-
 
     // `FERRYX_RELAY_STREAM_HTTP` is process-global: tests that rely on streaming hold this for
     // reading, and the kill-switch test holds it for writing while it flips the variable.
@@ -7689,25 +7718,32 @@ mod tests {
         notices: &mut mpsc::Receiver<IncomingSessionNotice>,
         expect_prefix: &[u8],
     ) -> (TestDataSocket, String) {
-        let notice = timeout(Duration::from_secs(5), notices.recv()).await.unwrap().unwrap();
-        let (mut data, _) = tokio_tungstenite::connect_async(format!(
-            "{base}/tunnel/data/{}",
-            notice.session_id
-        ))
-        .await
-        .unwrap();
+        let notice = timeout(Duration::from_secs(5), notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (mut data, _) =
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{}", notice.session_id))
+                .await
+                .unwrap();
         let request = timeout(Duration::from_secs(5), data.next())
             .await
             .unwrap()
             .unwrap()
             .unwrap()
             .into_data();
-        assert!(request.starts_with(expect_prefix), "{:?}", String::from_utf8_lossy(&request));
+        assert!(
+            request.starts_with(expect_prefix),
+            "{:?}",
+            String::from_utf8_lossy(&request)
+        );
         (data, notice.session_id)
     }
 
     async fn send_wire(data: &mut TestDataSocket, bytes: &[u8]) {
-        data.send(TMessage::Binary(bytes.to_vec().into())).await.unwrap();
+        data.send(TMessage::Binary(bytes.to_vec().into()))
+            .await
+            .unwrap();
     }
 
     async fn get_path(
@@ -7716,8 +7752,16 @@ mod tests {
         generation: u64,
         path: &str,
     ) -> Result<Response, StatusCode> {
-        proxy_http(state, machine, Some(generation), Method::GET, path, HeaderMap::new(), Vec::new())
-            .await
+        proxy_http(
+            state,
+            machine,
+            Some(generation),
+            Method::GET,
+            path,
+            HeaderMap::new(),
+            Vec::new(),
+        )
+        .await
     }
 
     fn pattern_body(len: usize) -> Vec<u8> {
@@ -7743,7 +7787,12 @@ mod tests {
     }
 
     fn pooled(state: &RelayState, machine: &str) -> usize {
-        state.inner.data_pool.lock().get(machine).map_or(0, Vec::len)
+        state
+            .inner
+            .data_pool
+            .lock()
+            .get(machine)
+            .map_or(0, Vec::len)
     }
 
     #[tokio::test]
@@ -7751,7 +7800,8 @@ mod tests {
         let _env = STREAM_HTTP_ENV_LOCK.read().await;
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (generation, mut notices, _grants) = state.register_control_channel("stream-first".into());
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("stream-first".into());
         let body = pattern_body(1024 * 1024);
         let first_len = 32 * 1024;
         let (response, mut data) = tokio::join!(
@@ -7766,7 +7816,10 @@ mod tests {
         );
         let response = response.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()[header::CONTENT_LENGTH], body.len().to_string().as_str());
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            body.len().to_string().as_str()
+        );
         let mut stream = response.into_body().into_data_stream();
         // Only the head and the first chunk were sent, so the client reads that chunk now.
         let mut received = timeout(Duration::from_secs(5), stream.next())
@@ -7787,7 +7840,9 @@ mod tests {
                 received.extend_from_slice(&piece.unwrap());
             }
         };
-        timeout(Duration::from_secs(10), async { tokio::join!(rest, read) }).await.unwrap();
+        timeout(Duration::from_secs(10), async { tokio::join!(rest, read) })
+            .await
+            .unwrap();
         assert_eq!(received, body);
         server.abort();
     }
@@ -7807,17 +7862,23 @@ mod tests {
             chunked.extend_from_slice(b"\r\n");
         }
         chunked.extend_from_slice(b"0\r\nX-Trailer: 1\r\n\r\n");
-        for (machine, wire, declares_length) in
-            [("match-identity", identity, true), ("match-chunked", chunked, false)]
-        {
+        for (machine, wire, declares_length) in [
+            ("match-identity", identity, true),
+            ("match-chunked", chunked, false),
+        ] {
             let buffered = parse_http_response(&wire, false, true).unwrap().unwrap();
             let buffered = to_bytes(buffered.into_body(), usize::MAX).await.unwrap();
             assert_eq!(buffered[..], body[..]);
             let (generation, mut notices, _grants) = state.register_control_channel(machine.into());
             let head_end = find_from(&wire, 0, b"\r\n\r\n").unwrap() + 4;
             let read = async {
-                let response = get_path(&state, machine, generation, "/api/v1/capabilities").await.unwrap();
-                assert_eq!(response.headers().contains_key(header::CONTENT_LENGTH), declares_length);
+                let response = get_path(&state, machine, generation, "/api/v1/capabilities")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.headers().contains_key(header::CONTENT_LENGTH),
+                    declares_length
+                );
                 to_bytes(response.into_body(), usize::MAX).await.unwrap()
             };
             let peer = async {
@@ -7831,8 +7892,13 @@ mod tests {
                 data
             };
             let (streamed, _data) =
-                timeout(Duration::from_secs(10), async { tokio::join!(read, peer) }).await.unwrap();
-            assert_eq!(streamed, buffered, "{machine}: streamed bytes differ from buffered bytes");
+                timeout(Duration::from_secs(10), async { tokio::join!(read, peer) })
+                    .await
+                    .unwrap();
+            assert_eq!(
+                streamed, buffered,
+                "{machine}: streamed bytes differ from buffered bytes"
+            );
         }
         server.abort();
     }
@@ -7844,28 +7910,42 @@ mod tests {
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
         let (generation, mut notices, _grants) = state.register_control_channel("over-cap".into());
         let read = async {
-            let response = get_path(&state, "over-cap", generation, "/api/v1/capabilities").await.unwrap();
+            let response = get_path(&state, "over-cap", generation, "/api/v1/capabilities")
+                .await
+                .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             to_bytes(response.into_body(), usize::MAX).await
         };
         let peer = async {
             let (mut data, _) =
                 accept_proxied_request(&base, &mut notices, b"GET /api/v1/capabilities").await;
-            send_wire(&mut data, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").await;
+            send_wire(
+                &mut data,
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .await;
             let piece = vec![b'x'; 60 * 1024];
             let mut frame = format!("{:x}\r\n", piece.len()).into_bytes();
             frame.extend_from_slice(&piece);
             frame.extend_from_slice(b"\r\n");
             for _ in 0..MAX_HTTP_SIZE / piece.len() + 4 {
-                if data.send(TMessage::Binary(frame.clone().into())).await.is_err() {
+                if data
+                    .send(TMessage::Binary(frame.clone().into()))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
             data
         };
-        let (body, _data) =
-            timeout(Duration::from_secs(30), async { tokio::join!(read, peer) }).await.unwrap();
-        assert!(body.is_err(), "a body past the cap must abort, not end cleanly");
+        let (body, _data) = timeout(Duration::from_secs(30), async { tokio::join!(read, peer) })
+            .await
+            .unwrap();
+        assert!(
+            body.is_err(),
+            "a body past the cap must abort, not end cleanly"
+        );
         assert_eq!(pooled(&state, "over-cap"), 0);
         server.abort();
     }
@@ -7875,7 +7955,8 @@ mod tests {
         let _env = STREAM_HTTP_ENV_LOCK.read().await;
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (generation, mut notices, _grants) = state.register_control_channel("declared-cap".into());
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("declared-cap".into());
         let (response, _data) = tokio::join!(
             get_path(&state, "declared-cap", generation, "/api/v1/capabilities"),
             async {
@@ -7895,7 +7976,8 @@ mod tests {
         let _env = STREAM_HTTP_ENV_LOCK.read().await;
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (generation, mut notices, _grants) = state.register_control_channel("client-drop".into());
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("client-drop".into());
         let body = pattern_body(1024 * 1024);
         let (response, mut data) = tokio::join!(
             get_path(&state, "client-drop", generation, "/api/v1/capabilities"),
@@ -7919,7 +8001,8 @@ mod tests {
         let _env = STREAM_HTTP_ENV_LOCK.read().await;
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (generation, mut notices, _grants) = state.register_control_channel("stream-reuse".into());
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("stream-reuse".into());
         let body = pattern_body(128 * 1024);
         let (response, mut data) = tokio::join!(
             get_path(&state, "stream-reuse", generation, "/api/v1/capabilities"),
@@ -7935,7 +8018,9 @@ mod tests {
                 data
             }
         );
-        let received = to_bytes(response.unwrap().into_body(), usize::MAX).await.unwrap();
+        let received = to_bytes(response.unwrap().into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert_eq!(received[..], body[..]);
         // The body's clean end is only signalled after the pump returned the channel.
         assert_eq!(pooled(&state, "stream-reuse"), 1);
@@ -7944,7 +8029,10 @@ mod tests {
             answer_one(&mut data, b"GET /api/v1/capabilities HTTP/1.1\r\n")
         );
         assert_eq!(status, StatusCode::OK);
-        assert!(notices.try_recv().is_err(), "the reused request must not open a channel");
+        assert!(
+            notices.try_recv().is_err(),
+            "the reused request must not open a channel"
+        );
         server.abort();
     }
 
@@ -7953,22 +8041,30 @@ mod tests {
         let _env = STREAM_HTTP_ENV_LOCK.read().await;
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (generation, mut notices, _grants) = state.register_control_channel("stream-replay".into());
-        let (status, mut idle) = tokio::join!(get_via_relay(&state, "stream-replay", generation), async {
-            let (mut data, _) =
-                accept_proxied_request(&base, &mut notices, b"GET /api/v1/capabilities").await;
-            data.send(TMessage::Binary(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec().into()))
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("stream-replay".into());
+        let (status, mut idle) =
+            tokio::join!(get_via_relay(&state, "stream-replay", generation), async {
+                let (mut data, _) =
+                    accept_proxied_request(&base, &mut notices, b"GET /api/v1/capabilities").await;
+                data.send(TMessage::Binary(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+                        .to_vec()
+                        .into(),
+                ))
                 .await
                 .unwrap();
-            data
-        });
+                data
+            });
         assert_eq!(status, StatusCode::OK);
         assert_eq!(pooled(&state, "stream-replay"), 1);
         // The pooled channel dies while idle, before any response byte of the next request.
         idle.close(None).await.unwrap();
         let body = pattern_body(256 * 1024);
         let read = async {
-            let response = get_path(&state, "stream-replay", generation, "/api/v1/capabilities").await.unwrap();
+            let response = get_path(&state, "stream-replay", generation, "/api/v1/capabilities")
+                .await
+                .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             to_bytes(response.into_body(), usize::MAX).await.unwrap()
         };
@@ -7982,9 +8078,15 @@ mod tests {
             data
         };
         let (received, _fresh) =
-            timeout(Duration::from_secs(10), async { tokio::join!(read, fresh) }).await.unwrap();
+            timeout(Duration::from_secs(10), async { tokio::join!(read, fresh) })
+                .await
+                .unwrap();
         assert_eq!(received[..], body[..]);
-        assert_eq!(pooled(&state, "stream-replay"), 1, "the fresh channel is pooled after its clean end");
+        assert_eq!(
+            pooled(&state, "stream-replay"),
+            1,
+            "the fresh channel is pooled after its clean end"
+        );
         server.abort();
     }
 
@@ -7993,18 +8095,36 @@ mod tests {
         let _env = STREAM_HTTP_ENV_LOCK.read().await;
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (generation, mut notices, _grants) = state.register_control_channel("mutation-buffered".into());
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("mutation-buffered".into());
         let path = "/api/v1/reference-chat/sess-1/submit?hostId=h";
-        let http = proxy_http(&state, "mutation-buffered", Some(generation), Method::POST, path,
-            HeaderMap::new(), br#"{"requestId":"req-buffered","text":"hi"}"#.to_vec());
+        let http = proxy_http(
+            &state,
+            "mutation-buffered",
+            Some(generation),
+            Method::POST,
+            path,
+            HeaderMap::new(),
+            br#"{"requestId":"req-buffered","text":"hi"}"#.to_vec(),
+        );
         let peer = async {
-            let (mut data, _) = accept_proxied_request(&base, &mut notices, b"POST /api/v1/reference-chat/sess-1/submit").await;
+            let (mut data, _) = accept_proxied_request(
+                &base,
+                &mut notices,
+                b"POST /api/v1/reference-chat/sess-1/submit",
+            )
+            .await;
             // A body that streaming would start forwarding at once, then the channel is lost.
-            send_wire(&mut data, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"ok").await;
+            send_wire(
+                &mut data,
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"ok",
+            )
+            .await;
             data.close(None).await.unwrap();
         };
-        let (response, ()) =
-            timeout(Duration::from_secs(10), async { tokio::join!(http, peer) }).await.unwrap();
+        let (response, ()) = timeout(Duration::from_secs(10), async { tokio::join!(http, peer) })
+            .await
+            .unwrap();
         let response = response.expect("a lost mutation answer is typed uncertainty");
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body: serde_json::Value =
@@ -8019,10 +8139,17 @@ mod tests {
         let _env = STREAM_HTTP_ENV_LOCK.read().await;
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (generation, mut notices, _grants) = state.register_control_channel("head-timeout".into());
-        let http_fut = get_path(&state, "head-timeout", generation, "/api/v1/workspace/projects");
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("head-timeout".into());
+        let http_fut = get_path(
+            &state,
+            "head-timeout",
+            generation,
+            "/api/v1/workspace/projects",
+        );
         tokio::pin!(http_fut);
-        let accepted = accept_proxied_request(&base, &mut notices, b"GET /api/v1/workspace/projects");
+        let accepted =
+            accept_proxied_request(&base, &mut notices, b"GET /api/v1/workspace/projects");
         let (mut data, _) = tokio::select! {
             res = &mut http_fut => panic!("completed prematurely: {:?}", res.map(|r| r.status())),
             accepted = accepted => accepted,
@@ -8038,7 +8165,9 @@ mod tests {
         let res = http_fut.await.expect("a stage timeout is a response");
         assert_eq!(res.status(), StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(
-            res.headers().get(RELAY_STAGE_HEADER).and_then(|v| v.to_str().ok()),
+            res.headers()
+                .get(RELAY_STAGE_HEADER)
+                .and_then(|v| v.to_str().ok()),
             Some(RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT)
         );
         server.abort();
@@ -8049,7 +8178,8 @@ mod tests {
         let _env = STREAM_HTTP_ENV_LOCK.read().await;
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (generation, mut notices, _grants) = state.register_control_channel("stream-headers".into());
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("stream-headers".into());
         let body = pattern_body(100 * 1024);
         let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: a=b\r\nClear-Site-Data: \"*\"\r\nService-Worker-Allowed: /\r\nCache-Control: public\r\nConnection: x-hop\r\nX-Hop: 1\r\nX-Keep: yes\r\nX-Keep: twice\r\nContent-Length: {}\r\n\r\n",
@@ -8080,7 +8210,10 @@ mod tests {
         assert_eq!(&streamed, buffered.headers());
         assert_eq!(streamed["content-type"], "text/plain");
         assert!(!streamed.contains_key("x-hop") && !streamed.contains_key("set-cookie"));
-        assert_eq!(to_bytes(response.into_body(), usize::MAX).await.unwrap()[..], body[..]);
+        assert_eq!(
+            to_bytes(response.into_body(), usize::MAX).await.unwrap()[..],
+            body[..]
+        );
         server.abort();
     }
 
@@ -8089,13 +8222,18 @@ mod tests {
         let _env = STREAM_HTTP_ENV_LOCK.write().await;
         // Head plus part of a body, then the host is gone: a buffered relay answers 502, a
         // streaming relay has already answered 200 and aborts the body.
-        async fn truncated(state: &RelayState, base: &str, machine: &str) -> Result<Response, StatusCode> {
+        async fn truncated(
+            state: &RelayState,
+            base: &str,
+            machine: &str,
+        ) -> Result<Response, StatusCode> {
             let (generation, mut notices, _grants) = state.register_control_channel(machine.into());
             let (response, ()) = tokio::join!(
                 get_path(state, machine, generation, "/api/v1/capabilities"),
                 async {
                     let (mut data, _) =
-                        accept_proxied_request(base, &mut notices, b"GET /api/v1/capabilities").await;
+                        accept_proxied_request(base, &mut notices, b"GET /api/v1/capabilities")
+                            .await;
                     let mut wire = identity_head(200 * 1024).into_bytes();
                     wire.extend_from_slice(&[b'x'; 1000]);
                     send_wire(&mut data, &wire).await;
@@ -8125,7 +8263,8 @@ mod tests {
         let _env = STREAM_HTTP_ENV_LOCK.read().await;
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (generation, mut notices, _grants) = state.register_control_channel("stream-suspend".into());
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("stream-suspend".into());
         let body = pattern_body(1024 * 1024);
         let (response, (mut data, session_id)) = tokio::join!(
             get_path(&state, "stream-suspend", generation, "/api/v1/capabilities"),
@@ -8138,7 +8277,11 @@ mod tests {
             }
         );
         let mut stream = response.unwrap().into_body().into_data_stream();
-        timeout(Duration::from_secs(5), stream.next()).await.unwrap().unwrap().unwrap();
+        timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let signal = state
             .inner
             .pending_sessions
@@ -8158,7 +8301,10 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(matches!(ended, Some(Err(_))), "a suspended body must abort, not end cleanly");
+        assert!(
+            matches!(ended, Some(Err(_))),
+            "a suspended body must abort, not end cleanly"
+        );
         assert_eq!(pooled(&state, "stream-suspend"), 0);
         server.abort();
     }
@@ -8168,7 +8314,8 @@ mod tests {
         let _env = STREAM_HTTP_ENV_LOCK.read().await;
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (generation, mut notices, _grants) = state.register_control_channel("slow-client".into());
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("slow-client".into());
         let body = pattern_body(4 * 1024 * 1024);
         let (response, data) = tokio::join!(
             get_path(&state, "slow-client", generation, "/api/v1/capabilities"),
@@ -8184,7 +8331,11 @@ mod tests {
         let (mut sink, mut hangup) = data.split();
         let sender = tokio::spawn(async move {
             for chunk in body.chunks(MAX_MESSAGE_SIZE) {
-                if sink.send(TMessage::Binary(chunk.to_vec().into())).await.is_err() {
+                if sink
+                    .send(TMessage::Binary(chunk.to_vec().into()))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -8200,7 +8351,10 @@ mod tests {
         })
         .await;
         tokio::time::resume();
-        assert!(closed.is_ok(), "a client that stops reading must not pin the channel");
+        assert!(
+            closed.is_ok(),
+            "a client that stops reading must not pin the channel"
+        );
         assert_eq!(pooled(&state, "slow-client"), 0);
         assert!(to_bytes(response.into_body(), usize::MAX).await.is_err());
         sender.abort();
@@ -8212,7 +8366,8 @@ mod tests {
         let _env = STREAM_HTTP_ENV_LOCK.read().await;
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (generation, mut notices, _grants) = state.register_control_channel("small-buffered".into());
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("small-buffered".into());
         let body = pattern_body(1000);
         let (response, _data) = tokio::join!(
             get_path(&state, "small-buffered", generation, "/api/v1/capabilities"),
@@ -8228,7 +8383,10 @@ mod tests {
         let response = response.unwrap();
         // Pooled before the body is read: a caller that drops it unread leaks nothing.
         assert_eq!(pooled(&state, "small-buffered"), 1);
-        assert_eq!(to_bytes(response.into_body(), usize::MAX).await.unwrap()[..], body[..]);
+        assert_eq!(
+            to_bytes(response.into_body(), usize::MAX).await.unwrap()[..],
+            body[..]
+        );
         server.abort();
     }
 
@@ -8237,7 +8395,8 @@ mod tests {
         let _env = STREAM_HTTP_ENV_LOCK.read().await;
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (_generation, mut notices, _grants) = state.register_control_channel("token-pool".into());
+        let (_generation, mut notices, _grants) =
+            state.register_control_channel("token-pool".into());
         let devices = br#"[{"id":"d1","name":"phone"}]"#;
         let (authorized, _data) = tokio::join!(
             state.authorize_device_token("token-pool", "fresh-device-token"),
@@ -8254,7 +8413,11 @@ mod tests {
             }
         );
         assert_eq!(authorized, Ok(true));
-        assert_eq!(pooled(&state, "token-pool"), 1, "the status-only check must not leak the channel");
+        assert_eq!(
+            pooled(&state, "token-pool"),
+            1,
+            "the status-only check must not leak the channel"
+        );
         server.abort();
     }
 
