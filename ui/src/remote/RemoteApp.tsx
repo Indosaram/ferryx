@@ -91,7 +91,11 @@ import {
 import { ReferencePromptCard } from "./chat/ReferencePromptCard";
 import { referenceAnswerAttachmentStore } from "./chat/promptAttach/referencePromptAttach";
 import { answerAttachSeam, composerControlsFromCapabilities } from "./chat/workspace/seams";
-import { bindStructuredChatRemote, remoteStructuredChatTransport } from "../lib/structuredChatRemote";
+import {
+  bindStructuredChatRemote,
+  remoteStructuredChatTransport,
+  STRUCTURED_CHAT_EVENTS_TIMEOUT_MS,
+} from "../lib/structuredChatRemote";
 import { imageActionHandlers } from "./chat/messages/imageActions";
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
 import {
@@ -2279,6 +2283,7 @@ export const RemoteHostConnection: React.FC<{
     if (activeTunnelConnection && accountHostBaseUrl) {
       const unregister = registerRelayE2E(accountHostBaseUrl, {
         fetchLike: (pathAndQuery, init) => activeTunnelConnection.transport.fetchLike(pathAndQuery, init),
+        fetchHeld: (pathAndQuery, init) => activeTunnelConnection.fetchHeld(pathAndQuery, init),
         openWebSocket: (pathAndQuery) => activeTunnelConnection.openWebSocket(pathAndQuery),
       });
       setRelayE2EBase(accountHostBaseUrl);
@@ -6377,37 +6382,47 @@ export const RemoteHostConnection: React.FC<{
 
   useEffect(() => {
     const credential = credentialOrNull(token);
-    const tunnelTransport = activeTunnelConnection?.transport ?? null;
+    const tunnelConnection = activeTunnelConnection;
+    // Requests ride the account tunnel; the events long-poll gets the tunnel of its own so a held
+    // poll never queues the sends and reads behind it.
+    const viaTunnel =
+      (fetchLike: AccountConnection["transport"]["fetchLike"], timeoutMs?: number) =>
+      async (path: string, init: RequestInit) => {
+        init.signal?.throwIfAborted();
+        const headers: Record<string, string> = {};
+        if (init.headers) {
+          new Headers(init.headers).forEach((v, k) => {
+            headers[k] = v;
+          });
+        }
+        const body =
+          typeof init.body === "string"
+            ? init.body
+            : init.body instanceof Uint8Array
+              ? init.body
+              : undefined;
+        const raw = await fetchLike(path, {
+          method: init.method,
+          headers,
+          body,
+          signal: init.signal ?? undefined,
+          ...(timeoutMs === undefined ? {} : { timeoutMs }),
+        });
+        init.signal?.throwIfAborted();
+        return tunnelRawToResponse(raw);
+      };
     bindStructuredChatRemote(
       credential
         ? {
             baseUrl: transportBaseUrl,
             credential,
-            ...(tunnelTransport
+            ...(tunnelConnection
               ? {
-                  fetchImpl: async (path: string, init: RequestInit) => {
-                    init.signal?.throwIfAborted();
-                    const headers: Record<string, string> = {};
-                    if (init.headers) {
-                      new Headers(init.headers).forEach((v, k) => {
-                        headers[k] = v;
-                      });
-                    }
-                    const body =
-                      typeof init.body === "string"
-                        ? init.body
-                        : init.body instanceof Uint8Array
-                          ? init.body
-                          : undefined;
-                    const raw = await tunnelTransport.fetchLike(path, {
-                      method: init.method,
-                      headers,
-                      body,
-                      signal: init.signal ?? undefined,
-                    });
-                    init.signal?.throwIfAborted();
-                    return tunnelRawToResponse(raw);
-                  },
+                  fetchImpl: viaTunnel((path, init) => tunnelConnection.transport.fetchLike(path, init)),
+                  fetchHeldImpl: viaTunnel(
+                    (path, init) => tunnelConnection.fetchHeld(path, init),
+                    STRUCTURED_CHAT_EVENTS_TIMEOUT_MS,
+                  ),
                 }
               : {}),
           }
@@ -6419,7 +6434,8 @@ export const RemoteHostConnection: React.FC<{
   }, [activeTunnelConnection, token, transportBaseUrl]);
 
   const structuredChatOpenAbortRef = useRef<AbortController | null>(null);
-  const structuredChatContextKey = `${activeMachineId ?? ""}\u0000${model.context.workspaceId ?? ""}\u0000${model.context.worktreeSlug ?? ""}\u0000${normalizeRemoteWorktreePath(model.context.worktreePath) ?? ""}`;
+  // Switching terminals is a new context too: a structured chat belongs to the terminal it opened beside.
+  const structuredChatContextKey = `${effectiveSessionId ?? ""}\u0000${activeMachineId ?? ""}\u0000${model.context.workspaceId ?? ""}\u0000${model.context.worktreeSlug ?? ""}\u0000${normalizeRemoteWorktreePath(model.context.worktreePath) ?? ""}`;
   const structuredChatContextKeyRef = useRef(structuredChatContextKey);
   structuredChatContextKeyRef.current = structuredChatContextKey;
 
@@ -6503,7 +6519,15 @@ export const RemoteHostConnection: React.FC<{
       .trim()
       .toLowerCase();
     if (!REMOTE_STRUCTURED_PROVIDERS.has(provider) || chatStructuredOpening || !token) return;
-    if (!resolvedWorktreeCwd) {
+    // A chat belongs to the terminal it was opened beside: the host resolves that shell's cwd, so
+    // the phone needs a worktree path only when no terminal is in view.
+    const terminalSessionId = effectiveSessionId;
+    const createBody = terminalSessionId
+      ? { provider, terminalSessionId }
+      : resolvedWorktreeCwd
+        ? { provider, cwd: resolvedWorktreeCwd }
+        : null;
+    if (!createBody) {
       setChatStructuredError("Worktree path is not available yet.");
       return;
     }
@@ -6524,11 +6548,15 @@ export const RemoteHostConnection: React.FC<{
       const listed = await transport({ op: "listSessions", body: {} }, controller.signal);
       if (!isStillCurrent()) return;
       if (listed.ok) {
+        // Only the chat opened beside THIS terminal, for this agent: any other running session
+        // of the same provider belongs to another pane, possibly in another repository.
         const active = listed.data.find(
           (row) =>
             row.provider === provider &&
             row.state === "running" &&
-            normalizeRemoteWorktreePath(row.cwd) === targetNorm,
+            (terminalSessionId
+              ? row.terminalSessionId === terminalSessionId
+              : row.terminalSessionId === undefined && normalizeRemoteWorktreePath(row.cwd) === targetNorm),
         );
         if (active) {
           setChatStructuredProvider(provider);
@@ -6540,7 +6568,7 @@ export const RemoteHostConnection: React.FC<{
       const created = await transport(
         {
           op: "createSession",
-          body: { provider, cwd: resolvedWorktreeCwd },
+          body: createBody,
         },
         controller.signal,
       );
@@ -6565,6 +6593,7 @@ export const RemoteHostConnection: React.FC<{
     }
   }, [
     chatStructuredOpening,
+    effectiveSessionId,
     normalizedChatProvider,
     resolvedWorktreeCwd,
     token,

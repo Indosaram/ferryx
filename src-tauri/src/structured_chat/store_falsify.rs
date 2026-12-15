@@ -803,6 +803,7 @@ async fn session_with(
         session_id: session_id.to_owned(),
         provider_id: "probe".into(),
         cwd: temp.to_path_buf(),
+        terminal_session_id: None,
         inner: tokio::sync::Mutex::new(SessionInner {
             provider: Some(Arc::new(provider)),
             thread_id: Some("th-probe".into()),

@@ -10,6 +10,7 @@ import {
   RELAY_E2E_AWARE_HEADER,
   RelayE2EError,
   registerRelayE2E,
+  remoteFetchHeld,
   REPAIR_REQUIRED,
   RelayRepairRequiredError,
   relayE2EState,
@@ -104,6 +105,66 @@ describe("relay end-to-end encryption", () => {
       expect((init?.headers as Record<string, string>)[CLIENT_BUILD_HEADER]).toBeTruthy();
       expect(JSON.parse(String(init?.body))).toEqual({ machineId: MACHINE });
     }
+  });
+
+  it("keeps a held long-poll on its own encrypted session so it never stalls other requests", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(500, {})));
+    let sessions = 0;
+    const allocate = vi.fn(async () => jsonResponse(200, { sessionId: `sess-${++sessions}`, machineId: MACHINE }));
+    // Each session serves its requests one at a time, like the real HTTP/1.1 tunnel stream, and
+    // the held poll never answers until the test releases it.
+    let releasePoll!: () => void;
+    const pollAnswered = new Promise<void>((resolve) => {
+      releasePoll = resolve;
+    });
+    const timeouts: Array<number | undefined> = [];
+    const bySession = new Map<string, string[]>();
+    const openTunnel = vi.fn(async (params: OpenTunnelParams) => {
+      const seen: string[] = [];
+      bySession.set(params.sessionId, seen);
+      let queue: Promise<unknown> = Promise.resolve();
+      const transport: TunnelTransport = {
+        fetchLike: vi.fn((path: string, init?: { timeoutMs?: number }) => {
+          seen.push(path);
+          timeouts.push(init?.timeoutMs);
+          const answer = queue.then(async () => {
+            if (path.includes("/events")) await pollAnswered;
+            return { status: 200, headers: { "content-type": "application/json" }, body: new TextEncoder().encode("{}") };
+          });
+          queue = answer;
+          return answer;
+        }),
+        openWebSocket: vi.fn(async () => fakeSocket()),
+        close: vi.fn(),
+        isClosed: false,
+      };
+      return { transport, close: vi.fn() };
+    });
+    const connection = openRelayE2ETransport({
+      relayOrigin: RELAY,
+      machineId: MACHINE,
+      enrollmentEpoch: "7",
+      machineAttachPublicKey: "key",
+      attachKey: { publicKey: "pub", privateKey: "priv" },
+      bearer: "device-token",
+      deps: { fetch: allocate as unknown as typeof fetch, openTunnel },
+    });
+    unregister.push(registerRelayE2E(BASE, connection), () => connection.close());
+
+    const poll = remoteFetchHeld(BASE, "/api/v1/structured-chat/sessions/s1/events?after=0", {}, 40_000);
+    // The send answers while the poll is still held: it never waited behind it.
+    const send = await remoteFetch(BASE, "/api/v1/structured-chat/sessions/s1/turns", { method: "POST", body: "{}" });
+    expect(send.status).toBe(200);
+    releasePoll();
+    expect((await poll).status).toBe(200);
+
+    const paths = [...bySession.values()];
+    expect(paths).toHaveLength(2);
+    expect(paths).toContainEqual(["/api/v1/structured-chat/sessions/s1/events?after=0"]);
+    expect(paths).toContainEqual(["/api/v1/structured-chat/sessions/s1/turns"]);
+    // The held poll carries its own deadline; the ordinary request keeps the tunnel default.
+    expect(timeouts).toContain(40_000);
+    expect(timeouts).toContain(undefined);
   });
 
   it("reports REPAIR_REQUIRED for a relay host without attach info", () => {
