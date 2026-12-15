@@ -547,27 +547,17 @@ impl AttachTunnel for ForwardTunnel {
 
 /// Finds `ferryx-cli` where the daemon probe looks for it and runs `remote ssh-grant` with this
 /// client's attach key on stdin; the key never appears in the command line.
-// TODO(rsrh todo4): share with ssh::daemon_probe
 fn ssh_grant_command(executor: RemoteExecutor) -> String {
+    use crate::ssh::daemon_probe::ferryx_cli_locator;
     let script = match executor {
-        RemoteExecutor::Sh => "c=; for p in \"$HOME/.ferryx/bin/ferryx-cli\" \"$(command -v ferryx-cli 2>/dev/null)\" \
-             \"$HOME/.local/bin/ferryx-cli\" /usr/local/bin/ferryx-cli \
-             /Applications/Ferryx.app/Contents/MacOS/ferryx-cli; do \
-             if [ -n \"$p\" ] && [ -f \"$p\" ] && [ -x \"$p\" ]; then c=$p; break; fi; done; \
-             if [ -z \"$c\" ]; then echo 'ferryx-cli not found' >&2; exit 127; fi; \
-             exec \"$c\" remote ssh-grant"
-            .to_owned(),
-        RemoteExecutor::Powershell | RemoteExecutor::Pwsh => "$cands=@(); \
-             if ($env:USERPROFILE) { $cands += (Join-Path $env:USERPROFILE '.ferryx\\bin\\ferryx-cli.exe') }; \
-             $g=Get-Command ferryx-cli.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; \
-             if ($g) { $cands += $g.Source }; \
-             if ($env:LOCALAPPDATA) { $cands += (Join-Path $env:LOCALAPPDATA 'Ferryx\\bin\\ferryx-cli.exe'); \
-             $cands += (Join-Path $env:LOCALAPPDATA 'Ferryx\\ferryx-cli.exe') }; \
-             if ($env:USERPROFILE) { $cands += (Join-Path $env:USERPROFILE '.local\\bin\\ferryx-cli.exe') }; \
-             $c=$null; foreach ($p in $cands) { if (Test-Path -LiteralPath $p -PathType Leaf) { $c=$p; break } }; \
-             if (-not $c) { throw 'ferryx-cli not found' }; \
-             [Console]::In.ReadToEnd() | & $c remote ssh-grant; exit $LASTEXITCODE"
-            .to_owned(),
+        RemoteExecutor::Sh => format!(
+            "{} exec \"$c\" remote ssh-grant",
+            ferryx_cli_locator(executor, "echo 'ferryx-cli not found' >&2; exit 127")
+        ),
+        RemoteExecutor::Powershell | RemoteExecutor::Pwsh => format!(
+            "{} [Console]::In.ReadToEnd() | & $c remote ssh-grant; exit $LASTEXITCODE",
+            ferryx_cli_locator(executor, "throw 'ferryx-cli not found'")
+        ),
     };
     executor.command(&script)
 }

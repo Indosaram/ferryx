@@ -1321,8 +1321,16 @@ pub async fn cmd_ssh_install_project_helper<R: Runtime>(
         &environment,
         crate::ssh::helper_runtime::process::HELPER_VERSION,
     )?;
-    crate::ssh::helper_setup::install(&host, &environment, &location, &local_binary).await?;
-    crate::ssh::helper_setup::ensure_started(&host, &environment, &location).await?;
+    crate::ssh::daemon_route::helper_install_with(
+        &host.id,
+        || crate::ssh::daemon_probe::probe(&host),
+        || async {
+            crate::ssh::helper_setup::install(&host, &environment, &location, &local_binary)
+                .await?;
+            crate::ssh::helper_setup::ensure_started(&host, &environment, &location).await
+        },
+    )
+    .await?;
     Ok(location)
 }
 
@@ -1713,31 +1721,6 @@ pub async fn resolve_remote_target_triple(
     }
 }
 
-pub async fn ensure_qualified_ssh_helper(
-    host: &crate::ssh::SshHost,
-    environment: &crate::ssh::runtime::RemoteEnvironment,
-) -> Result<crate::ssh::helper_setup::HelperLocation, IpcError> {
-    let location = crate::ssh::helper_setup::qualified_location(
-        host,
-        environment,
-        crate::ssh::helper_runtime::process::HELPER_VERSION,
-    )?;
-
-    if crate::ssh::helper_setup::probe_ready_at(host, environment, &location).await
-        == crate::ssh::helper_setup::HelperProbeState::Installed
-    {
-        return Ok(location);
-    }
-
-    let target_triple = resolve_remote_target_triple(host, environment).await?;
-    let binary_path =
-        crate::ipc::run_blocking(move || resolve_bundled_helper_binary(&target_triple)).await?;
-
-    crate::ssh::helper_setup::install(host, environment, &location, &binary_path).await?;
-    crate::ssh::helper_setup::ensure_started(host, environment, &location).await?;
-    Ok(location)
-}
-
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_ssh_sync_tailscale<R: Runtime>(
@@ -1986,9 +1969,13 @@ async fn sync_tailscale_target(
     sync_tailscale_target_with(
         host,
         move || async move { crate::ssh::runtime::detect_for(&probe_host, platform).await },
-        move |environment| async move {
-            let location = ensure_qualified_ssh_helper(&provision_host, &environment).await?;
-            crate::ssh::helper_setup::ensure_started(&provision_host, &environment, &location).await
+        // A target is ready once it runs an attach-capable Ferryx daemon; its panes open there.
+        // Nothing is installed on it from here.
+        move |_environment| async move {
+            crate::ssh::daemon_route::require_daemon(
+                &provision_host.id,
+                crate::ssh::daemon_probe::probe(&provision_host).await?,
+            )
         },
     )
     .await
@@ -2295,11 +2282,17 @@ pub async fn cmd_ssh_provision_helper(
     local_binary: PathBuf,
 ) -> Result<crate::ssh::helper_setup::HelperLocation, IpcError> {
     let environment = crate::ssh::runtime::detect(&host).await?;
-    crate::ssh::helper_setup::provision_qualified(
-        &host,
-        &environment,
-        &local_binary,
-        crate::ssh::helper_runtime::process::HELPER_VERSION,
+    crate::ssh::daemon_route::helper_install_with(
+        &host.id,
+        || crate::ssh::daemon_probe::probe(&host),
+        || {
+            crate::ssh::helper_setup::provision_qualified(
+                &host,
+                &environment,
+                &local_binary,
+                crate::ssh::helper_runtime::process::HELPER_VERSION,
+            )
+        },
     )
     .await
 }

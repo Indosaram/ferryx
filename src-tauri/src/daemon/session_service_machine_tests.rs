@@ -1909,7 +1909,6 @@ async fn projector_child_spawn(
                 shell: None,
             },
             None,
-            None,
         )
         .await
         .unwrap()

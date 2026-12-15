@@ -1588,6 +1588,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::PairedExecAttach { .. } => "pairedExecAttach",
         DaemonRequest::PairedTcpForwardAttach { .. } => "pairedTcpForwardAttach",
         DaemonRequest::PairedHostRead { .. } => "pairedHostRead",
+        DaemonRequest::PairedHostSshRoute { .. } => "pairedHostSshRoute",
         DaemonRequest::PairedHostPair { .. } => "pairedHostPair",
         DaemonRequest::PairedHostMigrateLegacy { .. } => "pairedHostMigrateLegacy",
         DaemonRequest::PairedHostRedeemGrant { .. } => "pairedHostRedeemGrant",
@@ -2173,6 +2174,8 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
             host_id: Some(_), ..
         } => DaemonClient::PAIRED_MUTATION_OUTER_TIMEOUT,
         DaemonRequest::HostCapabilities { .. } => DaemonClient::PAIRED_QUERY_OUTER_TIMEOUT,
+        // A probe, an optional `service install` and the SSH pairing handshake.
+        DaemonRequest::PairedHostSshRoute { .. } => DaemonClient::PAIRED_MUTATION_OUTER_TIMEOUT,
         _ => DEFAULT_REQUEST_TIMEOUT,
     }
 }
@@ -4161,6 +4164,20 @@ impl DaemonClient {
         {
             DaemonResponse::PairedHostReadOk { host } => Ok(host),
             _ => Err(crate::paired_host::service::ServiceError::unavailable()),
+        }
+    }
+    /// The paired row for the Ferryx daemon an SSH host runs, pairing it over SSH when needed.
+    pub async fn paired_host_ssh_route(
+        &self,
+        host: crate::ssh::SshHost,
+    ) -> Result<crate::paired_host::inventory::HostView, IpcError> {
+        match self
+            .send_request(DaemonRequest::PairedHostSshRoute { host })
+            .await?
+        {
+            DaemonResponse::PairedHostReadOk { host } => Ok(host),
+            DaemonResponse::WorktreeError { error } => Err(error),
+            _ => Err(IpcError::internal("Daemon does not support SSH daemon routing")),
         }
     }
     pub async fn paired_host_pair(

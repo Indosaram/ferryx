@@ -3022,8 +3022,6 @@ pub struct DaemonServer {
     /// Public endpoint files this daemon published or serves, removed on a clean exit while it
     /// is still the owner (shutdown_gracefully).
     published_endpoints: Mutex<Vec<EndpointArtifact>>,
-    #[cfg(test)]
-    helper_home: Option<String>,
     remote_event_tx: broadcast::Sender<DaemonRemoteEvent>,
     #[cfg(test)]
     _catalog_fixture: Option<tempfile::TempDir>,
@@ -5978,6 +5976,7 @@ impl DaemonServer {
                 .clone()
                 .map(|p| p.join("ssh_hosts.json"))
                 .unwrap_or_else(daemon_ssh_store_path),
+            paired_hosts: Mutex::new(None),
             session_metadata: Arc::new(RwLock::new(SessionMetaTable::default())),
             provider_session_claims: Arc::new(Mutex::new(HashMap::new())),
             desktop_geometries: Arc::new(Mutex::new(HashMap::new())),
@@ -6308,6 +6307,7 @@ impl DaemonServer {
         }
 
         remote_state.set_paired_hosts(paired_hosts.clone());
+        *session_service.paired_hosts.lock() = Some(paired_hosts.clone());
         Self {
             paired_hosts,
             paired_fleet: std::sync::OnceLock::new(),
@@ -6333,10 +6333,6 @@ impl DaemonServer {
             #[cfg(not(unix))]
             transport_token: generate_transport_token(),
             published_endpoints: Mutex::new(Vec::new()),
-            #[cfg(test)]
-            helper_home: isolated_dir
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
             #[cfg(test)]
             _catalog_fixture: catalog_fixture,
             #[cfg(test)]
@@ -6368,6 +6364,7 @@ impl DaemonServer {
         service: crate::paired_host::service::PairedHostService,
     ) {
         self.remote_state.set_paired_hosts(service.clone());
+        *self.session_service.paired_hosts.lock() = Some(service.clone());
         self.paired_hosts = service;
     }
 
@@ -6385,8 +6382,6 @@ impl DaemonServer {
                 workspace_id,
                 options,
                 startup,
-                #[cfg(test)]
-                self.helper_home.clone(),
             )
             .await
     }
@@ -10712,8 +10707,6 @@ impl DaemonServer {
                             super::session_service::SpawnOptions { worktree, cwd, cols, rows, shell },
                             startup,
                             requested_session_id,
-                            #[cfg(test)]
-                            self.helper_home.clone(),
                         )
                         .await;
                     match res {
@@ -11698,6 +11691,12 @@ impl DaemonServer {
                     Ok(host) => DaemonResponse::PairedHostReadOk { host },
                     Err(error) => DaemonResponse::PairedHostError { error },
                 },
+                Ok(DaemonRequest::PairedHostSshRoute { host }) => {
+                    match crate::ssh::daemon_route::route(&self.paired_hosts, &host).await {
+                        Ok(host) => DaemonResponse::PairedHostReadOk { host },
+                        Err(error) => DaemonResponse::WorktreeError { error },
+                    }
+                }
                 Ok(DaemonRequest::PairedHostList) => match self.paired_hosts.list().await {
                     Ok(hosts) => DaemonResponse::PairedHostListOk { hosts },
                     Err(error) => DaemonResponse::PairedHostError { error },

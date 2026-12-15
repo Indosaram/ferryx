@@ -80,8 +80,14 @@ This prints one JSON line with only the public half of the existing machine
 identity. It never rotates the identity and never prints the private key:
 
 ```
-{"machineId":"<id>","publicKey":"<base64 ed25519 public key>"}
+{"machineId":"<id>","publicKey":"<base64 ed25519 public key>","attachPublicKey":"<base64 x25519 public key>","gatewayPort":43821}
 ```
+
+`attachPublicKey` is the static key the daemon's Noise IK attach responder presents, and
+`gatewayPort` is the loopback port its gateway binds. A desktop that reaches this machine over
+SSH reads both through the probe and admits the daemon only after the Noise IK handshake over
+the forwarded port proves that key for this `machineId`. `direct-trust provision` still takes
+only `machineId` and `publicKey`.
 
 On the other machine, pin those values:
 

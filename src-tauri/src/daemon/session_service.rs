@@ -1167,6 +1167,9 @@ pub struct DaemonSessionService {
     pub(super) remote_persistence_lock: Arc<tokio::sync::Mutex<()>>,
     pub(super) remote_sessions_path: PathBuf,
     pub(super) ssh_store_path: PathBuf,
+    /// The paired-host inventory new SSH panes open their target daemon session through. Set once
+    /// the daemon has installed the inventory's event sinks.
+    pub(super) paired_hosts: Mutex<Option<crate::paired_host::service::PairedHostService>>,
     pub(super) session_metadata: Arc<RwLock<SessionMetaTable>>,
     pub(super) provider_session_claims: Arc<Mutex<HashMap<ProviderSessionClaimKey, String>>>,
     pub(super) desktop_geometries: Arc<Mutex<HashMap<String, (u16, u16)>>>,
@@ -1677,8 +1680,6 @@ impl DaemonSessionService {
                         shell,
                     },
                     None,
-                    #[cfg(test)]
-                    None,
                 ),
             )
             .await;
@@ -2124,8 +2125,6 @@ impl DaemonSessionService {
                     args,
                     account_id: None,
                 }),
-                None,
-                #[cfg(test)]
                 None,
             )
             .await
@@ -2944,8 +2943,6 @@ impl DaemonSessionService {
                         shell: None,
                     },
                     startup,
-                    #[cfg(test)]
-                    None,
                 ),
             )
             .await;
@@ -3944,8 +3941,6 @@ impl DaemonSessionService {
         request: &str,
         options: SpawnOptions,
         fingerprint: SpawnRequestFingerprint,
-        pane_options: PaneSpawnOptions,
-        #[cfg(test)] helper_home: Option<String>,
     ) -> Result<String, SpawnError> {
         let RemoteSpawnTarget { project, host } = target;
         let SpawnOptions {
@@ -3980,19 +3975,21 @@ impl DaemonSessionService {
                 }
             }
         }
-        let resume = match &fingerprint.startup {
+        // The target daemon resolves the resume itself; checking it here keeps the typed refusal
+        // the desktop already handles.
+        match &fingerprint.startup {
             Some(TerminalStartup::AgentResume {
                 agent_type,
                 provider_session,
-            }) => Some(
+            }) => {
                 crate::terminal::shell::resolve_agent_resume_plan(agent_type, provider_session)
-                    .map_err(|error| SpawnError::InvalidAgentResume(error.to_string()))?,
-            ),
+                    .map_err(|error| SpawnError::InvalidAgentResume(error.to_string()))?;
+            }
             Some(TerminalStartup::AgentContinue {
                 agent_type,
                 provider_session,
                 mode,
-            }) => Some(
+            }) => {
                 crate::terminal::shell::resolve_agent_continue_plan(
                     agent_type,
                     provider_session,
@@ -4003,18 +4000,13 @@ impl DaemonSessionService {
                         SpawnError::ContinueUnsupported
                     }
                     other => SpawnError::InvalidAgentResume(other.to_string()),
-                })?,
-            ),
-            _ => None,
-        };
+                })?;
+            }
+            _ => {}
+        }
         let environment = crate::ssh::runtime::detect_for(&host, project.platform)
             .await
             .map_err(SpawnError::Structured)?;
-        let resume =
-            resume.map(|plan| crate::terminal::shell::remote_agent_resume_plan(plan, &environment));
-        // The remote platform decides what the host's shell preset means; the helper then
-        // resolves that program on its own PATH, so nothing is probed from this side.
-        let configured_shell = host.shell_program(Some(environment.platform));
         if project
             .platform
             .unwrap_or(crate::ssh::runtime::RemotePlatform::Posix)
@@ -4031,131 +4023,59 @@ impl DaemonSessionService {
             cwd.as_deref(),
         )
         .map_err(SpawnError::Structured)?;
-        #[cfg(test)]
-        let environment = {
-            let mut environment = environment;
-            if let Some(home) = &helper_home {
-                environment.home = home.clone();
-            }
-            environment
-        };
-        let helper = crate::ipc::ssh::ensure_qualified_ssh_helper(&host, &environment)
+        // A new SSH pane lives in the target's own daemon; only panes restored from a persisted
+        // helper descriptor still run through the remote helper.
+        let paired_hosts = self
+            .paired_hosts
+            .lock()
+            .clone()
+            .ok_or_else(|| SpawnError::Other("MACHINE_SERVICE_UNAVAILABLE".into()))?;
+        let view = crate::ssh::daemon_route::route(&paired_hosts, &host)
             .await
             .map_err(SpawnError::Structured)?;
         let relative = Self::remote_spawn_relative_path(&project.repo_root, &root);
-        let config = crate::terminal::remote::RemoteSessionConfig {
-            host,
-            environment,
-            helper,
-            project_id: project.workspace_id.clone(),
-            project_path: project.repo_root,
-            worktree: if relative.is_empty() {
-                None
-            } else {
-                Some(relative)
+        let session = crate::ssh::daemon_route::create_session(
+            &paired_hosts,
+            &view,
+            crate::ssh::daemon_route::DaemonSessionRequest {
+                client_request_id: request.into(),
+                repo_path: project.repo_root.clone(),
+                cwd_relative: (!relative.is_empty()).then_some(relative),
+                cols,
+                rows,
+                startup: crate::ipc::terminal::paired_resume_startup(fingerprint.startup.as_ref()),
             },
-            agent_identity: match &fingerprint.startup {
-                Some(TerminalStartup::AgentResume {
-                    agent_type,
-                    provider_session,
-                }) => Some(serde_json::json!({
-                    "agentType": agent_type,
-                    "providerSession": provider_session,
-                })),
-                Some(TerminalStartup::AgentContinue {
-                    agent_type,
-                    provider_session,
-                    mode,
-                }) => match published_create_provider_session(Some(*mode), provider_session) {
-                    Some(provider_session) => Some(serde_json::json!({
-                        "agentType": agent_type,
-                        "providerSession": provider_session,
-                    })),
-                    None => Some(serde_json::json!({ "agentType": agent_type })),
-                },
-                _ => None,
-            },
-        };
-        // Persist the immutable request before any potentially ambiguous remote spawn.
-        use sha2::{Digest, Sha256};
-        let request_key = format!("{:x}", Sha256::digest(request.as_bytes()));
-        let request_path = self
-            .remote_sessions_path
-            .with_file_name(format!("remote-request-{request_key}.json"));
-        let request_value = serde_json::json!({"clientRequestId":request,"config":config,"fingerprint":fingerprint});
-        crate::ipc::run_blocking(move || {
-            if let Some(previous) = load_session_from_path(&request_path)? {
-                if previous.extra.get("request") != Some(&request_value) {
-                    return Err(crate::ipc::IpcError::internal("clientRequestId was reused with a different remote spawn request"));
-                }
-                // Uncertain requests require recovery of their original target, not a new shell.
-                return Err(crate::ipc::IpcError::internal("Remote spawn request is pending recovery; refusing to create a replacement target"));
-            }
-            let mut session = crate::session::PersistedWorkspaceSession { version: 3, ..Default::default() };
-            session.extra.insert("request".into(), request_value);
-            save_session_to_path(&request_path, &session)
-        }).await.map_err(|e| e.to_string())?;
+        )
+        .await
+        .map_err(SpawnError::Structured)?;
         self.ensure_agent_sink();
-        let descriptor = self
-            .terminal_service
-            .remote()
-            .create(
-                config,
-                crate::ssh::bridge::SpawnParams {
-                    cols: Some(cols),
-                    rows: Some(rows),
-                    env: Some({
-                        let mut env = std::collections::HashMap::new();
-                        for (key, path) in [
-                            ("FERRYX_GUARD_SNAPSHOT", pane_options.guard_snapshot_path),
-                            ("FERRYX_GIT_SHIM_DIR", pane_options.git_shim_dir),
-                            ("FERRYX_REAL_GIT", pane_options.real_git_path),
-                            ("FERRYX_GIT_HOOKS_DIR", pane_options.git_hooks_dir),
-                            ("FERRYX_ATTRIBUTION_BIN", pane_options.attribution_bin),
-                        ] {
-                            if let Some(path) = path {
-                                env.insert(key.into(), path.to_string_lossy().into_owned());
-                            }
-                        }
-                        if let Some(home) = pane_options.resolved_account_home {
-                            let (key, path) = match home {
-                                crate::terminal::spawn_env::AccountHomeEnv::Claude(path) => {
-                                    ("CLAUDE_CONFIG_DIR", path)
-                                }
-                                crate::terminal::spawn_env::AccountHomeEnv::Codex(path) => {
-                                    ("CODEX_HOME", path)
-                                }
-                            };
-                            env.insert(key.into(), path.to_string_lossy().into_owned());
-                        }
-                        env
-                    }),
-                    // An agent resume names its own program and must win; otherwise the host's
-                    // configured shell replaces the helper's environment-derived default, so the
-                    // pane opens the shell the user picked in the client instead of the remote
-                    // machine's COMSPEC (cmd.exe on Windows).
-                    program: resume
-                        .as_ref()
-                        .map(|plan| plan.program.clone())
-                        .or_else(|| configured_shell.clone()),
-                    args: resume.map(|plan| plan.args),
-                    // The user's opt-out must stop forwarding on real remote panes too.
-                    agent_integration: Some(
-                        self.terminal_service
-                            .pty_manager()
-                            .agent_integration_enabled(),
+        let id = match self.terminal_service.paired().get_or_rearm(
+            crate::terminal::paired_daemon::Descriptor {
+                host_id: view.host_id.clone(),
+                generation: view.generation,
+                target: session.target.clone(),
+                after_sequence: None,
+            },
+            self.terminal_service.output_hub().clone(),
+            paired_hosts.clone(),
+        ) {
+            Ok((id, _)) => id,
+            Err(error) => {
+                crate::ssh::daemon_route::close_session(&paired_hosts, &view, &session.target)
+                    .await;
+                return Err(SpawnError::Structured(
+                    crate::ipc::terminal::map_client_error(
+                        &error,
+                        Some(&view.host_id),
+                        Some(view.generation),
                     ),
-                    ..Default::default()
-                },
-                request.into(),
-            )
-            .await
-            .map_err(|error| SpawnError::Other(error.to_string()))?;
-        let id = descriptor.backend_session_id.clone();
+                ));
+            }
+        };
         // The spawn size is the desktop baseline until a desktop resize replaces it. Without
         // it a phone resize has nothing to restore to when the desktop never resized, and
         // teardown silently leaves the pane at the phone's geometry.
-        self.record_desktop_geometry(&id, descriptor.cols, descriptor.rows);
+        self.record_desktop_geometry(&id, cols, rows);
         self.session_metadata.write().insert(
             id.clone(),
             StoredSessionMeta {
@@ -4180,36 +4100,7 @@ impl DaemonSessionService {
             &project.workspace_id,
             Some(self.ssh_store_path.clone()),
         );
-        let committed = match self
-            .persist_remote_sessions_at(self.remote_sessions_path.clone())
-            .await
-        {
-            Ok(()) => {
-                self.watch_agent_session(&id);
-                self.watch_remote_session(&id)
-            }
-            Err(error) => Err(format!("Failed to persist remote session: {error}")),
-        };
-        self.abandon_uncommitted_remote_session(&id, committed)
-            .await?;
         Ok(id)
-    }
-
-    /// A remote target whose session could not be recorded or watched is unreachable for every
-    /// caller (the spawn reports failure), so it is stopped and forgotten instead of left running.
-    pub(super) async fn abandon_uncommitted_remote_session(
-        &self,
-        id: &str,
-        committed: Result<(), String>,
-    ) -> Result<(), SpawnError> {
-        let Err(error) = committed else {
-            return Ok(());
-        };
-        if let Err(close_error) = self.terminal_service.remote().close(id).await {
-            tracing::warn!(session_id = id, %close_error, "Failed to stop an uncommitted remote session");
-        }
-        self.release_session_ownership(id);
-        Err(SpawnError::Other(error))
     }
 
     /// Retires the capability minted for `principal` when the pane it was minted for never
@@ -4277,7 +4168,6 @@ impl DaemonSessionService {
         options: SpawnOptions,
         startup: Option<TerminalStartup>,
         requested_session_id: Option<String>,
-        #[cfg(test)] helper_home: Option<String>,
     ) -> Result<String, SpawnError> {
         if let Some(id) = &requested_session_id {
             if uuid::Uuid::parse_str(id)
@@ -4298,8 +4188,6 @@ impl DaemonSessionService {
                     workspace_id,
                     options,
                     startup,
-                    #[cfg(test)]
-                    helper_home,
                 ),
             )
             .await
@@ -4311,7 +4199,6 @@ impl DaemonSessionService {
         workspace_id: &str,
         options: SpawnOptions,
         startup: Option<TerminalStartup>,
-        #[cfg(test)] helper_home: Option<String>,
     ) -> Result<String, SpawnError> {
         let pane = launch_account_pane(workspace_id, startup.as_ref()).await?;
         self.handle_spawn_with_pane_env(
@@ -4319,8 +4206,6 @@ impl DaemonSessionService {
             workspace_id,
             options.with_pane_env(pane),
             startup,
-            #[cfg(test)]
-            helper_home,
         )
         .await
     }
@@ -4331,7 +4216,6 @@ impl DaemonSessionService {
         workspace_id: &str,
         options: (SpawnOptions, PaneSpawnOptions),
         startup: Option<TerminalStartup>,
-        #[cfg(test)] helper_home: Option<String>,
     ) -> Result<String, SpawnError> {
         let (options, mut pane_options) = options;
         if pane_options.on_worktree_spawn.is_none() && pane_options.on_worktree_exit.is_none() {
@@ -4636,9 +4520,6 @@ impl DaemonSessionService {
                         shell: None,
                     },
                     spawn_fingerprint,
-                    pane_options,
-                    #[cfg(test)]
-                    helper_home,
                 )
                 .await;
         }
@@ -6512,7 +6393,6 @@ mod tests {
                     shell: None,
                 },
                 None,
-                None,
             )
             .await
             .unwrap();
@@ -6669,7 +6549,6 @@ mod tests {
                             &format!("admission-{}", index % 4),
                             shell_options(),
                             None,
-                            None,
                         )
                         .await
                 })
@@ -6718,7 +6597,6 @@ mod tests {
                             "admission-duplicate",
                             "admission-0",
                             shell_options(),
-                            None,
                             None,
                         )
                         .await
@@ -6774,7 +6652,6 @@ mod tests {
                 "admission-0",
                 shell_options(),
                 None,
-                None,
             )
             .await
             .expect_err("the injected failure surfaces");
@@ -6797,7 +6674,6 @@ mod tests {
                 "admission-retry",
                 "admission-0",
                 shell_options(),
-                None,
                 None,
             )
             .await
@@ -6840,7 +6716,6 @@ mod tests {
                             "admission-0",
                             shell_options(),
                             None,
-                            None,
                         )
                         .await
                 })
@@ -6880,7 +6755,6 @@ mod tests {
                             "cross-workspace",
                             &format!("admission-{index}"),
                             shell_options(),
-                            None,
                             None,
                         )
                         .await
@@ -6931,7 +6805,6 @@ mod tests {
                             shell_options(),
                             None,
                             Some(requested),
-                            None,
                         )
                         .await
                 })

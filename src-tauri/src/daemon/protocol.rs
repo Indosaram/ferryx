@@ -2000,6 +2000,10 @@ pub enum DaemonRequest {
     PairedHostRead {
         request: crate::paired_host::inventory::MigrationReceipt,
     },
+    /// Probes an SSH host and pairs with the Ferryx daemon it runs (`ssh::daemon_route`).
+    PairedHostSshRoute {
+        host: crate::ssh::SshHost,
+    },
     PairedHostPair {
         request: crate::paired_host::service::PairRequest,
     },
