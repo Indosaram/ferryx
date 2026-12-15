@@ -260,7 +260,20 @@ pub async fn finish_wake(
         check_hash("reply hash", hash)?;
     }
     let mut tx = pool.begin_write().await?;
-    require_in_flight(&mut tx, wake_id).await?;
+    end_wake(&mut tx, wake_id, outcome, reply_hash, now).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Writes the end of the in-flight wake `wake_id` inside the caller's transaction.
+async fn end_wake(
+    conn: &mut SqliteConnection,
+    wake_id: i64,
+    outcome: Outcome,
+    reply_hash: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<(), SupervisorError> {
+    require_in_flight(conn, wake_id).await?;
     sqlx::query(
         "UPDATE supervisor_assistant_wakes
             SET finished_at = ?, outcome = ?, reply_hash = ?
@@ -270,9 +283,8 @@ pub async fn finish_wake(
     .bind(outcome.as_str())
     .bind(reply_hash)
     .bind(wake_id)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -334,7 +346,7 @@ impl Finding {
         matches!(self.tag, "blocker" | "risk")
     }
 
-    /// The record kind a closed entry must have to silence this finding.
+    /// The record kind a closed entry must have to silence this finding by its text.
     fn record_kind(&self) -> Kind {
         match self.tag {
             "blocker" => Kind::Blocker,
@@ -384,36 +396,79 @@ fn findings(reply: &str) -> Vec<Finding> {
 fn tagged(line: &str) -> Option<(&'static str, &str)> {
     let line = line
         .trim_start()
-        .trim_start_matches(['-', '*', '\u{2022}'])
+        .trim_start_matches(['-', '*', '_', '\u{2022}'])
         .trim_start();
     let rest = line.strip_prefix('[')?;
     let (tag, text) = rest.split_once(']')?;
     let tag = FINDING_TAGS
         .into_iter()
         .find(|known| known.eq_ignore_ascii_case(tag.trim()))?;
+    // A markdown-bold tag, `**[blocker]** x`, closes its emphasis after the bracket.
+    let text = text
+        .strip_prefix("**")
+        .or_else(|| text.strip_prefix("__"))
+        .unwrap_or(text);
     Some((tag, text.trim()))
 }
 
-/// The first session, PR or goal ref named in `text`, normalized as record evidence keys are.
-fn evidence_in(text: &str) -> Option<String> {
-    text.split_whitespace().find_map(|word| {
+/// The session, PR and goal refs named in `text`, normalized as record evidence keys are, each
+/// once, in order.
+fn evidence_in(text: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
         let word = word.trim_matches(|c: char| "()[]{}<>,.;!?`'\"".contains(c));
-        let key = project_record::evidence_key(word)?;
-        ["session:", "pr:", "goal:"]
+        let Some(key) = project_record::evidence_key(word) else {
+            continue;
+        };
+        let cited = ["session:", "pr:", "goal:"]
             .iter()
-            .any(|prefix| key.starts_with(prefix))
-            .then_some(key)
-    })
+            .any(|prefix| key.starts_with(prefix));
+        if cited && !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// Whether an entry of `project_id`, of any kind, closed in the
+/// [`project_record::CLOSED_LIKE_DAYS`] before `now` has one of `keys` as its evidence key.
+async fn cites_closed(
+    pool: &SqlitePool,
+    project_id: &str,
+    keys: &[String],
+    now: DateTime<Utc>,
+) -> Result<bool, SupervisorError> {
+    let since = stamp(now - TimeDelta::days(project_record::CLOSED_LIKE_DAYS));
+    for key in keys {
+        let closed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM supervisor_project_record
+                 WHERE project_id = ? AND evidence_key = ? AND closed_at >= ?)",
+        )
+        .bind(project_id)
+        .bind(key)
+        .bind(&since)
+        .fetch_one(pool)
+        .await?;
+        if closed {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Applies the speak policy to the (record-block-free) `reply` of the in-flight wake `wake_id`
 /// of `project_id` and ends the wake with the outcome.
 ///
-/// An explicit silence or an empty reply says nothing. Findings the record closed recently
-/// ([`project_record::is_closed_like`]) are dropped. Blockers and risks are sent at once, as one
-/// message, through the secretary delivery to the brief targets (`home_session` is the owner's
-/// home chat session) under occurrence `assistant-<wake id>`, unless it is quiet hours or the
-/// day's interrupts are spent. Every other finding becomes a brief item.
+/// An explicit silence or an empty reply says nothing. A finding is dropped when a recently
+/// closed entry of its kind has the same text ([`project_record::is_closed_like`]) or a recently
+/// closed entry of any kind cites one of its evidence refs. Blockers and risks are sent at once,
+/// as one message, through the secretary delivery to the brief targets (`home_session` is the
+/// owner's home chat session) under occurrence `assistant-<wake id>`, unless it is quiet hours
+/// or the day's interrupts are spent. Every other finding becomes a brief item.
+///
+/// The brief items and the outcome are written together after the send. Once any target got
+/// the message the wake ends as [`Outcome::Interrupt`], even when another target or the brief
+/// write fails (logged), so the day's cap counts what the owner was sent.
 pub async fn deliver(
     pool: &SqlitePool,
     wake_id: i64,
@@ -434,17 +489,17 @@ pub async fn deliver(
     let mut held = Vec::new();
     if !reply.is_empty() && !is_explicit_silence(reply) {
         for finding in findings(reply) {
-            let key = evidence_in(&finding.text);
             let closed = project_record::is_closed_like(
                 pool,
                 project_id,
                 finding.record_kind(),
                 &finding.text,
-                key.as_deref(),
+                None,
                 now,
             )
             .await?;
-            if closed {
+            let keys = evidence_in(&finding.text);
+            if closed || cites_closed(pool, project_id, &keys, now).await? {
                 continue;
             }
             if finding.is_urgent() {
@@ -471,27 +526,6 @@ pub async fn deliver(
             held = urgent;
         }
     }
-    if !held.is_empty() {
-        let mut tx = pool.begin_write().await?;
-        for finding in &held {
-            let text: String = finding
-                .text
-                .chars()
-                .take(project_record::MAX_TEXT_CHARS)
-                .collect();
-            sqlx::query(
-                "INSERT INTO supervisor_assistant_brief_items(project_id, kind, text, created_at)
-                 VALUES (?, ?, ?, ?)",
-            )
-            .bind(project_id)
-            .bind(finding.tag)
-            .bind(text)
-            .bind(stamp(now))
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
-    }
     let outcome = if interrupted {
         Outcome::Interrupt
     } else if held.is_empty() {
@@ -499,11 +533,53 @@ pub async fn deliver(
     } else {
         Outcome::Brief
     };
-    finish_wake(pool, wake_id, outcome, reply_hash.as_deref(), now).await?;
+    let reply_hash = reply_hash.as_deref();
+    if let Err(error) = record(pool, wake_id, project_id, &held, outcome, reply_hash, now).await {
+        if !interrupted {
+            return Err(error);
+        }
+        tracing::warn!(%error, wake_id, "an interrupting wake's brief items were not written");
+        finish_wake(pool, wake_id, Outcome::Interrupt, reply_hash, now).await?;
+    }
     Ok(outcome)
 }
 
-/// Sends `urgent` now, as one message, to the secretary brief targets.
+/// Writes `held` as brief items of `project_id` and ends wake `wake_id` with `outcome`, in one
+/// transaction.
+async fn record(
+    pool: &SqlitePool,
+    wake_id: i64,
+    project_id: &str,
+    held: &[Finding],
+    outcome: Outcome,
+    reply_hash: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<(), SupervisorError> {
+    let mut tx = pool.begin_write().await?;
+    for finding in held {
+        let text: String = finding
+            .text
+            .chars()
+            .take(project_record::MAX_TEXT_CHARS)
+            .collect();
+        sqlx::query(
+            "INSERT INTO supervisor_assistant_brief_items(project_id, kind, text, created_at)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(project_id)
+        .bind(finding.tag)
+        .bind(text)
+        .bind(stamp(now))
+        .execute(&mut *tx)
+        .await?;
+    }
+    end_wake(&mut tx, wake_id, outcome, reply_hash, now).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Sends `urgent` now, as one message, to every secretary brief target. Fails only when no
+/// target got it; a target that failed while another got it is logged.
 async fn interrupt(
     pool: &SqlitePool,
     wake_id: i64,
@@ -519,9 +595,11 @@ async fn interrupt(
     let job = format!("assistant-{wake_id}");
     let due_at = stamp(now);
     let secretary = crate::secretary::settings(pool).await;
+    let mut reached = false;
+    let mut failure = None;
     for (job_id, target) in crate::secretary::runner::brief_targets(&job, &secretary, home_session)
     {
-        secretary_deliver::deliver(
+        let sent = secretary_deliver::deliver(
             pool,
             &target,
             &Delivery {
@@ -533,10 +611,20 @@ async fn interrupt(
             },
             now,
         )
-        .await
-        .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+        .await;
+        match sent {
+            // `false` is an occurrence claimed before: the owner got it then.
+            Ok(_) => reached = true,
+            Err(error) => {
+                tracing::warn!(%error, %job_id, "an assistant interrupt missed a target");
+                failure = Some(error);
+            }
+        }
     }
-    Ok(())
+    match failure {
+        Some(error) if !reached => Err(SupervisorError::Storage(error.to_string())),
+        _ => Ok(()),
+    }
 }
 
 /// The wait after a failed wake that follows `earlier_failures` failed wakes in a row:
@@ -793,7 +881,7 @@ mod tests {
 
     #[test]
     fn a_reply_splits_into_tagged_findings() {
-        let reply = "Looked at x.\n[Blocker] session:mac/s1 waits for input\n  since 10:00\n\n- [risk] disk\n[fyi] joins the risk\n[opportunity]\n[dependency] needs pr:Ex/X#0012.";
+        let reply = "Looked at x.\n[Blocker] session:mac/s1 waits for input\n  since 10:00\n\n- [risk] disk\n[fyi] joins the risk\n[opportunity]\n[dependency] needs pr:Ex/X#0012.\n**[blocker]** bold tag\n__[risk]__ underlined tag";
         let found: Vec<(&str, String)> = findings(reply)
             .into_iter()
             .map(|finding| (finding.tag, finding.text))
@@ -808,17 +896,17 @@ mod tests {
                 ),
                 ("risk", "disk\n[fyi] joins the risk".to_owned()),
                 ("dependency", "needs pr:Ex/X#0012.".to_owned()),
+                ("blocker", "bold tag".to_owned()),
+                ("risk", "underlined tag".to_owned()),
             ]
         );
+        assert_eq!(evidence_in("needs pr:Ex/X#0012."), ["pr:ex/x#12"]);
+        assert_eq!(evidence_in("(session:Mac/s1)"), ["session:mac/s1"]);
         assert_eq!(
-            evidence_in("needs pr:Ex/X#0012."),
-            Some("pr:ex/x#12".into())
+            evidence_in("session:mac/s9, then pr:example/x#12 and pr:Example/X#12"),
+            ["session:mac/s9", "pr:example/x#12"]
         );
-        assert_eq!(
-            evidence_in("(session:Mac/s1)"),
-            Some("session:mac/s1".into())
-        );
-        assert_eq!(evidence_in("on branch:x/main only"), None);
+        assert!(evidence_in("on branch:x/main only").is_empty());
         assert!(findings("  \n").is_empty());
     }
 
@@ -848,11 +936,10 @@ mod tests {
         assert_eq!(interrupts_today(&pool, now).await.unwrap(), 1);
     }
 
-    #[tokio::test]
-    async fn a_korean_blocker_reaches_the_app_and_the_home_chat() {
-        let (pool, _, project) = fixture().await;
+    /// Sets the brief target to both the app and the home chat, and returns a home session key.
+    async fn app_and_home(pool: &SqlitePool) -> String {
         crate::secretary::save_settings(
-            &pool,
+            pool,
             &crate::secretary::Settings {
                 brief_target: crate::secretary::BriefTarget::Both,
                 ..Default::default()
@@ -860,15 +947,30 @@ mod tests {
         )
         .await
         .unwrap();
-        let home = crate::supervisor::goal_report::session_of(
+        crate::supervisor::goal_report::session_of(
             ChannelProvider::Slack,
             "C1",
             "111.222",
             "slack:T1:U-owner",
         )
-        .storage_key();
+        .storage_key()
+    }
+
+    async fn queued(pool: &SqlitePool, home: &str) -> Vec<String> {
+        sqlx::query_scalar("SELECT text FROM chat_outbox WHERE session_key = ?")
+            .bind(home)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_english_blocker_reaches_a_korean_owners_app_and_home_chat() {
+        let (pool, _, project) = fixture().await;
+        let home = app_and_home(&pool).await;
         let now = at(3, 0);
-        let reply = "[blocker] ferryx 세션이 입력을 기다리고 있어요.";
+        // English model text is foreign prose to a Korean owner; only reply_to_owner lets it out.
+        let reply = "[blocker] session:mac/s1 is waiting for input";
         let outcome = crate::locale::scope(OwnerLocale::korean(), async {
             let wake = begin(&pool, &project, now).await;
             deliver(&pool, wake, &project, reply, now, Some(&home))
@@ -878,14 +980,8 @@ mod tests {
         .await;
         assert_eq!(outcome, Outcome::Interrupt);
         assert_eq!(transcript(&pool).await, [reply]);
-        let queued: Vec<String> =
-            sqlx::query_scalar("SELECT text FROM chat_outbox WHERE session_key = ?")
-                .bind(&home)
-                .fetch_all(&pool)
-                .await
-                .unwrap();
         assert_eq!(
-            queued,
+            queued(&pool, &home).await,
             [reply],
             "the owner's reply is never dropped as foreign prose"
         );
@@ -961,8 +1057,56 @@ mod tests {
         let reply = "[blocker] Checks on pr:Example/X#12 still fail.";
         let outcome = wake_with(&pool, &project, reply, at(3, 0)).await;
         assert_eq!(outcome, Outcome::Silent);
+        // The closed blocker's evidence silences any kind of finding, wherever the ref sits.
+        let reworded = [
+            "[risk] pr:example/x#12 may slip the release",
+            "[opportunity] after session:mac/s9 ends, retry pr:example/x#12",
+        ];
+        for (minute, reply) in reworded.into_iter().enumerate() {
+            let outcome = wake_with(&pool, &project, reply, at(3, 1 + minute as u32)).await;
+            assert_eq!(outcome, Outcome::Silent, "{reply:?}");
+        }
         assert!(transcript(&pool).await.is_empty());
         assert!(brief_items(&pool).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_sent_interrupt_counts_even_when_a_later_step_fails() {
+        let (pool, _, project) = fixture().await;
+        let home = app_and_home(&pool).await;
+        for refuse in [
+            "CREATE TRIGGER test_refuse_app_line BEFORE INSERT ON supervisor_app_transcript
+             BEGIN SELECT RAISE(ABORT, 'the app line cannot be written'); END",
+            "CREATE TRIGGER test_refuse_brief_item BEFORE INSERT ON supervisor_assistant_brief_items
+             BEGIN SELECT RAISE(ABORT, 'the brief item cannot be written'); END",
+        ] {
+            sqlx::query(refuse).execute(&pool).await.unwrap();
+        }
+        let now = at(3, 0);
+        let wake = begin(&pool, &project, now).await;
+        let reply = "[blocker] session:mac/s1 is waiting for input\n[opportunity] PR 7 could merge";
+        let outcome = deliver(&pool, wake, &project, reply, now, Some(&home))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Interrupt);
+        assert_eq!(
+            queued(&pool, &home).await,
+            ["[blocker] session:mac/s1 is waiting for input"]
+        );
+        let last = last_wake(&pool, &project).await.unwrap().unwrap();
+        assert_eq!(last.outcome, Some(Outcome::Interrupt));
+        assert_eq!(last.finished_at, Some(now));
+        assert_eq!(interrupts_today(&pool, now).await.unwrap(), 1);
+
+        // A send no target got leaves the wake in flight for the caller to fail.
+        let later = at(3, 5);
+        let wake = begin(&pool, &project, later).await;
+        assert!(deliver(&pool, wake, &project, "[blocker] x", later, None)
+            .await
+            .is_err());
+        let last = last_wake(&pool, &project).await.unwrap().unwrap();
+        assert_eq!((last.id, last.outcome), (wake, None));
+        assert_eq!(interrupts_today(&pool, later).await.unwrap(), 1);
     }
 
     #[tokio::test]
