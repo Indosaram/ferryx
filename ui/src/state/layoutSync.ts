@@ -10,6 +10,7 @@ import {
   isTerminalTab,
   type LayoutState,
   type PaneContent,
+  type PersistedTab,
   type TabPaneLayout,
   type TerminalSession,
   type Worktree,
@@ -122,7 +123,8 @@ export function findFrontendSessionId(
   let retained: string | null = null;
   for (const session of Object.values(sessions)) {
     if (!session) continue;
-    if (session.backendSessionId === backendSessionId) return session.id;
+    // A pane minted for this host session keeps answering for it after it adopted a local proxy.
+    if (session.backendSessionId === backendSessionId || session.id === layoutSyncSessionId(backendSessionId)) return session.id;
     if (!retained && !session.backendSessionId && session.lastBackendSessionId === backendSessionId) retained = session.id;
   }
   return retained;
@@ -869,7 +871,7 @@ export type LayoutSyncTransport = {
 export type PersistedLayoutSource = {
   workspaceId: string;
   target?: { kind: string } | null;
-  layout: { tabs: ReadonlyArray<{ id: string; label: string; kind?: string; pinned?: boolean }>; layoutsByTabId?: LayoutState["layoutsByTabId"] };
+  layout: { tabs: ReadonlyArray<PersistedTab>; layoutsByTabId?: LayoutState["layoutsByTabId"] };
   terminalSessions: Record<string, {
     backendSessionId?: string | null;
     lastBackendSessionId?: string | null;
@@ -911,8 +913,23 @@ export async function publishPersistedLayouts(
           providerSession: session?.providerSession ?? null,
         };
       }
+      // A saved session keeps each pane tree on its tab (`tab.terminal`, or the legacy pane
+      // fields); only an older save carries `layoutsByTabId`. Reading that map alone published
+      // every terminal tab of a current save with no panes.
+      const layoutsByTabId: Record<string, TabPaneLayout> = { ...(workspace.layout.layoutsByTabId ?? {}) };
+      for (const tab of workspace.layout.tabs) {
+        const pane = tab.terminal ?? tab;
+        if (!pane.paneTree || !pane.sessionIdsByLeafId) continue;
+        layoutsByTabId[tab.id] = {
+          root: pane.paneTree,
+          sessionIdsByLeafId: pane.sessionIdsByLeafId,
+          contentsByLeafId: pane.contentsByLeafId,
+          activeLeafId: pane.activeLeafId ?? null,
+          expandedLeafId: pane.expandedLeafId ?? null,
+        };
+      }
       const tabs = toSharedLayout(
-        { tabs: workspace.layout.tabs, layoutsByTabId: workspace.layout.layoutsByTabId ?? {}, activeTabId: null } as unknown as LayoutState,
+        { tabs: workspace.layout.tabs, layoutsByTabId, activeTabId: null } as unknown as LayoutState,
         sessions,
       );
       if (tabs.length === 0) return null;

@@ -2390,6 +2390,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         crate::ipc::paired_host::paired_host_forget,
         crate::ipc::paired_host::paired_host_attach_session,
         crate::ipc::paired_host::cmd_retry_paired_session,
+        crate::ipc::paired_host::cmd_paired_terminal_reattach,
         crate::cloud_host::cli::cmd_cloud_host_list,
         crate::cloud_host::cli::cmd_cloud_host_providers,
         crate::cloud_host::cli::cmd_cloud_host_set_secret,
