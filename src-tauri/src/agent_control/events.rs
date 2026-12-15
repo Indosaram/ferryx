@@ -677,6 +677,7 @@ fn next_read(
         && previous == Some(draft.state)
         && current.is_some_and(|mark| mark.episode.as_deref().is_some_and(|ep| ep.starts_with(DONE_EPISODE)));
     let opening = if ack.is_some() || continuing_outcome { None } else { opened_episode(previous, draft, Some(now)) };
+    let last_seen = current.and_then(|mark| mark.last_seen_at_ms);
     let mut mark = match opening {
         // A done edge always leaves `working`, so it is a new completion even when its time
         // repeats the last one's; a prompt is new only under a new id.
@@ -685,8 +686,15 @@ fn next_read(
                 || current.and_then(|mark| mark.episode.as_ref()) != Some(&episode) =>
         {
             Some(ReadMark {
-                completed_at_ms: if episode.starts_with(DONE_EPISODE) { Some(now) } else { current.and_then(|mark| mark.completed_at_ms) },
-                last_seen_at_ms: current.and_then(|mark| mark.last_seen_at_ms),
+                // A completion is read once `last_seen >= completed`, so it must land strictly
+                // after the watermark the last acknowledgement left: one in the same millisecond
+                // (or under a clock that stepped back) would otherwise open already read.
+                completed_at_ms: if episode.starts_with(DONE_EPISODE) {
+                    Some(last_seen.map_or(now, |seen| now.max(seen.saturating_add(1))))
+                } else {
+                    current.and_then(|mark| mark.completed_at_ms)
+                },
+                last_seen_at_ms: last_seen,
                 lease_expires_at_ms: draft.lease_expires_at_ms,
                 episode: Some(episode), read: false,
             })
@@ -703,7 +711,9 @@ fn next_read(
         mark.lease_expires_at_ms = draft.lease_expires_at_ms;
         if ack.is_some_and(|acked| *acked == mark.episode) {
             mark.read = true;
-            mark.last_seen_at_ms = Some(mark.last_seen_at_ms.unwrap_or(now).max(now));
+            // The watermark covers the completion it acknowledges, even one stamped ahead of `now`.
+            let seen = mark.last_seen_at_ms.unwrap_or(now).max(now);
+            mark.last_seen_at_ms = Some(mark.completed_at_ms.map_or(seen, |done| seen.max(done)));
         }
     }
     mark
@@ -1930,6 +1940,24 @@ mod tests {
         assert!(mark_is_read(mark));
         mark.episode = Some("prompt:p1".into());
         assert!(!mark_is_read(mark));
+    }
+
+    #[test]
+    fn a_completion_in_the_millisecond_of_the_last_ack_opens_unread() {
+        // The clock never moves: the ack and the next completion share one millisecond.
+        let (bus, _clock) = clocked_bus();
+        bus.publish(draft("s", AgentControlState::Working));
+        bus.publish(draft("s", AgentControlState::Idle));
+        bus.acknowledge("s");
+        assert!(bus.read_state("s"));
+        bus.publish(draft("s", AgentControlState::Working));
+        let next = bus.publish(draft("s", AgentControlState::Idle));
+        assert!(!next.read, "{next:?}");
+        assert!(!bus.read_state("s"), "a new completion starts unread");
+        assert!(next.completed_at_ms > next.last_seen_at_ms, "{next:?}");
+        bus.acknowledge("s");
+        assert!(bus.read_state("s"));
+        assert!(bus.last_seen_at_ms("s") >= bus.completed_at_ms("s"));
     }
 
     #[test]
