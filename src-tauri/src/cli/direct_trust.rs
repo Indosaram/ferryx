@@ -6,8 +6,11 @@
 //!
 //! The relay is untrusted, so each side exchanges `identity` output by hand and runs
 //! `provision` with the other machine's values. Never contacts or launches the daemon:
-//! it only touches `<data>/remote/{identity,direct-trust}.json`, with that disk IO
-//! offloaded through `crate::ipc::run_blocking` per project convention.
+//! it only touches `<data>/remote/{identity,attach-identity,direct-trust}.json`, with that
+//! disk IO offloaded through `crate::ipc::run_blocking` per project convention.
+//!
+//! `identity` also names the attach key and gateway port of this machine's daemon, so an
+//! SSH client can reach that daemon (`ssh::daemon_probe`) without pairing first.
 use std::io::Write;
 use std::path::Path;
 
@@ -99,11 +102,14 @@ fn apply(command: DirectTrustCliCommand, dir: &Path) -> Result<serde_json::Value
     let store = DirectTrustStore::at(dir);
     Ok(match command {
         DirectTrustCliCommand::Identity => {
-            // Only the public half is printed; the private key never leaves this file.
+            // Only the public halves are printed; the private keys never leave their files.
             let identity = crate::remote::auth::load_or_generate_machine_identity(dir)?;
+            let attach = crate::remote::attach_identity::load_or_generate_attach_identity(dir)?;
             serde_json::json!({
                 "machineId": identity.machine_id,
                 "publicKey": identity.public_key,
+                "attachPublicKey": attach.public_key,
+                "gatewayPort": crate::daemon::server::effective_gateway_port()?,
             })
         }
         DirectTrustCliCommand::Provision {
@@ -182,10 +188,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let first = run(dir.path(), &["ferryx", "direct-trust", "identity"]).unwrap();
         let object = first.as_object().unwrap();
-        assert_eq!(object.len(), 2);
-        assert!(object.contains_key("machineId") && object.contains_key("publicKey"));
+        assert_eq!(object.len(), 4);
         let stored = crate::remote::auth::load_or_generate_machine_identity(dir.path()).unwrap();
+        assert_eq!(first["machineId"], stored.machine_id);
         assert_eq!(first["publicKey"], stored.public_key);
+        let attach =
+            crate::remote::attach_identity::load_or_generate_attach_identity(dir.path()).unwrap();
+        assert_eq!(first["attachPublicKey"], attach.public_key);
+        assert_eq!(
+            first["gatewayPort"],
+            crate::daemon::server::effective_gateway_port().unwrap()
+        );
         let second = run(dir.path(), &["ferryx", "direct-trust", "identity"]).unwrap();
         assert_eq!(first, second);
     }
