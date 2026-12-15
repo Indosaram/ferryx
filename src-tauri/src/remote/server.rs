@@ -14542,7 +14542,70 @@ pub struct RemoteServerHandle {
     /// coordinator's identity. Retained so stopping clears its own coordinator and
     /// leaves a newer owner's in place.
     published_pairing: Option<(Arc<RemoteGatewayState>, u64)>,
+    /// Every socket this gateway listens on, closed by `stop` itself.
+    listeners: Vec<GatewayListener>,
     pub gate_status: DirectGatewayGateStatus,
+}
+
+/// A gateway listening socket shared by its accept loop and the handle that owns the gateway,
+/// so stopping closes the socket at once instead of whenever the serve task next runs. A
+/// handover predecessor exits right after its commit: a close left to that task never happened,
+/// and the successor found the port still bound.
+#[derive(Clone)]
+struct GatewayListener {
+    socket: Arc<parking_lot::Mutex<Option<tokio::net::TcpListener>>>,
+    local_addr: SocketAddr,
+}
+
+impl GatewayListener {
+    fn new(listener: tokio::net::TcpListener, local_addr: SocketAddr) -> Self {
+        Self {
+            socket: Arc::new(parking_lot::Mutex::new(Some(listener))),
+            local_addr,
+        }
+    }
+
+    fn close(&self) {
+        drop(self.socket.lock().take());
+    }
+}
+
+impl axum::serve::Listener for GatewayListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let accepted = std::future::poll_fn(|cx| match self.socket.lock().as_ref() {
+                Some(listener) => listener.poll_accept(cx).map(Some),
+                None => std::task::Poll::Ready(None),
+            })
+            .await;
+            match accepted {
+                Some(Ok(connection)) => return connection,
+                // As axum's own TcpListener: a failed connection is skipped, any other error
+                // (descriptor exhaustion) is retried after a pause instead of spinning.
+                Some(Err(error)) => {
+                    if !matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                    ) {
+                        tracing::error!(%error, "remote gateway accept failed");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+                // Closed by its handle, which also signals the graceful shutdown that ends
+                // the serve loop waiting here.
+                None => std::future::pending::<()>().await,
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        Ok(self.local_addr)
+    }
 }
 
 impl RemoteServerHandle {
@@ -14631,6 +14694,9 @@ impl RemoteServerHandle {
                 *state.relay_client.write() = None;
             }
         }
+        for listener in &self.listeners {
+            listener.close();
+        }
         let _ = self.shutdown_tx.send(());
         for tx in self._extra_shutdown_txs {
             let _ = tx.send(());
@@ -14641,13 +14707,20 @@ impl RemoteServerHandle {
 
 /// Binds a single listener and spawns the axum server loop on it, wiring the
 /// shutdown receiver and `is_running`/`bound_address` bookkeeping. Returns
-/// the bound local address and a shutdown sender for the caller to hold.
+/// the bound local address, a shutdown sender and the listener for the caller to hold.
 async fn bind_and_serve(
     bind_addr: SocketAddr,
     state: Arc<RemoteGatewayState>,
     router: Router,
     track_bound_address: bool,
-) -> Result<(SocketAddr, tokio::sync::oneshot::Sender<()>), String> {
+) -> Result<
+    (
+        SocketAddr,
+        tokio::sync::oneshot::Sender<()>,
+        GatewayListener,
+    ),
+    String,
+> {
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
         .map_err(|e| format!("Failed to bind to {bind_addr}: {e}"))?;
@@ -14662,6 +14735,8 @@ async fn bind_and_serve(
         *state.bound_address.write() = Some(local_addr.to_string());
     }
 
+    let listener = GatewayListener::new(listener, local_addr);
+    let closer = listener.clone();
     // Nagle off: terminal echoes and other small frames must not wait on delayed ACKs.
     let listener = axum::serve::ListenerExt::tap_io(listener, |tcp| {
         let _ = tcp.set_nodelay(true);
@@ -14690,7 +14765,7 @@ async fn bind_and_serve(
         }
     });
 
-    Ok((local_addr, shutdown_tx))
+    Ok((local_addr, shutdown_tx, closer))
 }
 
 /// Starts the remote gateway HTTP/WebSocket server.
@@ -14776,8 +14851,9 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
     reference_chat_sweep_recorded_staging(&state);
     ensure_web_login_service().await;
     let router = create_remote_router(Arc::clone(&state));
-    let (primary_local_addr, shutdown_tx) =
+    let (primary_local_addr, shutdown_tx, primary_listener) =
         bind_and_serve(loopback_addr, Arc::clone(&state), router, true).await?;
+    let mut listeners = vec![primary_listener];
 
     *state.is_running.write() = true;
     *state.bound_address.write() = Some(primary_local_addr.to_string());
@@ -14854,10 +14930,14 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
                 let extra_bind_addr = external_listener_bind_addr(extra_addr);
                 match bind_and_serve(extra_bind_addr, Arc::clone(&state), extra_router, false).await
                 {
-                    Ok((_extra_local_addr, extra_shutdown_tx)) => {
+                    Ok((_extra_local_addr, extra_shutdown_tx, extra_listener)) => {
                         extra_shutdown_txs.push(extra_shutdown_tx);
+                        listeners.push(extra_listener);
                     }
                     Err(err) => {
+                        for listener in &listeners {
+                            listener.close();
+                        }
                         let _ = shutdown_tx.send(());
                         *state.is_running.write() = false;
                         *state.bound_address.write() = None;
@@ -14868,6 +14948,9 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
         }
         Ok(None) => {}
         Err(err) => {
+            for listener in &listeners {
+                listener.close();
+            }
             let _ = shutdown_tx.send(());
             *state.is_running.write() = false;
             *state.bound_address.write() = None;
@@ -14963,6 +15046,7 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
             relay_task,
             published_pairing,
             _extra_shutdown_txs: extra_shutdown_txs,
+            listeners,
             gate_status,
         },
         primary_local_addr,
@@ -19153,6 +19237,7 @@ mod tests {
             shutdown_tx,
             relay_task: None,
             _extra_shutdown_txs: Vec::new(),
+            listeners: Vec::new(),
             published_pairing: None,
             gate_status: DirectGatewayGateStatus::LoopbackOnly,
         };
@@ -19245,6 +19330,7 @@ mod tests {
             shutdown_tx: stale_shutdown_tx,
             relay_task: None,
             _extra_shutdown_txs: Vec::new(),
+            listeners: Vec::new(),
             published_pairing: Some((Arc::clone(&state), epoch_1)), // stale epoch!
             gate_status: DirectGatewayGateStatus::LoopbackOnly,
         };
@@ -19419,6 +19505,7 @@ mod tests {
             shutdown_tx,
             relay_task: Some(initial_task),
             _extra_shutdown_txs: Vec::new(),
+            listeners: Vec::new(),
             published_pairing: Some((Arc::clone(&state), initial_epoch)),
             gate_status: DirectGatewayGateStatus::LoopbackOnly,
         };
@@ -19629,6 +19716,7 @@ mod tests {
             shutdown_tx,
             relay_task: Some(initial_task),
             _extra_shutdown_txs: Vec::new(),
+            listeners: Vec::new(),
             published_pairing: Some((Arc::clone(&state), initial_epoch)),
             gate_status: DirectGatewayGateStatus::LoopbackOnly,
         };
