@@ -14456,7 +14456,10 @@ async fn token_lifetime_middleware(
         None => next.run(request).await,
     };
     if authenticated
-        && !matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        && !matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        )
     {
         state.activity_lease.touch();
     }
@@ -15849,14 +15852,16 @@ mod tests {
             .await
             .unwrap();
         let ticket: serde_json::Value = resp.json().await.unwrap();
-        assert!(state.activity_lease.wanted(), "an authenticated request keeps the host awake");
+        assert!(
+            state.activity_lease.wanted(),
+            "an authenticated request keeps the host awake"
+        );
 
         let ticket = ticket["ticket"].as_str().expect("ticket");
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
-            "ws://{addr}/api/v1/events?ticket={ticket}"
-        ))
-        .await
-        .expect("ws upgrade");
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/events?ticket={ticket}"))
+                .await
+                .expect("ws upgrade");
         ws.next().await.expect("snapshot").expect("snapshot frame");
         assert_eq!(state.activity_lease.sockets(), 1);
 

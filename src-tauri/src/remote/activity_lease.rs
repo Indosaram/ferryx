@@ -600,7 +600,10 @@ pub(crate) mod tests {
         println!("=== before attach ===\n{before}");
         let socket = lease.attach();
         until_held(&mut status, true, SOON).await;
-        assert!(status.borrow().inhibiting, "the OS refused the sleep assertion");
+        assert!(
+            status.borrow().inhibiting,
+            "the OS refused the sleep assertion"
+        );
         let during = listing().await;
         println!("=== while attached ===\n{during}");
         assert_eq!(listed(&during), listed(&before) + 1);
