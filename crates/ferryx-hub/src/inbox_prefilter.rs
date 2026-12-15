@@ -170,7 +170,9 @@ impl PrefilterRules {
         if is_newsletter(&author) || muted_ci_failure(&author, &subject, report_rules) {
             return Some("fyi");
         }
-        if is_account_critical(&format!("{author} {subject}")) && !is_repository_activity(&subject) {
+        if is_account_critical(&format!("{author} {subject}"))
+            && !is_repository_activity(&subject)
+        {
             return Some("owner");
         }
         let text = format!(
@@ -328,7 +330,7 @@ fn contains_any(text: &str, needles: &[&str]) -> bool {
 /// Security, billing and account notices: sign-in alerts, password and 2FA changes, failed
 /// payments, suspended or expiring accounts. `text` is the lowercased sender, subject and snippet.
 pub(crate) fn is_account_critical(text: &str) -> bool {
-    contains_any(
+    if contains_any(
         text,
         &[
             "security alert",
@@ -395,7 +397,10 @@ pub(crate) fn is_account_critical(text: &str) -> bool {
             "결제 오류",
             "spending limit",
         ],
-    ) || sender_domains(text).any(|(mailbox, domain)| {
+    ) {
+        return true;
+    }
+    sender_domains(text).any(|(mailbox, domain)| {
         CRITICAL_MAILBOXES.iter().any(|prefix| mailbox.starts_with(*prefix))
             || domain_is(domain, "accounts.google.com")
             || (CRITICAL_PROVIDERS.iter().any(|provider| domain_is(domain, provider))
@@ -421,23 +426,31 @@ const CRITICAL_PROVIDERS: &[&str] = &[
 ];
 
 const PROVIDER_NOTICE_WORDS: &[&str] = &[
-    "payment", "billing", "invoice", "suspend", "incident", "breach", "spending", "charge",
-    "결제", "청구", "정지",
+    "payment",
+    "billing",
+    "invoice",
+    "suspend",
+    "incident",
+    "breach",
+    "spending limit",
+    "charge",
+    "결제",
+    "청구",
+    "정지",
 ];
+
+const ADDRESS_SEPARATORS: [char; 7] = ['<', '>', ',', ';', '"', '(', ')'];
 
 /// `(mailbox, domain)` of every address in the lowercased `text`.
 fn sender_domains(text: &str) -> impl Iterator<Item = (&str, &str)> {
-    text.split(|ch: char| ch.is_whitespace() || matches!(ch, '<' | '>' | ',' | ';' | '"' | '(' | ')'))
+    text.split(|ch: char| ch.is_whitespace() || ADDRESS_SEPARATORS.contains(&ch))
         .filter_map(|token| token.split_once('@'))
         .filter(|(mailbox, domain)| !mailbox.is_empty() && domain.contains('.'))
 }
 
 /// `domain` is `provider` or one of its subdomains.
 fn domain_is(domain: &str, provider: &str) -> bool {
-    domain == provider
-        || domain
-            .strip_suffix(provider)
-            .is_some_and(|head| head.ends_with('.'))
+    domain == provider || domain.strip_suffix(provider).is_some_and(|head| head.ends_with('.'))
 }
 
 /// Newsletter and inspiration mail the owner never acts on (2026-12-14 audit: newsletters and
@@ -446,22 +459,24 @@ fn domain_is(domain: &str, provider: &str) -> bool {
 /// senders are what slips past it. `sender` is lowercased.
 fn is_newsletter(sender: &str) -> bool {
     sender_domains(sender).any(|(mailbox, domain)| {
-        ["newsletter", "digest", "news"].iter().any(|prefix| mailbox.starts_with(*prefix))
-            || [
-                "pinterest.com",
-                "substack.com",
-                "beehiiv.com",
-                "medium.com",
-                "list-manage.com",
-                "mcsv.net",
-                "mailchimpapp.com",
-                "stibee.com",
-                "maily.so",
-            ]
-            .iter()
-            .any(|provider| domain_is(domain, provider))
+        NEWSLETTER_MAILBOXES.iter().any(|prefix| mailbox.starts_with(*prefix))
+            || NEWSLETTER_DOMAINS.iter().any(|provider| domain_is(domain, provider))
     })
 }
+
+const NEWSLETTER_MAILBOXES: &[&str] = &["newsletter", "digest", "news"];
+
+const NEWSLETTER_DOMAINS: &[&str] = &[
+    "pinterest.com",
+    "substack.com",
+    "beehiiv.com",
+    "medium.com",
+    "list-manage.com",
+    "mcsv.net",
+    "mailchimpapp.com",
+    "stibee.com",
+    "maily.so",
+];
 
 /// A repository notification (`[owner/repo] ...`): a pull request or issue about billing code
 /// is work in a repository, not a notice about the owner's account. `subject` is lowercased.
@@ -496,16 +511,18 @@ fn muted_ci_failure(sender: &str, subject: &str, rules: &[crate::report_rules::R
             let text = text.to_lowercase();
             text.contains(repo) || (name.chars().count() >= 3 && text.contains(name))
         };
+        let source_wide = scope.source == "github"
+            && scope.sender_key.is_none()
+            && scope.topic_key.is_none()
+            && scope.pattern.is_none();
+        let named = [scope.pattern.as_deref(), scope.topic_key.as_deref()]
+            .into_iter()
+            .flatten()
+            .chain([rule.owner_words.as_str()])
+            .any(names_repo);
         rule.effect == crate::report_rules::Effect::Mute
             && matches!(scope.source.as_str(), "github" | "mail")
-            && ((scope.source == "github"
-                && scope.sender_key.is_none()
-                && scope.topic_key.is_none()
-                && scope.pattern.is_none())
-                || [scope.pattern.as_deref(), scope.topic_key.as_deref(), Some(rule.owner_words.as_str())]
-                    .into_iter()
-                    .flatten()
-                    .any(names_repo))
+            && (source_wide || named)
     })
 }
 
@@ -767,39 +784,35 @@ mod tests {
             item.title = Some(title.into());
             item
         };
-        assert_eq!(
-            rules.direct_class(&mail(
-                "ビズリーチスカウト <scout@bizreach.co.jp>",
-                "[プラチナスカウト]【特別スカウト】キャリア相談",
-                "ヘッドハンターからプラチナスカウトが届きました"
-            ), &[]),
-            Some("fyi")
+        let scout = mail(
+            "ビズリーチスカウト <scout@bizreach.co.jp>",
+            "[プラチナスカウト]【特別スカウト】キャリア相談",
+            "ヘッドハンターからプラチナスカウトが届きました",
+        );
+        assert_eq!(rules.direct_class(&scout, &[]), Some("fyi"));
+        let pitch = mail(
+            "김지훈 <jkim@prosearchkorea.com>",
+            "경력직 채용 제안 드립니다.",
+            "클라우드 풀스택 엔지니어",
+        );
+        assert_eq!(rules.direct_class(&pitch, &[]), Some("fyi"));
+        let interview = mail(
+            "Michael Page Japan <MichaelPage@mail.michaelpage.co.jp>",
+            "面接日程のご連絡",
+            "ご応募いただきありがとうございます",
         );
         assert_eq!(
-            rules.direct_class(&mail(
-                "김지훈 <jkim@prosearchkorea.com>",
-                "경력직 채용 제안 드립니다.",
-                "클라우드 풀스택 엔지니어"
-            ), &[]),
-            Some("fyi")
-        );
-        assert_eq!(
-            rules.direct_class(&mail(
-                "Michael Page Japan <MichaelPage@mail.michaelpage.co.jp>",
-                "面接日程のご連絡",
-                "ご応募いただきありがとうございます"
-            ), &[]),
+            rules.direct_class(&interview, &[]),
             None,
             "a step in an application he made still reaches triage"
         );
-        assert_eq!(
-            rules.direct_class(&mail("Person <p@x.example>", "Re: quote", "please sign"), &[]),
-            None
-        );
+        let quote = mail("Person <p@x.example>", "Re: quote", "please sign");
+        assert_eq!(rules.direct_class(&quote, &[]), None);
     }
 
     #[test]
     fn security_and_billing_mail_is_owner_and_newsletters_and_muted_ci_are_fyi() {
+        use crate::report_rules::{Effect, Rule, Scope};
         let rules = PrefilterRules::default();
         let mail = |author: &str, title: &str, snippet: &str| {
             let mut item = item("mail", author, snippet);
@@ -810,7 +823,7 @@ mod tests {
         // Happy: security and billing notices reach the owner as `owner`.
         for (author, title) in [
             ("Railway <team@railway.app>", "Security Incident Notification"),
-            ("GitHub <noreply@github.com>", "[GitHub] We were unable to charge your payment method"),
+            ("GitHub <noreply@github.com>", "[GitHub] We could not charge your payment method"),
             ("GitHub <billing@github.com>", "Your receipt"),
             ("Vercel <noreply@vercel.com>", "Your Vercel invoice is ready"),
             ("Cloudflare <noreply@notify.cloudflare.com>", "Your zone has been suspended"),
@@ -839,7 +852,11 @@ mod tests {
             "Writer <writer@substack.com>",
             "Pinterest <recommendations@inspire.pinterest.com>",
         ] {
-            assert_eq!(rules.direct_class(&mail(author, "This week", "read"), &[]), Some("fyi"), "{author}");
+            assert_eq!(
+                rules.direct_class(&mail(author, "This week", "read"), &[]),
+                Some("fyi"),
+                "{author}"
+            );
         }
 
         // CI failures are fyi only for a repository the owner muted.
@@ -849,41 +866,41 @@ mod tests {
             "build failed",
         );
         assert_eq!(rules.direct_class(&ci, &[]), None, "an unmuted repository stays for triage");
-        let rule = |source: &str, pattern: Option<&str>, words: &str, effect| crate::report_rules::Rule {
-            id: "orr_1".into(),
-            scope: crate::report_rules::Scope {
-                source: source.into(),
-                sender_key: None,
-                topic_key: None,
-                pattern: pattern.map(str::to_owned),
-            },
-            effect,
-            owner_words: words.into(),
-            origin_alert_ref: None,
-            mhc_receipt: None,
-            created_at: "2026-12-14T00:00:00Z".into(),
-            superseded_by: None,
-            closed_at: None,
-        };
-        use crate::report_rules::Effect;
-        assert_eq!(
-            rules.direct_class(&ci, &[rule("github", Some("[ci failed] ferryx-site#: deploy"), "이거 그만", Effect::Mute)]),
-            Some("fyi")
+        fn rule(source: &str, pattern: Option<&str>, words: &str, effect: Effect) -> Rule {
+            Rule {
+                id: "orr_1".into(),
+                scope: Scope {
+                    source: source.into(),
+                    sender_key: None,
+                    topic_key: None,
+                    pattern: pattern.map(str::to_owned),
+                },
+                effect,
+                owner_words: words.into(),
+                origin_alert_ref: None,
+                mhc_receipt: None,
+                created_at: "2026-12-14T00:00:00Z".into(),
+                superseded_by: None,
+                closed_at: None,
+            }
+        }
+        let repo_mute = rule(
+            "github",
+            Some("[ci failed] ferryx-site#: deploy"),
+            "이거 그만",
+            Effect::Mute,
         );
+        assert_eq!(rules.direct_class(&ci, &[repo_mute]), Some("fyi"));
+        let source_mute = rule("github", None, "깃허브 알림 꺼", Effect::Mute);
         assert_eq!(
-            rules.direct_class(&ci, &[rule("github", None, "깃허브 알림 꺼", Effect::Mute)]),
+            rules.direct_class(&ci, &[source_mute]),
             Some("fyi"),
             "a whole-source GitHub mute covers every repository"
         );
-        assert_eq!(
-            rules.direct_class(&ci, &[rule("github", Some("other-repo"), "x", Effect::Mute)]),
-            None
-        );
-        assert_eq!(
-            rules.direct_class(&ci, &[rule("github", None, "ferryx-site", Effect::Send)]),
-            None,
-            "only a mute makes it fyi"
-        );
+        let other_repo = rule("github", Some("other-repo"), "x", Effect::Mute);
+        assert_eq!(rules.direct_class(&ci, &[other_repo]), None);
+        let send = rule("github", None, "ferryx-site", Effect::Send);
+        assert_eq!(rules.direct_class(&ci, &[send]), None, "only a mute makes it fyi");
     }
 
     #[test]

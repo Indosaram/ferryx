@@ -164,15 +164,24 @@ async fn file_direct_mail(
     }
     let report_rules = crate::report_rules::active_rules(pool).await?;
     let subject = item.title.as_deref().unwrap_or(item.snippet.as_str());
-    if crate::report_rules::find_match(&report_rules, item.source, item.author.as_deref(), Some(subject), None)
-        .is_some_and(|rule| rule.effect == crate::report_rules::Effect::Mute)
-    {
+    let rule = crate::report_rules::find_match(
+        &report_rules,
+        item.source,
+        item.author.as_deref(),
+        Some(subject),
+        None,
+    );
+    if rule.is_some_and(|rule| rule.effect == crate::report_rules::Effect::Mute) {
         return Ok(());
     }
     let Some(class) = rules.direct_class(item, &report_rules) else {
         return Ok(());
     };
-    let reason = if class == "owner" { "account-critical mail" } else { "direct notification mail" };
+    let reason = if class == "owner" {
+        "account-critical mail"
+    } else {
+        "direct notification mail"
+    };
     sqlx::query(
         "INSERT OR IGNORE INTO inbox_decisions(item_id, class, reason, status, decided_at, model)
          VALUES(?, ?, ?, 'open', ?, 'direct')",

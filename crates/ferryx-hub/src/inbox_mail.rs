@@ -339,25 +339,40 @@ mod tests {
     async fn collected_security_mail_is_an_owner_item_and_a_newsletter_is_fyi() {
         let pool = crate::storage::memory().await.unwrap();
         let rules = crate::inbox_prefilter::PrefilterRules::default();
+        let notification = Some("notification");
+        let muted = "Muted Vendor <billing@vendor.example>";
         let (items, _) = items_from(
             &[
-                sample("e1", "Railway <team@railway.app>", "Security Incident Notification", Some("notification")),
-                sample("e2", "GitHub <noreply@github.com>", "[GitHub] Payment failed for your account", Some("notification")),
+                sample(
+                    "e1",
+                    "Railway <team@railway.app>",
+                    "Security Incident Notification",
+                    notification,
+                ),
+                sample(
+                    "e2",
+                    "GitHub <noreply@github.com>",
+                    "[GitHub] Payment failed for your account",
+                    notification,
+                ),
                 sample("e3", "Weekly <newsletter@brand.example>", "This week in tools", None),
-                sample("e4", "Muted Vendor <billing@vendor.example>", "Invoice 42", None),
+                sample("e4", muted, "Invoice 42", None),
             ],
             None,
         );
         crate::report_rules::record(
             &pool,
-            &crate::report_rules::scope_from_alert("mail", Some("Muted Vendor <billing@vendor.example>"), None, None),
+            &crate::report_rules::scope_from_alert("mail", Some(muted), None, None),
             crate::report_rules::Effect::Mute,
             "stop these",
             None,
         )
         .await
         .unwrap();
-        assert_eq!(crate::inbox_sources::commit_with_rules(&pool, &items, &rules).await.unwrap(), 4);
+        let committed = crate::inbox_sources::commit_with_rules(&pool, &items, &rules)
+            .await
+            .unwrap();
+        assert_eq!(committed, 4);
         let owner = Some(("owner".to_owned(), "account-critical mail".to_owned()));
         assert_eq!(decision_of(&pool, "mail:acc:e1").await, owner);
         assert_eq!(decision_of(&pool, "mail:acc:e2").await, owner);
@@ -365,7 +380,11 @@ mod tests {
             decision_of(&pool, "mail:acc:e3").await,
             Some(("fyi".to_owned(), "direct notification mail".to_owned()))
         );
-        assert_eq!(decision_of(&pool, "mail:acc:e4").await, None, "the owner's mute decides in triage");
+        assert_eq!(
+            decision_of(&pool, "mail:acc:e4").await,
+            None,
+            "the owner's mute decides in triage"
+        );
     }
 
     /// "Surfaced to the owner" is recorded only once his alert went out: not while the item is
@@ -379,14 +398,20 @@ mod tests {
             "INSERT INTO inbox_items(id, source, source_ref, author, title, snippet, received_at, raw_hash, collected_at)
              VALUES('mail:acc:v1', 'mail', 'acc:v1', 'Vendor <sales@vendor.example>', 'Re: purchase order', 'we can ship', ?, 'h', ?)",
         )
-        .bind(&now).bind(&now)
-        .execute(&pool).await.unwrap();
+        .bind(&now)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::query(
             "INSERT INTO action_loop_outcomes(item_key, kind, source, line, status, attempts, enqueued_at, updated_at)
              VALUES('inbox:mail:acc:v1', 'inbox', 'mail', 'Vendor reply', 'enqueued', 1, ?, ?)",
         )
-        .bind(&now).bind(&now)
-        .execute(&pool).await.unwrap();
+        .bind(&now)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
         let record = |detail: &'static str| {
             let pool = pool.clone();
             async move {
@@ -401,24 +426,37 @@ mod tests {
                 .await
             }
         };
-        let obligation = format!("{}mail:acc:v1", crate::owner_alert::OBLIGATION_PREFIX);
+        let set_state = |state: &'static str| {
+            let pool = pool.clone();
+            let now = now.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO delivery_obligations(id, state, body, updated_at)
+                     VALUES(?, ?, 'held', ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state",
+                )
+                .bind(format!("{}mail:acc:v1", crate::owner_alert::OBLIGATION_PREFIX))
+                .bind(state)
+                .bind(now)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
         assert!(record("surfaced to owner").await.is_err(), "no alert at all");
-        sqlx::query("INSERT INTO delivery_obligations(id, state, body, updated_at) VALUES(?, 'suppressed', 'held', ?)")
-            .bind(&obligation).bind(&now)
-            .execute(&pool).await.unwrap();
+        set_state("suppressed").await;
         assert!(record("surfaced to owner").await.is_err(), "the gate held it back");
-        sqlx::query("UPDATE delivery_obligations SET state = 'pending' WHERE id = ?")
-            .bind(&obligation)
-            .execute(&pool).await.unwrap();
+        set_state("pending").await;
         assert!(record("대표에게 보고함").await.is_err(), "queued, not delivered");
         // Handled without telling anyone is not a surfacing claim.
         record("replied with the catalog").await.unwrap();
-        sqlx::query("UPDATE delivery_obligations SET state = 'delivered' WHERE id = ?")
-            .bind(&obligation)
-            .execute(&pool).await.unwrap();
+        set_state("delivered").await;
         record("surfaced to owner").await.unwrap();
-        let detail: String = sqlx::query_scalar("SELECT detail FROM action_loop_outcomes WHERE item_key = 'inbox:mail:acc:v1'")
-            .fetch_one(&pool).await.unwrap();
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail FROM action_loop_outcomes WHERE item_key = 'inbox:mail:acc:v1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(detail, "surfaced to owner");
     }
 
