@@ -26,8 +26,6 @@ use crate::remote::companion_state::{
 };
 use crate::remote::machine_protocol::GitWriteStatus;
 use crate::worktree::git::run_git;
-#[cfg(feature = "desktop")]
-use crate::worktree::land::LandIo;
 use crate::worktree::land::{land, LandRequest, LandResult, SilentLandIo};
 use crate::worktree::{WorkspaceRegistry, WorktreeIdentity, WorktreeManager};
 use ferryx_hub::effect::Effect;
@@ -37,8 +35,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-#[cfg(feature = "desktop")]
-use tauri::{AppHandle, Emitter, Runtime, State};
 
 /// Wire code: a hub-autonomous caller asked for a create, merge or Land.
 pub const AUTONOMOUS_MERGE_FORBIDDEN: &str = "AUTONOMOUS_MERGE_FORBIDDEN";
@@ -799,47 +795,6 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// The companion state file beside the rest of this machine's Ferryx data.
-#[cfg(feature = "desktop")]
-fn open_store() -> Result<CompanionStateStore, IpcError> {
-    let data = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
-        .ok_or_else(|| IpcError::new(IpcErrorCode::InternalError, "There is no Ferryx data directory."))?;
-    CompanionStateStore::open(crate::attribution::companion_state_path(&data)).map_err(store_failure)
-}
-
-/// `cmd_github_pr_create` request. Never carries a path.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct GitHubPrCreateRequest {
-    pub workspace_id: String,
-    pub slug: String,
-    pub title: String,
-    #[serde(default)]
-    pub body: String,
-    pub confirmation: WriteConfirmation,
-}
-
-/// `cmd_github_pr_merge` request. The PR number travels inside the confirmation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct GitHubPrMergeRequest {
-    pub workspace_id: String,
-    pub slug: String,
-    pub confirmation: WriteConfirmation,
-}
-
-/// `cmd_worktree_land` request. `check_command` is the optional single-line landing check run
-/// inside the temporary clone; only the desktop owner can supply it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WorktreeLandRequest {
-    pub workspace_id: String,
-    pub slug: String,
-    pub confirmation: WriteConfirmation,
-    #[serde(default)]
-    pub check_command: Option<String>,
-}
-
 /// The phone's create request: the gateway supplies the workspace and slug from its route.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -848,126 +803,6 @@ pub struct RemotePrCreateRequest {
     #[serde(default)]
     pub body: String,
     pub confirmation: WriteConfirmation,
-}
-
-#[cfg(feature = "desktop")]
-#[tauri::command]
-pub async fn cmd_github_pr_create(
-    registry: State<'_, WorkspaceRegistry>,
-    request: GitHubPrCreateRequest,
-) -> Result<GitHubPrWriteReceipt, IpcError> {
-    let registry = (*registry).clone();
-    run_blocking(move || {
-        let (_, path) = resolve_target(&registry, &request.workspace_id, &request.slug)?;
-        let store = open_store()?;
-        let ledger = WriteLedger {
-            store: &store,
-            repo_id: write_repo_id(&request.workspace_id, &request.slug),
-            now_ms: now_ms(),
-        };
-        create_pull_request(
-            &path,
-            crate::ipc::github_pr::resolve_gh_program,
-            WriteCaller { origin: &CallerOrigin::Desktop, approvals: None },
-            &request.confirmation,
-            &request.title,
-            &request.body,
-            &ledger,
-        )
-    })
-    .await
-}
-
-#[cfg(feature = "desktop")]
-#[tauri::command]
-pub async fn cmd_github_pr_merge(
-    registry: State<'_, WorkspaceRegistry>,
-    request: GitHubPrMergeRequest,
-) -> Result<GitHubPrWriteReceipt, IpcError> {
-    let registry = (*registry).clone();
-    run_blocking(move || {
-        let (_, path) = resolve_target(&registry, &request.workspace_id, &request.slug)?;
-        let store = open_store()?;
-        let ledger = WriteLedger {
-            store: &store,
-            repo_id: write_repo_id(&request.workspace_id, &request.slug),
-            now_ms: now_ms(),
-        };
-        merge_pull_request_squash(
-            &path,
-            crate::ipc::github_pr::resolve_gh_program,
-            WriteCaller { origin: &CallerOrigin::Desktop, approvals: None },
-            &request.confirmation,
-            &ledger,
-        )
-    })
-    .await
-}
-
-/// Progress of one Land, as emitted on `WORKTREE_LAND_PROGRESS_EVENT`.
-#[cfg(feature = "desktop")]
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct WorktreeLandProgressPayload {
-    workspace_id: String,
-    slug: String,
-    #[serde(flatten)]
-    progress: crate::worktree::land::LandProgress,
-}
-
-#[cfg(feature = "desktop")]
-struct EmitLandIo<R: Runtime> {
-    app: AppHandle<R>,
-    workspace_id: String,
-    slug: String,
-}
-
-#[cfg(feature = "desktop")]
-impl<R: Runtime> LandIo for EmitLandIo<R> {
-    fn progress(&self, progress: &crate::worktree::land::LandProgress) {
-        let payload = WorktreeLandProgressPayload {
-            workspace_id: self.workspace_id.clone(),
-            slug: self.slug.clone(),
-            progress: progress.clone(),
-        };
-        if let Err(error) = self.app.emit(crate::worktree::land::WORKTREE_LAND_PROGRESS_EVENT, payload) {
-            tracing::warn!(%error, "land progress emit failed; the land itself continues");
-        }
-    }
-}
-
-#[cfg(feature = "desktop")]
-#[tauri::command]
-pub async fn cmd_worktree_land<R: Runtime>(
-    app: AppHandle<R>,
-    registry: State<'_, WorkspaceRegistry>,
-    request: WorktreeLandRequest,
-) -> Result<LandResult, IpcError> {
-    let registry = (*registry).clone();
-    run_blocking(move || {
-        let (manager, path) = resolve_target(&registry, &request.workspace_id, &request.slug)?;
-        let store = open_store()?;
-        let ledger = WriteLedger {
-            store: &store,
-            repo_id: write_repo_id(&request.workspace_id, &request.slug),
-            now_ms: now_ms(),
-        };
-        let io = EmitLandIo { app, workspace_id: request.workspace_id.clone(), slug: request.slug.clone() };
-        let root = managed_root(&manager);
-        land(
-            &LandRequest {
-                worktree: &path,
-                managed_root: &root,
-                confirmation: &request.confirmation,
-                origin: &CallerOrigin::Desktop,
-                approvals: None,
-                check_command: request.check_command.as_deref(),
-            },
-            &ledger,
-            &io,
-        )
-    })
-    .await
 }
 
 /// Phone pull-request creation (mounted by todo 39). Never takes a path; the caller's origin and
