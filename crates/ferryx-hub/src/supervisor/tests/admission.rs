@@ -766,6 +766,113 @@ async fn two_goals_on_one_project_start_in_their_own_worktrees_not_the_checkout(
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Two build goals already work on this machine: a third is not claimed and waits with its
+/// reason on the goal and its lane, keeps its intent ready (no retry budget is spent), and
+/// launches on the first pass after a slot frees.
+#[tokio::test]
+async fn a_third_local_build_goal_waits_for_a_slot_without_spending_retries() {
+    crate::lanes::worktree::isolate_test_env();
+    let (base, root) = git_repo("build-cap");
+    let checkout = root.to_string_lossy().into_owned();
+    let pool = crate::storage::memory().await.unwrap();
+    let identity = ensure_identity(&pool, OWNER).await.unwrap();
+    let project = create_project(&pool, &identity.supervisor_id, "app", "github.com/example/app")
+        .await
+        .unwrap();
+    bind_project_host(&pool, &project.project_id, HOST, &format!("{checkout}/.git"))
+        .await
+        .unwrap();
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let mut goals = Vec::new();
+    for (id, body) in [
+        ("b-1", "Run cargo build --release and fix the errors."),
+        ("b-2", "Run cargo test for the app and fix failures."),
+        ("b-3", "Run cargo clippy and fix the warnings."),
+    ] {
+        goals.push(admitted(
+            submit_work(&pool, &runtime, &actor(id, body), &work())
+                .await
+                .unwrap(),
+        ));
+    }
+    let control = Arc::new(RecordingControl::observing());
+    let launcher = Arc::new(SequenceLauncher::default());
+    let dispatcher = dispatcher(&pool, control.clone(), launcher.clone());
+    let results = dispatcher.drain().await;
+    let held: Vec<_> = results
+        .iter()
+        .filter(|result| {
+            matches!(result, DispatchResult::Skipped { code, .. } if code == crate::lanes::guard::BUILD_LANES_FULL)
+        })
+        .collect();
+    assert_eq!(held.len(), 1, "{results:?}");
+    assert_eq!(launcher.cwds.lock().unwrap().len(), 2, "two build lanes launched");
+    let (waiting_goal, waiting_lane): (String, String) = sqlx::query_as(
+        "SELECT goal_id, lane_key FROM supervisor_goals WHERE run_state = 'ready'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let detail: Option<String> =
+        sqlx::query_scalar("SELECT state_detail FROM supervisor_goals WHERE goal_id = ?")
+            .bind(&waiting_goal)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        detail.as_deref().is_some_and(|detail| detail.starts_with(crate::lanes::guard::BUILD_LANES_FULL)),
+        "{detail:?}"
+    );
+    let reason: Option<String> = sqlx::query_scalar("SELECT queued_reason FROM lanes WHERE key = ?")
+        .bind(&waiting_lane)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(reason, detail, "the lane shows why it is queued");
+    assert_eq!(
+        crate::supervisor::auto_retry_count(&pool, &waiting_goal).await.unwrap(),
+        0,
+        "waiting for a slot spends no launch retry"
+    );
+    // A later pass while both still work changes nothing.
+    assert!(dispatcher.drain().await.iter().all(|result| !matches!(result, DispatchResult::Transmitted { .. })));
+    // One build goal finishes: the waiting goal launches on the next pass.
+    let other = goals
+        .iter()
+        .map(|goal| goal.receipt.lane_key.clone())
+        .find(|lane| *lane != waiting_lane)
+        .unwrap();
+    let finished = goals
+        .iter()
+        .find(|goal| goal.receipt.lane_key == other)
+        .unwrap();
+    let current = goal_of(&pool, &finished.receipt.goal_id).await.unwrap().unwrap();
+    crate::supervisor::transition_goal(
+        &pool,
+        &runtime,
+        &current.goal_id,
+        current.revision,
+        current.run_state,
+        RunState::Paused,
+        Some("the owner paused it"),
+    )
+    .await
+    .unwrap();
+    let results = dispatcher.drain().await;
+    assert!(
+        results.iter().any(|result| matches!(result, DispatchResult::Transmitted { .. })),
+        "{results:?}"
+    );
+    assert_eq!(launcher.cwds.lock().unwrap().len(), 3);
+    let reason: Option<String> = sqlx::query_scalar("SELECT queued_reason FROM lanes WHERE key = ?")
+        .bind(&waiting_lane)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(reason, None, "a launched lane has no queued reason");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[tokio::test]
 async fn a_store_error_after_the_claim_releases_it_and_sends_nothing() {
     let pool = owner_pool().await;
@@ -1831,6 +1938,7 @@ async fn an_adoption_during_a_legacy_launch_wins_and_the_legacy_drive_sends_noth
             mem_free_min_pct: 10,
             disk_free_min_gb: 1,
             lanes_max: 4,
+            build_lanes_max: 2,
         },
     };
     let history = timeout(DEADLINE, runner.drive("ledger"))

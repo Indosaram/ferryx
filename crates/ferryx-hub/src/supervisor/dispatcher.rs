@@ -447,6 +447,59 @@ impl Dispatcher {
 
     /// Shows on a `ready` goal that its paired host is unreachable, without moving it: nothing was
     /// claimed or sent, so the same intent goes out once the host answers.
+    /// Whether the goal's lane title, brief or instruction names a build.
+    async fn names_build(
+        &self,
+        goal: &SupervisorGoal,
+        dispatch: &Dispatch,
+    ) -> Result<bool, SupervisorError> {
+        if crate::lanes::guard::mentions_build(&dispatch.instruction) {
+            return Ok(true);
+        }
+        let lane: Option<(String, String)> =
+            sqlx::query_as("SELECT title, brief_path FROM lanes WHERE key = ?")
+                .bind(&goal.lane_key)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(match lane {
+            Some((title, brief_path)) => {
+                crate::lanes::guard::lane_mentions_build(&title, &brief_path).await
+            }
+            None => false,
+        })
+    }
+
+    /// Shows on a `ready` goal and its lane that it waits for a build lane slot, once per change.
+    async fn note_build_wait(
+        &self,
+        goal: &SupervisorGoal,
+        working: u64,
+        cap: u64,
+    ) -> Result<(), SupervisorError> {
+        let detail = crate::lanes::guard::build_lanes_full(&goal.lane_key, working, cap);
+        crate::lanes::guard::set_queued_reason(&self.pool, &goal.lane_key, Some(&detail))
+            .await
+            .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+        let noted = sqlx::query(
+            "UPDATE supervisor_goals SET state_detail = ?, updated_at = ?
+              WHERE goal_id = ? AND run_state = 'ready' AND revision = ? AND state_detail IS NOT ?",
+        )
+        .bind(&detail)
+        .bind(crate::storage::now_rfc3339())
+        .bind(&goal.goal_id)
+        .bind(goal.revision)
+        .bind(&detail)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 1;
+        if noted {
+            tracing::info!(goal_id = %goal.goal_id, working, cap, "a build lane launch waits for a free slot");
+            self.runtime.changes().announce(&goal.goal_id);
+        }
+        Ok(())
+    }
+
     async fn note_host_wait(
         &self,
         goal: &SupervisorGoal,
@@ -891,6 +944,26 @@ impl Dispatcher {
                 return Ok(skipped(request_id, SUPERVISOR_FENCE_PENDING));
             }
         }
+        // A local launch of a build lane waits while this machine already runs its limit of build
+        // lanes. Nothing is claimed: the intent stays ready, the goal and its lane say why, and the
+        // next pass after a slot frees launches it, without spending the launch retry budget. The
+        // slot is held until the claim moves this goal to `dispatching`, where it is counted.
+        let mut build_slot = None;
+        if binding.provider_session_id.is_none() && binding.host_id == self.local_host_id {
+            let cap = crate::lanes::guard::GuardThresholds::from_env().build_lanes_max;
+            if cap > 0 && self.names_build(&goal, dispatch).await? {
+                let slot = crate::lanes::guard::build_launch_slot().await;
+                let working =
+                    crate::lanes::guard::working_build_lanes(&self.pool, Some(&self.local_host_id))
+                        .await
+                        .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+                if working >= cap {
+                    self.note_build_wait(&goal, working, cap).await?;
+                    return Ok(skipped(request_id, crate::lanes::guard::BUILD_LANES_FULL));
+                }
+                build_slot = Some(slot);
+            }
+        }
         let claimed = match claim_dispatch(
             &self.pool,
             &self.runtime,
@@ -904,6 +977,11 @@ impl Dispatcher {
             Err(SupervisorError::Sql(error)) => return Err(SupervisorError::Sql(error)),
             Err(error) => return Ok(skipped(request_id, error.code())),
         };
+        if build_slot.take().is_some() {
+            crate::lanes::guard::set_queued_reason(&self.pool, &goal.lane_key, None)
+                .await
+                .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+        }
 
         // From here the claim is ours: every exit makes one effective confirm call, which
         // either releases the claim (hold) or clears the transmit that follows it. An error
