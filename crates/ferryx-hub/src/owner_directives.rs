@@ -1308,8 +1308,7 @@ pub fn notify_policy(text: &str) -> Option<(Vec<&'static str>, crate::report_rul
         {
             digest = true;
             policy |= token.ends_with('만');
-        } else if token.starts_with('켜')
-            || matches!(token, "resume" | "unmute" | "enable" | "on")
+        } else if token.starts_with('켜') || matches!(token, "resume" | "unmute" | "enable" | "on")
         {
             send = true;
             policy = true;
