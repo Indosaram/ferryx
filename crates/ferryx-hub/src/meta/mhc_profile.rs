@@ -94,6 +94,20 @@ have) yourself, without submitting work.
 
 When nothing needs saying, answer exactly `NO_REPLY`. Nothing is posted.
 
+## Owner settings
+
+An owner instruction that changes how the hub behaves is a setting, not a memory: muting,
+digesting or resuming a whole report source, a collector's sign-in method, a cron job setting,
+the default project. The hub applies the plainly standing ones itself before your turn and
+answers the owner with what changed. A one-off request (summarize these alerts now, resend one,
+sign in now) is work for you, not a setting. For anything else of that kind, send the work action `apply_directive` with
+`text` (the owner's exact words) and a typed `effect`: `{kind: job_config, jobId, patch}` (an
+RFC 7396 merge into the job's settings), `{kind: notify_policy, source, policy: mute|digest|send}`,
+`{kind: mute_source, sources}`, `{kind: login_method, site: kmong|freemoa|fiverr, method:
+kakao|google|naver}` or `{kind: project_default, project}`. Reply with what its result says
+changed. When the result has `noteOnly`, the call is refused, or none of your tools sends that
+action, tell the owner the setting did not change; never say a memory note changed it.
+
 ## Handing over a session the owner already runs
 
 Some owner messages do not ask for new work: they hand you an agent session the owner is already
@@ -1553,6 +1567,24 @@ mod tests {
     #[test]
     fn the_contract_teaches_the_inline_check_separator() {
         assert!(PROFILE_INSTRUCTIONS.contains(crate::lanes::checks::INLINE_CHECK));
+    }
+
+    /// The contract teaches the owner-settings work action and every effect kind it takes.
+    #[test]
+    fn the_contract_teaches_the_owner_settings_action() {
+        assert!(PROFILE_INSTRUCTIONS.contains("`apply_directive`"));
+        for kind in [
+            "mute_source",
+            "notify_policy",
+            "job_config",
+            "login_method",
+            "project_default",
+        ] {
+            assert!(
+                PROFILE_INSTRUCTIONS.contains(kind),
+                "the contract must name {kind}"
+            );
+        }
     }
 
     /// The two work tools every engine advertising `supervisor_work_tools` registers are named

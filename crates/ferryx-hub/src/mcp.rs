@@ -1,5 +1,5 @@
 //! stdio MCP server. One JSON-RPC message per line.
-//! Tools: agents.list/read/wait/send/answer/stop, lane.*, tracker.*, cron.*, chat.reply.
+//! Tools: agents.list/read/wait/send/answer/stop, lane.*, tracker.*, cron.*, apply_directive, chat.reply.
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -258,6 +258,14 @@ pub(crate) fn tool_list() -> Vec<Value> {
                 json!({"id": {"type": "string"}, "name": {"type": "string"}, "script": {"type": "string"},
                 "target": {"type": "string", "description": "shell (default) or another cron target"}}),
                 &["id"],
+            ),
+        ),
+        (
+            "apply_directive",
+            "Apply a standing owner instruction as a configuration change (owner meta-agent channel only). Use this, never a memory note or supervisor.request teach, for an instruction that changes behaviour: muting, digesting or resuming a whole report source, a collector's sign-in method, a cron job setting, the default project. text is the owner's exact words. effect is optional and typed: {kind: mute_source, sources: [mail|kakao|imessage|github]} | {kind: notify_policy, source, policy: mute|digest|send} | {kind: job_config, jobId, patch: {...}} (RFC 7396 merge into the job's settings; command/script and pause fields are refused) | {kind: login_method, site: kmong|freemoa|fiverr, method: kakao|google|naver} | {kind: project_default, project}. Without effect the hub reads the words itself. The result's reply says what changed; noteOnly=true means no setting matched and the words were only saved as a note, so tell the owner the behaviour did not change.",
+            schema(
+                json!({"text": {"type": "string"}, "effect": {"type": "object"}}),
+                &["text"],
             ),
         ),
         (
@@ -711,6 +719,10 @@ async fn call_tool(
             .map_err(|error| error.to_string())?;
             Ok(json!({"output": output}))
         }
+        "apply_directive" => {
+            let in_pane = std::env::var_os("FERRYX_SESSION_ID").is_some_and(|id| !id.is_empty());
+            apply_owner_directive(context, args, in_pane).await
+        }
         "chat.reply" => {
             let platform = args
                 .get("platform")
@@ -800,6 +812,30 @@ async fn lane_ask(context: &McpContext, args: &Value) -> std::result::Result<Val
         .await
         .map_err(|error| error.to_string())?;
     Ok(json!({"key": key, "asked": true, "run": outcome.run}))
+}
+
+/// `apply_directive`: the owner's standing instruction as a configuration change. Owner
+/// authority, like goal control and memory, so it is refused from a Ferryx pane (`in_pane`).
+async fn apply_owner_directive(
+    context: &McpContext,
+    args: &Value,
+    in_pane: bool,
+) -> std::result::Result<Value, String> {
+    if in_pane {
+        return Err("FORBIDDEN: owner directives are refused inside a Ferryx pane".into());
+    }
+    let text = required(args, "text")?;
+    let effect = match args.get("effect") {
+        None | Some(Value::Null) => None,
+        Some(effect) => Some(
+            crate::owner_directives::DirectiveEffect::from_json(effect)
+                .map_err(|error| error.to_string())?,
+        ),
+    };
+    crate::owner_directives::apply_directive(&context.pool, &text, effect)
+        .await
+        .map(|outcome| outcome.to_json())
+        .map_err(|error| error.to_string())
 }
 
 fn required(args: &Value, key: &str) -> std::result::Result<String, String> {
@@ -1092,7 +1128,8 @@ mod tests {
         };
         let tools = tool_list();
         // 22 before `lane_goal_approve` went with the legacy goal loop (hardening plan B2).
-        assert_eq!(tools.len(), 21);
+        // 22 with `apply_directive` (hub-slack-reliability todo 23).
+        assert_eq!(tools.len(), 22);
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
             let response = dispatch(
@@ -1103,6 +1140,52 @@ mod tests {
             let message = response["error"]["message"].as_str().unwrap_or("");
             assert!(!message.contains("unknown tool"), "{name}: {response}");
         }
+    }
+
+    /// `apply_directive` changes configuration and says so; words that name no setting come back
+    /// as a note only; a malformed typed effect is refused before anything is written.
+    #[tokio::test]
+    async fn apply_directive_changes_settings_or_reports_a_note_only() {
+        let context = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
+            control: Arc::new(RecordingControl::default()),
+            launcher: Arc::new(FixedLauncher::new("pane")),
+            pool: crate::storage::memory().await.unwrap(),
+            meta_session_id: "meta".into(),
+            tracker_token: "t".into(),
+            owner_route: None,
+        };
+        // Inside a Ferryx pane nothing is applied.
+        let in_pane = apply_owner_directive(&context, &json!({"text": "메일 알림 꺼"}), true).await;
+        assert!(in_pane.is_err_and(|error| error.starts_with("FORBIDDEN")));
+        let muted = apply_owner_directive(&context, &json!({"text": "메일 알림 꺼"}), false)
+            .await
+            .unwrap();
+        println!("apply_directive mute: {muted}");
+        assert_eq!(muted["applied"], "mute_source");
+        assert_eq!(muted["noteOnly"], false);
+        let note = apply_owner_directive(
+            &context,
+            &json!({"text": "답장은 항상 존댓말로 해줘"}),
+            false,
+        )
+        .await
+        .unwrap();
+        println!("apply_directive note: {note}");
+        assert_eq!(note["noteOnly"], true);
+        assert!(note["reply"].as_str().unwrap().contains("메모로만"));
+        let refused = apply_owner_directive(
+            &context,
+            &json!({"text": "크몽은 카카오로 로그인해",
+                "effect": {"kind": "login_method", "site": "kmong", "method": "password"}}),
+            false,
+        )
+        .await;
+        assert!(refused.is_err(), "{refused:?}");
+        let rules = crate::report_rules::active_rules(&context.pool)
+            .await
+            .unwrap();
+        assert_eq!(rules.len(), 1);
     }
 
     #[test]

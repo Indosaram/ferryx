@@ -67,6 +67,12 @@ pub enum WorkToolCall {
     /// An owner secretary action ([`crate::secretary`]): reminders, watches, scheduled jobs,
     /// calendar reads and owner-approved calendar writes.
     Secretary(crate::secretary::SecretaryCall),
+    /// An owner instruction that changes a setting ([`crate::owner_directives`]): the owner's
+    /// `text` and, when the model typed it, the `effect`; without one the hub reads the words.
+    Directive {
+        text: String,
+        effect: Option<crate::owner_directives::DirectiveEffect>,
+    },
 }
 
 /// A work-tool call with the scope the hub resolved for the calling conversation. Actor,
@@ -204,6 +210,27 @@ pub(crate) fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolReje
                 question_id: payload.question_id.trim().to_owned(),
                 option_index: payload.option_index,
                 reason: payload.reason,
+            })
+        }
+        Some("apply_directive" | "supervisor_apply_directive") => {
+            let payload: DirectivePayload = serde_json::from_value(payload).map_err(invalid)?;
+            if payload.text.trim().is_empty() {
+                return Err(WorkToolRejection::new(
+                    "SUPERVISOR_WORK_INVALID",
+                    "apply_directive needs the owner's words as text",
+                ));
+            }
+            let effect = payload
+                .effect
+                .filter(|effect| !effect.is_null())
+                .map(|effect| crate::owner_directives::DirectiveEffect::from_json(&effect))
+                .transpose()
+                .map_err(|error| {
+                    WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
+                })?;
+            Ok(WorkToolCall::Directive {
+                text: payload.text,
+                effect,
             })
         }
         Some(action) if crate::secretary::is_action(action) => {
