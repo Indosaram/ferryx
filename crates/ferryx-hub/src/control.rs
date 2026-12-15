@@ -416,7 +416,9 @@ impl LiveLease {
 
     /// The holder a standby knows by name: its label, else its machine id.
     pub fn known_holder(&self) -> Option<String> {
-        self.holder_label.clone().or_else(|| self.holder_machine_id.clone())
+        self.holder_label
+            .clone()
+            .or_else(|| self.holder_machine_id.clone())
     }
 
     /// The plain-text hint `hub status` prints on standby, naming the holder.
@@ -1485,27 +1487,50 @@ mod tests {
     #[tokio::test]
     async fn a_standby_status_reply_names_the_holder_instead_of_zero_jobs() {
         let pool = crate::storage::memory().await.unwrap();
-        let live = LiveHub { lease: Some(standby_lease()), ..LiveHub::default() };
+        let live = LiveHub {
+            lease: Some(standby_lease()),
+            ..LiveHub::default()
+        };
 
         let report = status_report(&pool, &live).await;
 
-        assert_eq!(report["cron"], json!({"jobs": null, "enabled": null, "standby": true, "holder": "Laptop B"}));
-        let holder = status_report(&pool, &LiveHub { lease: None, ..LiveHub::default() }).await;
-        assert_eq!(holder["cron"], json!({"jobs": 0, "enabled": 0}), "a holder still counts");
+        assert_eq!(
+            report["cron"],
+            json!({"jobs": null, "enabled": null, "standby": true, "holder": "Laptop B"})
+        );
+        let holder = status_report(
+            &pool,
+            &LiveHub {
+                lease: None,
+                ..LiveHub::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            holder["cron"],
+            json!({"jobs": 0, "enabled": 0}),
+            "a holder still counts"
+        );
     }
 
     #[tokio::test]
     async fn a_stop_records_the_job_count_the_next_start_compares_with() {
         let pool = crate::storage::memory().await.unwrap();
         mark_stopped(&pool).await.unwrap();
-        let none: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'last_job_count'")
-            .fetch_optional(&pool).await.unwrap();
+        let none: Option<String> =
+            sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'last_job_count'")
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
         assert_eq!(none, None, "no jobs records nothing");
         sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled) VALUES('a','every 1m','{}',1),('b','every 1m','{}',0)")
             .execute(&pool).await.unwrap();
         mark_stopped(&pool).await.unwrap();
-        let count: String = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'last_job_count'")
-            .fetch_one(&pool).await.unwrap();
+        let count: String =
+            sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'last_job_count'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(count, "2");
     }
 

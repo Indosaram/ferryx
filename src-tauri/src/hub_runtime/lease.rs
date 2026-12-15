@@ -696,11 +696,18 @@ pub(super) async fn spawn_lease_client(
 /// Runs the hub's start self-check again whenever the lease this machine sees changes (holder,
 /// standby under a named holder, unavailable), so the owner hears about a standby once and a
 /// promotion retracts a standby line nobody posted yet.
-async fn self_check_on_lease_change(mut roles: tokio::sync::watch::Receiver<crate::daemon::supervisor_lease_role::Role>) {
+async fn self_check_on_lease_change(
+    mut roles: tokio::sync::watch::Receiver<crate::daemon::supervisor_lease_role::Role>,
+) {
     let mut seen = None;
     while roles.changed().await.is_ok() {
         let lease = lease_status(lease_gate().as_deref());
-        let now = Some((lease.role, lease.known_holder(), lease.lease_unavailable.is_some(), lease.no_holder_past_ttl));
+        let now = Some((
+            lease.role,
+            lease.known_holder(),
+            lease.lease_unavailable.is_some(),
+            lease.no_holder_past_ttl,
+        ));
         if now == seen {
             continue;
         }

@@ -254,8 +254,11 @@ pub struct BootCheck {
 impl BootCheck {
     /// The outcome's identity: the same outcome is announced once, a different one again.
     pub fn state(&self) -> String {
-        let mut parts: Vec<String> =
-            self.issues.iter().map(|issue| issue.code.to_owned()).collect();
+        let mut parts: Vec<String> = self
+            .issues
+            .iter()
+            .map(|issue| issue.code.to_owned())
+            .collect();
         if let Some(holder) = &self.standby_holder {
             parts.push(format!("standby:{holder}"));
         }
@@ -270,8 +273,11 @@ impl BootCheck {
     pub fn line(&self) -> Option<String> {
         let mut parts = Vec::new();
         if !self.issues.is_empty() {
-            let details: Vec<&str> =
-                self.issues.iter().map(|issue| issue.detail.as_str()).collect();
+            let details: Vec<&str> = self
+                .issues
+                .iter()
+                .map(|issue| issue.detail.as_str())
+                .collect();
             parts.push(crate::locale::text(
                 &format!("⚠️ 허브 시작 점검 실패: {}", details.join("; ")),
                 &format!("⚠️ Hub start check failed: {}", details.join("; ")),
@@ -831,7 +837,10 @@ mod tests {
         assert!(!start(&pool, &transport, &healthy(), true).await);
         let lines = queued_lines(&pool).await;
         assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[1].0.contains("Desk") && lines[1].1, "the unsent line is cancelled: {lines:?}");
+        assert!(
+            lines[1].0.contains("Desk") && lines[1].1,
+            "the unsent line is cancelled: {lines:?}"
+        );
         assert_eq!(crate::chat::reply::flush_pending(&pool).await.unwrap(), 0);
     }
 

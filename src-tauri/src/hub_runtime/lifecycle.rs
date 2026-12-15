@@ -274,7 +274,8 @@ impl GenerationEffects for DaemonEffects {
             lease: lease_gate().map(|gate| lease_status(Some(gate.as_ref()))),
         };
         let home = launch.hub.home_session().storage_key();
-        if let Err(error) = ferryx_hub::readiness::self_check(&launch.hub.pool, &home, &facts).await {
+        if let Err(error) = ferryx_hub::readiness::self_check(&launch.hub.pool, &home, &facts).await
+        {
             tracing::warn!(%error, "hub start self-check did not run");
         }
     }
