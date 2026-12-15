@@ -673,33 +673,43 @@ pub async fn settle_digest_items(pool: &SqlitePool, now: DateTime<Utc>) -> Resul
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    // A transcript key opens with "<len>:<platform>|" and holds each id as "|<len>:<id>|"
-    // (`chat::session::SessionKey::storage_key`); the owner's own messages are role 'user'.
+    // The owner's reply is a role 'user' transcript message, whose key opens with
+    // "<len>:<platform>|" and holds each id as "|<len>:<id>|"
+    // (`chat::session::SessionKey::storage_key`), or an admitted owner turn: the transcript is
+    // cleared with its session, `owner_answer_obligations` keeps every owner message's thread.
     let answered = sqlx::query(
         "UPDATE inbox_decisions SET status = 'done'
           WHERE class = 'owner' AND status IN ('open', 'proposed')
             AND (item_id IN (
                     SELECT i.id FROM inbox_items i
                      WHERE i.source IN ('slack', 'discord') AND COALESCE(i.thread_ref, '') != ''
-                       AND EXISTS (
+                       AND (EXISTS (
                            SELECT 1 FROM messages m
                             WHERE m.role = 'user'
                               AND substr(m.session_key, 1, length(length(i.source) || ':' || i.source || '|'))
                                   = length(i.source) || ':' || i.source || '|'
                               AND instr(m.session_key, '|' || length(i.thread_ref) || ':' || i.thread_ref || '|') > 0
-                              AND julianday(m.created_at) > julianday(i.received_at)))
+                              AND julianday(m.created_at) > julianday(i.received_at))
+                            OR EXISTS (
+                           SELECT 1 FROM owner_answer_obligations a
+                            WHERE a.adapter = i.source AND a.thread_id = i.thread_ref
+                              AND julianday(a.admitted_at) > julianday(i.received_at))))
                  OR item_id IN (
                     SELECT substr(b.id, length(?1) + 1) FROM delivery_obligations b
                       JOIN report_delivery_parts p ON p.report_id = b.report_id
                       JOIN chat_outbox o ON o.id = p.outbox_id
                      WHERE substr(b.id, 1, length(?1)) = ?1 AND COALESCE(o.posted_ts, '') != ''
-                       AND EXISTS (
+                       AND (EXISTS (
                            SELECT 1 FROM messages m
                             WHERE m.role = 'user'
                               AND substr(m.session_key, 1, length(length(o.platform) || ':' || o.platform || '|'))
                                   = length(o.platform) || ':' || o.platform || '|'
                               AND instr(m.session_key, '|' || length(o.posted_ts) || ':' || o.posted_ts || '|') > 0
-                              AND julianday(m.created_at) > julianday(o.created_at))))",
+                              AND julianday(m.created_at) > julianday(o.created_at))
+                            OR EXISTS (
+                           SELECT 1 FROM owner_answer_obligations a
+                            WHERE a.adapter = o.platform AND a.thread_id = o.posted_ts
+                              AND julianday(a.admitted_at) > julianday(o.created_at)))))",
     )
     .bind(crate::owner_alert::OBLIGATION_PREFIX)
     .execute(&mut *tx)
@@ -2409,7 +2419,15 @@ mod tests {
         sqlx::query("INSERT INTO chat_outbox(id, session_key, platform, text, created_at, delivered_at, posted_channel, posted_ts)
                      VALUES(1, 'owner', 'slack', 'alert', ?, ?, 'D1', '1800.5'), (2, 'owner', 'slack', 'alert', ?, ?, 'D1', '1800.7')")
             .bind(&alert_at).bind(&alert_at).bind(&alert_at).bind(&alert_at).execute(&pool).await.unwrap();
-        for (outbox, item) in [(1, "mail-alerted"), (2, "mail-quiet")] {
+        // mail-admitted's alert 1900.1 got an owner turn whose transcript was cleared since.
+        owner_row(&pool, "mail-admitted", "mail", "t-adm", ("Cho", "pay the invoice"), &hours_ago(6), "open").await;
+        sqlx::query("INSERT INTO chat_outbox(id, session_key, platform, text, created_at, delivered_at, posted_channel, posted_ts)
+                     VALUES(3, 'owner', 'slack', 'alert', ?, ?, 'D1', '1900.1')")
+            .bind(&alert_at).bind(&alert_at).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO owner_answer_obligations(adapter, conversation_id, source_message_id, channel_id, thread_id, admitted_at)
+                     VALUES('slack', 'D1', '1950.2', 'D1', '1900.1', ?)")
+            .bind(hours_ago(1)).execute(&pool).await.unwrap();
+        for (outbox, item) in [(1, "mail-alerted"), (2, "mail-quiet"), (3, "mail-admitted")] {
             let report = format!("r-{item}");
             sqlx::query("INSERT INTO delivery_obligations(id, state, body, updated_at, report_id) VALUES(?, 'delivered', '{}', ?, ?)")
                 .bind(format!("{}{item}", crate::owner_alert::OBLIGATION_PREFIX)).bind(&alert_at).bind(&report)
@@ -2420,7 +2438,7 @@ mod tests {
         say("m3", "1800.5", hours_ago(1)).await;
         // Another user's thread id that merely contains the alert ts is not its thread.
         say("m4", "11800.7", hours_ago(1)).await;
-        assert_eq!(settle_digest_items(&pool, now).await.unwrap(), (0, 2));
+        assert_eq!(settle_digest_items(&pool, now).await.unwrap(), (0, 3));
         assert_eq!(open_ids(&pool).await, vec!["mail-quiet", "slack-early"]);
     }
 
