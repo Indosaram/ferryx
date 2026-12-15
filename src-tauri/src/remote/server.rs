@@ -6619,6 +6619,22 @@ async fn get_capabilities(
                 serde_json::to_value(origins).unwrap_or(serde_json::Value::Null),
             );
         }
+        // Direct offer v2 and this host's NAT class (D1.2, D1.14), only to a caller that may
+        // send a direct offer.
+        if device.access_scope == DeviceAccessScope::Machine
+            && device.permission == DevicePermission::Control
+        {
+            fields.extend(super::direct_api::direct_capability_fields(
+                crate::paired_host::direct_wire::offer_v2_enabled(),
+                super::direct_api::host_nat_class(),
+            ));
+        }
+        // The WebRTC direct carrier (D1.3) serves every paired device, browsers included; the
+        // offer route itself still admits only a caller inside an attach session (D1.12).
+        fields.extend(super::webrtc_direct::webrtc_capability_fields(
+            super::webrtc_direct::webrtc_direct_enabled(),
+            &state.webrtc_direct.config().stun_servers,
+        ));
     }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(document)).into_response())
 }
@@ -14075,6 +14091,12 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             ),
         )
         .route(
+            "/api/v1/direct/webrtc/offer",
+            post(super::webrtc_direct::webrtc_offer_handler).layer(
+                axum::extract::DefaultBodyLimit::max(super::webrtc_direct::MAX_WEBRTC_OFFER_BYTES),
+            ),
+        )
+        .route(
             "/api/v1/fs/directories",
             get(super::filesystem::directories),
         )
@@ -14804,6 +14826,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         let deps = Arc::new(crate::remote::attach_router::AttachRouterDeps {
             gateway_addr: format!("127.0.0.1:{gateway_port}"),
             authorize: Arc::new(move |key| auth.authorizes_attach_key_bytes(key)),
+            attach_peers: Arc::clone(&state.attach_peers),
         });
         router = router.merge(crate::remote::attach_router::attach_router(deps));
     }

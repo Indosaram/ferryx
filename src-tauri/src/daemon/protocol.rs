@@ -4184,6 +4184,7 @@ mod tests {
                 attempts: 3,
                 successes: 1,
                 failures: [("transport".to_owned(), 2)].into_iter().collect(),
+                skips: Default::default(),
                 route: Some(HostRouteState::Direct),
                 last_change_unix_ms: Some(1_700_000_000_000),
                 rtt_samples: 1,

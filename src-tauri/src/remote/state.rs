@@ -868,6 +868,11 @@ pub struct RemoteGatewayState {
     pub host_lease: Arc<crate::remote::direct_lease::HostLeaseState>,
     /// Loopback source address of each live direct bridge stream -> its QUIC datagram peer.
     pub direct_datagram_peers: Arc<crate::paired_host::direct::datagram::LoopbackPeerRegistry>,
+    /// Gateway connections opened inside an authenticated attach session -> that session's
+    /// device key (D1.12). The process registry, which the relay client registers into too.
+    pub attach_peers: Arc<crate::remote::session_transport::AttachPeerRegistry>,
+    /// WebRTC DataChannel direct sessions of browser and mobile-webview clients (D1.3).
+    pub webrtc_direct: Arc<crate::remote::webrtc_direct::WebRtcDirectManager>,
     /// Account-relay enrollment decision for the account-gated direct path. Resolved once at
     /// remote-server startup on a blocking worker, never per offer on the reactor. `false`
     /// leaves LAN, static-token and selfhost direct trust paths untouched.
@@ -1282,6 +1287,8 @@ impl RemoteGatewayState {
             socket_tickets: parking_lot::Mutex::new(std::collections::HashMap::new()),
             host_lease: Arc::new(crate::remote::direct_lease::HostLeaseState::new()),
             direct_datagram_peers: Arc::default(),
+            attach_peers: crate::remote::session_transport::AttachPeerRegistry::process(),
+            webrtc_direct: Arc::default(),
             host_lease_required: std::sync::atomic::AtomicBool::new(false),
             host_lease_wired: std::sync::atomic::AtomicBool::new(false),
             vault: RwLock::new(None),

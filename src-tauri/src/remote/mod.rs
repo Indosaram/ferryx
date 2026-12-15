@@ -57,6 +57,7 @@ pub mod terminal_wire;
 pub(crate) mod theme_api;
 pub(crate) mod vault_sync_api;
 pub mod web_login;
+pub mod webrtc_direct;
 pub mod workspace_api;
 pub mod workspace_catalog;
 pub(crate) mod worktree_file_read;
