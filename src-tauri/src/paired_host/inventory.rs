@@ -119,19 +119,50 @@ pub struct Pairing {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostAttach {
     pub machine_attach_public_key: String,
+    #[serde(with = "stored_epoch")]
     pub enrollment_epoch: String,
 }
+
+/// What the inventory file holds in place of the empty epoch of an SSH login grant from a target
+/// that is not enrolled. Builds before 7c945070b reject an empty epoch, and with it the whole
+/// inventory, so the empty epoch is never written; it is mapped back on load, so the handshake
+/// prologue still binds the empty epoch. Never a real epoch: those are decimal enrollment counters,
+/// and both validity checks refuse it as input.
+pub(super) const UNENROLLED_EPOCH_ON_DISK: &str = "ferryx-ssh-grant:unenrolled";
+
+mod stored_epoch {
+    use super::UNENROLLED_EPOCH_ON_DISK;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(epoch: &str, s: S) -> std::result::Result<S::Ok, S::Error> {
+        if epoch.is_empty() {
+            s.serialize_str(UNENROLLED_EPOCH_ON_DISK)
+        } else {
+            s.serialize_str(epoch)
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+        let epoch = String::deserialize(d)?;
+        if epoch == UNENROLLED_EPOCH_ON_DISK {
+            return Ok(String::new());
+        }
+        Ok(epoch)
+    }
+}
+
 impl HostAttach {
     /// Non-empty, control-free, and the key is base64 of exactly 32 bytes.
     pub fn is_valid(&self) -> bool {
-        valid_text(&self.enrollment_epoch, 256) && self.key_is_valid()
+        self.epoch_is_valid() && self.key_is_valid()
     }
     /// [`Self::is_valid`], except the epoch may be empty: an SSH login grant from a target that is
     /// not enrolled with an account carries the empty epoch its attach router binds into the
     /// handshake prologue. Only rows linked to an SSH host may hold such an attach.
     pub fn is_valid_ssh_grant(&self) -> bool {
-        (self.enrollment_epoch.is_empty() || valid_text(&self.enrollment_epoch, 256))
-            && self.key_is_valid()
+        (self.enrollment_epoch.is_empty() || self.epoch_is_valid()) && self.key_is_valid()
+    }
+    fn epoch_is_valid(&self) -> bool {
+        valid_text(&self.enrollment_epoch, 256) && self.enrollment_epoch != UNENROLLED_EPOCH_ON_DISK
     }
     fn key_is_valid(&self) -> bool {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
