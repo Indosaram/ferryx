@@ -8,6 +8,8 @@ use serde_json::json;
 use sqlx::SqlitePool;
 
 use super::guard::{GuardThresholds, HostLoad};
+#[cfg(test)]
+use super::guard::{BUILD_LANES_FULL, MAX_BUILD_LANES_KEY};
 use super::settle::{SettleTarget, Settler};
 use super::settle_stop::AgentControlStopper;
 use super::state::{self, set_host, transition, LaneStatus};
@@ -96,6 +98,28 @@ impl LaneRunner {
         let mut cwd = cwd;
         let mut host = state::lane_host(&self.pool, key).await?;
         if status == "queued" {
+            // A build lane waits while this machine already runs its limit of build lanes:
+            // concurrent cargo builds starve every pane on the host. The slot is held until the
+            // lane is `working`, so a concurrent drive counts it.
+            let cap = self.thresholds.build_lanes_max;
+            let _build_slot = if cap > 0 && super::guard::lane_mentions_build(&title, &brief_path).await {
+                let slot = super::guard::build_launch_slot().await;
+                let working = super::guard::working_build_lanes(&self.pool, None).await?;
+                if working >= cap {
+                    tracing::info!(
+                        lane = key,
+                        working,
+                        cap,
+                        "build lane stays queued at the build lane limit"
+                    );
+                    let reason = super::guard::build_lanes_full(key, working, cap);
+                    super::guard::set_queued_reason(&self.pool, key, Some(&reason)).await?;
+                    return Err(HubError::message(reason));
+                }
+                Some(slot)
+            } else {
+                None
+            };
             if self.load.admit(&self.thresholds) {
                 // omo's auto worktree: a lane at a repository root gets its own checkout.
                 if let Some(tree) = super::worktree::create(&self.pool, key, &cwd).await? {
@@ -150,6 +174,8 @@ impl LaneRunner {
                 )));
             }
             transition(&self.pool, key, LaneStatus::Working, Some("launched")).await?;
+            super::guard::set_queued_reason(&self.pool, key, None).await?;
+            drop(_build_slot);
             // A lane with a brief file (cron remediation) sends the brief with the title.
             self.send_brief(key, host.as_deref(), &session_id, &title, &done_signals, &brief_path)
                 .await?;
@@ -390,6 +416,7 @@ mod tests {
                 mem_free_min_pct: 10,
                 disk_free_min_gb: 1,
                 lanes_max: 4,
+                build_lanes_max: 2,
             },
         };
         // A paused lane is not driven: no launch, no read.
@@ -499,7 +526,7 @@ mod tests {
             control,
             launcher,
             load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 4 },
-            thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4 },
+            thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4, build_lanes_max: 2 },
         }
     }
 
@@ -593,7 +620,7 @@ mod tests {
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane-x")),
             load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 0 },
-            thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4 },
+            thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4, build_lanes_max: 2 },
         };
         let refused = runner.drive("lane-goal").await.unwrap_err();
         assert!(matches!(refused, HubError::LegacyLaneHistorical(_)), "{refused:?}");
@@ -635,7 +662,7 @@ mod tests {
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane-x")),
             load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 0 },
-            thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4 },
+            thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4, build_lanes_max: 2 },
         };
         let refused = runner.drive("lane-old").await.unwrap_err();
         assert_eq!(refused.code(), Some(LEGACY_LANE_HISTORICAL), "{refused:?}");
@@ -643,6 +670,132 @@ mod tests {
         assert_eq!(state::status_of(&pool, "lane-old").await.unwrap(), Some(LaneStatus::Queued));
         let report = runner.drive("lane-new").await.unwrap();
         assert_eq!(report.status, LaneStatus::Working);
+    }
+
+    /// Two build lanes work on this machine: a third stays queued with its reason, a lane that
+    /// builds nothing still launches, and a build lane leaving `working` frees its seat.
+    #[tokio::test]
+    async fn a_third_build_lane_stays_queued_with_a_visible_reason() {
+        let pool = crate::storage::memory().await.unwrap();
+        for (key, title) in [
+            ("build-a", "cargo build --release"),
+            ("build-b", "run cargo test -p ferryx-hub"),
+            ("build-c", "bun run build the site"),
+            ("docs-d", "write the docs"),
+        ] {
+            state::insert_lane(&pool, key, title, "lead", "/repo", "merged acme/app#1")
+                .await
+                .unwrap();
+        }
+        let control = Arc::new(RecordingControl::default());
+        *control.result.lock().unwrap() =
+            json!({"session": {"screen": {"text": "", "revision": "1"}}});
+        let runner = LaneRunner {
+            pool: pool.clone(),
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
+            control: control.clone(),
+            launcher: Arc::new(FixedLauncher::new("pane-build")),
+            load: HostLoad {
+                load: 0.1,
+                mem_free_pct: 50,
+                disk_free_gb: 100,
+                active_lanes: 0,
+            },
+            thresholds: GuardThresholds {
+                load_alert: 10.0,
+                mem_free_min_pct: 10,
+                disk_free_min_gb: 1,
+                lanes_max: 10,
+                build_lanes_max: 2,
+            },
+        };
+        assert_eq!(
+            runner.drive("build-a").await.unwrap().status,
+            LaneStatus::Working
+        );
+        assert_eq!(
+            runner.drive("build-b").await.unwrap().status,
+            LaneStatus::Working
+        );
+        let launched = control.ops().len();
+        let held = runner.drive("build-c").await.unwrap_err().to_string();
+        assert!(held.starts_with(BUILD_LANES_FULL), "{held}");
+        assert!(
+            held.contains("2 build lanes") && held.contains(MAX_BUILD_LANES_KEY),
+            "{held}"
+        );
+        assert_eq!(
+            state::status_of(&pool, "build-c").await.unwrap(),
+            Some(LaneStatus::Queued)
+        );
+        assert_eq!(queued_reason(&pool, "build-c").await.as_deref(), Some(held.as_str()));
+        assert_eq!(
+            control.ops().len(),
+            launched,
+            "nothing was launched or sent for the held lane"
+        );
+        assert_eq!(
+            runner.drive("docs-d").await.unwrap().status,
+            LaneStatus::Working
+        );
+        transition(
+            &pool,
+            "build-a",
+            LaneStatus::Blocked,
+            Some("waiting on review"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            runner.drive("build-c").await.unwrap().status,
+            LaneStatus::Working
+        );
+        assert_eq!(queued_reason(&pool, "build-c").await, None, "a launched lane has no queued reason");
+    }
+
+    async fn queued_reason(pool: &SqlitePool, key: &str) -> Option<String> {
+        sqlx::query_scalar("SELECT queued_reason FROM lanes WHERE key = ?")
+            .bind(key)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Two concurrent drives of build lanes with one free slot launch exactly one.
+    #[tokio::test]
+    async fn concurrent_build_drives_never_exceed_the_limit() {
+        let pool = crate::storage::memory().await.unwrap();
+        for key in ["race-a", "race-b"] {
+            state::insert_lane(&pool, key, "cargo build", "lead", "/repo", "merged acme/app#1")
+                .await
+                .unwrap();
+        }
+        let control = Arc::new(RecordingControl::default());
+        *control.result.lock().unwrap() =
+            json!({"session": {"screen": {"text": "", "revision": "1"}}});
+        let runner = LaneRunner {
+            pool: pool.clone(),
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
+            control,
+            launcher: Arc::new(FixedLauncher::new("pane-race")),
+            load: HostLoad {
+                load: 0.1,
+                mem_free_pct: 50,
+                disk_free_gb: 100,
+                active_lanes: 0,
+            },
+            thresholds: GuardThresholds {
+                load_alert: 10.0,
+                mem_free_min_pct: 10,
+                disk_free_min_gb: 1,
+                lanes_max: 10,
+                build_lanes_max: 1,
+            },
+        };
+        let (a, b) = tokio::join!(runner.drive("race-a"), runner.drive("race-b"));
+        assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1, "{a:?} {b:?}");
+        let held = a.err().or(b.err()).unwrap().to_string();
+        assert!(held.starts_with(BUILD_LANES_FULL), "{held}");
     }
 
     async fn brief_lane(name: &str) -> (SqlitePool, LaneRunner, Arc<RecordingControl>, std::path::PathBuf) {
@@ -667,7 +820,7 @@ mod tests {
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane-b")),
             load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 0 },
-            thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4 },
+            thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4, build_lanes_max: 2 },
         };
         (pool, runner, control, brief)
     }

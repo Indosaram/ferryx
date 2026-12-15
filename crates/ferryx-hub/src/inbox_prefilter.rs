@@ -153,12 +153,34 @@ impl PrefilterRules {
         }
     }
 
-    /// omo's `direct_class`: known notification mail is FYI without a judge call.
-    pub fn direct_class(&self, item: &SourceItem) -> Option<&'static str> {
+    /// omo's `direct_class`: known notification mail is FYI without a judge call. Mail is
+    /// `owner` when a paid provider sends a failure, suspension, incident or security-alert
+    /// notice ([`is_provider_notice`]) or any sender's subject names a failed payment or a
+    /// suspended account ([`names_payment_failure`]); repository notifications (`[owner/repo]`
+    /// anywhere in the subject) never are. CI failures of a repository the owner muted
+    /// (`report_rules`, active rules) and newsletters that are not account notices are FYI.
+    pub fn direct_class(
+        &self,
+        item: &SourceItem,
+        report_rules: &[crate::report_rules::Rule],
+    ) -> Option<&'static str> {
         if item.source != "mail" {
             return None;
         }
         let author = item.author.as_deref().unwrap_or_default().to_lowercase();
+        let subject = item.title.as_deref().unwrap_or_default().to_lowercase();
+        if muted_ci_failure(&author, &subject, report_rules) {
+            return Some("fyi");
+        }
+        if repo_tag(&subject).is_none()
+            && (is_provider_notice(&author, &subject) || names_payment_failure(&subject))
+        {
+            return Some("owner");
+        }
+        // A payment failure from a newsletter platform is not a newsletter.
+        if is_newsletter(&author) && !is_account_critical(&subject) {
+            return Some("fyi");
+        }
         let text = format!(
             "{} {}",
             item.title.as_deref().unwrap_or_default(),
@@ -279,7 +301,7 @@ fn mentions_leaked_code(text: &str) -> bool {
             }
             match *keyword {
                 "passcode" => !is_meeting_invite(text),
-                "보안코드" => !is_account_critical(text) && has_code_digits(after),
+                "보안코드" => !is_known_account_notice(text) && has_code_digits(after),
                 _ => true,
             }
         })
@@ -314,6 +336,12 @@ fn contains_any(text: &str, needles: &[&str]) -> bool {
 /// Security, billing and account notices: sign-in alerts, password and 2FA changes, failed
 /// payments, suspended or expiring accounts. `text` is the lowercased sender, subject and snippet.
 pub(crate) fn is_account_critical(text: &str) -> bool {
+    is_known_account_notice(text) || contains_any(text, INCIDENT_WORDS)
+}
+
+/// The account-notice wordings the sign-in-code filter ([`mentions_leaked_code`]) also reads;
+/// [`INCIDENT_WORDS`] never exempt a code mail from being dropped.
+fn is_known_account_notice(text: &str) -> bool {
     contains_any(
         text,
         &[
@@ -361,6 +389,184 @@ pub(crate) fn is_account_critical(text: &str) -> bool {
             "sites are offline",
         ],
     )
+}
+
+const INCIDENT_WORDS: &[&str] = &[
+    // 2026-12-14 audit: a Railway security incident and a GitHub billing warning
+    // never reached the owner.
+    "security incident",
+    "security notice",
+    "security breach",
+    "data breach",
+    "보안 사고",
+    "보안사고",
+    "보안 경고",
+    "suspended",
+    "suspension",
+    "정지되",
+    "unable to charge",
+    "could not charge",
+    "couldn't charge",
+    "payment was unsuccessful",
+    "payment unsuccessful",
+    "payment issue",
+    "결제에 실패",
+    "결제 오류",
+    "이용 정지",
+    "spending limit",
+];
+
+/// A paid provider's or account provider's notice about a failed payment, a suspension, an
+/// incident or a security alert. A receipt or any other provider mail is not one, and no other
+/// sender's mail is decided here. `sender` and `subject` are lowercased.
+fn is_provider_notice(sender: &str, subject: &str) -> bool {
+    sender_domains(sender).any(|(_, domain)| {
+        NOTICE_PROVIDERS
+            .iter()
+            .any(|provider| domain_is(domain, provider))
+    }) && (contains_any(subject, NOTICE_TOPICS) || contains_any(subject, INCIDENT_WORDS))
+}
+
+/// A subject from any sender that names a failed payment or a suspended account; a receipt or
+/// payment confirmation never does. `subject` is lowercased.
+fn names_payment_failure(subject: &str) -> bool {
+    contains_any(subject, PAYMENT_FAILURE_SUBJECTS) && !contains_any(subject, RECEIPT_SUBJECTS)
+}
+
+const PAYMENT_FAILURE_SUBJECTS: &[&str] = &[
+    "payment failed",
+    "payment declined",
+    "account suspended",
+    "suspension",
+    "결제 실패",
+    "계정 정지",
+    "이용 정지",
+];
+
+const RECEIPT_SUBJECTS: &[&str] = &[
+    "your receipt",
+    "payment received",
+    "결제 완료",
+    "영수증",
+];
+
+const NOTICE_PROVIDERS: &[&str] = &[
+    "github.com",
+    "railway.app",
+    "railway.com",
+    "vercel.com",
+    "cloudflare.com",
+    "amazonaws.com",
+    "aws.amazon.com",
+    "accounts.google.com",
+];
+
+const NOTICE_TOPICS: &[&str] = &[
+    "payment failed",
+    "payment declined",
+    "card declined",
+    "past due",
+    "overdue",
+    "account suspended",
+    "has been suspended",
+    "security alert",
+    "new sign-in",
+    "unusual activity",
+    "suspicious",
+    "결제 실패",
+    "계정 정지",
+];
+
+const ADDRESS_SEPARATORS: [char; 7] = ['<', '>', ',', ';', '"', '(', ')'];
+
+/// `(mailbox, domain)` of every address in the lowercased `text`.
+fn sender_domains(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.split(|ch: char| ch.is_whitespace() || ADDRESS_SEPARATORS.contains(&ch))
+        .filter_map(|token| token.split_once('@'))
+        .filter(|(mailbox, domain)| !mailbox.is_empty() && domain.contains('.'))
+}
+
+/// `domain` is `provider` or one of its subdomains.
+fn domain_is(domain: &str, provider: &str) -> bool {
+    domain == provider
+        || domain
+            .strip_suffix(provider)
+            .is_some_and(|head| head.ends_with('.'))
+}
+
+/// Newsletter and inspiration mail the owner never acts on (2026-12-14 audit: newsletters and
+/// Pinterest arrived every day). The mail store keeps no `List-Unsubscribe` header; it files
+/// such mail by its own header-free newsletter category, which the prefilter drops, and these
+/// senders are what slips past it. `sender` is lowercased.
+fn is_newsletter(sender: &str) -> bool {
+    sender_domains(sender).any(|(mailbox, domain)| {
+        NEWSLETTER_MAILBOXES
+            .iter()
+            .any(|prefix| mailbox.starts_with(*prefix))
+            || NEWSLETTER_DOMAINS
+                .iter()
+                .any(|provider| domain_is(domain, provider))
+    })
+}
+
+const NEWSLETTER_MAILBOXES: &[&str] = &["newsletter", "digest", "news"];
+
+const NEWSLETTER_DOMAINS: &[&str] = &[
+    "pinterest.com",
+    "substack.com",
+    "beehiiv.com",
+    "medium.com",
+    "list-manage.com",
+    "mcsv.net",
+    "mailchimpapp.com",
+    "stibee.com",
+    "maily.so",
+];
+
+/// The `owner/repo` tag of a repository notification: the first `[...]` with a `/` anywhere in
+/// the subject, so `Re: [owner/repo] ...` counts. Work in a repository (a pull request about
+/// billing code) is never an account notice. `subject` is lowercased.
+fn repo_tag(subject: &str) -> Option<&str> {
+    subject
+        .split('[')
+        .skip(1)
+        .filter_map(|rest| rest.split_once(']'))
+        .map(|(tag, _)| tag.trim())
+        .find(|tag| tag.contains('/') && !tag.contains(' '))
+}
+
+/// Whether a GitHub Actions failure mail (`[owner/repo] Run failed: ...`) is about a repository
+/// an active owner mute rule covers: a whole-source GitHub mute, or a GitHub or
+/// mail mute whose scope or words name the repository. `subject` is lowercased.
+fn muted_ci_failure(sender: &str, subject: &str, rules: &[crate::report_rules::Rule]) -> bool {
+    if !sender_domains(sender).any(|(_, domain)| domain_is(domain, "github.com"))
+        || !subject.contains("run failed")
+    {
+        return false;
+    }
+    let Some(repo) = repo_tag(subject) else {
+        return false;
+    };
+    let name = repo.rsplit('/').next().unwrap_or(repo);
+    rules.iter().any(|rule| {
+        let scope = &rule.scope;
+        let names_repo = |text: &str| {
+            let text = text.to_lowercase();
+            text.contains(repo) || (name.chars().count() >= 3 && text.contains(name))
+        };
+        let source_wide = scope.source == "github"
+            && scope.sender_key.is_none()
+            && scope.topic_key.is_none()
+            && scope.pattern.is_none();
+        let named = [scope.pattern.as_deref(), scope.topic_key.as_deref()]
+            .into_iter()
+            .flatten()
+            .chain([rule.owner_words.as_str()])
+            .any(names_repo);
+        rule.effect == crate::report_rules::Effect::Mute
+            && matches!(scope.source.as_str(), "github" | "mail")
+            && (source_wide || named)
+    })
 }
 
 /// omo's `record_drop`, per owner-local day. Aggregates counts in memory and commits once so
@@ -621,34 +827,179 @@ mod tests {
             item.title = Some(title.into());
             item
         };
-        assert_eq!(
-            rules.direct_class(&mail(
-                "ビズリーチスカウト <scout@bizreach.co.jp>",
-                "[プラチナスカウト]【特別スカウト】キャリア相談",
-                "ヘッドハンターからプラチナスカウトが届きました"
-            )),
-            Some("fyi")
+        let scout = mail(
+            "ビズリーチスカウト <scout@bizreach.co.jp>",
+            "[プラチナスカウト]【特別スカウト】キャリア相談",
+            "ヘッドハンターからプラチナスカウトが届きました",
+        );
+        assert_eq!(rules.direct_class(&scout, &[]), Some("fyi"));
+        let pitch = mail(
+            "김지훈 <jkim@prosearchkorea.com>",
+            "경력직 채용 제안 드립니다.",
+            "클라우드 풀스택 엔지니어",
+        );
+        assert_eq!(rules.direct_class(&pitch, &[]), Some("fyi"));
+        let interview = mail(
+            "Michael Page Japan <MichaelPage@mail.michaelpage.co.jp>",
+            "面接日程のご連絡",
+            "ご応募いただきありがとうございます",
         );
         assert_eq!(
-            rules.direct_class(&mail(
-                "김지훈 <jkim@prosearchkorea.com>",
-                "경력직 채용 제안 드립니다.",
-                "클라우드 풀스택 엔지니어"
-            )),
-            Some("fyi")
-        );
-        assert_eq!(
-            rules.direct_class(&mail(
-                "Michael Page Japan <MichaelPage@mail.michaelpage.co.jp>",
-                "面接日程のご連絡",
-                "ご応募いただきありがとうございます"
-            )),
+            rules.direct_class(&interview, &[]),
             None,
             "a step in an application he made still reaches triage"
         );
+        let quote = mail("Person <p@x.example>", "Re: quote", "please sign");
+        assert_eq!(rules.direct_class(&quote, &[]), None);
+    }
+
+    #[test]
+    fn security_and_billing_mail_is_owner_and_newsletters_and_muted_ci_are_fyi() {
+        use crate::report_rules::{Effect, Rule, Scope};
+        let rules = PrefilterRules::default();
+        let mail = |author: &str, title: &str, snippet: &str| {
+            let mut item = item("mail", author, snippet);
+            item.title = Some(title.into());
+            item.mail_categories = vec!["updates".into()];
+            item
+        };
+        // Happy: a paid provider's failure, suspension, incident or security alert is `owner`.
+        for (author, title) in [
+            (
+                "Railway <team@railway.app>",
+                "Security Incident Notification",
+            ),
+            (
+                "GitHub <noreply@github.com>",
+                "[GitHub] We could not charge your payment method",
+            ),
+            (
+                "Vercel <noreply@vercel.com>",
+                "Payment failed for your Vercel team",
+            ),
+            (
+                "Cloudflare <noreply@notify.cloudflare.com>",
+                "Your zone has been suspended",
+            ),
+            (
+                "Amazon Web Services <no-reply@aws.amazon.com>",
+                "AWS spending limit reached",
+            ),
+            (
+                "Google <no-reply@accounts.google.com>",
+                "Security alert: new sign-in on Mac",
+            ),
+            ("Shop <billing@shop.example>", "Payment failed"),
+            ("Host <ops@host.example>", "계정 정지 안내"),
+            ("Store <help@store.example>", "서비스 이용 정지 예정"),
+        ] {
+            let notice = mail(author, title, "details inside");
+            assert_eq!(rules.drop_reason(&notice), None, "{title}");
+            assert_eq!(rules.direct_class(&notice, &[]), Some("owner"), "{title}");
+        }
+        // Receipts, look-alike domains and other senders' mail are never forced to `owner`.
+        for (author, title) in [
+            ("GitHub <billing@github.com>", "Your receipt"),
+            ("Vercel <billing@vercel.com>", "Payment received, thank you"),
+            ("Fake <security@github.com.evil.example>", "Security alert"),
+            ("Shop <shop@shop.example>", "결제 완료 영수증"),
+        ] {
+            let other = mail(author, title, "x");
+            assert_ne!(rules.direct_class(&other, &[]), Some("owner"), "{title}");
+        }
+        // Repository work is never an account notice, also as a reply or forward.
+        for title in [
+            "Re: [Indosaram/ferryx] Payment failed handling (PR #12)",
+            "Fwd: Re: [indosaram/ferryx] security alert banner (Issue #3)",
+        ] {
+            let note = mail("Kim <notifications@github.com>", title, "x");
+            assert_ne!(rules.direct_class(&note, &[]), Some("owner"), "{title}");
+        }
+        // A payment failure from a newsletter platform is not filed as a newsletter.
+        let failed = mail("Substack <no-reply@substack.com>", "Payment failed", "x");
+        assert_ne!(rules.direct_class(&failed, &[]), Some("fyi"));
+        // A sign-in code mail is still dropped first, whatever incident words it carries.
+        let code = mail(
+            "Bank <help@bank.example>",
+            "보안 사고 예방 보안코드",
+            "보안코드 482913",
+        );
+        assert_eq!(rules.drop_reason(&code), Some("mail_otp"));
+        let deploy = mail(
+            "Vercel <notifications@vercel.com>",
+            "Deployment ready",
+            "preview",
+        );
+        assert_ne!(rules.direct_class(&deploy, &[]), Some("owner"));
+        let pr = mail(
+            "Kim <notifications@github.com>",
+            "[Indosaram/ferryx] fix billing page (PR #12)",
+            "opened",
+        );
+        assert_eq!(rules.direct_class(&pr, &[]), Some("fyi"));
+
+        // Failure: newsletters and Pinterest are fyi.
+        for author in [
+            "Weekly <newsletter@brand.example>",
+            "Writer <writer@substack.com>",
+            "Pinterest <recommendations@inspire.pinterest.com>",
+        ] {
+            assert_eq!(
+                rules.direct_class(&mail(author, "This week", "read"), &[]),
+                Some("fyi"),
+                "{author}"
+            );
+        }
+
+        // CI failures are fyi only for a repository the owner muted.
+        let ci = mail(
+            "Indo <notifications@github.com>",
+            "[Indosaram/ferryx-site] Run failed: CI - main (abc1234)",
+            "build failed",
+        );
         assert_eq!(
-            rules.direct_class(&mail("Person <p@x.example>", "Re: quote", "please sign")),
-            None
+            rules.direct_class(&ci, &[]),
+            None,
+            "an unmuted repository stays for triage"
+        );
+        fn rule(source: &str, pattern: Option<&str>, words: &str, effect: Effect) -> Rule {
+            Rule {
+                id: "orr_1".into(),
+                scope: Scope {
+                    source: source.into(),
+                    sender_key: None,
+                    topic_key: None,
+                    pattern: pattern.map(str::to_owned),
+                },
+                effect,
+                owner_words: words.into(),
+                origin_alert_ref: None,
+                mhc_receipt: None,
+                created_at: "2026-12-14T00:00:00Z".into(),
+                superseded_by: None,
+                closed_at: None,
+            }
+        }
+        let repo_mute = rule(
+            "github",
+            Some("[ci failed] ferryx-site#: deploy"),
+            "이거 그만",
+            Effect::Mute,
+        );
+        assert_eq!(rules.direct_class(&ci, &[repo_mute]), Some("fyi"));
+        let source_mute = rule("github", None, "깃허브 알림 꺼", Effect::Mute);
+        assert_eq!(
+            rules.direct_class(&ci, &[source_mute]),
+            Some("fyi"),
+            "a whole-source GitHub mute covers every repository"
+        );
+        let other_repo = rule("github", Some("other-repo"), "x", Effect::Mute);
+        assert_eq!(rules.direct_class(&ci, &[other_repo]), None);
+        let send = rule("github", None, "ferryx-site", Effect::Send);
+        assert_eq!(
+            rules.direct_class(&ci, &[send]),
+            None,
+            "only a mute makes it fyi"
         );
     }
 

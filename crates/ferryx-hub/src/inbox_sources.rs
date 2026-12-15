@@ -150,23 +150,45 @@ async fn close_answered_thread(pool: &SqlitePool, item: &SourceItem) -> Result<(
     Ok(())
 }
 
-/// omo `direct_class`, applied at commit: ordinary notification mail is `fyi` with no judge
-/// call. Review requests, failures, and anything else stay undecided for triage.
+/// omo `direct_class`, applied at commit: ordinary notification mail is `fyi` and a security or
+/// billing notice is `owner`, with no judge call. Review requests, failures, and anything else
+/// stay undecided for triage, and so does mail an owner mute rule covers: triage applies it.
 async fn file_direct_mail(
     pool: &SqlitePool,
     id: &str,
     item: &SourceItem,
     rules: &crate::inbox_prefilter::PrefilterRules,
 ) -> Result<()> {
-    let Some(class) = rules.direct_class(item) else {
+    if item.source != "mail" {
         return Ok(());
+    }
+    let report_rules = crate::report_rules::active_rules(pool).await?;
+    let subject = item.title.as_deref().unwrap_or(item.snippet.as_str());
+    let rule = crate::report_rules::find_match(
+        &report_rules,
+        item.source,
+        item.author.as_deref(),
+        Some(subject),
+        None,
+    );
+    if rule.is_some_and(|rule| rule.effect == crate::report_rules::Effect::Mute) {
+        return Ok(());
+    }
+    let Some(class) = rules.direct_class(item, &report_rules) else {
+        return Ok(());
+    };
+    let reason = if class == "owner" {
+        "account-critical mail"
+    } else {
+        "direct notification mail"
     };
     sqlx::query(
         "INSERT OR IGNORE INTO inbox_decisions(item_id, class, reason, status, decided_at, model)
-         VALUES(?, ?, 'direct notification mail', 'open', ?, 'direct')",
+         VALUES(?, ?, ?, 'open', ?, 'direct')",
     )
     .bind(id)
     .bind(class)
+    .bind(reason)
     .bind(now_rfc3339())
     .execute(pool)
     .await?;

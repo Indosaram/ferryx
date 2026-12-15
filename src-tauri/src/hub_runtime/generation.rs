@@ -842,6 +842,11 @@ pub(super) async fn spawn_generation(
         launch.hub.pool.clone(),
         launch.hub.owner_session().storage_key(),
     )));
+    // One owner alert per low crossing of the hub data volume, and one when it has space again.
+    tasks.push(tokio::spawn(ferryx_hub::readiness::serve_disk_watch(
+        launch.hub.pool.clone(),
+        launch.hub.owner_session().storage_key(),
+    )));
     // The owner's secretary: reminders, watches, scheduled jobs, the morning brief and the away
     // digest, reading the calendars connected with `ferryx-cli calendar connect`.
     {
@@ -908,6 +913,8 @@ pub(super) async fn spawn_generation(
     )));
     // The judge records its calls and breakers in the hub store; breakers never message the owner.
     ferryx_hub::judge::install_pool(launch.hub.pool.clone());
+    // Caps plain bot posts per owner conversation and posts the collapse line of held ones.
+    tasks.push(tokio::spawn(ferryx_hub::outbound_rate::serve(launch.hub.pool.clone())));
     // omo's Full Disk Access owner DM, once per hub binary.
     {
         let pool = launch.hub.pool.clone();

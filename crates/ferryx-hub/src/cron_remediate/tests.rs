@@ -962,9 +962,9 @@ async fn leaked_tokens_are_redacted_from_stored_chat_and_their_hashes_revoked() 
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(redact_stored_owner_tokens(&pool).await.unwrap(), 2);
+    assert_eq!(crate::outbound_redact::scrub_stored(&pool).await.unwrap(), 2);
     assert_eq!(
-        redact_stored_owner_tokens(&pool).await.unwrap(),
+        crate::outbound_redact::scrub_stored(&pool).await.unwrap(),
         0,
         "idempotent"
     );
