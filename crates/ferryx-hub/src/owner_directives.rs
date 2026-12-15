@@ -1170,6 +1170,39 @@ const PROJECT_FILLER: &[&str] = &[
     "change",
     "use",
 ];
+/// Words that make a request a standing policy (`앞으로`, `항상`, `from now on`). Without one
+/// a bare imperative (`요약해줘`, `보내줘`, `로그인해줘`) asks for something once and is the
+/// engine's to answer, never a setting.
+const STANDING_WORDS: &[&str] = &[
+    "앞으로",
+    "항상",
+    "계속",
+    "이제",
+    "매번",
+    "매일",
+    "언제나",
+    "늘",
+    "기본으로",
+    "기본적으로",
+    "always",
+    "anymore",
+    "default",
+    "only",
+];
+
+/// True when the words state a standing policy: a [`STANDING_WORDS`] word, a start time
+/// (`내일부터`, `지금부터`) or `from now on`.
+fn standing(tokens: &[String]) -> bool {
+    let has = |word: &str| tokens.iter().any(|token| token == word);
+    let marked = tokens.iter().any(|token| standing_filler(token));
+    marked || (has("from") && has("now"))
+}
+
+/// A word a standing marker fills out a directive with ([`standing`]).
+fn standing_filler(token: &str) -> bool {
+    STANDING_WORDS.contains(&token) || token.contains("부터")
+}
+
 /// The hub setting a default-project directive writes: the project id short answers resolve to.
 pub const DEFAULT_PROJECT_KEY: &str = "owner_default_project";
 
@@ -1221,9 +1254,23 @@ pub fn login_method(text: &str) -> Option<(&'static str, &'static str)> {
             || matches!(token, "login" | "log" | "signin" | "sign" | "relogin")
         {
             login = true;
-        } else if !FILLER_WORDS.contains(&token) && !LOGIN_FILLER.contains(&token) {
+        } else if !FILLER_WORDS.contains(&token)
+            && !LOGIN_FILLER.contains(&token)
+            && !standing_filler(token)
+        {
             return None;
         }
+    }
+    // A request to sign in once (`로그인해줘`, `지금`) is work for the engine; only standing
+    // phrasing (`로그인해`, `앞으로`, `항상`, `기본으로`) names the method to keep using.
+    let once = tokens.iter().any(|token| {
+        token.ends_with('줘')
+            || token.ends_with("주세요")
+            || token.ends_with("줄래")
+            || matches!(token.as_str(), "지금" | "당장" | "바로" | "now")
+    });
+    if once && !standing(&tokens) {
+        return None;
     }
     sites.dedup();
     methods.dedup();
@@ -1234,11 +1281,16 @@ pub fn login_method(text: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// The sources and policy a source-wide notify directive names: `digest` (`메일 알림은 요약만`,
-/// `mail alerts in the digest only`) or `send` (`메일 알림 다시 켜`, `send mail alerts again`). A
-/// stop is [`source_mutes`]; this never mutes.
+/// `mail alerts in the digest only`) or `send` (`메일 알림 다시 켜`, `앞으로 카톡 알림은 바로
+/// 보내줘`). Only standing wording is a policy: a digest-only word, an on switch or a
+/// [`standing`] marker; `요약해줘` and `다시 보내줘` ask for something once. A stop is
+/// [`source_mutes`]; this never mutes.
 pub fn notify_policy(text: &str) -> Option<(Vec<&'static str>, crate::report_rules::Effect)> {
     let tokens = directive_words(text)?;
     let (mut sources, mut report, mut digest, mut send) = (Vec::new(), false, false, false);
+    // A digest-only word (`요약만`, `요약에만`) or an on switch (`켜`, `enable`) is itself a
+    // standing state; a bare `요약해줘` or `다시 보내줘` asks for one summary or one resend.
+    let mut policy = standing(&tokens);
     for token in &tokens {
         let token = token.as_str();
         let source = SOURCE_WORDS
@@ -1255,26 +1307,28 @@ pub fn notify_policy(text: &str) -> Option<(Vec<&'static str>, crate::report_rul
             || matches!(token, "digest" | "summary" | "summaries" | "daily")
         {
             digest = true;
+            policy |= token.ends_with('만');
+        } else if token.starts_with('켜')
+            || matches!(token, "resume" | "unmute" | "enable" | "on")
+        {
+            send = true;
+            policy = true;
         } else if token.starts_with("보내")
-            || token.starts_with('켜')
             || matches!(
                 token,
-                "다시"
-                    | "바로"
-                    | "즉시"
-                    | "send"
-                    | "resume"
-                    | "unmute"
-                    | "enable"
-                    | "again"
-                    | "on"
-                    | "immediately"
+                "다시" | "바로" | "즉시" | "send" | "again" | "immediately"
             )
         {
             send = true;
-        } else if !FILLER_WORDS.contains(&token) && !NOTIFY_FILLER.contains(&token) {
+        } else if !FILLER_WORDS.contains(&token)
+            && !NOTIFY_FILLER.contains(&token)
+            && !standing_filler(token)
+        {
             return None;
         }
+    }
+    if !policy {
+        return None;
     }
     let listed = sources.len() == 1
         || tokens
@@ -1531,15 +1585,23 @@ async fn write_login_method(path: &Path, site: &str, method: &str) -> Result<()>
     .map_err(|error| HubError::message(format!("login config task failed: {error}")))?
 }
 
-/// Makes `name` (case-insensitive, exactly one project) the default project. Returns its name.
-async fn set_default_project(pool: &SqlitePool, name: &str) -> Result<String> {
-    let mut tx = pool.begin_write().await?;
-    let found: Vec<(String, String)> = sqlx::query_as(
+/// The (id, name) of every project named `name`, case-insensitively.
+async fn projects_named(
+    conn: &mut sqlx::SqliteConnection,
+    name: &str,
+) -> Result<Vec<(String, String)>> {
+    Ok(sqlx::query_as(
         "SELECT project_id, name FROM supervisor_projects WHERE lower(name) = lower(?) ORDER BY project_id",
     )
     .bind(name)
-    .fetch_all(&mut *tx)
-    .await?;
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// Makes `name` (case-insensitive, exactly one project) the default project. Returns its name.
+async fn set_default_project(pool: &SqlitePool, name: &str) -> Result<String> {
+    let mut tx = pool.begin_write().await?;
+    let found = projects_named(&mut tx, name).await?;
     let (project_id, project) = match found.as_slice() {
         [one] => one.clone(),
         [] => return Err(HubError::message(format!("no project is named {name}"))),
@@ -1603,9 +1665,25 @@ pub async fn apply_work_directive(
 /// The owner's message before any engine turn: a directive whose words name a setting
 /// ([`DirectiveEffect::classify`]) is applied here, and the reply says what changed, or that
 /// nothing changed and why. `None` when the words name no setting; the engine then answers.
+/// A default-project directive whose name is not exactly one known project (`기본 프로젝트
+/// 알려줘`) is a question or a request, not a setting: the engine answers it.
 pub async fn apply_owner_message(pool: &SqlitePool, owner_words: &str) -> Option<String> {
     let effect = DirectiveEffect::classify(owner_words)?;
     let kind = effect.kind();
+    if let DirectiveEffect::ProjectDefault { project } = &effect {
+        let found = match pool.acquire().await {
+            Ok(mut conn) => projects_named(&mut conn, project).await,
+            Err(error) => Err(error.into()),
+        };
+        match found {
+            Ok(found) if found.len() == 1 => {}
+            Ok(_) => return None,
+            Err(error) => {
+                tracing::warn!(%error, "default-project lookup failed; the engine answers");
+                return None;
+            }
+        }
+    }
     match apply_directive(pool, owner_words, Some(effect)).await {
         Ok(outcome) => Some(outcome.reply),
         Err(error) => {
@@ -2420,10 +2498,121 @@ INSTRUCTION: Never handle credit card details directly.\n";
             ("크몽은 카카오로 로그인하지 마", None),
             ("답장은 항상 존댓말로 해줘", None),
             ("기본으로 ferryx 프로젝트에서 작업해", None),
+            // Standing wording turns a request into a policy.
+            (
+                "앞으로 메일 알림 요약해줘",
+                Some(DirectiveEffect::NotifyPolicy {
+                    source: "mail",
+                    effect: Effect::Digest,
+                }),
+            ),
+            (
+                "카톡 알림은 앞으로 바로 보내줘",
+                Some(DirectiveEffect::NotifyPolicy {
+                    source: "kakao",
+                    effect: Effect::Send,
+                }),
+            ),
+            // An on switch is a state, not a one-off request.
+            (
+                "메일 알림 켜줘",
+                Some(DirectiveEffect::NotifyPolicy {
+                    source: "mail",
+                    effect: Effect::Send,
+                }),
+            ),
+            (
+                "앞으로 크몽은 카카오로 로그인해줘",
+                Some(DirectiveEffect::LoginMethod {
+                    site: "kmong",
+                    method: "kakao",
+                }),
+            ),
         ];
+        // Verification 2 of todo 23: one-off requests (a summary now, a resend now, a sign-in
+        // now) are the engine's to answer, never a setting.
+        for text in [
+            "메일 알림 요약해줘",
+            "메일 보고 요약해줘",
+            "카톡 알림 요약해서 보여줘",
+            "깃허브 알림 요약",
+            "github 알림 요약 보내줘",
+            "모든 알림 요약해줘",
+            "메일 알림 다시 보내줘",
+            "메일 알림 보내줘",
+            "카톡 알림 바로 보내줘",
+            "크몽 카카오로 로그인해줘",
+            "크몽 카카오 로그인 해줘",
+            "크몽에 카카오로 로그인 좀 해줘",
+            "크몽 카카오로 로그인해서 메시지 확인해줘",
+        ] {
+            assert_eq!(DirectiveEffect::classify(text), None, "{text}");
+        }
         for (text, expected) in cases {
             assert_eq!(&DirectiveEffect::classify(text), expected, "{text}");
         }
+    }
+
+    /// Verification 2 of todo 23: on the owner-message path a one-off request, and a
+    /// default-project "name" that is no known project (`기본 프로젝트 알려줘`), change nothing
+    /// and go to the engine (`None`).
+    #[tokio::test]
+    async fn one_off_requests_reach_the_engine_and_change_nothing() {
+        let pool = crate::storage::memory().await.unwrap();
+        let identity = crate::supervisor::ensure_identity(&pool, "slack:T1:U-owner")
+            .await
+            .unwrap();
+        crate::supervisor::create_project(
+            &pool,
+            &identity.supervisor_id,
+            "Ferryx",
+            "github.com/example/ferryx",
+        )
+        .await
+        .unwrap();
+        let path = scratch_login_config("one-off");
+        for text in [
+            "메일 알림 요약해줘",
+            "메일 보고 요약해줘",
+            "카톡 알림 요약해서 보여줘",
+            "깃허브 알림 요약",
+            "github 알림 요약 보내줘",
+            "모든 알림 요약해줘",
+            "메일 알림 다시 보내줘",
+            "메일 알림 보내줘",
+            "카톡 알림 바로 보내줘",
+            "크몽 카카오로 로그인해줘",
+            "크몽 카카오 로그인 해줘",
+            "크몽에 카카오로 로그인 좀 해줘",
+            "크몽 카카오로 로그인해서 메시지 확인해줘",
+            "기본 프로젝트 알려줘",
+            "기본 프로젝트 뭐야",
+            "기본 프로젝트 보여줘",
+            "기본 프로젝트 정리해줘",
+            "기본 프로젝트 만들어줘",
+        ] {
+            let reply =
+                with_test_login_config(path.clone(), apply_owner_message(&pool, text)).await;
+            println!("{text}: reply {reply:?}");
+            assert_eq!(reply, None, "{text}");
+        }
+        assert!(crate::report_rules::active_rules(&pool)
+            .await
+            .unwrap()
+            .is_empty());
+        let default: Option<String> =
+            sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+                .bind(DEFAULT_PROJECT_KEY)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert_eq!(default, None);
+        assert!(!path.exists());
+        // A known project name is still a setting.
+        let reply = apply_owner_message(&pool, "기본 프로젝트는 ferryx로 해")
+            .await
+            .unwrap();
+        assert!(reply.contains("Ferryx"), "{reply}");
     }
 
     #[test]
