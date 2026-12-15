@@ -507,13 +507,19 @@ fn settings() -> BrowserSettings {
 }
 
 fn window_info() -> WindowInfo {
-    WindowInfo::default().set_as_windowless(0)
+    WindowInfo::default().set_as_windowless(NO_PARENT)
 }
+
+/// A windowless browser's parent window: none (an X window id on Linux, a pointer elsewhere).
+#[cfg(target_os = "linux")]
+const NO_PARENT: sys::cef_window_handle_t = 0;
+#[cfg(not(target_os = "linux"))]
+const NO_PARENT: sys::cef_window_handle_t = std::ptr::null_mut();
 
 /// Makes `window_info` and `settings` of a popup the page opens windowless too.
 pub fn prepare_popup(window_info: Option<&mut WindowInfo>, settings: Option<&mut BrowserSettings>) {
     if let Some(window_info) = window_info {
-        *window_info = window_info.clone().set_as_windowless(0);
+        *window_info = window_info.clone().set_as_windowless(NO_PARENT);
     }
     if let Some(settings) = settings {
         if settings.background_color >> 24 != 0xFF {
