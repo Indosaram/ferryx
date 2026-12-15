@@ -93,14 +93,8 @@ impl SystemAwakeGuard {
         Self(())
     }
 
-    /// Whether an OS assertion currently backs the live guards. False after a failed first
-    /// acquisition, which is retried only once every guard has dropped. Blocks like `acquire`.
-    pub fn is_effective(&self) -> bool {
-        holders().native.is_some()
-    }
-
-    /// Why no OS assertion backs the live guards, or `None` when one does. Blocks like
-    /// `acquire`.
+    /// Why no OS assertion backs the live guards, or `None` when one does. A failed first
+    /// acquisition is retried only once every guard has dropped. Blocks like `acquire`.
     pub fn refusal(&self) -> Option<InhibitRefusal> {
         holders().refused
     }
