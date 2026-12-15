@@ -75,8 +75,8 @@ export function seedAppearanceQaState(state: string, theme: "light" | "dark") {
     ...DEFAULT_APPEARANCE_SETTINGS,
     theme,
     customThemes: state === "theme-import-error"
-      ? [{ version: 2, id: "qa-invalid", name: "Rejected import", base: theme, tokens: { "--radius-lg": "2px" } }]
-      : [{ version: 1, id: "qa-saved", name: "QA saved theme", base: theme, tokens: {} }],
+      ? [{ version: 2, id: "qa-invalid", name: "Rejected import", appearance: theme, colors: { invalid: "2px" } }]
+      : [{ version: 1, id: "qa-saved", name: "QA saved theme", appearance: theme, colors: { canvas: theme === "dark" ? "#0a0a0a" : "#fcfcfc" } }],
   }));
 }
 

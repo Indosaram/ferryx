@@ -11,7 +11,7 @@ function readSource(relativeUrl: string) {
 // modules under components/settings — the theme contract must cover all of them.
 function readSettingsSources() {
   const settingsDir = join(process.cwd(), "src", "components", "settings");
-  const sectionFiles = readdirSync(settingsDir).filter((file) => file.endsWith(".tsx"));
+  const sectionFiles = readdirSync(settingsDir).filter((file) => file.endsWith(".tsx") && !file.endsWith(".test.tsx"));
   return [
     readSource("./components/SettingsDialog.tsx"),
     ...sectionFiles.map((file) => readSource(`./components/settings/${file}`)),

@@ -430,6 +430,17 @@ describe("SettingsDialog", () => {
     });
   });
 
+  it("detects an intentionally injected duplicate appearance control in General", () => {
+    render(<SettingsDialog open onClose={vi.fn()} />);
+    const general = screen.getByRole("region", { name: "General" });
+    const duplicate = document.createElement("button");
+    duplicate.setAttribute("aria-label", "Theme mode");
+    general.appendChild(duplicate);
+    try {
+      expect(() => expect(screen.queryByLabelText("Theme mode")).not.toBeInTheDocument()).toThrow();
+    } finally { duplicate.remove(); }
+  });
+
   it("keeps General free of the duplicate appearance summary", () => {
     render(<SettingsDialog open onClose={vi.fn()} />);
 
@@ -461,6 +472,18 @@ describe("SettingsDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reset to defaults" }));
     expect(screen.getByRole("combobox", { name: "Theme mode" })).toHaveTextContent(/charcoal/i);
     expect(localStorage.getItem("ferryx.settings.appearance")).toBeNull();
+  });
+
+  it("keeps math in Chat rather than Appearance and persists the chat preference", () => {
+    render(<SettingsDialog open onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
+    expect(screen.queryByRole("checkbox", { name: "Render math in chat" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Chat" }));
+    const math = screen.getByRole("checkbox", { name: "Render math in chat" });
+    expect(math).toBeChecked();
+    fireEvent.click(math);
+    expect(math).not.toBeChecked();
+    expect(JSON.parse(localStorage.getItem("ferryx.settings.appearance") ?? "{}")).not.toHaveProperty("renderMath");
   });
 
   it("navigates to Browser section, changes search engine and zoom, and persists to localStorage", async () => {

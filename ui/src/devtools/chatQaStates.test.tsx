@@ -93,7 +93,7 @@ describe("mobile chat QA states", () => {
     expect(settings.theme).toBe(theme);
     expect(settings.activeCustomThemeId).toBeNull();
     expect(settings.customThemes).toHaveLength(1);
-    expect(settings.customThemes[0].base).toBe(theme);
+    expect(settings.customThemes[0].appearance).toBe(theme);
   });
 
   it("retains rejected theme data and falls back to the built-in palette", () => {
@@ -102,7 +102,7 @@ describe("mobile chat QA states", () => {
     expect(loadAppearanceSettings().customThemes).toEqual([]);
     expect(loadAppearanceSettings().activeCustomThemeId).toBeNull();
     expect(screen.getByRole("alert").textContent).toContain("version:");
-    expect(JSON.parse(window.localStorage.getItem(APPEARANCE_SETTINGS_STORAGE_KEY)!).customThemes[0].version).toBe(2);
+    expect(JSON.parse(window.localStorage.getItem(APPEARANCE_SETTINGS_STORAGE_KEY)!).invalidThemes[0].raw.version).toBe(2);
   });
 
   it("renders a fallback for an unknown appearance state without creating a fixture", () => {

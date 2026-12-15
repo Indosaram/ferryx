@@ -98,7 +98,7 @@ export function SidebarProjectHeader({
           touch ? "min-h-11 text-sm" : "text-[12px]",
         )}
       >
-        <Folder className={cn(touch ? "size-4" : "size-3.5", "shrink-0")} />
+        <Folder data-slot="project-monogram" className={cn(touch ? "size-4" : "size-3.5", "shrink-0")} />
         <span className="min-w-0 flex-1 truncate">{label}</span>
         {onActivateSlot ? null : slotElement}
       </button>

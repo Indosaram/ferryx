@@ -1145,6 +1145,7 @@ export const MobileChatComposer = React.forwardRef<
   return (
     <div
       data-testid="mobile-chat-composer"
+      data-chat-composer-form=""
       className={cn(
         "mx-auto mb-2 flex w-[calc(100%-1.5rem)] max-w-[60rem] flex-col rounded-xl border border-chat-composer-border bg-chat-composer-panel pb-safe select-none",
         className
@@ -1506,7 +1507,7 @@ export const MobileChatComposer = React.forwardRef<
           data-testid="file-upload-input"
         />
 
-        <div className="rounded-[20px] border border-chat-composer-border bg-chat-composer-surface transition-colors focus-within:border-chat-foreground-secondary/40">
+        <div data-slot="composer-host" className="composer-tiptap rounded-[20px] border border-chat-composer-border bg-chat-composer-surface transition-colors focus-within:border-chat-foreground-secondary/40">
           {showsControls && (
             <div data-testid="composer-controls" className="flex flex-wrap items-end gap-2 px-2 pt-2">
               {showsModel && composerCapabilities?.models && (

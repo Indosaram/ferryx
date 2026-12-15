@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Check, Code2, Crosshair, Moon, Plus, Sliders, Sparkles, Sun, Trash2, X } from "lucide-react";
 
-import { clearThemeDraftPreview, setThemeDraftPreview } from "../../lib/appearanceSettings";
+import { clearThemeDraftPreview, getPublishedEnvironmentThemes, setThemeDraftPreview } from "../../lib/appearanceSettings";
 import type { ThemeDocumentV1 } from "../../lib/themeDocument";
 import {
   createVividThemeColors,
@@ -10,7 +10,7 @@ import {
   resolveDocumentRoles,
   THEME_CSS_MAX_LENGTH,
   THEME_ROLE_GROUPS,
-  themeColorsToFerryxTokens,
+  themeDefinitionToDocument,
   themeColorToHex,
   themeIdFromName,
   type ThemeAppearance,
@@ -38,6 +38,9 @@ export type ThemeEditorPanelProps = {
   onCancel: () => void;
 };
 
+const THEME_ID_MAX_LENGTH = 48;
+const THEME_NAME_MAX_LENGTH = 48;
+
 type EditorTab = "quick" | "advanced" | "css";
 
 const DEFAULT_CANVAS: Record<ThemeAppearance, string> = {
@@ -60,25 +63,14 @@ function buildDraftDocument(params: {
   css: string;
 }): ThemeDocumentV1 {
   const other: ThemeAppearance = params.base === "light" ? "dark" : "light";
-  const tokens = themeColorsToFerryxTokens(params.primaryColors);
-  const variants = params.oppositeColors
-    ? { [other]: themeColorsToFerryxTokens(params.oppositeColors) }
-    : undefined;
-  const variantRoles = params.oppositeColors
-    ? { [other]: { ...params.oppositeColors } }
-    : undefined;
-  return {
-    version: 1,
+  return themeDefinitionToDocument({
     id: params.id,
-    name: params.name.trim() || "Custom theme",
-    base: params.base,
-    tokens,
-    roles: { ...params.primaryColors },
-    ...(variants ? { variants } : {}),
-    ...(variantRoles ? { variantRoles } : {}),
-    seed: params.seed,
-    ...(params.css.trim() ? { css: params.css, cssScope: "app" as const } : {}),
-  };
+    label: params.name.trim() || "Custom theme",
+    appearance: params.base,
+    colors: params.primaryColors,
+    ...(params.oppositeColors ? { variants: { [other]: params.oppositeColors } } : {}),
+    ...(params.css ? { css: params.css } : {}),
+  }, params.seed);
 }
 
 export function ThemeEditorPanel({
@@ -89,7 +81,7 @@ export function ThemeEditorPanel({
   onCancel,
 }: ThemeEditorPanelProps) {
   const isEditingExisting = Boolean(initialTheme);
-  const initialBase: ThemeAppearance = initialTheme?.base ?? defaultAppearance;
+  const initialBase: ThemeAppearance = initialTheme?.appearance ?? defaultAppearance;
   const initialPrimaryRoles = useMemo(
     () =>
       initialTheme
@@ -103,7 +95,7 @@ export function ThemeEditorPanel({
   );
   const initialOtherMode: ThemeAppearance = initialBase === "light" ? "dark" : "light";
   const initialHasOpposite = Boolean(
-    initialTheme?.variantRoles?.[initialOtherMode] || initialTheme?.variants?.[initialOtherMode],
+    initialTheme?.variants?.[initialOtherMode],
   );
   const initialOppositeRoles = useMemo(
     () =>
@@ -131,31 +123,43 @@ export function ThemeEditorPanel({
   const resolvedId = useMemo(() => {
     if (isEditingExisting && initialTheme) return initialTheme.id;
     let candidate = themeIdFromName(name || "custom-theme");
-    if (isReservedThemeId(candidate)) candidate = `${candidate}-custom`;
+    if (isReservedThemeId(candidate)) candidate = `${candidate.slice(0, THEME_ID_MAX_LENGTH - 7)}-custom`;
     let unique = candidate;
     let counter = 2;
-    while (existingIds.has(unique) || isReservedThemeId(unique)) {
-      unique = `${candidate.slice(0, 58)}-${counter++}`;
+    while (existingIds.has(unique) || isReservedThemeId(unique) || getPublishedEnvironmentThemes().some((theme) => theme.doc.id === unique)) {
+      const suffix = `-${counter++}`;
+      unique = `${candidate.slice(0, THEME_ID_MAX_LENGTH - suffix.length)}${suffix}`;
     }
     return unique;
   }, [existingIds, initialTheme, isEditingExisting, name]);
 
-  const draftDoc = useMemo(
-    () =>
-      buildDraftDocument({
-        id: resolvedId,
-        name,
-        base,
-        primaryColors,
-        oppositeColors,
-        seed: {
-          canvas: themeColorToHex(primaryColors.canvas) ?? DEFAULT_CANVAS[base],
-          accent: themeColorToHex(primaryColors.accent) ?? DEFAULT_ACCENT[base],
-        },
-        css,
-      }),
-    [resolvedId, name, base, primaryColors, oppositeColors, css],
-  );
+  const draftDoc = useMemo(() => {
+    const draft = buildDraftDocument({
+      id: resolvedId,
+      name,
+      base,
+      primaryColors,
+      oppositeColors,
+      seed: {
+        canvas: themeColorToHex(primaryColors.canvas) ?? DEFAULT_CANVAS[base],
+        accent: themeColorToHex(primaryColors.accent) ?? DEFAULT_ACCENT[base],
+      },
+      css,
+    });
+    if (!initialTheme) return draft;
+    const colorsUnchanged = base === initialBase && primaryColors === initialPrimaryRoles && oppositeColors === initialOppositeRoles;
+    return {
+      ...draft,
+      author: initialTheme.author,
+      description: initialTheme.description,
+      collection: initialTheme.collection,
+      ...(colorsUnchanged ? {
+        colors: initialTheme.colors,
+        variants: initialTheme.variants,
+        seed: initialTheme.seed,
+      } : {}),
+    };
+  }, [resolvedId, name, base, primaryColors, oppositeColors, css, initialTheme, initialBase, initialPrimaryRoles, initialOppositeRoles]);
 
   useEffect(() => {
     setThemeDraftPreview(draftDoc, editingMode);
@@ -251,8 +255,8 @@ export function ThemeEditorPanel({
       setError("Theme name cannot be blank.");
       return;
     }
-    if (trimmed.length > 64) {
-      setError("Theme name must be 64 characters or fewer.");
+    if (trimmed.length > THEME_NAME_MAX_LENGTH) {
+      setError("Theme name must be 48 characters or fewer.");
       return;
     }
     if (css.length > THEME_CSS_MAX_LENGTH) {
@@ -330,7 +334,7 @@ export function ThemeEditorPanel({
             id="theme-editor-name"
             aria-label="Theme name"
             value={name}
-            maxLength={64}
+            maxLength={THEME_NAME_MAX_LENGTH}
             onChange={(event) => setName(event.target.value)}
             className="h-8 text-[12px]"
           />

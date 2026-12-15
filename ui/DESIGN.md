@@ -121,7 +121,7 @@ Reusable, already shipped. Compose these; don't hand-roll equivalents.
 - Compact controls, the only sanctioned way to size settings controls: `FieldSelectTrigger` (`h-8 w-[180px] text-[11px]`), `MicroButton` (`h-7 px-2 text-[11px]`), `FieldLabel` (`text-[12px] font-medium`), `AlertText` (`role="alert"`, `text-[11px] text-destructive`), `SubsectionHeading` (`h4`, `text-[12px] font-semibold`). Do not hand-roll these sizes in a section.
 
 ### Appearance scope
-Appearance offers t3code ThemeFile v1 compatibility only: the scheme (Theme mode: Charcoal default, Dark, Light, System), the theme library, the t3code theme store and search, ThemeFile import and the theme editor. Ferryx's own accent colour, interface density, pasted theme JSON and free-form custom CSS were removed (owner decision 2026-12-03); a ThemeFile's own `css` field still applies. Old stored `accentColor`, `density` and `customCss` keys are ignored on load.
+Appearance offers t3code ThemeFile v1 compatibility only: the scheme (Theme mode: Charcoal default, Dark, Light, System), the theme library, the t3code theme store, ThemeFile import and the theme editor. Ferryx's own accent colour, interface density, pasted theme JSON, free-form custom CSS and the OpenVSX theme search were removed (owner decision 2026-12-03); a ThemeFile's own `css` field still applies, app-wide, through the fail-closed sanitizer in `lib/themeCss.ts`. Render math in chat lives in Chat settings. Old stored `accentColor`, `density` and `customCss` keys are dropped on load; the original value is kept once under `ferryx.settings.appearance.legacyBackup`.
 - Note: Legacy paths `ui/src/components/ui/SettingsPrimitives.tsx` and `ui/src/components/BrowserSettingsPanel.tsx` have been deleted.
 
 ### Keycap styling recipe
