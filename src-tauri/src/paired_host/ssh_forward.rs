@@ -7,7 +7,9 @@
 //! and only a verified win records the `ssh_host_id <-> machine_id` link.
 
 use super::client::ClientError;
-use super::inventory::{AuthStatus, HostAttach, HostView, InventoryError, Pairing, PublishedOrigin};
+use super::inventory::{
+    AuthStatus, HostAttach, HostView, InventoryError, Pairing, PublishedOrigin,
+};
 use super::path_select::{AttachPath, CandidatePath};
 use super::secure_http::{HttpResponse, SecureHttpSession};
 use super::service::{read_capabilities, read_exchange, PairedHostService, Secret, ServiceError};
@@ -581,8 +583,11 @@ fn ssh_grant_budget(executor: RemoteExecutor, jump_host: bool) -> Duration {
 
 fn parse_ssh_grant(output: &[u8]) -> Result<SshGrant, ServiceError> {
     let malformed = || {
-        ServiceError::new("MALFORMED_RESPONSE", "Failed to parse the SSH pairing grant")
-            .with_retryable(false)
+        ServiceError::new(
+            "MALFORMED_RESPONSE",
+            "Failed to parse the SSH pairing grant",
+        )
+        .with_retryable(false)
     };
     let text = std::str::from_utf8(output).map_err(|_| malformed())?;
     let line = text
@@ -664,7 +669,9 @@ where
     O: Fn(&str, &str, &HostAttach) -> T,
     T: AttachTunnel,
 {
-    let rows = service.rows_for_machine(identity.machine_id.clone()).await?;
+    let rows = service
+        .rows_for_machine(identity.machine_id.clone())
+        .await?;
     if let Some(view) =
         link_with_existing_lease(service, host, identity, &rows, &forward, &open).await
     {
@@ -722,7 +729,10 @@ where
         .request(
             "POST",
             "/api/v1/pair/exchange",
-            &[("Content-Type", "application/json".to_owned()), build_header()],
+            &[
+                ("Content-Type", "application/json".to_owned()),
+                build_header(),
+            ],
             Some(exchange_body.as_slice()),
         )
         .await
@@ -779,7 +789,9 @@ where
     O: Fn(&str, &str, &HostAttach) -> T,
     T: AttachTunnel,
 {
-    let row = rows.iter().find(|row| row.auth_status == AuthStatus::Paired)?;
+    let row = rows
+        .iter()
+        .find(|row| row.auth_status == AuthStatus::Paired)?;
     let (mut view, lease) = service
         .capture_operation(row.host_id.clone(), row.generation)
         .await
@@ -795,7 +807,10 @@ where
         .request(
             "GET",
             "/api/v1/capabilities",
-            &[("Authorization", format!("Bearer {bearer}")), build_header()],
+            &[
+                ("Authorization", format!("Bearer {bearer}")),
+                build_header(),
+            ],
             None,
         )
         .await;

@@ -193,7 +193,6 @@ async fn verified_link_is_adopted_only_when_none_is_stored() {
     );
 }
 
-
 const KEY_A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 const KEY_B: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
 
@@ -413,13 +412,11 @@ async fn verified_grant_pairs_and_links_one_record() {
     assert_eq!(rows[0].auth_status, AuthStatus::Paired);
     assert_eq!(
         rows[0].host_id,
-        crate::paired_host::inventory::host_key(
-            &rows[0].relay_origin,
-            "machine-ssh-win"
-        )
-        .unwrap()
+        crate::paired_host::inventory::host_key(&rows[0].relay_origin, "machine-ssh-win").unwrap()
     );
-    assert!(rows[0].relay_origin.starts_with(crate::remote::state::DEFAULT_RELAY_URL));
+    assert!(rows[0]
+        .relay_origin
+        .starts_with(crate::remote::state::DEFAULT_RELAY_URL));
     assert_eq!(
         verified_ssh_host_id("machine-ssh-win").as_deref(),
         Some("ssh-unpaired-win")
@@ -455,7 +452,10 @@ async fn grant_or_forward_answering_as_another_machine_is_refused() {
     .await
     .expect_err("a grant from another machine is refused");
     assert_eq!(error.code, "SSH_IDENTITY_MISMATCH");
-    assert!(side.forwards.lock().unwrap().is_empty(), "no forward opened");
+    assert!(
+        side.forwards.lock().unwrap().is_empty(),
+        "no forward opened"
+    );
 
     // Grant and probe agree, but the daemon behind the forward is a different machine: the
     // attach never proves the expected key, so nothing is exchanged or stored.
@@ -473,13 +473,14 @@ async fn grant_or_forward_answering_as_another_machine_is_refused() {
     .expect_err("an unproven forward is refused");
     assert_eq!(error.code, "HOST_UNAVAILABLE");
     assert_eq!(
-        impostor
-            .exchanges
-            .load(std::sync::atomic::Ordering::SeqCst),
+        impostor.exchanges.load(std::sync::atomic::Ordering::SeqCst),
         0
     );
 
-    assert!(service.list().await.unwrap().is_empty(), "no record created");
+    assert!(
+        service.list().await.unwrap().is_empty(),
+        "no record created"
+    );
     assert_eq!(verified_ssh_host_id("machine-probe"), None);
 }
 
@@ -508,7 +509,10 @@ async fn existing_paired_row_is_proven_with_its_lease_and_reused() {
     .await
     .expect("the stored lease proves the machine");
 
-    assert!(side.grant_runs.lock().unwrap().is_empty(), "no grant needed");
+    assert!(
+        side.grant_runs.lock().unwrap().is_empty(),
+        "no grant needed"
+    );
     let rows = service.list().await.unwrap();
     assert_eq!(rows.len(), 1, "no duplicate record");
     assert_eq!(rows[0].host_id, seeded.host_id);
