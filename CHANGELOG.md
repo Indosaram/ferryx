@@ -13,6 +13,12 @@ Generated from Conventional Commit subjects by
 - If your scripts match `orca/*` branches or `.orca-worktrees` paths, update them to also match `ferryx/*` and `.ferryx-worktrees` (or your configured prefix) for repositories without legacy worktrees.
 - Remote (SSH) worktrees now use the same `<dir>/<workspace>/<slug>` layout as local ones instead of `.orca-worktrees/wt-<slug>`.
 
+### Removed
+
+- The desktop Changes tab is gone, together with its diff view and diff line notes. Read an agent's changes in your editor or with `git diff`. Saved layouts that still contain a Changes tab or pane open without it.
+- The desktop worktree git buttons (stage, unstage, commit, push) and their commands are gone. The phone keeps worktree commit, push and land, pull request creation and squash merge, and worktree delete, each behind a confirmation sheet.
+- Chat no longer shows per-turn diffs, and the daemon no longer records turn diff snapshots. Stored chat transcripts that contain diffs still load, and rewind still works.
+
 ## v2026.10.11.1
 
 ### Features

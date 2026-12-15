@@ -39,6 +39,7 @@ pub mod native_terminal;
 pub mod notification;
 pub mod paired_host;
 pub mod permissions;
+pub mod power;
 pub mod remote;
 /// Front end of the remote desktop host, reached as `ferryx rd-host`.
 #[cfg(feature = "remote-desktop")]

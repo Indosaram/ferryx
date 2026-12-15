@@ -6,8 +6,10 @@ import { fileURLToPath } from "node:url";
 import {
   AGP_VERSION, BIOMETRIC_BRIDGE_PROGUARD, BIOMETRIC_BRIDGE_TARGET, BIOMETRIC_BRIDGE_TEMPLATE, BIOMETRIC_DEPENDENCY, GRADLE_VERSION, MAIN_ACTIVITY,
   NDK_VERSION, NETWORK_SECURITY_ATTRIBUTE, NETWORK_SECURITY_DEBUG_TARGET, NETWORK_SECURITY_TARGET, NETWORK_SECURITY_TEMPLATE,
-  NOTIFICATION_TAP_BRIDGE_PROGUARD, NOTIFICATION_TAP_BRIDGE_TARGET, NOTIFICATION_TAP_BRIDGE_TEMPLATE, installBiometricBridge,
-  installNetworkSecurityConfig, installNotificationTapBridge, patchAgp, patchAppGradle, patchGradleWrapper, patchManifestNetworkSecurity,
+  NOTIFICATION_TAP_BRIDGE_PROGUARD, NOTIFICATION_TAP_BRIDGE_TARGET, NOTIFICATION_TAP_BRIDGE_TEMPLATE, TRANSCRIPT_EXPORT_BRIDGE_PROGUARD,
+  TRANSCRIPT_EXPORT_BRIDGE_TARGET, TRANSCRIPT_EXPORT_BRIDGE_TEMPLATE, installBiometricBridge,
+  installNetworkSecurityConfig, installNotificationTapBridge, installTranscriptExportBridge, patchAgp, patchAppGradle, patchGradleWrapper,
+  patchManifestNetworkSecurity,
   patchTheme,
 } from "./android-patches.mjs";
 import {
@@ -161,6 +163,56 @@ describe("android patches", () => {
       mkdirSync(path.join(mobileRoot, path.dirname(NOTIFICATION_TAP_BRIDGE_TEMPLATE)), { recursive: true });
       writeFileSync(path.join(mobileRoot, NOTIFICATION_TAP_BRIDGE_TEMPLATE), "package com.ferryx.mobile\nobject NotificationTapBridge\n");
       expect(() => installNotificationTapBridge(mobileRoot, mobileRoot)).toThrow(/NotificationTapBridge template/);
+    } finally {
+      rmSync(mobileRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("MainActivity registers the transcript export save dialog before the activity starts", () => {
+    const created = MAIN_ACTIVITY.indexOf("super.onCreate(savedInstanceState)");
+    const attached = MAIN_ACTIVITY.indexOf("TranscriptExportBridge.attach(this)");
+    const onCreateEnd = MAIN_ACTIVITY.indexOf("override fun onNewIntent");
+    expect(attached).toBeGreaterThan(created);
+    expect(attached).toBeLessThan(onCreateEnd);
+    expect(MAIN_ACTIVITY.split("TranscriptExportBridge.attach(this)")).toHaveLength(2);
+  });
+
+  test("the transcript export bridge and its R8 keep rule are copied beside MainActivity", () => {
+    const mobileRoot = fileURLToPath(new URL("..", import.meta.url));
+    const genRoot = mkdtempSync(path.join(tmpdir(), "ferryx-android-gen-"));
+    try {
+      const target = installTranscriptExportBridge(mobileRoot, genRoot);
+      expect(target).toBe(path.join(genRoot, TRANSCRIPT_EXPORT_BRIDGE_TARGET));
+      expect(path.dirname(TRANSCRIPT_EXPORT_BRIDGE_TARGET)).toBe("app/src/main/java/com/ferryx/mobile");
+      const template = readFileSync(path.join(mobileRoot, TRANSCRIPT_EXPORT_BRIDGE_TEMPLATE), "utf8");
+      expect(readFileSync(target, "utf8")).toBe(template);
+      expect(template).toMatch(/^package com\.ferryx\.mobile$/m);
+      expect(template).toContain(`const val MIME_TYPE = "text/plain"`);
+      expect(template).toContain("ActivityResultContracts.CreateDocument(MIME_TYPE)");
+      expect(template).toMatch(/@JvmStatic\n\s+fun saveText\(context: Context, fileName: String, text: String\): Boolean/);
+      expect(TRANSCRIPT_EXPORT_BRIDGE_PROGUARD).toBe("app/proguard-transcript-export-bridge.pro");
+      const keep = readFileSync(path.join(genRoot, TRANSCRIPT_EXPORT_BRIDGE_PROGUARD), "utf8");
+      expect(keep).toMatch(/-keep class com\.ferryx\.mobile\.TranscriptExportBridge \{\s*public static \*;\s*\}/);
+      installBiometricBridge(mobileRoot, genRoot);
+      installNotificationTapBridge(mobileRoot, genRoot);
+      installTranscriptExportBridge(mobileRoot, genRoot);
+      expect(readFileSync(path.join(genRoot, TRANSCRIPT_EXPORT_BRIDGE_PROGUARD), "utf8")).toBe(keep);
+      expect(readFileSync(path.join(genRoot, NOTIFICATION_TAP_BRIDGE_PROGUARD), "utf8")).toMatch(/NotificationTapBridge/);
+      expect(readFileSync(path.join(genRoot, BIOMETRIC_BRIDGE_PROGUARD), "utf8")).toMatch(/BiometricSecretBridge/);
+    } finally {
+      rmSync(genRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("a transcript export bridge template without the JNI save entry point fails loudly", () => {
+    const mobileRoot = mkdtempSync(path.join(tmpdir(), "ferryx-android-template-"));
+    try {
+      mkdirSync(path.join(mobileRoot, path.dirname(TRANSCRIPT_EXPORT_BRIDGE_TEMPLATE)), { recursive: true });
+      writeFileSync(
+        path.join(mobileRoot, TRANSCRIPT_EXPORT_BRIDGE_TEMPLATE),
+        "package com.ferryx.mobile\nobject TranscriptExportBridge {\n  fun attach(activity: ComponentActivity) {}\n}\n",
+      );
+      expect(() => installTranscriptExportBridge(mobileRoot, mobileRoot)).toThrow(/TranscriptExportBridge template/);
     } finally {
       rmSync(mobileRoot, { recursive: true, force: true });
     }

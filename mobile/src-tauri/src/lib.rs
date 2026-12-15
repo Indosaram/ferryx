@@ -5,8 +5,9 @@
 /// the machine's `/api/v1/tunnel/tcp?preview=true&host=127.0.0.1&port=<target_port>`, which reaches
 /// only that machine's own loopback.
 /// The other native capabilities are opening https/mailto links in the system handler (privacy
-/// policy, support mail, scoped in capabilities/mobile.json), `share_text_file`, the iOS share sheet
-/// the supervisor transcript export uses (there is no browser download handler in this shell),
+/// policy, support mail, scoped in capabilities/mobile.json), `share_text_file`, the supervisor
+/// transcript export (iOS share sheet, Android system save dialog; there is no browser download
+/// handler in this shell),
 /// APNs registration (an iOS WKWebView has no `PushManager`), notification tap deep links and the
 /// iOS screen-capture state (`apns`, `android_notify`), and the native direct-route probe. The
 /// biometric secret store (`biometric`) unlocks and seals a saved secret entirely in Rust and
