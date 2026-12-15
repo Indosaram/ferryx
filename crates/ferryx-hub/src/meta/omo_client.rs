@@ -1159,6 +1159,7 @@ async fn close(engine: Engine, succeeded: bool) {
         mut rpc,
         mut group,
         _launch,
+        _tracked,
     } = engine;
     if !succeeded {
         let abort = protocol::command("abort", "abort");

@@ -70,9 +70,13 @@ impl Drop for Tracked {
         let Some((pid, started)) = self.key.take() else {
             return;
         };
-        let mut state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(recorder) = state.recorder.as_ref() else {
-            state.pending.retain(|row| !(row.pid == pid && row.identity.started == started));
+            state
+                .pending
+                .retain(|row| !(row.pid == pid && row.identity.started == started));
             return;
         };
         let pool = recorder.pool.clone();
@@ -121,7 +125,9 @@ pub async fn track(pid: Option<u32>) -> Tracked {
     };
     let key = Some((row.pid, row.identity.started.clone()));
     let target = {
-        let mut state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         match state.recorder.as_ref() {
             Some(recorder) => Some((
                 recorder.pool.clone(),
@@ -160,7 +166,9 @@ pub async fn start(pool: &SqlitePool) {
         return;
     };
     let pending = {
-        let mut state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.recorder = Some(Recorder {
             pool: pool.clone(),
             generation: generation.clone(),
@@ -314,7 +322,8 @@ fn reap_rows(candidates: Vec<Candidate>) -> (ReapReport, Vec<i64>) {
             continue;
         };
         // SAFETY: getpgid only reads the process table.
-        let leads_group = i32::try_from(row.pgid).is_ok_and(|pgid| unsafe { libc::getpgid(pid) } == pgid);
+        let leads_group =
+            i32::try_from(row.pgid).is_ok_and(|pgid| unsafe { libc::getpgid(pid) } == pgid);
         tracing::warn!(
             pid = row.pid,
             program = %row.identity.program,
@@ -345,7 +354,10 @@ fn reap_rows(candidates: Vec<Candidate>) -> (ReapReport, Vec<i64>) {
 
 #[cfg(not(unix))]
 fn reap_rows(candidates: Vec<Candidate>) -> (ReapReport, Vec<i64>) {
-    (ReapReport::default(), candidates.into_iter().map(|c| c.id).collect())
+    (
+        ReapReport::default(),
+        candidates.into_iter().map(|c| c.id).collect(),
+    )
 }
 
 #[cfg(unix)]
@@ -366,7 +378,9 @@ fn matches_row(row: &Row) -> bool {
     u32::try_from(row.pid)
         .ok()
         .and_then(probe)
-        .is_some_and(|now| now.started == row.identity.started && now.command_sha256 == row.identity.command_sha256)
+        .is_some_and(|now| {
+            now.started == row.identity.started && now.command_sha256 == row.identity.command_sha256
+        })
 }
 
 #[cfg(unix)]
@@ -418,7 +432,17 @@ pub fn probe(pid: u32) -> Option<Identity> {
 #[cfg(all(unix, not(target_os = "linux")))]
 pub fn probe(pid: u32) -> Option<Identity> {
     let output = std::process::Command::new("ps")
-        .args(["-ww", "-p", &pid.to_string(), "-o", "stat=", "-o", "lstart=", "-o", "command="])
+        .args([
+            "-ww",
+            "-p",
+            &pid.to_string(),
+            "-o",
+            "stat=",
+            "-o",
+            "lstart=",
+            "-o",
+            "command=",
+        ])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -461,7 +485,10 @@ mod tests {
     /// Waits for our own child to exit; `None` if it is still running at the deadline.
     async fn wait_exit(mut child: Child, within: Duration) -> Option<std::process::ExitStatus> {
         let waited = tokio::task::spawn_blocking(move || child.wait().expect("wait"));
-        tokio::time::timeout(within, waited).await.ok().map(|joined| joined.unwrap())
+        tokio::time::timeout(within, waited)
+            .await
+            .ok()
+            .map(|joined| joined.unwrap())
     }
 
     async fn record_under(pool: &SqlitePool, generation: &str, owner_started: &str, child: &Child) {
@@ -472,9 +499,15 @@ mod tests {
             pgid: i64::from(pid),
             identity,
         };
-        insert(pool, generation, i64::from(std::process::id()), owner_started, &row)
-            .await
-            .unwrap();
+        insert(
+            pool,
+            generation,
+            i64::from(std::process::id()),
+            owner_started,
+            &row,
+        )
+        .await
+        .unwrap();
     }
 
     async fn rows(pool: &SqlitePool) -> i64 {
@@ -544,7 +577,9 @@ mod tests {
             pgid: i64::from(reused.id()),
             identity,
         };
-        insert(&pool, "old-generation", 1, "gone", &row).await.unwrap();
+        insert(&pool, "old-generation", 1, "gone", &row)
+            .await
+            .unwrap();
         let mut exited = Command::new("true").spawn().unwrap();
         let exited_pid = exited.id();
         exited.wait().unwrap();
@@ -557,7 +592,9 @@ mod tests {
                 program: "true".into(),
             },
         };
-        insert(&pool, "old-generation", 1, "gone", &gone).await.unwrap();
+        insert(&pool, "old-generation", 1, "gone", &gone)
+            .await
+            .unwrap();
 
         let report = reap_previous(&pool, "current-generation").await.unwrap();
 
@@ -573,8 +610,16 @@ mod tests {
     #[test]
     fn engine_children_identity_normalizes_whitespace() {
         let a = identity("7".into(), &["/usr/bin/mhc".into(), "--mode  rpc".into()]).unwrap();
-        let b = identity("7".into(), &["/usr/bin/mhc".into(), "--mode".into(), "rpc".into()]).unwrap();
-        let c = identity("7".into(), &["/usr/bin/mhc".into(), "--mode".into(), "json".into()]).unwrap();
+        let b = identity(
+            "7".into(),
+            &["/usr/bin/mhc".into(), "--mode".into(), "rpc".into()],
+        )
+        .unwrap();
+        let c = identity(
+            "7".into(),
+            &["/usr/bin/mhc".into(), "--mode".into(), "json".into()],
+        )
+        .unwrap();
         assert_eq!(a, b);
         assert_ne!(a.command_sha256, c.command_sha256);
         assert_eq!(a.program, "mhc");
