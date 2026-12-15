@@ -330,7 +330,10 @@ mod tests {
     /// exactly as `ferryx-cli exec --host` resolves it.
     #[test]
     fn forwarding_resolves_a_host_by_id_label_or_machine_id() {
-        let known = vec![host("h-1", "omarchy", "m-1"), host("h-2", "maho-mac", "m-2")];
+        let known = vec![
+            host("h-1", "omarchy", "m-1"),
+            host("h-2", "maho-mac", "m-2"),
+        ];
         for name in ["h-2", "maho-mac", "m-2"] {
             let found = crate::cli::exec::resolve_host(&known, name).expect(name);
             assert_eq!(found.host_id, "h-2", "{name}");
@@ -345,8 +348,11 @@ mod tests {
         let hosts = crate::paired_host::service::PairedHostService::open_test_loopback(
             root.path().join("paired"),
         );
-        let DaemonResponse::Error { code, message, details } =
-            forward_capabilities(&hosts, "nobody".into()).await
+        let DaemonResponse::Error {
+            code,
+            message,
+            details,
+        } = forward_capabilities(&hosts, "nobody".into()).await
         else {
             panic!("expected an error response");
         };
