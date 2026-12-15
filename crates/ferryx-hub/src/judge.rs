@@ -76,7 +76,9 @@ impl Purpose {
     ];
 
     pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|purpose| purpose.as_str() == value)
+        Self::ALL
+            .into_iter()
+            .find(|purpose| purpose.as_str() == value)
     }
 
     /// Which daily allowance this purpose spends: classifying what reached the owner (inbox,
@@ -2183,14 +2185,21 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
             .collect();
         assert_eq!(
             owner,
-            [Purpose::OwnerIntent, Purpose::InboxClass, Purpose::ReportFeedback]
+            [
+                Purpose::OwnerIntent,
+                Purpose::InboxClass,
+                Purpose::ReportFeedback
+            ]
         );
         assert_eq!(Purpose::ReportDirective.budget(), Budget::Internal);
         assert_eq!(Purpose::Commitment.budget(), Budget::Internal);
         assert!(Purpose::ALL
             .into_iter()
             .all(|purpose| Purpose::parse(purpose.as_str()) == Some(purpose)));
-        assert_eq!((OWNER_JUDGE_DAILY_CAP, INTERNAL_JUDGE_DAILY_CAP), (300, 150));
+        assert_eq!(
+            (OWNER_JUDGE_DAILY_CAP, INTERNAL_JUDGE_DAILY_CAP),
+            (300, 150)
+        );
         let judge = Judge::bare();
         assert_eq!((judge.owner_cap, judge.internal_cap), (300, 150));
     }
@@ -2218,11 +2227,17 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         // Owner triage still reaches the model.
         let inbox = ["owner_must_act", "fyi", "hold"];
         assert_eq!(
-            judge.choice(Purpose::InboxClass, "mail", "i", &inbox).await.unwrap(),
+            judge
+                .choice(Purpose::InboxClass, "mail", "i", &inbox)
+                .await
+                .unwrap(),
             Choice::new("hold")
         );
         assert_eq!(
-            judge.choice(Purpose::OwnerIntent, "dm", "i", &["wake", "hold"]).await.unwrap(),
+            judge
+                .choice(Purpose::OwnerIntent, "dm", "i", &["wake", "hold"])
+                .await
+                .unwrap(),
             Choice::new("hold")
         );
         // A spent internal budget is no owner problem: nothing is alerted.
@@ -2248,19 +2263,31 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         let inbox = ["owner_must_act", "unclassified", "hold"];
         for _ in 0..2 {
             assert_eq!(
-                judge.choice(Purpose::InboxClass, "mail", "i", &inbox).await.unwrap(),
+                judge
+                    .choice(Purpose::InboxClass, "mail", "i", &inbox)
+                    .await
+                    .unwrap(),
                 Choice::new("hold")
             );
         }
-        assert!(notices(&pool).await.is_empty(), "no alert before the budget is spent");
+        assert!(
+            notices(&pool).await.is_empty(),
+            "no alert before the budget is spent"
+        );
         for _ in 0..3 {
             assert_eq!(
-                judge.choice(Purpose::InboxClass, "mail", "i", &inbox).await.unwrap(),
+                judge
+                    .choice(Purpose::InboxClass, "mail", "i", &inbox)
+                    .await
+                    .unwrap(),
                 Choice::capped("unclassified")
             );
         }
         assert_eq!(
-            judge.choice(Purpose::OwnerIntent, "dm", "i", &["wake", "hold"]).await.unwrap(),
+            judge
+                .choice(Purpose::OwnerIntent, "dm", "i", &["wake", "hold"])
+                .await
+                .unwrap(),
             Choice::capped("wake")
         );
         // A restarted hub (a new judge on the same database) stays silent the same day.
@@ -2275,10 +2302,16 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
             .await
             .unwrap();
         assert!(session.contains("C0HOME"), "{session}");
-        assert_eq!(owner_budget_alert_day(&pool).await, Some(owner_today().to_string()));
+        assert_eq!(
+            owner_budget_alert_day(&pool).await,
+            Some(owner_today().to_string())
+        );
         // Internal checks keep their own budget meanwhile.
         assert_eq!(
-            judge.choice(Purpose::Commitment, "s", "i", &["none", "hold"]).await.unwrap(),
+            judge
+                .choice(Purpose::Commitment, "s", "i", &["none", "hold"])
+                .await
+                .unwrap(),
             Choice::new("hold")
         );
         // A lost hub_meta claim is still one post: the gate withholds the identical notice.
@@ -2288,7 +2321,10 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
             .await
             .unwrap();
         assert!(restarted.jev_cap_reached(Purpose::InboxClass).await);
-        assert_eq!(owner_budget_alert_day(&pool).await, Some(owner_today().to_string()));
+        assert_eq!(
+            owner_budget_alert_day(&pool).await,
+            Some(owner_today().to_string())
+        );
         assert_eq!(notices(&pool).await.len(), 1);
     }
 
