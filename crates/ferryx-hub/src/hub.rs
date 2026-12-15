@@ -574,6 +574,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_missing_owner_variable_follows_the_home_platform() {
+        let pool = crate::storage::memory().await.unwrap();
+        let missing = |config: HubConfig| {
+            hub_with(pool.clone(), std::time::Duration::ZERO, config).missing_owner_variable()
+        };
+        assert_eq!(missing(HubConfig::default()), Some("FERRYX_HUB_SLACK_OWNER"));
+        assert_eq!(missing(home_config()), None);
+        for (platform, variable) in [
+            ("discord", "FERRYX_HUB_DISCORD_OWNER"),
+            ("telegram", "FERRYX_HUB_TELEGRAM_OWNER"),
+        ] {
+            let config = HubConfig {
+                home_platform: Some(platform.into()),
+                // A Slack owner does not stand in for the home platform's.
+                owner_slack_id: Some("UOWNER".into()),
+                ..HubConfig::default()
+            };
+            assert_eq!(missing(config), Some(variable), "{platform}");
+        }
+    }
+
+    #[tokio::test]
     async fn actionable_notices_use_the_owner_dm_and_the_rest_the_home_channel() {
         let pool = crate::storage::memory().await.unwrap();
         let dm = hub_with(
