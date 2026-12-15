@@ -61,6 +61,30 @@ async fn a_standby_boot_flushes_nothing_launches_no_pane_and_runs_no_generation(
     assert_eq!(effects.counts(), (1, 0, 1));
 }
 
+/// The start self-check resolves a workspace only for an armed supervisor pane: an unarmed hub
+/// launches nothing in the daemon's working directory (`/` under launchd), so it reports no
+/// workspace problem, while an armed pane's directory is still resolved.
+#[tokio::test]
+async fn the_start_self_check_resolves_a_workspace_only_for_an_armed_pane() {
+    let effects = CountingEffects::new();
+    let pool = ferryx_hub::storage::memory().await.unwrap();
+    let (launch, _) = test_launch(pool, HubConfig::default(), &effects);
+    assert_eq!(
+        boot_facts(&launch).await.workspace,
+        Ok(()),
+        "no pane, nothing to resolve"
+    );
+
+    // The test bridge runs outside the daemon, so an armed pane's workspace cannot resolve.
+    let pool = ferryx_hub::storage::memory().await.unwrap();
+    let (launch, _) = test_launch(pool, pane_config(), &effects);
+    let workspace = boot_facts(&launch).await.workspace;
+    assert!(
+        workspace.is_err(),
+        "an armed pane's workspace is resolved: {workspace:?}"
+    );
+}
+
 /// `start` once the hub is open, on a standby: the lease client bound to the relay is the
 /// installed gate and the one the boot asks, so no stored reply is posted, no pane is
 /// launched, no generation runs and nothing is sent; control.sock serves the published slot.
