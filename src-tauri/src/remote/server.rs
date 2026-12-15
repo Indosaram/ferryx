@@ -7170,13 +7170,16 @@ async fn worktree_file_read_boundary(
         .try_acquire_owned()
         .map_err(|_| machine_error(StatusCode::TOO_MANY_REQUESTS, "CAPACITY_EXCEEDED"))?;
     let auth_state = state.clone();
-    let mut revoked = tokio::time::timeout_at(
+    let (device, mut revoked) = tokio::time::timeout_at(
         deadline,
         crate::ipc::run_blocking(move || {
             let _permit = permit;
             Ok(credential
                 .and_then(|credential| credential.device(&auth_state.auth_manager))
-                .and_then(|device| auth_state.auth_manager.device_revocation(&device.id).ok()))
+                .and_then(|device| {
+                    let revoked = auth_state.auth_manager.device_revocation(&device.id).ok()?;
+                    Some((device, revoked))
+                }))
         }),
     )
     .await
@@ -7197,6 +7200,11 @@ async fn worktree_file_read_boundary(
         serde_json::from_slice(&body).map_err(|_| E::InvalidRequest)?;
     let root = match req.root()? {
         ReadRoot::Session(id) => {
+            // A machine-only session is answered exactly like an unknown one for a Mirror
+            // device, before anything else is looked up, so the route is no existence oracle.
+            reference_chat_ensure_visible(&state, &device, &id)
+                .await
+                .map_err(|_| E::SessionNotFound)?;
             if crate::terminal::paired_runtime::Runtime::owns(&id) {
                 return Err(E::UnsupportedRemote.into());
             }

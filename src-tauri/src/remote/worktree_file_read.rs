@@ -189,6 +189,97 @@ fn open_read_only(path: &Path) -> Result<std::fs::File, WorktreeFileReadError> {
     })
 }
 
+/// The path the kernel reports for an open descriptor, or `None` where it cannot say. A parent
+/// directory swapped for a symlink between the canonical check and `open()` shows up here as a
+/// path outside the root, because only the final component is opened with `O_NOFOLLOW`.
+#[cfg(target_os = "macos")]
+pub fn opened_path(file: &std::fs::File) -> Option<PathBuf> {
+    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+    let mut buffer = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes at most PATH_MAX bytes, NUL-terminated, into `buffer`.
+    let written = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) };
+    if written == -1 {
+        return None;
+    }
+    let length = buffer.iter().position(|byte| *byte == 0)?;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buffer[..length])))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn opened_path(file: &std::fs::File) -> Option<PathBuf> {
+    use std::os::unix::io::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
+#[cfg(windows)]
+pub fn opened_path(file: &std::fs::File) -> Option<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut buffer = vec![0u16; 1024];
+    loop {
+        // SAFETY: the handle is open for the call, and `buffer` holds `buffer.len()` units.
+        let written = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle() as _,
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                0,
+            )
+        } as usize;
+        match written {
+            0 => return None,
+            n if n < buffer.len() => {
+                let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n]));
+                return Some(without_verbatim_prefix(&path));
+            }
+            needed => buffer.resize(needed + 1, 0),
+        }
+    }
+}
+
+/// No descriptor-to-path query is wired for this target, so containment cannot be proven and
+/// the read is refused rather than trusted.
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android", windows)))]
+pub fn opened_path(_file: &std::fs::File) -> Option<PathBuf> {
+    None
+}
+
+/// `\\?\C:\x` -> `C:\x` and `\\?\UNC\host\share` -> `\\host\share`, so a final path and a
+/// canonicalized root compare component by component whichever spelling each one uses.
+#[cfg(windows)]
+fn without_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(windows)]
+fn comparable(path: &Path) -> PathBuf {
+    without_verbatim_prefix(path)
+}
+
+#[cfg(not(windows))]
+fn comparable(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+/// The post-open half of the jail: the descriptor actually opened must sit under the canonical
+/// root. An unknown path is refused.
+pub fn ensure_opened_inside(
+    opened: Option<&Path>,
+    canonical_root: &Path,
+) -> Result<(), WorktreeFileReadError> {
+    match opened {
+        Some(opened) if comparable(opened).starts_with(comparable(canonical_root)) => Ok(()),
+        _ => Err(WorktreeFileReadError::OutsideWorktree),
+    }
+}
+
 /// Reads `input` under `root`. Blocking: call only on a blocking worker.
 pub fn read_in_root(
     root: &Path,
@@ -221,6 +312,7 @@ pub fn read_in_root(
         return Err(WorktreeFileReadError::NotFound);
     }
     let file = open_read_only(&canonical)?;
+    ensure_opened_inside(opened_path(&file).as_deref(), &canonical_root)?;
     let metadata = file.metadata().map_err(io_error)?;
     if !metadata.is_file() {
         return Err(WorktreeFileReadError::NotFound);

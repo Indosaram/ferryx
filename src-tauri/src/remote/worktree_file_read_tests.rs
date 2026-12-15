@@ -17,7 +17,8 @@ use std::time::Duration;
 
 const ROUTE: &str = "/api/v1/workspace/worktree-file-read";
 
-/// `local` runs in `root`; `remote` is the same session projected into an SSH workspace.
+/// `local` and `shared` run in `root`; `remote` is the same session projected into an SSH
+/// workspace.
 struct Sessions {
     root: PathBuf,
 }
@@ -33,7 +34,7 @@ impl RemoteSessionBackend for Sessions {
         let root = self.root.clone();
         Box::pin(async move {
             let workspace_id = match session_id {
-                "local" => "ws-local",
+                "local" | "shared" => "ws-local",
                 "remote" => "ssh:build-box",
                 _ => return Err("unknown session".into()),
             };
@@ -114,6 +115,7 @@ fn tree() -> Tree {
 
 struct Fixture {
     tree: Tree,
+    daemon: Option<(tempfile::TempDir, crate::daemon::server::DaemonServer)>,
     state: Arc<RemoteGatewayState>,
     base: String,
     stop: tokio::sync::oneshot::Sender<()>,
@@ -121,8 +123,27 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with(None).await
+}
+
+/// The same gateway with a daemon's machine services grafted in, so session ownership is real.
+async fn fixture_with_machine_services() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::ipc::run_blocking(move || {
+        let daemon = crate::daemon::server::DaemonServer::new_with_paths(
+            Some(dir.path().join("config")),
+            Some(dir.path().join("auth")),
+        );
+        Ok((dir, daemon))
+    })
+    .await
+    .unwrap();
+    fixture_with(Some(daemon)).await
+}
+
+async fn fixture_with(daemon: Option<(tempfile::TempDir, crate::daemon::server::DaemonServer)>) -> Fixture {
     let tree = crate::ipc::run_blocking(|| Ok(tree())).await.unwrap();
-    let state = Arc::new(RemoteGatewayState::new_with_paths_backend(
+    let mut state = Arc::new(RemoteGatewayState::new_with_paths_backend(
         Arc::new(Sessions {
             root: tree.root.clone(),
         }),
@@ -130,6 +151,10 @@ async fn fixture() -> Fixture {
         Some(tree.dir.path().join("gateway/config.json")),
         Some(tree.dir.path().join("gateway/auth.json")),
     ));
+    if let Some((_, daemon)) = &daemon {
+        Arc::get_mut(&mut state).expect("unpublished gateway").machine_services =
+            daemon.remote_state().machine_services.clone();
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -144,6 +169,7 @@ async fn fixture() -> Fixture {
     });
     Fixture {
         tree,
+        daemon,
         state,
         base,
         stop,
@@ -200,7 +226,14 @@ impl Fixture {
     async fn close(self) {
         let _ = self.stop.send(());
         self.task.await.unwrap();
+        let daemon_dir = self.daemon.map(|(dir, daemon)| {
+            drop(daemon);
+            dir
+        });
         crate::ipc::run_blocking(move || {
+            if let Some(dir) = daemon_dir {
+                dir.close().unwrap();
+            }
             self.tree.dir.close().unwrap();
             Ok(())
         })
@@ -386,4 +419,89 @@ async fn the_machine_file_read_still_refuses_a_view_phone() {
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["error"]["code"], "MACHINE_ACCESS_REQUIRED");
     fixture.close().await;
+}
+
+/// Journals `id` as created by a machine client, which makes it machine-only.
+async fn own_session(state: &Arc<RemoteGatewayState>, id: &str) {
+    let services = state.machine_services.as_ref().unwrap().clone();
+    let resource = serde_json::to_string(&crate::remote::machine_protocol::RemoteTerminalTarget {
+        machine_id: "machine".into(),
+        daemon_epoch: crate::scoped_contracts::Epoch(1),
+        session_id: id.into(),
+    })
+    .unwrap();
+    let journal = services.clone();
+    let request = format!("req-{id}");
+    crate::ipc::run_blocking(move || {
+        journal
+            .workspaces
+            .journal
+            .begin("device", &request, "createSession", "digest", &resource)
+            .map_err(crate::ipc::IpcError::internal)
+    })
+    .await
+    .unwrap();
+    assert_eq!(services.sessions.machine_only_async(id).await, Ok(true));
+    assert_eq!(services.sessions.machine_only_async("shared").await, Ok(false));
+}
+
+/// A Mirror phone gets the unknown-session answer for a machine-only session, so the route
+/// cannot be used to learn that the session exists; a machine device still reads it.
+#[tokio::test]
+async fn a_machine_only_session_reads_as_unknown_to_a_mirror_phone() {
+    let fixture = fixture_with_machine_services().await;
+    own_session(&fixture.state, "local").await;
+    let (hidden_status, hidden) =
+        fixture.read(json!({ "sessionId": "local", "path": "src/a.rs" })).await;
+    let (unknown_status, unknown) =
+        fixture.read(json!({ "sessionId": "gone", "path": "src/a.rs" })).await;
+    assert_eq!((hidden_status, unknown_status), (404, 404), "{hidden} / {unknown}");
+    assert_eq!(hidden["error"]["code"], "SESSION_NOT_FOUND");
+    assert_eq!(hidden["error"]["code"], unknown["error"]["code"]);
+    assert_eq!(hidden["error"]["message"], unknown["error"]["message"]);
+    let (status, body) = fixture.read(json!({ "sessionId": "shared", "path": "src/a.rs" })).await;
+    assert_eq!(status, 200, "{body}");
+    let pin = fixture
+        .state
+        .auth_manager
+        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .unwrap();
+    let (machine, _) = fixture.state.auth_manager.exchange_pairing_code(&pin, "desk").unwrap();
+    let (status, _, body) = fixture
+        .post(ROUTE, &machine, json!({ "sessionId": "local", "path": "src/a.rs" }))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    fixture.close().await;
+}
+
+#[test]
+fn a_descriptor_that_resolved_outside_the_root_is_refused() {
+    use crate::remote::worktree_file_read::{ensure_opened_inside, WorktreeFileReadError};
+    let root = std::env::temp_dir().join("wfr-root");
+    let swapped = std::env::temp_dir().join("wfr-elsewhere").join("a.rs");
+    assert_eq!(
+        ensure_opened_inside(Some(&swapped), &root),
+        Err(WorktreeFileReadError::OutsideWorktree)
+    );
+    let sibling_with_root_prefix = std::env::temp_dir().join("wfr-root-sibling").join("a.rs");
+    assert_eq!(
+        ensure_opened_inside(Some(&sibling_with_root_prefix), &root),
+        Err(WorktreeFileReadError::OutsideWorktree)
+    );
+    assert_eq!(ensure_opened_inside(None, &root), Err(WorktreeFileReadError::OutsideWorktree));
+    assert_eq!(ensure_opened_inside(Some(&root.join("src/a.rs")), &root), Ok(()));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android", windows))]
+#[test]
+fn the_kernel_path_of_an_opened_file_is_its_canonical_path() {
+    use crate::remote::worktree_file_read::{ensure_opened_inside, opened_path};
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("a.rs");
+    std::fs::write(&file_path, "fn a() {}\n").unwrap();
+    let file = std::fs::File::open(&file_path).unwrap();
+    let opened = opened_path(&file).expect("this target reports descriptor paths");
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    assert_eq!(ensure_opened_inside(Some(&opened), &root), Ok(()), "{opened:?} vs {root:?}");
+    assert_eq!(opened.file_name(), file_path.file_name());
 }
