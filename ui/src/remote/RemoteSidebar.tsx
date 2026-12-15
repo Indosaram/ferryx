@@ -241,6 +241,7 @@ function TouchWorktreeSection({
   const live = effectiveModel && section.signals ? sidebarLiveState(effectiveModel, section.signals, query) : null;
   const entries = effectiveModel ? filterSidebarModel(effectiveModel, query) : [];
 
+  const rowIdBase = useId();
   const select = (project: SidebarProjectNode, node: SidebarWorktreeNode) => {
     if (!locked) sidebar.onSelect({ machineId: section.machineId, project, node });
   };
@@ -348,6 +349,7 @@ function TouchWorktreeSection({
                               </span>
                               <span className="min-w-0 flex-1">
                                 <span
+                                  id={`${rowIdBase}-${groupIdx}-${rowIdx}`}
                                   className={cn(
                                     "block truncate text-[16.5px] leading-[21px] text-chat-foreground",
                                     rowLive.active && "font-semibold",
@@ -412,7 +414,8 @@ function TouchWorktreeSection({
                               <button
                                 type="button"
                                 data-testid="remote-sidebar-row-delete"
-                                aria-label={`Delete ${node.label}`}
+                                aria-label="Delete worktree"
+                                aria-describedby={`${rowIdBase}-${groupIdx}-${rowIdx}`}
                                 disabled={locked}
                                 onClick={() => sidebar.onDeleteWorktree?.({ machineId: section.machineId, project, node })}
                                 className="mr-1 grid size-11 shrink-0 place-items-center rounded-lg text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover hover:text-chat-danger focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"

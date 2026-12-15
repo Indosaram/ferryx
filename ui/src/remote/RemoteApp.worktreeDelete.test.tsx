@@ -125,7 +125,7 @@ async function openDeleteSheet(): Promise<HTMLElement> {
   const picker = await openWorkspacePicker({ timeout: 5000 });
   await waitFor(() => requireSidebarRow(WS, "feat", picker), { timeout: 5000 });
   await act(async () => {
-    fireEvent.click(within(rowElement("feat")).getByRole("button", { name: "Delete feat" }));
+    fireEvent.click(within(rowElement("feat")).getByRole("button", { name: "Delete worktree", description: "feat" }));
   });
   return screen.findByTestId("delete-worktree-sheet");
 }
