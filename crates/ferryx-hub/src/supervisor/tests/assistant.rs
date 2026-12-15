@@ -864,7 +864,11 @@ async fn s9_a_paused_supervisor_does_nothing_for_a_day() {
     let settings = windows_only();
     for minute in 1..=1440 {
         let now = start + TimeDelta::minutes(minute);
-        let state = if minute % 2 == 0 { "working" } else { "blocked" };
+        let state = if minute % 2 == 0 {
+            "working"
+        } else {
+            "blocked"
+        };
         rig.fleet.set(vec![session("s1", state, "main")]);
         assert_eq!(rig.tick(now).await, None, "{now}");
         rig.brief_tick(&settings, now).await;

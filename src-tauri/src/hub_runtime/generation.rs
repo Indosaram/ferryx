@@ -675,7 +675,10 @@ pub(super) async fn spawn_generation(
         let mut router = WorkToolRouter::default();
         router.register(WorkScopeKind::App, std::sync::Arc::new(work_tools));
         router.register(WorkScopeKind::System, std::sync::Arc::new(system_tools));
-        router.register(WorkScopeKind::Assistant, std::sync::Arc::new(assistant_tools));
+        router.register(
+            WorkScopeKind::Assistant,
+            std::sync::Arc::new(assistant_tools),
+        );
         #[cfg(any(feature = "hub-telegram", feature = "hub-discord"))]
         {
             let mut chats = ferryx_hub::chat::telegram::TelegramWorkTools::new(

@@ -2904,12 +2904,10 @@ mod brief_tests {
     }
 
     async fn claimed(pool: &SqlitePool) -> Vec<String> {
-        sqlx::query_scalar(
-            "SELECT job_id FROM secretary_occurrences ORDER BY job_id, due_at",
-        )
-        .fetch_all(pool)
-        .await
-        .unwrap()
+        sqlx::query_scalar("SELECT job_id FROM secretary_occurrences ORDER BY job_id, due_at")
+            .fetch_all(pool)
+            .await
+            .unwrap()
     }
 
     async fn refuse_app_lines(pool: &SqlitePool) {

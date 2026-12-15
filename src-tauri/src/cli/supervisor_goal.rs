@@ -409,9 +409,7 @@ impl AssistantChanges {
         AssistantSettings {
             enabled: self.enabled.unwrap_or(stored.enabled),
             extra_brief_times: self.brief_times.unwrap_or(stored.extra_brief_times),
-            max_interrupts_per_day: self
-                .max_interrupts
-                .unwrap_or(stored.max_interrupts_per_day),
+            max_interrupts_per_day: self.max_interrupts.unwrap_or(stored.max_interrupts_per_day),
             max_wakes_per_day: self.max_wakes.unwrap_or(stored.max_wakes_per_day),
             ..stored
         }
@@ -1674,8 +1672,11 @@ mod tests {
             },
             "only the switch changed"
         );
-        let (shown, code) =
-            run_assistant(&pool, AssistantCommand::Settings(AssistantChanges::default())).await;
+        let (shown, code) = run_assistant(
+            &pool,
+            AssistantCommand::Settings(AssistantChanges::default()),
+        )
+        .await;
         assert_eq!(code, EXIT_OK, "{shown}");
         assert_eq!(shown["assistant"]["enabled"], false);
     }
