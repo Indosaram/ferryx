@@ -153,10 +153,12 @@ impl PrefilterRules {
         }
     }
 
-    /// omo's `direct_class`: known notification mail is FYI without a judge call. Newsletters
-    /// and CI failures of a repository the owner muted (`report_rules`, active rules) are FYI;
-    /// a security or billing notice ([`is_account_critical`] on its sender and subject) is
-    /// `owner`.
+    /// omo's `direct_class`: known notification mail is FYI without a judge call. Mail is
+    /// `owner` when a paid provider sends a failure, suspension, incident or security-alert
+    /// notice ([`is_provider_notice`]) or any sender's subject names a failed payment or a
+    /// suspended account ([`names_payment_failure`]); repository notifications (`[owner/repo]`
+    /// anywhere in the subject) never are. CI failures of a repository the owner muted
+    /// (`report_rules`, active rules) and newsletters that are not account notices are FYI.
     pub fn direct_class(
         &self,
         item: &SourceItem,
@@ -170,7 +172,9 @@ impl PrefilterRules {
         if muted_ci_failure(&author, &subject, report_rules) {
             return Some("fyi");
         }
-        if is_provider_notice(&author, &subject) && repo_tag(&subject).is_none() {
+        if repo_tag(&subject).is_none()
+            && (is_provider_notice(&author, &subject) || names_payment_failure(&subject))
+        {
             return Some("owner");
         }
         // A payment failure from a newsletter platform is not a newsletter.
@@ -421,6 +425,29 @@ fn is_provider_notice(sender: &str, subject: &str) -> bool {
             .any(|provider| domain_is(domain, provider))
     }) && (contains_any(subject, NOTICE_TOPICS) || contains_any(subject, INCIDENT_WORDS))
 }
+
+/// A subject from any sender that names a failed payment or a suspended account; a receipt or
+/// payment confirmation never does. `subject` is lowercased.
+fn names_payment_failure(subject: &str) -> bool {
+    contains_any(subject, PAYMENT_FAILURE_SUBJECTS) && !contains_any(subject, RECEIPT_SUBJECTS)
+}
+
+const PAYMENT_FAILURE_SUBJECTS: &[&str] = &[
+    "payment failed",
+    "payment declined",
+    "account suspended",
+    "suspension",
+    "결제 실패",
+    "계정 정지",
+    "이용 정지",
+];
+
+const RECEIPT_SUBJECTS: &[&str] = &[
+    "your receipt",
+    "payment received",
+    "결제 완료",
+    "영수증",
+];
 
 const NOTICE_PROVIDERS: &[&str] = &[
     "github.com",
@@ -861,6 +888,9 @@ mod tests {
                 "Google <no-reply@accounts.google.com>",
                 "Security alert: new sign-in on Mac",
             ),
+            ("Shop <billing@shop.example>", "Payment failed"),
+            ("Host <ops@host.example>", "계정 정지 안내"),
+            ("Store <help@store.example>", "서비스 이용 정지 예정"),
         ] {
             let notice = mail(author, title, "details inside");
             assert_eq!(rules.drop_reason(&notice), None, "{title}");
@@ -870,9 +900,8 @@ mod tests {
         for (author, title) in [
             ("GitHub <billing@github.com>", "Your receipt"),
             ("Vercel <billing@vercel.com>", "Payment received, thank you"),
-            ("Shop <billing@shop.example>", "Payment failed"),
             ("Fake <security@github.com.evil.example>", "Security alert"),
-            ("Host <ops@host.example>", "계정 정지 안내"),
+            ("Shop <shop@shop.example>", "결제 완료 영수증"),
         ] {
             let other = mail(author, title, "x");
             assert_ne!(rules.direct_class(&other, &[]), Some("owner"), "{title}");
