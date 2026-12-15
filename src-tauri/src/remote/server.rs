@@ -8779,6 +8779,7 @@ async fn close_headless_browser_session(
     let headless = headless_browser_for_control(&state, &headers).await?;
     headless
         .close_tab(&browser_id)
+        .await
         .map_err(headless_browser_refusal)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
