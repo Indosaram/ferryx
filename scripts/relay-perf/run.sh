@@ -236,6 +236,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
+export PATH=$HOME/.cargo/bin:$PATH
 log "building the harness at $rev"
 [ -d "$C/.git" ] || git clone -q https://github.com/Indosaram/ferryx "$C"
 W=$T/relay-perf-$label-$(date +%Y%m%d)-$$
