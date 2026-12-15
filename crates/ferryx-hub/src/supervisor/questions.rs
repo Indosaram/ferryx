@@ -140,7 +140,10 @@ const AFFIRMATIVE_REPLIES: &[&str] = &[
 
 /// Whether `answer` confirms (`yes`, `네`, ...), ignoring case and trailing punctuation.
 pub fn is_affirmative(answer: &str) -> bool {
-    let answer = answer.trim().trim_end_matches(['.', '!', '~']).to_lowercase();
+    let answer = answer
+        .trim()
+        .trim_end_matches(['.', '!', '~'])
+        .to_lowercase();
     AFFIRMATIVE_REPLIES.contains(&answer.as_str())
 }
 
@@ -158,7 +161,11 @@ pub fn names_closely(answer: &str, name: &str) -> bool {
     if answer.len() < CLOSE_MATCH_MIN_CHARS || name.len() < CLOSE_MATCH_MIN_CHARS {
         return false;
     }
-    let allowed = if name.len() < TWO_TYPO_MIN_CHARS { 1 } else { 2 };
+    let allowed = if name.len() < TWO_TYPO_MIN_CHARS {
+        1
+    } else {
+        2
+    };
     if answer == name || answer.len().abs_diff(name.len()) > allowed {
         return false;
     }

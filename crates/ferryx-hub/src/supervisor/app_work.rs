@@ -478,8 +478,7 @@ impl WorkToolHandler for AppWorkTools {
                         .map_err(|error| refused(&error))?;
                         let question = match &confirming {
                             Some(_) => {
-                                recommend_inferred(&self.pool, &owner, &question_id, question)
-                                    .await
+                                recommend_inferred(&self.pool, &owner, &question_id, question).await
                             }
                             None => question,
                         };
