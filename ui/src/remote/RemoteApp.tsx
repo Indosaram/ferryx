@@ -6522,11 +6522,15 @@ export const RemoteHostConnection: React.FC<{
     // A chat belongs to the terminal it was opened beside: the host resolves that shell's cwd, so
     // the phone needs a worktree path only when no terminal is in view.
     const terminalSessionId = effectiveSessionId;
-    const createBody = terminalSessionId
-      ? { provider, terminalSessionId }
-      : resolvedWorktreeCwd
-        ? { provider, cwd: resolvedWorktreeCwd }
-        : null;
+    // The worktree cwd rides along: a host that cannot resolve the terminal's shell locally (SSH,
+    // relayed) opens the chat there instead, unbound, as it did before terminal binding.
+    const createBody = terminalSessionId || resolvedWorktreeCwd
+      ? {
+          provider,
+          ...(terminalSessionId ? { terminalSessionId } : {}),
+          ...(resolvedWorktreeCwd ? { cwd: resolvedWorktreeCwd } : {}),
+        }
+      : null;
     if (!createBody) {
       setChatStructuredError("Worktree path is not available yet.");
       return;
@@ -6554,9 +6558,8 @@ export const RemoteHostConnection: React.FC<{
           (row) =>
             row.provider === provider &&
             row.state === "running" &&
-            (terminalSessionId
-              ? row.terminalSessionId === terminalSessionId
-              : row.terminalSessionId === undefined && normalizeRemoteWorktreePath(row.cwd) === targetNorm),
+            ((terminalSessionId !== null && row.terminalSessionId === terminalSessionId) ||
+              (row.terminalSessionId === undefined && normalizeRemoteWorktreePath(row.cwd) === targetNorm)),
         );
         if (active) {
           setChatStructuredProvider(provider);

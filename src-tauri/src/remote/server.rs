@@ -7710,6 +7710,31 @@ mod file_read_session_base_tests {
     }
 
     #[tokio::test]
+    async fn a_terminal_on_another_machine_falls_back_to_the_sent_worktree_cwd() {
+        let worktree = std::env::temp_dir().join("wt");
+        let sent = worktree.to_string_lossy().into_owned();
+        let body = |terminal: &str, cwd: &str| -> CreateSessionBody {
+            serde_json::from_value(serde_json::json!({
+                "provider": "codex", "cwd": cwd, "terminalSessionId": terminal,
+            }))
+            .unwrap()
+        };
+        let ssh = SshWorkspace(LiveCwdBackend { worktree: worktree.clone(), live: None });
+        let local = LiveCwdBackend { worktree: worktree.clone(), live: None };
+        for (backend, terminal) in [(&ssh as &dyn RemoteSessionBackend, "s1"), (&local as &dyn RemoteSessionBackend, "gone")] {
+            let mut fallback = body(terminal, "/repo/external-wt");
+            assert!(structured_chat_bind_terminal(backend, &mut fallback).await.is_ok());
+            assert_eq!(fallback.cwd, "/repo/external-wt");
+            assert_eq!(fallback.terminal_session_id, None, "an unresolvable terminal is not bound");
+        }
+        // With no cwd to fall back on the refusal stands; a local terminal binds and wins.
+        assert!(structured_chat_bind_terminal(&ssh, &mut body("s1", "")).await.is_err());
+        let mut bound = body("s1", "/elsewhere");
+        assert!(structured_chat_bind_terminal(&local, &mut bound).await.is_ok());
+        assert_eq!((bound.cwd.as_str(), bound.terminal_session_id.as_deref()), (sent.as_str(), Some("s1")));
+    }
+
+    #[tokio::test]
     async fn a_structured_chat_never_runs_beside_a_terminal_on_another_machine() {
         let worktree = std::env::temp_dir().join("wt");
         let backend = LiveCwdBackend { worktree: worktree.clone(), live: Some(worktree.clone()) };
@@ -11916,9 +11941,7 @@ async fn structured_chat_create(
 ) -> Result<Response, Refusal> {
     structured_chat_admit_mutation(&state, &headers).await?;
     let mut body: CreateSessionBody = structured_chat_body(request).await?;
-    if let Some(terminal) = body.terminal_session_id.clone() {
-        body.cwd = structured_chat_terminal_cwd(state.session_backend.as_ref(), &terminal).await?;
-    }
+    structured_chat_bind_terminal(state.session_backend.as_ref(), &mut body).await?;
     let store = structured_chat_store().await?;
     let workspaces = state
         .machine_services
@@ -11987,6 +12010,24 @@ async fn structured_chat_terminal_cwd(
         })?,
     };
     Ok(cwd.to_string_lossy().into_owned())
+}
+
+/// Binds a chat to the terminal it names only when that shell's cwd is local and resolvable. A
+/// terminal on another machine (SSH, relayed) or one this host cannot describe keeps the cwd the
+/// client sent (its worktree), unbound, so it opens exactly as it did before terminal binding.
+async fn structured_chat_bind_terminal(
+    backend: &dyn RemoteSessionBackend,
+    body: &mut CreateSessionBody,
+) -> Result<(), Refusal> {
+    let Some(terminal) = body.terminal_session_id.clone() else {
+        return Ok(());
+    };
+    match structured_chat_terminal_cwd(backend, &terminal).await {
+        Ok(cwd) => body.cwd = cwd,
+        Err(refusal) if body.cwd.is_empty() => return Err(refusal),
+        Err(_) => body.terminal_session_id = None,
+    }
+    Ok(())
 }
 
 /// GET /api/v1/structured-chat/sessions
