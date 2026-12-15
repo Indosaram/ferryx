@@ -125,20 +125,70 @@ pub async fn permalink(channel: &str, ts: &str) -> Result<String> {
 
 /// The thread's root message (the first entry of `conversations.replies`).
 pub async fn thread_root(channel: &str, ts: &str) -> Result<Option<Value>> {
-    let value = post_form(
-        "conversations.replies",
-        &[
-            ("channel", channel),
-            ("ts", ts),
-            ("limit", "1"),
-            ("inclusive", "true"),
-        ],
-    )
-    .await?;
-    Ok(value
-        .get("messages")
-        .and_then(Value::as_array)
-        .and_then(|messages| messages.first().cloned()))
+    Ok(thread_messages(channel, ts).await?.into_iter().next())
+}
+
+/// How long one read of a thread answers every later ask for it.
+const THREAD_READ_REUSE: std::time::Duration = std::time::Duration::from_secs(60);
+
+type ThreadReads =
+    std::collections::HashMap<(String, String, String), (std::time::Instant, Vec<Value>)>;
+
+fn thread_reads() -> &'static std::sync::Mutex<ThreadReads> {
+    static READS: std::sync::OnceLock<std::sync::Mutex<ThreadReads>> = std::sync::OnceLock::new();
+    READS.get_or_init(std::sync::Mutex::default)
+}
+
+/// Every message of a thread, root first (`conversations.replies`, every cursor page up to
+/// [`crate::context::MAX_REPLIES_PAGES`]). One read per (API base, channel, thread) is reused
+/// for a minute, so a turn's root quote and its thread context cost one call.
+pub async fn thread_messages(channel: &str, ts: &str) -> Result<Vec<Value>> {
+    let key = (super::slack::api_base(), channel.to_owned(), ts.to_owned());
+    {
+        let mut reads = thread_reads()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reads.retain(|_, (at, _)| at.elapsed() < THREAD_READ_REUSE);
+        if let Some((_, messages)) = reads.get(&key) {
+            return Ok(messages.clone());
+        }
+    }
+    let mut messages = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..crate::context::MAX_REPLIES_PAGES {
+        let mut fields = vec![("channel", channel), ("ts", ts), ("limit", "200")];
+        if let Some(cursor) = cursor.as_deref() {
+            fields.push(("cursor", cursor));
+        }
+        let page = post_form("conversations.replies", &fields).await?;
+        for message in page
+            .get("messages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(ts) = message.get("ts").and_then(Value::as_str) {
+                if seen.insert(ts.to_owned()) {
+                    messages.push(message.clone());
+                }
+            }
+        }
+        let next = page
+            .pointer("/response_metadata/next_cursor")
+            .and_then(Value::as_str)
+            .filter(|next| !next.is_empty() && cursor.as_deref() != Some(*next))
+            .map(str::to_owned);
+        match next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    thread_reads()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, (std::time::Instant::now(), messages.clone()));
+    Ok(messages)
 }
 
 /// A mock Slack Web API for tests: records `(method, body)` for every call.
@@ -173,13 +223,21 @@ pub mod mock {
     async fn record(
         axum::extract::State(state): axum::extract::State<State>,
         axum::extract::Path(method): axum::extract::Path<String>,
+        axum::extract::RawQuery(query): axum::extract::RawQuery,
         headers: axum::http::HeaderMap,
         body: axum::body::Bytes,
     ) -> axum::Json<Value> {
-        let form = headers
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("application/x-www-form-urlencoded"));
+        // A GET read (`crate::context::conversations_replies`) carries its fields in the query.
+        let (body, form) = match query {
+            Some(query) if body.is_empty() => (axum::body::Bytes::from(query), true),
+            _ => {
+                let form = headers
+                    .get("content-type")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.starts_with("application/x-www-form-urlencoded"));
+                (body, form)
+            }
+        };
         let body: Value = if form {
             Value::Object(
                 String::from_utf8_lossy(&body)
@@ -304,7 +362,7 @@ pub mod mock {
         let calls: Calls = Arc::new(Mutex::new(Vec::new()));
         let app = axum::Router::new()
             .route("/files/{name}", axum::routing::get(file))
-            .route("/{method}", axum::routing::post(record))
+            .route("/{method}", axum::routing::post(record).get(record))
             .with_state(State {
                 calls: calls.clone(),
                 bot_user: bot_user.to_owned(),

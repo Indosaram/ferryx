@@ -19,6 +19,8 @@ use crate::meta::omo_client::{self, OmoClientConfig, TurnRequest};
 
 #[path = "slack_turn_legacy.rs"]
 mod legacy;
+#[path = "slack_turn_thread_context.rs"]
+pub(crate) mod thread_context;
 
 const PLATFORM: &str = "slack";
 
@@ -1158,7 +1160,10 @@ pub async fn run_session_turn(
         tracing::warn!(%error, "session message was not stored");
     }
     status(&turn, "eyes", true).await;
-    let mut state = load_state(pool, &turn.key).await.unwrap_or_default();
+    let stored = load_state(pool, &turn.key).await;
+    // A session's first Slack turn comes from ingress, which quoted the thread root already.
+    let root_quoted = stored.is_none() && !turn.background;
+    let mut state = stored.unwrap_or_default();
     if state.system_prompt.is_none() {
         state.system_prompt = inherited_system_prompt(pool, &turn.key).await;
     }
@@ -1203,6 +1208,29 @@ pub async fn run_session_turn(
         pin_model: turn.background,
         followups: Some(follow_ups(pool, &turn)),
     };
+    // A thread turn sees the thread root and the bot's own latest posts there, so a reply
+    // to a card or an earlier answer is read against it.
+    let bot = turn
+        .key
+        .bot_id
+        .clone()
+        .or_else(|| crate::hub_env::var("SLACK_BOT_USER_ID").ok());
+    let thread = if turn.reply_channel.is_some() {
+        thread_context::load(&thread_context::ThreadTurn {
+            key: &turn.key,
+            bot: bot.as_deref(),
+            answering: turn.status_ts.as_deref(),
+            root_quoted,
+            fresh_engine: request.thread_id.is_none(),
+            engine: "",
+        })
+        .await
+    } else {
+        None
+    };
+    if let Some(thread) = &thread {
+        request.text = format!("{}\n{}", thread.block, request.text);
+    }
     // omo: cron deliveries mirrored into this session ride on the next turn as context,
     // consumed only when that turn succeeds.
     let briefings = crate::mirror::peek_pending_cron_briefings(pool, &storage_key)
@@ -1395,6 +1423,9 @@ pub async fn run_session_turn(
         }
     }
     state.metadata.remove("legacy_recap_pending");
+    if let Some(thread) = &thread {
+        thread.delivered();
+    }
     state
         .metadata
         .insert("omo_thread_id".into(), json!(outcome.thread_id));
