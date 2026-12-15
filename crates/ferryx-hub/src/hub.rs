@@ -794,7 +794,8 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert!(logged.contains("turn complete"), "{logged}");
+        assert!(logged.contains(crate::sessions::watch::TURN_ENDED_PREFIX), "{logged}");
+        assert!(!logged.contains('✅'), "a turn end is not verified done: {logged}");
         assert!(logged.contains("패치 적용을 완료했습니다."), "{logged}");
         let stored = notices(&pool).await;
         assert_eq!(stored.len(), 1, "{stored:?}");
@@ -912,7 +913,8 @@ mod tests {
         assert_eq!(queued.len(), 2, "{queued:?}");
         let home = SessionKey::from_storage_key(&queued[0].0).unwrap();
         assert_eq!(home.channel_id, "CHOME");
-        assert!(queued[0].1.contains("turn complete"));
+        assert!(queued[0].1.contains(crate::sessions::watch::TURN_ENDED_PREFIX));
+        assert!(!queued[0].1.contains('✅'));
         let back = SessionKey::from_storage_key(&queued[1].0).unwrap();
         assert_eq!(back.channel_id, "CORIGIN");
         assert_eq!(queued[1].1, "패치 적용을 완료했습니다.");
