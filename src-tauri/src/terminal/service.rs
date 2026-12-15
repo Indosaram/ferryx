@@ -558,6 +558,7 @@ impl TerminalService {
         tokio::spawn(async move {
             drain_keeper_output(&output_hub, &reply_service, &session_id, &mut rx).await;
             reply_service.revoke_keeper_vault_capability(&session_id);
+            reply_service.settle_ended_keeper_pane(&session_id).await;
             end_output(&output_hub, &session_id);
             let mut registry = lifecycle.lock();
             if registry.state(&session_id) != Some(SessionProcessState::Hibernated) {
@@ -631,6 +632,34 @@ impl TerminalService {
             .revoke_keeper_vault_capability(session_id);
         #[cfg(not(unix))]
         let _ = session_id;
+    }
+
+    /// Settles a keeper pane whose output ended because its child exited.
+    ///
+    /// The pump drops the runtime's entries for such a pane before its channel closes (it ended on
+    /// the keeper's `UNKNOWN_SESSION`), so `owns` being false here means the pane is over. Its vault
+    /// capability is revoked first, because the durable record names the principal, and the record
+    /// is dropped after, so the pane is neither listed, re-attached at the next start nor counted
+    /// by the rollback gate. A pane the runtime still serves (a fenced or failing pump) keeps both.
+    #[cfg(unix)]
+    async fn settle_ended_keeper_pane(&self, session_id: &str) {
+        let Some(keeper) = self.keeper() else {
+            return;
+        };
+        if keeper.owns(session_id) {
+            return;
+        }
+        let service = self.clone();
+        let id = session_id.to_owned();
+        let settled = crate::ipc::run_blocking(move || {
+            service.revoke_keeper_vault_capability(&id);
+            keeper.forget_ended_session(&id);
+            Ok(())
+        })
+        .await;
+        if let Err(error) = settled {
+            tracing::warn!(session_id, %error, "an exited keeper pane was not settled");
+        }
     }
 
     /// The geometry the keeper recorded for a session when it spawned the child.
@@ -1102,6 +1131,7 @@ impl TerminalService {
             let drained_keeper = match keeper_rx {
                 Some(mut rx) => {
                     drain_keeper_output(&output_hub, &reply_service, &session_id_clone, &mut rx).await;
+                    reply_service.settle_ended_keeper_pane(&session_id_clone).await;
                     true
                 }
                 None => false,
