@@ -41,6 +41,8 @@ const RETIRED_NAMES = [
   "actionableEntryCount",
   "withBackendSessions",
   "NOTIFICATION_HISTORY_STORAGE_KEY",
+  // The desktop Changes tab and its diff line notes (mobile-standalone-diff-removal).
+  "ChangesPanel",
 ] as const;
 
 /** Source folders the cut-over deleted outright; no file may live there again. */

@@ -9,7 +9,6 @@ import {
   FileImage,
   FileText,
   FileVideo,
-  GitCompare,
   Globe,
   Loader2,
   Mail,
@@ -99,7 +98,7 @@ export const SortableTab = memo(function SortableTab({
     disabled: isRenaming,
     data: sortableData,
   });
-  const resolvedActivity = tab.kind === "browser" || tab.kind === "file" || tab.kind === "changes" || tab.kind === "remoteDesktop" || tab.kind === "mail" ? null : resolveActivityIndicator(activity);
+  const resolvedActivity = tab.kind === "browser" || tab.kind === "file" || tab.kind === "remoteDesktop" || tab.kind === "mail" ? null : resolveActivityIndicator(activity);
   const activityIndicator = unread && (resolvedActivity === null || resolvedActivity === "done") ? "unread" : resolvedActivity;
   const isPinned = Boolean(tab.pinned);
   const agentType = activity?.agentType;
@@ -158,8 +157,6 @@ export const SortableTab = memo(function SortableTab({
     >
       {tab.kind === "browser" ? (
         <Globe className="size-3 shrink-0 text-primary" />
-      ) : tab.kind === "changes" ? (
-        <GitCompare data-testid="tab-changes-icon" className="size-3 shrink-0 text-primary" />
       ) : tab.kind === "remoteDesktop" ? (
         <Monitor data-testid="tab-remote-desktop-icon" className="size-3 shrink-0 text-primary" />
       ) : tab.kind === "mail" ? (

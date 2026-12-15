@@ -1,6 +1,5 @@
 import { isDesktopShell } from "./clientRuntime";
 import type { SidebarModel } from "../components/sidebar/sidebarModel";
-import type { TurnDiffSource } from "../components/ChangesPanel";
 import type { DagRunSnapshot } from "./dagTypes";
 import type { DeliveryReceipt, RunTarget } from "./scopedContracts";
 import type { PanelEvent, PanelSnapshot, PrLane } from "./supervisorPanel/contract";
@@ -560,12 +559,6 @@ export async function getWorktreeStatus(request: WorktreeStatusRequest) {
   return invokeCommand<DirtyState>("cmd_worktree_status", { request });
 }
 
-/** What a worktree diff compares: unstaged edits, the index, or one commit. */
-export type GitDiffScope =
-  | { kind: "workingTree" }
-  | { kind: "staged" }
-  | { kind: "commit"; sha: string };
-
 export type GitPushResult = { remote: string; branch: string; setUpstream: boolean };
 
 /**
@@ -639,18 +632,6 @@ function changesTarget(request: ChangesTarget) {
     : { workspaceId: request.workspaceId, worktreePath: request.worktreePath };
 }
 
-/** Status of a Changes target; managed worktrees go through the dirty-state tracking path. */
-export async function getChangesStatus(request: ChangesTarget) {
-  return invokeCommand<DirtyState>("cmd_worktree_changes_status", { request: changesTarget(request) });
-}
-
-/** Unified patch text; `file` is relative to the worktree root. */
-export async function getWorktreeDiff(request: ChangesTarget & { scope: GitDiffScope; file?: string | null }) {
-  return invokeCommand<string>("cmd_worktree_diff", {
-    request: { ...changesTarget(request), scope: request.scope, file: request.file ?? null },
-  });
-}
-
 export async function stageWorktreePaths(request: ChangesTarget & { paths: string[] }) {
   await invokeCommand<void>("cmd_worktree_stage", { request: { ...changesTarget(request), paths: request.paths } });
 }
@@ -679,14 +660,6 @@ export async function pushWorktree(request: WorktreePushRequest) {
  */
 export async function openRemoteInBrowser() {
   return invokeCommand<RemoteOpenInBrowserResult>("cmd_remote_open_in_browser");
-}
-
-/**
- * The turn snapshots of the sessions in a worktree (`cmd_worktree_turn_sources`): the structured
- * chat's and each terminal agent's, for the Changes panel's Turn scope.
- */
-export async function getWorktreeTurnSources(worktreePath: string, sessionId?: string | null): Promise<TurnDiffSource[]> {
-  return invokeCommand<TurnDiffSource[]>("cmd_worktree_turn_sources", { worktreePath, sessionId: sessionId ?? null });
 }
 
 /** Mirrors `DryRunEstimate` (`ferryx-hub` `sessions/summary.rs`): what a live pass would do and cost. */
