@@ -4658,6 +4658,40 @@ impl Default for DaemonServer {
     }
 }
 
+/// Blocking half of `RemoteIssueSshGrant`: the identity the SSH client will pin in its Noise IK
+/// handshake, and the capability that admits the client's key. The key is validated before the
+/// grant is written.
+fn mint_ssh_login_grant(
+    auth_manager: &crate::remote::auth::AuthManager,
+    remote_dir: Result<PathBuf, String>,
+    attach_public_key: &str,
+    gateway_port: u16,
+) -> Result<crate::remote::auth::SshLoginGrant, (&'static str, String)> {
+    let remote_dir = remote_dir.map_err(|error| ("IDENTITY_UNAVAILABLE", error))?;
+    let machine_id = crate::remote::auth::load_or_generate_machine_identity(&remote_dir)
+        .map(|identity| identity.machine_id)
+        .map_err(|_| {
+            (
+                "IDENTITY_UNAVAILABLE",
+                "machine identity unavailable".to_string(),
+            )
+        })?;
+    let attach = crate::remote::attach_identity::load_or_generate_attach_identity(&remote_dir)
+        .map_err(|error| ("ATTACH_IDENTITY_UNAVAILABLE", error))?;
+    let pairing_token = auth_manager
+        .issue_ssh_login_grant(attach_public_key)
+        .map_err(|error| ("INVALID_ATTACH_KEY", error.to_string()))?;
+    Ok(crate::remote::auth::SshLoginGrant {
+        pairing_token,
+        machine_id,
+        machine_attach_public_key: attach.public_key,
+        enrollment_epoch: crate::account::enroll_client::load_enrollment_record()
+            .map(|record| record.enrollment_epoch)
+            .unwrap_or_default(),
+        gateway_port,
+    })
+}
+
 fn daemon_error(message: impl ToString) -> DaemonResponse {
     DaemonResponse::Error {
         message: message.to_string(),
@@ -12071,6 +12105,14 @@ impl DaemonServer {
                         },
                     }
                 }
+                Ok(DaemonRequest::RemoteIssueSshGrant { .. }) if !is_local => DaemonResponse::Error {
+                    message: "An SSH login grant is issued only over the local owner socket".into(),
+                    code: Some("SSH_GRANT_LOCAL_ONLY".into()),
+                    details: None,
+                },
+                Ok(DaemonRequest::RemoteIssueSshGrant { attach_public_key }) => {
+                    self.issue_ssh_login_grant(attach_public_key).await
+                }
                 Ok(request @ (DaemonRequest::RemoteCreatePairingCode { .. }
                     | DaemonRequest::RemoteCreateMachinePairingCode)) => {
                     let (permission, scope) = match request {
@@ -14116,6 +14158,50 @@ impl DaemonServer {
         refresh_cors_saved_host_origins(self.paired_hosts.clone(), Arc::clone(&self.remote_state))
             .await;
         self.configure_gateway(config).await
+    }
+
+    /// `RemoteIssueSshGrant` on the owner socket. The caller reaches the gateway through an SSH
+    /// forward to its loopback port, so the grant is refused while the gateway is not listening
+    /// rather than turning relay mode on the way machine pairing codes do.
+    async fn issue_ssh_login_grant(&self, attach_public_key: String) -> DaemonResponse {
+        let gateway_port = self
+            .remote_state
+            .bound_address
+            .read()
+            .as_deref()
+            .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
+            .map(|address| address.port());
+        let Some(gateway_port) = gateway_port.filter(|_| *self.remote_state.is_running.read())
+        else {
+            return DaemonResponse::Error {
+                message: "The remote gateway is not listening on this machine".into(),
+                code: Some("REMOTE_GATEWAY_OFF".into()),
+                details: None,
+            };
+        };
+        let auth_manager = Arc::clone(&self.remote_state.auth_manager);
+        let issued = crate::ipc::run_blocking(move || {
+            Ok(mint_ssh_login_grant(
+                &auth_manager,
+                crate::remote::auth::canonical_identity_dir(),
+                &attach_public_key,
+                gateway_port,
+            ))
+        })
+        .await;
+        match issued {
+            Ok(Ok(grant)) => DaemonResponse::RemoteSshGrantOk { grant },
+            Ok(Err((code, message))) => DaemonResponse::Error {
+                message,
+                code: Some(code.into()),
+                details: None,
+            },
+            Err(error) => DaemonResponse::Error {
+                message: error.message,
+                code: Some("SSH_GRANT_FAILED".into()),
+                details: None,
+            },
+        }
     }
 
     pub(crate) async fn configure_gateway(

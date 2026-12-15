@@ -986,6 +986,36 @@ impl AuthManager {
         self.persist_best_effort();
     }
 
+    /// Mints the machine grant a caller earns by logging in to this machine over SSH.
+    ///
+    /// The SSH login is the credential: only a process of this OS user reaches the daemon's owner
+    /// socket (0700 runtime dir, uid-checked by the client before connecting), and the daemon
+    /// serves this only on that local transport. The grant is the same single-use, 600 s
+    /// machine-scope capability an account grant issues, bound to `attach_public_key`, so the
+    /// gateway's Noise IK attach admits exactly that client key until the capability is exchanged
+    /// or expires. Returns the capability token.
+    pub(crate) fn issue_ssh_login_grant(
+        &self,
+        attach_public_key: &str,
+    ) -> Result<String, InvalidAttachKey> {
+        let attach_public_key = attach_public_key.trim();
+        if !STANDARD
+            .decode(attach_public_key)
+            .is_ok_and(|bytes| bytes.len() == 32)
+        {
+            return Err(InvalidAttachKey);
+        }
+        let token = mint_bearer_token();
+        self.issue_pairing_capability(
+            &token,
+            DevicePermission::Control,
+            DeviceAccessScope::Machine,
+            Some(attach_public_key.to_owned()),
+            None,
+        );
+        Ok(token)
+    }
+
     pub(crate) fn cancel_pairing_capability(&self, token: &str) {
         let _transaction = self.begin_transaction().ok();
         self.pairing_window.write().codes.remove(token);
@@ -2145,6 +2175,33 @@ pub(crate) fn write_private_json_locked<T: Serialize>(
 #[error("Machine access requires Control permission")]
 pub struct MachineGrantError;
 
+#[derive(Debug, thiserror::Error)]
+#[error("attach public key must be standard base64 of 32 bytes")]
+pub struct InvalidAttachKey;
+
+/// What `ferryx-cli remote ssh-grant` prints for the SSH client that asked for it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshLoginGrant {
+    pub pairing_token: String,
+    pub machine_id: String,
+    pub machine_attach_public_key: String,
+    pub enrollment_epoch: String,
+    pub gateway_port: u16,
+}
+
+impl std::fmt::Debug for SshLoginGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshLoginGrant")
+            .field("pairing_token", &"<redacted>")
+            .field("machine_id", &self.machine_id)
+            .field("machine_attach_public_key", &self.machine_attach_public_key)
+            .field("enrollment_epoch", &self.enrollment_epoch)
+            .field("gateway_port", &self.gateway_port)
+            .finish()
+    }
+}
+
 fn validate_machine_grant(
     permission: DevicePermission,
     scope: DeviceAccessScope,
@@ -2391,6 +2448,47 @@ mod tests {
         assert!(gateway
             .exchange_pairing_code("cancelled", "browser")
             .is_err());
+    }
+
+    #[test]
+    fn ssh_login_grant_is_single_use_bound_to_its_key_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-auth.json");
+        let key = STANDARD.encode([7u8; 32]);
+        let issuer = AuthManager::with_persistence(Some(path.clone()));
+        assert!(issuer.issue_ssh_login_grant("not-a-key").is_err());
+        assert!(issuer
+            .issue_ssh_login_grant(&STANDARD.encode([7u8; 31]))
+            .is_err());
+        let token = issuer.issue_ssh_login_grant(&key).unwrap();
+        drop(issuer);
+
+        // A restarted daemon reloads the grant and admits the bound key's attach.
+        let gateway = AuthManager::with_persistence(Some(path.clone()));
+        assert!(gateway.authorizes_attach_key_bytes(&[7u8; 32]));
+        assert!(!gateway.authorizes_attach_key_bytes(&[8u8; 32]));
+        let (device_token, device) = gateway
+            .exchange_pairing_code_from(&token, "Air", None, None, None)
+            .unwrap();
+        assert_eq!(device.access_scope, DeviceAccessScope::Machine);
+        assert_eq!(device.permission, DevicePermission::Control);
+        assert_eq!(device.attach_public_key.as_deref(), Some(key.as_str()));
+        assert!(matches!(
+            gateway.exchange_pairing_code_from(&token, "Replay", None, Some(&key), None),
+            Err(AuthError::InvalidPairingCode)
+        ));
+        drop(gateway);
+
+        // The issued device, not the spent grant, survives the next restart.
+        let reopened = AuthManager::with_persistence(Some(path));
+        assert_eq!(
+            reopened.validate_token(&device_token).unwrap().id,
+            device.id
+        );
+        assert!(matches!(
+            reopened.exchange_pairing_code(&token, "Replay"),
+            Err(AuthError::InvalidPairingCode)
+        ));
     }
 
     #[test]
