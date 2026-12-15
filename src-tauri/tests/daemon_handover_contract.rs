@@ -530,6 +530,7 @@ impl PrivateDaemons {
             let mut errors = Vec::new();
             let mut cleaned_pids = std::collections::BTreeSet::new();
             let mut connection_failures = Vec::new();
+            let mut closed_sessions = std::collections::BTreeSet::new();
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build();
@@ -572,7 +573,10 @@ impl PrivateDaemons {
                     }
                     // D2 lists D1's sessions too. Closing through D2 first can retire
                     // D1 and unlink its endpoint before we account for D1's cleanup.
-                    // Drain the legacy owner directly before visiting the proxy.
+                    // Drain the legacy owner directly before visiting the proxy. A proxy
+                    // whose predecessor no longer answers keeps listing that predecessor's
+                    // last known sessions, so one already closed through its owner here is
+                    // not closed again through the proxy.
                     sockets.sort_by_key(|path| {
                         (path.file_name() == Some(std::ffi::OsStr::new("daemon.sock")), path.clone())
                     });
@@ -604,12 +608,18 @@ impl PrivateDaemons {
                                 };
                                 let mut closed_all = true;
                                 for session in sessions {
+                                    if closed_sessions.contains(&session) {
+                                        continue;
+                                    }
                                     match client.close(&session).await {
-                                        Ok(()) => eprintln!(
-                                            "V02 closed PTY {session} via owned PID {} at {}",
-                                            child.id(),
-                                            path.display()
-                                        ),
+                                        Ok(()) => {
+                                            eprintln!(
+                                                "V02 closed PTY {session} via owned PID {} at {}",
+                                                child.id(),
+                                                path.display()
+                                            );
+                                            closed_sessions.insert(session);
+                                        }
                                         Err(error) => {
                                             closed_all = false;
                                             errors.push(format!("owned close {session}: {error}"));
