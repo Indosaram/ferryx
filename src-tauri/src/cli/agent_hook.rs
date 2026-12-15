@@ -27,7 +27,9 @@ pub fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> i32 {
                     .ok()
                     .and_then(|dir| dir.to_str().map(str::to_owned))
             })?;
-            daemon_memory_block(memory_block_request(cwd, &|key: &str| std::env::var(key).ok()))
+            daemon_memory_block(memory_block_request(cwd, &|key: &str| {
+                std::env::var(key).ok()
+            }))
         },
         guard_decision,
     )
@@ -700,12 +702,18 @@ mod tests {
         );
         assert!(matches!(
             serde_json::from_value::<DaemonRequest>(wire).unwrap(),
-            DaemonRequest::AgentMemoryBlock { session_id: None, .. }
+            DaemonRequest::AgentMemoryBlock {
+                session_id: None,
+                ..
+            }
         ));
         let empty_id = |key: &str| (key == "FERRYX_SESSION_ID").then(String::new);
         assert!(matches!(
             memory_block_request("/repo".into(), &empty_id),
-            DaemonRequest::AgentMemoryBlock { session_id: None, .. }
+            DaemonRequest::AgentMemoryBlock {
+                session_id: None,
+                ..
+            }
         ));
         // Inside a pane it names the pane, and the daemon reads it back.
         let in_pane = |key: &str| (key == "FERRYX_SESSION_ID").then(|| "pane-1".to_owned());

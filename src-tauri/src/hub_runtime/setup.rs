@@ -720,8 +720,7 @@ pub async fn agent_memory_block(
     // A parked hub is read on a short-lived connection: a session start never opens it.
     if super::hub_parked() {
         let pool = super::existing_pool(&super::parked_database()).await?;
-        let block =
-            memory_block_on(&pool, cwd, asking.as_ref(), None, PICTURE_FLEET_TIMEOUT).await;
+        let block = memory_block_on(&pool, cwd, asking.as_ref(), None, PICTURE_FLEET_TIMEOUT).await;
         ferryx_hub::storage::close_fully(&pool).await;
         return block;
     }
@@ -1729,7 +1728,10 @@ mod tests {
         );
         let nested = repo_x.join("src");
         std::fs::create_dir_all(&nested).unwrap();
-        assert_eq!(agent_memory_block(&state, dir(&nested), None).await, Some(block));
+        assert_eq!(
+            agent_memory_block(&state, dir(&nested), None).await,
+            Some(block)
+        );
         assert_eq!(
             agent_memory_block(&state, dir(&repo_y), None).await,
             None,
@@ -1934,10 +1936,7 @@ mod tests {
     }
 
     /// A session on this computer working in `cwd`.
-    fn local_session(
-        id: &str,
-        cwd: &str,
-    ) -> ferryx_hub::supervisor::panel_contract::FleetSession {
+    fn local_session(id: &str, cwd: &str) -> ferryx_hub::supervisor::panel_contract::FleetSession {
         let host = crate::remote::reference_chat::files::reference_host_id();
         let entry = ferryx_hub::fleet::InventoryEntry {
             host_id: host.clone(),
