@@ -332,7 +332,11 @@ fn holding_lines_are_sentences_in_the_owners_language() {
             assert!(!line.contains(status), "{line}");
         }
         for state in states {
-            let goal = GoalProgress { title: "Fix the release build".into(), run_state: state.into(), detail: None };
+            let goal = GoalProgress {
+                title: "Fix the release build".into(),
+                run_state: state.into(),
+                detail: None,
+            };
             for line in [holding_line(language, "running", Some(&goal)), progress_line(language, &goal)] {
                 assert!(line.contains("Fix the release build"), "{line}");
                 assert!(!line.contains(state), "a raw run state leaked: {line}");
@@ -340,13 +344,24 @@ fn holding_lines_are_sentences_in_the_owners_language() {
         }
     }
     assert_eq!(holding_line(OwnerLanguage::Korean, "running", None), "생각 중이에요. 정리되는 대로 바로 답할게요.");
-    let running = GoalProgress { title: "릴리스 빌드 고치기".into(), run_state: "running".into(), detail: None };
+    let running = GoalProgress {
+        title: "릴리스 빌드 고치기".into(),
+        run_state: "running".into(),
+        detail: None,
+    };
     assert_eq!(
         holding_line(OwnerLanguage::Korean, "running", Some(&running)),
         "'릴리스 빌드 고치기' 작업은 지금 작업자가 진행하고 있어요. 끝나면 여기에 알려드릴게요."
     );
     assert_eq!(
-        progress_line(OwnerLanguage::English, &GoalProgress { title: "Fix CI".into(), run_state: "verifying".into(), detail: None }),
+        progress_line(
+            OwnerLanguage::English,
+            &GoalProgress {
+                title: "Fix CI".into(),
+                run_state: "verifying".into(),
+                detail: None,
+            }
+        ),
         "Progress on 'Fix CI': its result is being verified."
     );
 }
@@ -376,7 +391,10 @@ fn a_launch_hold_reads_as_waiting_on_setup_or_failed_never_as_running() {
     // Another failure is not a retry in progress: only a configuration hold retries itself.
     let verifier = held("VERIFIER_FAILED: verify.sh exited 1");
     let line = holding_line(OwnerLanguage::Korean, "running", Some(&verifier));
-    assert_eq!(line, "'릴리스 빌드 고치기' 작업은 지금 문제가 생겨 멈춰 있어요. 끝나면 여기에 알려드릴게요.");
+    assert_eq!(
+        line,
+        "'릴리스 빌드 고치기' 작업은 지금 문제가 생겨 멈춰 있어요. 끝나면 여기에 알려드릴게요."
+    );
     for line in [
         holding_line(OwnerLanguage::Korean, "running", Some(&setup)),
         holding_line(OwnerLanguage::Korean, "running", Some(&failed)),

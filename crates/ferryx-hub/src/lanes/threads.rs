@@ -214,7 +214,11 @@ mod tests {
         for from in ThreadStatus::ALL {
             for to in ThreadStatus::ALL {
                 let renamed = discord_thread_name(to, &discord_thread_name(from, "Ship it"));
-                assert_eq!(renamed, format!("{}Ship it", to.prefix()), "{from:?} -> {to:?}");
+                assert_eq!(
+                    renamed,
+                    format!("{}Ship it", to.prefix()),
+                    "{from:?} -> {to:?}"
+                );
             }
         }
         assert_eq!(

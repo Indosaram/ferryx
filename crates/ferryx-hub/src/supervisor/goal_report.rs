@@ -66,6 +66,21 @@ pub fn report_key(goal_id: &str, revision: i64, state: RunState) -> String {
     format!("goal-report:{goal_id}:r{revision}:{}", state.as_str())
 }
 
+/// The settle state a report of a goal in `state` is stored under: a degraded goal waiting on
+/// setup is its own report, so the failure after the last automatic retry is reported again.
+fn report_state(state: RunState, setup_wait: bool) -> String {
+    if setup_wait && state == RunState::Degraded {
+        format!("{}:setup", state.as_str())
+    } else {
+        state.as_str().to_owned()
+    }
+}
+
+/// [`report_key`] of a degraded goal waiting on setup.
+pub fn setup_wait_key(goal_id: &str, revision: i64) -> String {
+    format!("{}:setup", report_key(goal_id, revision, RunState::Degraded))
+}
+
 /// Whether `state` is a settle the owner must hear about.
 pub fn is_settled(state: RunState) -> bool {
     matches!(
@@ -421,7 +436,12 @@ pub async fn report_settled(
     if body.trim().is_empty() {
         return Ok(false);
     }
-    let key = report_key(goal_id, goal.revision, goal.run_state);
+    let key = if setup_wait && goal.run_state == RunState::Degraded {
+        setup_wait_key(goal_id, goal.revision)
+    } else {
+        report_key(goal_id, goal.revision, goal.run_state)
+    };
+    let stored_state = report_state(goal.run_state, setup_wait);
     let notice = ReportNotice {
         goal_id: goal_id.to_owned(),
         state: goal.run_state,
@@ -446,7 +466,7 @@ pub async fn report_settled(
     )
     .bind(goal_id)
     .bind(goal.revision)
-    .bind(goal.run_state.as_str())
+    .bind(&stored_state)
     .fetch_one(pool)
     .await?;
     if already {
@@ -487,7 +507,7 @@ pub async fn report_settled(
     )
     .bind(goal_id)
     .bind(goal.revision)
-    .bind(goal.run_state.as_str())
+    .bind(&stored_state)
     .bind(provider.as_str())
     .bind(&channel_id)
     .bind(&thread_id)

@@ -15,7 +15,7 @@ use crate::supervisor::admission::{
 use crate::supervisor::dispatcher::{
     DispatchResult, Dispatcher, LAUNCH_FAILED_CONFIG, LEGACY_WORKSPACE_LAUNCH_FAILURE,
 };
-use crate::supervisor::goal_report::{report_key, retry_key};
+use crate::supervisor::goal_report::{report_key, retry_key, setup_wait_key};
 use crate::supervisor::obligations::{holding_line, GoalProgress, OwnerLanguage};
 use crate::supervisor::{
     auto_retry_count, bind_project_host, config_failures_due, create_project, ensure_identity,
@@ -163,15 +163,26 @@ async fn run_state(pool: &SqlitePool, goal_id: &str) -> RunState {
 }
 
 /// The owner's report of `goal_id`'s current degraded settle (an unbound Slack request reports
-/// in the app transcript), and the goal's held detail.
-async fn degraded_report(pool: &SqlitePool, goal_id: &str) -> (String, String) {
+/// in the app transcript): the one waiting on setup when `setup`, else the failure; `None`
+/// when it was not written. Also the goal's held detail.
+async fn degraded_report(
+    pool: &SqlitePool,
+    goal_id: &str,
+    setup: bool,
+) -> (Option<String>, String) {
     let goal = goal_of(pool, goal_id).await.unwrap().unwrap();
     assert_eq!(goal.run_state, RunState::Degraded);
-    let report = sqlx::query_scalar("SELECT text FROM supervisor_app_transcript WHERE request_id = ?")
-        .bind(report_key(goal_id, goal.revision, RunState::Degraded))
-        .fetch_one(pool)
-        .await
-        .unwrap();
+    let key = if setup {
+        setup_wait_key(goal_id, goal.revision)
+    } else {
+        report_key(goal_id, goal.revision, RunState::Degraded)
+    };
+    let report =
+        sqlx::query_scalar("SELECT text FROM supervisor_app_transcript WHERE request_id = ?")
+            .bind(key)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
     (report, goal.state_detail.unwrap_or_default())
 }
 
@@ -195,13 +206,17 @@ async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
         refusing_launcher(),
     );
     fail_for_config(&dispatcher).await;
-    let (report, detail) = degraded_report(&pool, &goal_id).await;
+    let (report, detail) = degraded_report(&pool, &goal_id, true).await;
+    let report = report.expect("the setup wait is reported");
     assert!(report.starts_with("⏸ 설정 대기: Write result.txt\n"), "{report}");
     assert!(report.contains("자동으로 다시 시도"), "{report}");
     assert!(!report.starts_with("failed"), "{report}");
     let hold = launch_hold(&detail).expect("a launch hold");
     assert!(
-        matches!(&hold, LaunchHold::Setup(reason) if reason.ends_with("no coding agent is installed")),
+        matches!(
+            &hold,
+            LaunchHold::Setup(reason) if reason.ends_with("no coding agent is installed")
+        ),
         "{hold:?}"
     );
     let line = holding_of(&detail);
@@ -214,11 +229,13 @@ async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
         assert_eq!(dispatcher.retry_config_failures().await.len(), 1, "attempt {attempt}");
         assert_eq!(run_state(&pool, &goal_id).await, RunState::Ready);
         fail_for_config(&dispatcher).await;
-        let (report, _) = degraded_report(&pool, &goal_id).await;
+        let (failure, _) = degraded_report(&pool, &goal_id, false).await;
         if attempt < AUTO_RETRY_LIMIT {
-            assert!(report.starts_with("⏸ 설정 대기: "), "attempt {attempt}: {report}");
+            assert_eq!(failure, None, "attempt {attempt}: retries are left, nothing failed yet");
         } else {
-            assert!(report.starts_with("failed: Write result.txt\n"), "{report}");
+            let failure = failure.expect("the last failed retry is reported");
+            assert!(failure.starts_with("failed: Write result.txt\n"), "{failure}");
+            assert!(failure.contains("Tell me to retry"), "{failure}");
         }
         backdate_last_retry(&pool, &goal_id).await;
     }
@@ -243,8 +260,10 @@ async fn a_terminal_launch_failure_is_shown_failed_and_is_not_retried() {
         ),
         "{results:?}"
     );
-    let (report, detail) = degraded_report(&pool, &goal_id).await;
+    let (report, detail) = degraded_report(&pool, &goal_id, false).await;
+    let report = report.expect("the failure is reported");
     assert!(report.starts_with("failed: Write result.txt\n"), "{report}");
+    assert_eq!(degraded_report(&pool, &goal_id, true).await.0, None, "never as waiting on setup");
     assert_eq!(
         launch_hold(&detail),
         Some(LaunchHold::Failed("the agent pane crashed while starting".into()))
