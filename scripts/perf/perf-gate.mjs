@@ -993,7 +993,6 @@ async function main(argv = process.argv.slice(2)) {
   // Ferryx on the host. Only a local-split-qa daemon honours the override.
   const gridPort = options.gridViewers > 0 ? freeLoopbackPort() : null;
   const childEnv = isolatedChildEnv(layout, runId, process.env, {
-    FERRYX_KEEPER_OWNERSHIP: options.keeper === 'on' ? 'enabled' : 'disabled',
     FERRYX_QA_ISOLATED: '1',
     ...(gridPort ? { FERRYX_QA_GATEWAY_PORT: String(gridPort) } : {}),
   }, 'perfgate');

@@ -9357,9 +9357,9 @@ impl DaemonServer {
             .await;
         }
         // Keeper startup runs on a blocking worker because it touches the filesystem, and it is
-        // finished before readiness: a client released by the readiness signal can spawn a pane
-        // immediately, and whether that pane goes to the keeper is decided by the ownership table
-        // this pass reconciles.
+        // finished before readiness, so every session the keeper still holds from an earlier build
+        // has its pump here before a client released by the readiness signal can ask for it. New
+        // panes never go to the keeper: this daemon opens every master itself.
         #[cfg(target_os = "macos")]
         {
             let terminal_service = Arc::clone(&self.terminal_service);
@@ -9412,11 +9412,7 @@ impl DaemonServer {
         // set-based, so a session that a previous boot already charged is not charged twice, and a
         // session that is both keeper-owned and locally listed is counted once.
         //
-        // The keeper pass also flips its routing flag (`activate_new_sessions`) before this runs.
-        // That is safe only because no listener exists yet: activation changes where a *future*
-        // create goes, and a create can only arrive once the data listener, the legacy listener or
-        // the control endpoint below starts accepting, all of which happen after this block. The
-        // pass itself spawns nothing, so nothing is admitted between activation and this charge.
+        // The keeper pass spawns nothing, so nothing is admitted between it and this charge.
         //
         // The call is made even when the log is unusable: the budget accounting is independent of
         // the ledger, and skipping it would leave recovered panes outside the budget entirely. It

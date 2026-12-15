@@ -551,8 +551,8 @@ async fn a_close_names_its_target_by_the_issued_epoch_and_never_by_the_serving_o
         .unwrap();
 }
 
-/// Serves a real keeper from a private runtime directory and installs it on `service` with new
-/// sessions routed to it, so a machine spawn is keeper-held exactly as on a macOS host.
+/// Serves a real keeper from a private runtime directory and installs it on `service`, with the
+/// durable flag still naming the keeper as the owner of new sessions, as an older build left it.
 #[cfg(unix)]
 fn install_real_keeper(
     service: &DaemonSessionService,
@@ -583,17 +583,102 @@ fn install_real_keeper(
     (dir, keeper)
 }
 
+/// Gives `service` a peer's session as an earlier build's keeper spawn left it: the keeper holds
+/// the shell, this daemon pumps its output, and the journal and the session metadata carry the
+/// peer's record. A daemon no longer spawns on the keeper, so a session an earlier build spawned
+/// there is the only keeper session a peer can hold.
+#[cfg(unix)]
+async fn recover_keeper_session(
+    service: &DaemonSessionService,
+    keeper: &Arc<crate::daemon::keeper_session::KeeperRuntime>,
+    request: &CreateSessionRequest,
+    issued: &RemoteTerminalTarget,
+) -> String {
+    let id = issued.session_id.clone();
+    let spec = crate::daemon::keeper_session::KeeperSpawnSpec {
+        session_id: id.clone(),
+        argv: vec!["/bin/sh".into(), "-c".into(), "exec cat".into()],
+        env: Vec::new(),
+        cwd: None,
+        cols: 80,
+        rows: 24,
+        request_id: format!("{id}-spawn"),
+    };
+    let spawner = Arc::clone(keeper);
+    let (_record, output) = tokio::task::spawn_blocking(move || spawner.spawn(&spec))
+        .await
+        .unwrap()
+        .expect("the keeper spawns the shell");
+    service.terminal_service.pump_keeper_output(&id, output, false);
+    let session = crate::remote::machine_protocol::Session {
+        title: None,
+        agent_type: None,
+        target: issued.clone(),
+        workspace_id: request.workspace_id.clone(),
+        worktree: None,
+        cwd: "/".into(),
+        cols: 80,
+        rows: 24,
+        running: true,
+        provider_session: None,
+        start_sequence: Epoch(0),
+        end_sequence: Epoch(0),
+        pid: None,
+    };
+    service
+        .workspace_service
+        .journal
+        .save_session(crate::remote::machine_operation_journal::MachineSession {
+            creator_device: "device".into(),
+            session: session.clone(),
+            exit: None,
+            agent_stamps: None,
+        })
+        .expect("journal the peer's session");
+    service.session_metadata.write().insert(
+        id.clone(),
+        crate::daemon::session_service::StoredSessionMeta {
+            lineage: None,
+            spawned_agent: None,
+            client_request_id: request.request_id.clone(),
+            machine_session: Some(session),
+            workspace_id: request.workspace_id.clone(),
+            worktree: None,
+            cwd: std::path::PathBuf::from("/"),
+            provider_claim: None,
+            spawn_fingerprint: crate::daemon::session_service::SpawnRequestFingerprint {
+                requested_session_id: Some(id.clone()),
+                workspace_id: request.workspace_id.clone(),
+                worktree: None,
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                shell: None,
+                provider_claim: None,
+                startup: None,
+            },
+        },
+    );
+    assert!(
+        service.terminal_service.keeper_serves(&id),
+        "the keeper must serve the session for this case to mean anything"
+    );
+    assert!(
+        service.terminal_service.get_session(&id).is_none(),
+        "no direct PtySession backs it"
+    );
+    id
+}
+
 #[cfg(unix)]
 #[tokio::test]
-async fn a_paired_close_of_a_keeper_session_completes_and_ends_its_shell() {
-    // A keeper-routed spawn (the macOS default) has no `PtySession`, and `close_machine` answered
-    // OPERATION_OUTCOME_UNKNOWN for it, so every relay run leaked its shell. Driven end to end with
-    // a real keeper: the close must settle as completed, inside the 10 s lifecycle bound, and only
-    // once the keeper has killed and reaped the shell.
+async fn a_spawn_beside_a_routing_keeper_is_daemon_owned_and_survives_a_handover() {
+    // The durable flag still names the keeper and a live keeper answers on this runtime's socket,
+    // exactly what an older build leaves behind. The spawn must still open its master in this
+    // daemon, because only a daemon-held master moves to the successor in a rolling handover.
     let (root, owner, request) = fixture().await;
     let service = owner.session_service.clone();
-    let (_keeper_dir, keeper) = install_real_keeper(&service, "paired-close-test");
-
+    let (_keeper_dir, keeper) = install_real_keeper(&service, "daemon-owned-spawn-test");
     let issued = target();
     let id = service
         .spawn_machine(
@@ -605,15 +690,91 @@ async fn a_paired_close_of_a_keeper_session_completes_and_ends_its_shell() {
             Arc::new(|| Ok(())),
         )
         .await
-        .expect("the keeper spawns the shell");
+        .expect("the daemon spawns the shell");
     assert!(
-        service.terminal_service.keeper_serves(&id),
-        "the spawn must be keeper-routed for this case to mean anything"
+        !service.terminal_service.keeper_serves(&id),
+        "no spawn goes to the keeper"
     );
-    assert!(
-        service.terminal_service.get_session(&id).is_none(),
-        "no direct PtySession backs it"
+    assert!(keeper.status(&id).is_none(), "the keeper never saw it");
+    let pid = service
+        .terminal_service
+        .get_session(&id)
+        .expect("the daemon holds the master")
+        .pid()
+        .expect("shell pid");
+
+    let (config, auth) = (root.path().join("config"), root.path().join("auth"));
+    let successor =
+        tokio::task::spawn_blocking(move || DaemonServer::new_with_paths(Some(config), Some(auth)))
+            .await
+            .unwrap();
+    let export = service
+        .terminal_service
+        .pty_manager()
+        .export_session_off_runtime(&id)
+        .await
+        .expect("export the live PTY");
+    let (master, snapshot) = export.into_parts();
+    let adopter = successor.session_service.terminal_service.pty_manager();
+    adopter
+        .expect_transferred_owner(snapshot.clone())
+        .expect("predecessor identity");
+    let mut output = adopter
+        .adopt_transferred_session(master, snapshot)
+        .expect("the successor adopts the PTY");
+
+    let adopted = adopter.get_session(&id).expect("the successor holds it");
+    assert_eq!(adopted.pid(), Some(pid), "the same shell, not a new one");
+    assert_eq!(
+        unsafe { libc::kill(pid as libc::pid_t, 0) },
+        0,
+        "the shell (pid {pid}) survived the handover"
     );
+    // The echo of the typed line cannot contain the marker; only the shell's own output can.
+    adopter
+        .write_input(&id, b"echo moved-$((40+2))\n")
+        .expect("the successor writes to the adopted master");
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(chunk) = output.recv().await {
+            seen.extend_from_slice(&chunk);
+            if seen.windows(8).any(|window| window == b"moved-42") {
+                return;
+            }
+        }
+        panic!(
+            "the adopted output ended before the marker: {}",
+            String::from_utf8_lossy(&seen)
+        );
+    })
+    .await
+    .expect("the adopted shell answers through the successor");
+
+    tokio::time::timeout(Duration::from_secs(30), adopter.close_session(&id))
+        .await
+        .expect("close is bounded")
+        .expect("the successor closes the adopted session");
+    drop(successor);
+    drop(service);
+    drop(owner);
+    tokio::task::spawn_blocking(move || root.close().unwrap())
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_paired_close_of_a_keeper_session_completes_and_ends_its_shell() {
+    // A recovered keeper session has no `PtySession`, and `close_machine` answered
+    // OPERATION_OUTCOME_UNKNOWN for it, so every relay run leaked its shell. Driven end to end with
+    // a real keeper: the close must settle as completed, inside the 10 s lifecycle bound, and only
+    // once the keeper has killed and reaped the shell.
+    let (root, owner, request) = fixture().await;
+    let service = owner.session_service.clone();
+    let (_keeper_dir, keeper) = install_real_keeper(&service, "paired-close-test");
+
+    let issued = target();
+    let id = recover_keeper_session(&service, &keeper, &request, &issued).await;
     let pid = keeper
         .status(&id)
         .expect("the keeper reports the session")
@@ -675,32 +836,14 @@ async fn a_paired_close_of_a_keeper_session_completes_and_ends_its_shell() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_keeper_held_session_details_as_running_and_admits_attach() {
-    // `machine_detail` asked only the direct PTY map, so every keeper pane (the macOS default)
-    // detailed as Expired while `close_machine` treated it as live: a peer could end a session it
-    // could not read. Detail, attach admission and close now share one liveness predicate.
+    // `machine_detail` asked only the direct PTY map, so every recovered keeper pane detailed as
+    // Expired while `close_machine` treated it as live: a peer could end a session it could not
+    // read. Detail, attach admission and close now share one liveness predicate.
     let (root, owner, request) = fixture().await;
     let service = owner.session_service.clone();
     let (_keeper_dir, keeper) = install_real_keeper(&service, "keeper-detail-test");
     let issued = target();
-    let id = service
-        .spawn_machine(
-            request,
-            "device".into(),
-            "digest".into(),
-            issued.clone(),
-            Instant::now() + Duration::from_secs(10),
-            Arc::new(|| Ok(())),
-        )
-        .await
-        .expect("the keeper spawns the shell");
-    assert!(
-        service.terminal_service.keeper_serves(&id),
-        "the spawn must be keeper-routed for this case to mean anything"
-    );
-    assert!(
-        service.terminal_service.get_session(&id).is_none(),
-        "no direct PtySession backs it"
-    );
+    let id = recover_keeper_session(&service, &keeper, &request, &issued).await;
 
     match service.machine_detail(&id, issued.daemon_epoch).unwrap() {
         SessionDetail::Running { session } => {

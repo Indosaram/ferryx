@@ -609,28 +609,6 @@ mod vault_env_tests {
             .expect("close source pane");
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn keeper_session_close_revokes_its_principal_once() {
-        let manager = super::PtyManager::new();
-        manager.keeper_vault_sessions.lock().insert(
-            "keeper-session".to_owned(),
-            (
-                "ferryx:ws-keeper:keeper-session".to_owned(),
-                "keeper-capability".to_owned(),
-            ),
-        );
-        manager.revoke_keeper_vault_capability("keeper-session");
-        let expected = vec![(
-            "ferryx:ws-keeper:keeper-session".to_owned(),
-            "keeper-session".to_owned(),
-            "keeper-capability".to_owned(),
-        )];
-        assert_eq!(manager.vault_revocations(), expected);
-        manager.revoke_keeper_vault_capability("keeper-session");
-        assert_eq!(manager.vault_revocations(), expected);
-    }
-
     #[test]
     fn injected_environment_never_contains_secret_canary_value() {
         let env = VaultSessionEnv {
@@ -744,10 +722,6 @@ pub struct PtyManager {
     cwd_probe_permits: Arc<parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>>,
     pty_system: Arc<Mutex<Box<dyn PtySystem + Send>>>,
     output_hub: Arc<RwLock<Option<Arc<TerminalOutputHub>>>>,
-    /// The keeper runtime, installed by the daemon at startup. Absent means every pane is
-    /// direct-owned, which is the behaviour of a build with no keeper at all.
-    #[cfg(unix)]
-    keeper: Arc<RwLock<Option<Arc<crate::daemon::keeper_session::KeeperRuntime>>>>,
     /// Whether new panes get the agent-state endpoint in their environment.
     agent_integration: Arc<crate::daemon::agent_extension::AgentIntegration>,
     /// Daemon callback that revokes a pane's broker capability when the pane ends.
@@ -760,21 +734,6 @@ pub struct PtyManager {
     vault_revocations: Arc<parking_lot::Mutex<Vec<(String, String, String)>>>,
     #[cfg(unix)]
     transfer_owners: Arc<Mutex<HashMap<String, PtySessionSnapshot>>>,
-    /// Principal/capability recorded for keeper-owned panes, which have no local `PtySession`.
-    #[cfg(unix)]
-    keeper_vault_sessions: Arc<Mutex<HashMap<String, (String, String)>>>,
-    /// Output of keeper-owned panes this manager spawned, until the caller's output registration
-    /// takes it ([`Self::take_keeper_output`]). A keeper pane's output carries log offsets and
-    /// in-band seams, which the `Vec<u8>` receiver every spawn returns cannot.
-    #[cfg(unix)]
-    keeper_outputs: Arc<
-        Mutex<
-            HashMap<
-                String,
-                tokio::sync::mpsc::Receiver<crate::daemon::keeper_session::KeeperOutput>,
-            >,
-        >,
-    >,
     /// Single manager-level lifecycle watcher state (spawned lazily on 0->1, exits when empty).
     lifecycle_watcher_running: Arc<std::sync::atomic::AtomicBool>,
     lifecycle_wake: Arc<tokio::sync::Notify>,
@@ -805,8 +764,6 @@ impl PtyManager {
             cwd_probe_permits: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             pty_system: Arc::new(Mutex::new(native_pty_system())),
             output_hub: Arc::new(RwLock::new(None)),
-            #[cfg(unix)]
-            keeper: Arc::new(RwLock::new(None)),
             agent_integration: Arc::new(
                 crate::daemon::agent_extension::AgentIntegration::in_memory(true),
             ),
@@ -815,10 +772,6 @@ impl PtyManager {
             vault_revocations: Arc::new(parking_lot::Mutex::new(Vec::new())),
             #[cfg(unix)]
             transfer_owners: Arc::new(Mutex::new(HashMap::new())),
-            #[cfg(unix)]
-            keeper_vault_sessions: Arc::new(Mutex::new(HashMap::new())),
-            #[cfg(unix)]
-            keeper_outputs: Arc::new(Mutex::new(HashMap::new())),
             lifecycle_watcher_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lifecycle_wake: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
@@ -907,33 +860,12 @@ impl PtyManager {
         );
     }
 
-    /// Revokes the capability of a keeper-owned pane when that pane ends. Keeper panes have no
-    /// local `PtySession`, so their principal is recorded at dispatch and consumed here.
-    #[cfg(unix)]
-    pub(crate) fn revoke_keeper_vault_capability(&self, session_id: &str) {
-        let Some((principal, capability)) = self.keeper_vault_sessions.lock().remove(session_id)
-        else {
-            return;
-        };
-        self.invoke_vault_revoker(principal, session_id.to_owned(), capability);
-    }
-
     pub fn set_output_hub(&self, hub: Arc<TerminalOutputHub>) {
         *self.output_hub.write() = Some(hub);
     }
 
     pub fn output_hub(&self) -> Option<Arc<TerminalOutputHub>> {
         self.output_hub.read().clone()
-    }
-
-    #[cfg(unix)]
-    pub fn set_keeper(&self, keeper: Arc<crate::daemon::keeper_session::KeeperRuntime>) {
-        *self.keeper.write() = Some(keeper);
-    }
-
-    #[cfg(unix)]
-    pub fn keeper(&self) -> Option<Arc<crate::daemon::keeper_session::KeeperRuntime>> {
-        self.keeper.read().clone()
     }
 
     pub fn spawn(
@@ -1144,9 +1076,7 @@ impl PtyManager {
         // the limit, so callers branch on the variant instead of matching its message.
         //
         // The logical spawn request id is minted here, once per spawn, and made durable inside the
-        // reservation: a retry that names the same session reuses the id the log already holds (a
-        // fresh id on every attempt is exactly what stops the keeper's request-id tombstone from
-        // retiring a duplicate `SPAWN`), and the keeper dispatch below presents that same id.
+        // reservation: a retry that names the same session reuses the id the log already holds.
         let hub = self.output_hub.read().clone();
         let request_id = hub
             .as_ref()
@@ -1157,7 +1087,6 @@ impl PtyManager {
             run_admission_io(|| hub.admit_durably_with_request(&session_id, Some(&request_id)))
                 .map_err(PtyError::from_admission_refusal)?;
         }
-        let dispatched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let result = self.spawn_with_path_policy_inner(
             session_id.clone(),
             cmd,
@@ -1166,18 +1095,13 @@ impl PtyManager {
             worktree_path,
             vault_metadata,
             path_policy,
-            std::sync::Arc::clone(&dispatched),
-            request_id,
             pane_env,
         );
         let Some(hub) = hub else {
             return result;
         };
-        match (
-            &result,
-            dispatched.load(std::sync::atomic::Ordering::Acquire),
-        ) {
-            (Ok(_), _) => {
+        match &result {
+            Ok(_) => {
                 if let Some(ledger) = hub.admission() {
                     // Acknowledged: no unanswered request remains for this key.
                     if let Err(error) = run_admission_io(|| ledger.bind(&session_id)) {
@@ -1185,8 +1109,9 @@ impl PtyManager {
                     }
                 }
             }
-            (Err(_), false) => {
-                // Nothing dispatched: no delayed duplicate can fork, so the slot is provably dead.
+            Err(_) => {
+                // Only this process forks the child, so a failed spawn leaves no delayed duplicate
+                // that could still fork: the slot is provably dead.
                 if let Some(ledger) = hub.admission() {
                     let _ = run_admission_io(|| {
                         ledger.abandon_before_dispatch(&session_id, "spawn failed before dispatch")
@@ -1194,16 +1119,6 @@ impl PtyManager {
                 }
                 // Releasing the budget can also release the durable slot, so it is I/O too.
                 run_admission_io(|| hub.release_budget_session(&session_id));
-            }
-            (Err(error), true) => {
-                // May still fork, so the charge stays: a leak costs capacity, a release would
-                // break the hard limit.
-                tracing::warn!(
-                    %session_id,
-                    %error,
-                    "spawn failed after dispatch; the admission slot stays charged until the \
-                     keeper can prove the request is dead"
-                );
             }
         }
         result
@@ -1219,16 +1134,8 @@ impl PtyManager {
         worktree_path: Option<std::path::PathBuf>,
         vault_metadata: Option<(String, String)>,
         path_policy: SpawnPathPolicy,
-        dispatched: Arc<std::sync::atomic::AtomicBool>,
-        // The logical spawn id, already durable in the reservation when a ledger exists. Passed in
-        // rather than minted here so the keeper sees the same id the log holds.
-        request_id: String,
         mut pane_env: super::spawn_env::PaneEnvInputs,
     ) -> Result<mpsc::Receiver<Vec<u8>>, PtyError> {
-        #[cfg(not(unix))]
-        let _ = &request_id;
-        #[cfg(not(unix))]
-        let _ = &dispatched;
         let incarnation = Uuid::new_v4().to_string();
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         let create_mutation_id =
@@ -1332,54 +1239,6 @@ impl PtyManager {
             cmd.env("TERM_PROGRAM", "ghostty");
         }
 
-        // Reaching here means `cmd` already carries every variable a direct PTY would receive
-        // (incarnation, agent endpoint, TERM, locale, PATH), so a keeper spawn runs byte-identical
-        // argv/env/cwd. Its output is held for `register_output` (`take_keeper_output`).
-        #[cfg(unix)]
-        if let Some(keeper) = self.keeper() {
-            if keeper.ownership().routes_new_sessions_to_keeper() {
-                if let Some((principal, capability)) = vault_metadata.as_ref() {
-                    self.keeper_vault_sessions
-                        .lock()
-                        .insert(session_id.clone(), (principal.clone(), capability.clone()));
-                }
-                let spec =
-                    crate::daemon::keeper_session::KeeperSpawnSpec::from_command_with_request_id(
-                        session_id.clone(),
-                        &cmd,
-                        cols,
-                        rows,
-                        request_id,
-                    );
-                // From here the request can reach the keeper, so a failure may still fork.
-                dispatched.store(true, std::sync::atomic::Ordering::Release);
-                let (record, rx) = match keeper.spawn(&spec) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        self.keeper_vault_sessions.lock().remove(&session_id);
-                        return Err(PtyError::SpawnError(error.to_string()));
-                    }
-                };
-                // Only now does the durable ownership record exist, and only that record crosses a
-                // generation boundary: recording the principal before the spawn would silently
-                // no-op against the absent record, leaving a live capability with nothing to revoke
-                // it by once this daemon is gone.
-                if let Some((principal, _)) = vault_metadata.as_ref() {
-                    keeper.remember_vault_principal(&session_id, principal);
-                }
-                tracing::debug!(
-                    session_id = %record.session_id,
-                    pid = record.pid,
-                    epoch = record.epoch,
-                    "spawned a keeper-owned session"
-                );
-                // The output waits here for the caller's registration (`take_keeper_output`); the
-                // byte receiver returned in its place never carries anything.
-                self.keeper_outputs.lock().insert(session_id, rx);
-                return Ok(tokio::sync::mpsc::channel(1).1);
-            }
-        }
-
         let pty_size = PtySize {
             rows,
             cols,
@@ -1387,8 +1246,8 @@ impl PtyManager {
             pixel_height: 0,
         };
 
-        // The command is fully prepared above: this is the one place where a keeper-spawned child
-        // gets byte-identical argv/env/cwd to the one a direct PTY would have run.
+        // Every pane's master is opened here, in this process: the daemon owns each PTY it spawns,
+        // and a rolling handover moves the master to its successor over SCM_RIGHTS.
         let pair = {
             let pty_system = self.pty_system.lock();
             pty_system
@@ -2468,16 +2327,6 @@ impl PtyManager {
             // give the reader back rather than leaving it parked for a handover that did not happen.
             Err(error) => retain(error),
         }
-    }
-
-    /// The output of a keeper-owned pane this manager spawned, for the task that pumps it into the
-    /// hub. `None` for every other session, whose output is the receiver the spawn returned.
-    #[cfg(unix)]
-    pub(crate) fn take_keeper_output(
-        &self,
-        session_id: &str,
-    ) -> Option<tokio::sync::mpsc::Receiver<crate::daemon::keeper_session::KeeperOutput>> {
-        self.keeper_outputs.lock().remove(session_id)
     }
 
     /// The publish ack of `session_id`'s output channel, for the task that pumps it into the hub.
