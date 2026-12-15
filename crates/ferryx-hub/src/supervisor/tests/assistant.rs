@@ -432,6 +432,87 @@ async fn s1_a_standing_blocker_is_briefed_once_on_quiet_days() {
     );
 }
 
+/// S1, with one open blocker the brief answers with silence: two quiet days of one-minute ticks,
+/// with the morning brief and both extra windows, ask about the blocker once per brief kind and
+/// never again while nothing changes; no Projects section is sent.
+#[tokio::test]
+async fn s1_a_standing_blocker_answered_with_silence_is_asked_once_per_brief_kind() {
+    let rig = rig("assistant-e2e-s1-silent-blocker").await;
+    wake_on_waiting(&rig).await;
+    rig.harness
+        .peer
+        .script(BRIEF_TAG, Script::Reply("NO_REPLY".to_owned()));
+    let settings = Settings {
+        away_enabled: false,
+        brief_target: BriefTarget::App,
+        ..Settings::default()
+    };
+    let start = at(1, 20);
+    for minute in 1..=2 * 1440 {
+        let now = start + TimeDelta::minutes(minute);
+        assert_eq!(rig.tick(now).await, None, "{now}");
+        rig.brief_tick(&settings, now).await;
+    }
+    let briefs = tagged(&rig.harness, BRIEF_TAG);
+    assert_eq!(briefs.len(), 2, "{briefs:?}");
+    for window in ["morning", "13:00"] {
+        let asked = briefs
+            .iter()
+            .filter(|brief| brief.contains(&format!("Window: {window} brief\n")))
+            .count();
+        assert_eq!(asked, 1, "{window}: {briefs:?}");
+    }
+    assert!(
+        briefs
+            .iter()
+            .all(|brief| brief.contains("R1 [blocker|observed|")),
+        "{briefs:?}"
+    );
+    assert_eq!(tagged(&rig.harness, WAKE_TAG).len(), 2, "no wake either");
+    let lines = app_lines(&rig.pool).await;
+    assert_eq!(lines[0], BLOCKER, "{lines:?}");
+    assert!(lines.len() > 1, "the morning briefs still go: {lines:?}");
+    assert!(
+        lines[1..]
+            .iter()
+            .all(|line| line.starts_with("아침 브리핑") && !line.contains("\n프로젝트\n")),
+        "{lines:?}"
+    );
+}
+
+/// S8, with the brief answering with silence: one held opportunity costs one [PROJECT_BRIEF]
+/// prompt, counts as briefed, and the following windows ask and send nothing.
+#[tokio::test]
+async fn s8_a_held_opportunity_answered_with_silence_is_asked_once() {
+    let rig = rig("assistant-e2e-s8-silent").await;
+    rig.wake_reply("[opportunity] PR 7 could merge");
+    rig.tick(at(1, 0)).await.expect("a wake");
+    assert_eq!(held(&rig.pool).await, ["[opportunity] PR 7 could merge"]);
+    rig.harness
+        .peer
+        .script(BRIEF_TAG, Script::Reply("NO_REPLY".to_owned()));
+    let settings = windows_only();
+    let day = TimeDelta::days(1);
+    rig.brief_tick(&settings, one_pm()).await;
+    assert_eq!(tagged(&rig.harness, BRIEF_TAG).len(), 1);
+    assert!(held(&rig.pool).await.is_empty(), "briefed, silently");
+    for now in [
+        one_pm() + TimeDelta::seconds(30),
+        five_pm(),
+        one_pm() + day,
+        five_pm() + day,
+    ] {
+        rig.brief_tick(&settings, now).await;
+    }
+    assert_eq!(
+        tagged(&rig.harness, BRIEF_TAG).len(),
+        1,
+        "nothing changed, nothing asked"
+    );
+    assert!(app_lines(&rig.pool).await.is_empty(), "nothing sent");
+    assert_eq!(prompts(&rig.harness).len(), 2, "one wake, one brief");
+}
+
 /// S2: a session turning to wait for input wakes the project once; the blocker reaches the
 /// owner's app once, without the record block, and is recorded as one open blocker.
 #[tokio::test]
