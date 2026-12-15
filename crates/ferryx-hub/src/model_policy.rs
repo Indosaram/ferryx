@@ -44,6 +44,8 @@ const PROBE_ID: &str = "ferryx-model-probe";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long [`default_model`] reuses one probe answer.
 const DEFAULT_MODEL_TTL: Duration = Duration::from_secs(600);
+/// When [`default_model`] last probed, and what it found.
+type CachedModel = Option<(Instant, Option<String>)>;
 
 /// The retired model keys `env` still holds, in key order.
 pub fn retired_keys_in(env: &BTreeMap<String, String>) -> Vec<String> {
@@ -198,7 +200,7 @@ pub async fn recorded(pool: &SqlitePool) -> sqlx::Result<Option<ModelProbe>> {
 /// mhc's default model (`provider/model`), probed at most once per [`DEFAULT_MODEL_TTL`].
 /// `None` when mhc could not be asked; the failure is logged.
 pub async fn default_model() -> Option<String> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, Option<String>)>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<CachedModel>> = OnceLock::new();
     let cache = CACHE.get_or_init(Mutex::default);
     let lock = || cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((at, model)) = lock().as_ref() {
