@@ -80,7 +80,11 @@ impl DaytonaProvider {
             .user_agent(concat!("ferryx-cloud-host/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_default();
-        Self { client, token, snapshot: None }
+        Self {
+            client,
+            token,
+            snapshot: None,
+        }
     }
 
     /// Key from `DAYTONA_API_KEY`, snapshot from `DAYTONA_SNAPSHOT`: the CLI keeps its own

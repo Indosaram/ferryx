@@ -2121,10 +2121,15 @@ mod tests {
                 && changes[0].kind == "update"
         ));
         let wire = match &events[1] {
-            ProviderEvent::Part(PartDraft { payload, .. }) => serde_json::to_string(payload).unwrap(),
+            ProviderEvent::Part(PartDraft { payload, .. }) => {
+                serde_json::to_string(payload).unwrap()
+            }
             _ => unreachable!(),
         };
-        assert!(!wire.contains("\"diff\""), "an edit carries no diff text: {wire}");
+        assert!(
+            !wire.contains("\"diff\""),
+            "an edit carries no diff text: {wire}"
+        );
 
         let events = message_parts(
             &json!({"type": "user", "message": {"role": "user", "content": [

@@ -16,12 +16,12 @@
 use serde_json::Value;
 
 use super::history_parse::{
-    reference_bounded_tool_input, reference_native_model,
-    reference_timestamp, reference_tool_input, reference_tool_summary, reference_usage_from_object,
-    ReferenceTurnLog,
+    reference_bounded_tool_input, reference_native_model, reference_timestamp,
+    reference_tool_input, reference_tool_summary, reference_usage_from_object, ReferenceTurnLog,
 };
 use super::types::{
-    ReferenceHistoryParser, ReferenceNativeHistoryKind, ReferencePart, ReferenceTurn, ReferenceTurnRole,
+    ReferenceHistoryParser, ReferenceNativeHistoryKind, ReferencePart, ReferenceTurn,
+    ReferenceTurnRole,
 };
 
 /// The lane's parser: cline-transcript only; any other kind is refused.
@@ -60,7 +60,8 @@ pub fn cline_line_opens_turn(line: &str) -> bool {
     line.contains("\"user\"")
         && serde_json::from_str::<Value>(line).is_ok_and(|message| {
             message.get("role").and_then(Value::as_str) == Some("user")
-                && blocks(&message).any(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                && blocks(&message)
+                    .any(|block| block.get("type").and_then(Value::as_str) == Some("text"))
         })
 }
 
@@ -73,7 +74,10 @@ pub fn parse_cline_messages(text: &str) -> Vec<ReferenceTurn> {
         };
         let at = reference_timestamp(message.get("ts"), 1.0);
         let at = at.as_deref();
-        let is_error = message.get("id").and_then(Value::as_str).is_some_and(|id| id.starts_with("error_"));
+        let is_error = message
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.starts_with("error_"));
         match message.get("role").and_then(Value::as_str) {
             Some("user") => {
                 let prompt: Vec<String> = blocks(&message)
@@ -86,10 +90,16 @@ pub fn parse_cline_messages(text: &str) -> Vec<ReferenceTurn> {
                     log.user(
                         at.map(str::to_string),
                         None,
-                        vec![ReferencePart::Text { text: prompt.join("\n"), phase: None , id: None}],
+                        vec![ReferencePart::Text {
+                            text: prompt.join("\n"),
+                            phase: None,
+                            id: None,
+                        }],
                     );
                 }
-                for block in blocks(&message).filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_result")) {
+                for block in blocks(&message).filter(|block| {
+                    block.get("type").and_then(Value::as_str) == Some("tool_result")
+                }) {
                     let Some(key) = block.get("tool_use_id").and_then(Value::as_str) else {
                         continue;
                     };
@@ -107,20 +117,42 @@ pub fn parse_cline_messages(text: &str) -> Vec<ReferenceTurn> {
                 for block in blocks(&message) {
                     match block.get("type").and_then(Value::as_str) {
                         Some("thinking") => {
-                            if let Some(text) = block.get("thinking").and_then(Value::as_str).filter(|text| !text.is_empty()) {
-                                log.part(at, ReferencePart::Thinking { text: text.to_string() , id: None});
+                            if let Some(text) = block
+                                .get("thinking")
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.is_empty())
+                            {
+                                log.part(
+                                    at,
+                                    ReferencePart::Thinking {
+                                        text: text.to_string(),
+                                        id: None,
+                                    },
+                                );
                             }
                         }
                         Some("text") => {
-                            let Some(text) = block.get("text").and_then(Value::as_str).filter(|text| !text.is_empty()) else {
+                            let Some(text) = block
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.is_empty())
+                            else {
                                 continue;
                             };
                             log.part(
                                 at,
                                 if is_error {
-                                    ReferencePart::Notice { text: text.to_string(), source: Some("error".to_string()) , id: None}
+                                    ReferencePart::Notice {
+                                        text: text.to_string(),
+                                        source: Some("error".to_string()),
+                                        id: None,
+                                    }
                                 } else {
-                                    ReferencePart::Text { text: text.to_string(), phase: None , id: None}
+                                    ReferencePart::Text {
+                                        text: text.to_string(),
+                                        phase: None,
+                                        id: None,
+                                    }
                                 },
                             );
                         }
@@ -136,7 +168,11 @@ pub fn parse_cline_messages(text: &str) -> Vec<ReferenceTurn> {
                                 key,
                                 name,
                                 reference_tool_summary(input),
-                                reference_bounded_tool_input(name, &payload, reference_tool_input(input)),
+                                reference_bounded_tool_input(
+                                    name,
+                                    &payload,
+                                    reference_tool_input(input),
+                                ),
                             );
                             if let Some(raw) = block.get("status").and_then(Value::as_str) {
                                 log.tool_status(key, raw);
@@ -159,7 +195,11 @@ pub fn parse_cline_messages(text: &str) -> Vec<ReferenceTurn> {
 }
 
 fn blocks(message: &Value) -> impl Iterator<Item = &Value> {
-    message.get("content").and_then(Value::as_array).into_iter().flatten()
+    message
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
 }
 
 /// The prompt inside Cline's `<user_input mode="…">` envelope, or the text as written.
@@ -167,7 +207,10 @@ fn user_input(text: &str) -> String {
     let trimmed = text.trim();
     match trimmed.strip_prefix("<user_input") {
         Some(rest) => match rest.split_once('>') {
-            Some((_, body)) => body.strip_suffix("</user_input>").unwrap_or(body).to_string(),
+            Some((_, body)) => body
+                .strip_suffix("</user_input>")
+                .unwrap_or(body)
+                .to_string(),
             None => trimmed.to_string(),
         },
         None => trimmed.to_string(),
@@ -180,8 +223,12 @@ fn tool_result(content: Option<&Value>) -> (String, bool, bool) {
     match content {
         Some(Value::String(text)) => (text.clone(), false, false),
         Some(Value::Array(entries)) => {
-            let recorded = entries.iter().any(|entry| entry.get("success").and_then(Value::as_bool).is_some());
-            let failed = entries.iter().any(|entry| entry.get("success").and_then(Value::as_bool) == Some(false));
+            let recorded = entries
+                .iter()
+                .any(|entry| entry.get("success").and_then(Value::as_bool).is_some());
+            let failed = entries
+                .iter()
+                .any(|entry| entry.get("success").and_then(Value::as_bool) == Some(false));
             let output = entries
                 .iter()
                 .filter_map(|entry| entry.get("result").and_then(Value::as_str))
@@ -202,7 +249,8 @@ mod tests {
     const DOCUMENT: &str = include_str!("fixtures/cline/history/1792653340197_ys4yu.messages.json");
 
     fn turns() -> Vec<ReferenceTurn> {
-        let projection = cline_messages_projection(DOCUMENT).expect("the document is Cline's shape");
+        let projection =
+            cline_messages_projection(DOCUMENT).expect("the document is Cline's shape");
         parse_reference_cline_history(ReferenceNativeHistoryKind::Cline, &projection)
             .expect("cline reads its own store")
     }
@@ -214,12 +262,23 @@ mod tests {
         assert_eq!(turns[0].role, ReferenceTurnRole::User);
         assert_eq!(
             turns[0].parts,
-            [ReferencePart::Text { text: "run the shell command: touch probe.txt".into(), phase: None , id: None}]
+            [ReferencePart::Text {
+                text: "run the shell command: touch probe.txt".into(),
+                phase: None,
+                id: None
+            }]
         );
-        assert_eq!(turns[0].started_at.as_deref(), Some("2026-10-22T07:16:01.395Z"));
+        assert_eq!(
+            turns[0].started_at.as_deref(),
+            Some("2026-10-22T07:16:01.395Z")
+        );
         assert_eq!(
             turns[1].parts,
-            [ReferencePart::Notice { text: "model not found".into(), source: Some("error".into()) , id: None}]
+            [ReferencePart::Notice {
+                text: "model not found".into(),
+                source: Some("error".into()),
+                id: None
+            }]
         );
         let answer = &turns[3];
         assert_eq!(answer.role, ReferenceTurnRole::Assistant);
@@ -227,9 +286,12 @@ mod tests {
             .parts
             .iter()
             .filter_map(|part| match part {
-                ReferencePart::Tool { name, summary, output, .. } => {
-                    Some((name.as_str(), summary.as_str(), output.as_str()))
-                }
+                ReferencePart::Tool {
+                    name,
+                    summary,
+                    output,
+                    ..
+                } => Some((name.as_str(), summary.as_str(), output.as_str())),
                 _ => None,
             })
             .collect();
@@ -237,32 +299,54 @@ mod tests {
             tools,
             [
                 ("run_commands", "", ""),
-                ("run_commands", "", "-rw-r--r--@ 1 dev  wheel  0 Oct 22 16:17 probe.txt\n"),
+                (
+                    "run_commands",
+                    "",
+                    "-rw-r--r--@ 1 dev  wheel  0 Oct 22 16:17 probe.txt\n"
+                ),
             ]
         );
-        assert!(matches!(answer.parts.first(), Some(ReferencePart::Thinking { .. })));
+        assert!(matches!(
+            answer.parts.first(),
+            Some(ReferencePart::Thinking { .. })
+        ));
         assert!(matches!(
             answer.parts.last(),
             Some(ReferencePart::Text { text, .. }) if text.starts_with("Done! I ran `touch probe.txt`")
         ));
         assert_eq!(
             turns.last().map(|turn| turn.parts.last().cloned()),
-            Some(Some(ReferencePart::Text { text: "OK".into(), phase: None , id: None}))
+            Some(Some(ReferencePart::Text {
+                text: "OK".into(),
+                phase: None,
+                id: None
+            }))
         );
     }
 
     #[test]
     fn cline_turns_open_on_prompts_not_tool_results() {
         let projection = cline_messages_projection(DOCUMENT).expect("readable");
-        assert_eq!(projection.lines().filter(|line| cline_line_opens_turn(line)).count(), 6);
-        assert_eq!(cline_messages_projection("{\"messages\": [").as_deref(), None);
+        assert_eq!(
+            projection
+                .lines()
+                .filter(|line| cline_line_opens_turn(line))
+                .count(),
+            6
+        );
+        assert_eq!(
+            cline_messages_projection("{\"messages\": [").as_deref(),
+            None
+        );
         assert_eq!(cline_messages_projection("{}").as_deref(), None);
     }
 
     #[test]
     fn cline_parser_refuses_another_family() {
         assert!(parse_reference_cline_history(ReferenceNativeHistoryKind::Cursor, "").is_err());
-        assert!(parse_reference_cline_history(ReferenceNativeHistoryKind::Unavailable, "").is_err());
+        assert!(
+            parse_reference_cline_history(ReferenceNativeHistoryKind::Unavailable, "").is_err()
+        );
     }
 
     #[test]
@@ -277,10 +361,39 @@ mod tests {
         );
         let turns = parse_cline_messages(text);
         assert!(turns[0].meta.is_none());
-        assert_eq!(turns[1].meta.as_ref().unwrap().model.as_deref(), Some("cline-model"));
-        assert_eq!(turns[1].meta.as_ref().unwrap().usage.as_ref().unwrap().output_tokens, Some(5));
-        let ReferencePart::Tool { status, .. } = turns[1].parts.iter().find(|part| matches!(part, ReferencePart::Tool { .. })).unwrap() else { unreachable!() };
-        assert_eq!(*status, Some(crate::remote::reference_chat::types::ReferenceToolStatus::Failed));
-        assert!(!turns[1].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })), "diff parts are retired");
+        assert_eq!(
+            turns[1].meta.as_ref().unwrap().model.as_deref(),
+            Some("cline-model")
+        );
+        assert_eq!(
+            turns[1]
+                .meta
+                .as_ref()
+                .unwrap()
+                .usage
+                .as_ref()
+                .unwrap()
+                .output_tokens,
+            Some(5)
+        );
+        let ReferencePart::Tool { status, .. } = turns[1]
+            .parts
+            .iter()
+            .find(|part| matches!(part, ReferencePart::Tool { .. }))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            *status,
+            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Failed)
+        );
+        assert!(
+            !turns[1]
+                .parts
+                .iter()
+                .any(|part| matches!(part, ReferencePart::Diff { .. })),
+            "diff parts are retired"
+        );
     }
 }

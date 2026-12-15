@@ -1,8 +1,8 @@
 use super::workspace_service::DaemonWorkspaceService;
 use crate::remote::machine_protocol::{
     drop_retired_shared_panes, validate_shared_agent_type, validate_shared_file_rel_path,
-    validate_shared_pane_kind,
-    validate_shared_provider_session, SharedLayout, SharedPane, SharedTab,
+    validate_shared_pane_kind, validate_shared_provider_session, SharedLayout, SharedPane,
+    SharedTab,
 };
 #[path = "predecessor_retire.rs"]
 pub(crate) mod predecessor_retire;

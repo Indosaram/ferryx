@@ -1877,7 +1877,10 @@ mod dead_predecessor_listing_tests {
     }
 
     fn fixture() -> (tempfile::TempDir, crate::daemon::server::DaemonServer) {
-        let dir = tempfile::Builder::new().prefix("fxdp").tempdir_in("/tmp").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("fxdp")
+            .tempdir_in("/tmp")
+            .unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let daemon = crate::daemon::server::DaemonServer::new_with_paths(
             Some(dir.path().join("config")),
@@ -1889,7 +1892,10 @@ mod dead_predecessor_listing_tests {
     #[tokio::test]
     async fn a_dead_predecessor_that_routes_nothing_is_dropped_by_the_first_listing() {
         let (dir, daemon) = fixture();
-        let peer = Arc::new(LegacyPeer::new(dead_predecessor_socket(dir.path()), Vec::new()));
+        let peer = Arc::new(LegacyPeer::new(
+            dead_predecessor_socket(dir.path()),
+            Vec::new(),
+        ));
         daemon.session_router.add_legacy_peer(Arc::clone(&peer));
 
         daemon.session_router.list_sessions().await;

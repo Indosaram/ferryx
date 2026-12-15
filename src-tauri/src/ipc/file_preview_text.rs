@@ -78,7 +78,12 @@ fn decode_utf16(bytes: &[u8], convert: fn([u8; 2]) -> u16) -> Option<String> {
     if !bytes.len().is_multiple_of(2) {
         return None;
     }
-    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| convert(*pair)).collect();
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| convert(*pair))
+        .collect();
     String::from_utf16(&units).ok()
 }
 

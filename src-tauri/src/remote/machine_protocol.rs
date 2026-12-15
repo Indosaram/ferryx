@@ -50,7 +50,10 @@ pub fn validate_create_startup(value: &serde_json::Value) -> Result<(), &'static
         let Some(provider) = obj.get("providerSession").and_then(|item| item.as_object()) else {
             return Err("INVALID_REQUEST");
         };
-        if provider.keys().any(|key| !matches!(key.as_str(), "key" | "id")) {
+        if provider
+            .keys()
+            .any(|key| !matches!(key.as_str(), "key" | "id"))
+        {
             return Err("INVALID_REQUEST");
         }
     }
@@ -679,7 +682,14 @@ const MAX_SHARED_WORKTREE_KEY_BYTES: usize = 4 + 128;
 /// Longest workspace-relative path a `file` leaf may carry.
 const MAX_SHARED_FILE_REL_PATH_BYTES: usize = 512;
 /// Leaf kinds the shared document may name.
-const SHARED_PANE_KINDS: [&str; 6] = ["terminal", "browser", "file", "changes", "dag", "remoteDesktop"];
+const SHARED_PANE_KINDS: [&str; 6] = [
+    "terminal",
+    "browser",
+    "file",
+    "changes",
+    "dag",
+    "remoteDesktop",
+];
 /// The retired desktop Changes pane. An older publisher still names it as a leaf `paneKind` or a
 /// tab `kind`, so it stays readable, but [`drop_retired_shared_panes`] removes it before storing.
 const RETIRED_CHANGES_KIND: &str = "changes";
@@ -761,7 +771,10 @@ pub fn validate_shared_pane_kind(kind: &str) -> bool {
 pub fn drop_retired_shared_panes(tabs: Vec<SharedTab>) -> Vec<SharedTab> {
     fn without_retired(pane: SharedPane) -> Option<SharedPane> {
         match pane {
-            SharedPane::Leaf { pane_kind: Some(kind), .. } if kind == RETIRED_CHANGES_KIND => None,
+            SharedPane::Leaf {
+                pane_kind: Some(kind),
+                ..
+            } if kind == RETIRED_CHANGES_KIND => None,
             SharedPane::Split {
                 direction,
                 ratio,
@@ -840,7 +853,11 @@ pub struct SharedTab {
 /// A leaf's metadata is additive and optional: a legacy `layoutSyncV1` client publishes only
 /// `leafId` and `backendSessionId`, and a terminal leaf keeps publishing exactly those.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum SharedPane {
     Leaf {
         leaf_id: String,
@@ -975,7 +992,11 @@ pub fn wire_schema_tokens() -> Vec<String> {
     let mut tokens: Vec<String> = crate::daemon::protocol::TEAM_MACHINE_CAPABILITIES
         .iter()
         .map(|capability| format!("capability:{capability}"))
-        .chain(WIRE_SCHEMA_FIELD_TOKENS.iter().map(|field| format!("field:{field}")))
+        .chain(
+            WIRE_SCHEMA_FIELD_TOKENS
+                .iter()
+                .map(|field| format!("field:{field}")),
+        )
         .collect();
     tokens.sort_unstable();
     tokens.dedup();
@@ -1174,7 +1195,11 @@ fn decode_query_component(value: &str) -> Option<String> {
 
 /// The canonical deep link of one session ref: `/?panel=<panel>&session=<encoded ref>`.
 pub fn deep_link(panel: DeepLinkPanel, session_ref: &str) -> String {
-    format!("/?panel={}&session={}", panel.as_str(), encode_query_component(session_ref))
+    format!(
+        "/?panel={}&session={}",
+        panel.as_str(),
+        encode_query_component(session_ref)
+    )
 }
 
 /// The deep link a decision or inbox ask opens.
@@ -1195,7 +1220,9 @@ pub fn parse_deep_link(link: &str) -> Option<(DeepLinkPanel, String)> {
     for pair in query.split('&') {
         match pair.split_once('=')? {
             ("panel", value) if panel.is_none() => panel = Some(DeepLinkPanel::parse(value)?),
-            ("session", value) if session.is_none() => session = Some(decode_query_component(value)?),
+            ("session", value) if session.is_none() => {
+                session = Some(decode_query_component(value)?)
+            }
             _ => return None,
         }
     }

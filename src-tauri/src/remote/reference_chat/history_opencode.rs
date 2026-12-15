@@ -16,12 +16,12 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use super::history_parse::{
-    reference_bounded_tool_input, reference_native_model,
-    reference_timestamp, reference_tool_input, reference_tool_summary, reference_usage_from_object,
-    ReferenceTurnLog,
+    reference_bounded_tool_input, reference_native_model, reference_timestamp,
+    reference_tool_input, reference_tool_summary, reference_usage_from_object, ReferenceTurnLog,
 };
 use super::types::{
-    ReferenceHistoryParser, ReferenceNativeHistoryKind, ReferencePart, ReferenceTurn, ReferenceTurnRole,
+    ReferenceHistoryParser, ReferenceNativeHistoryKind, ReferencePart, ReferenceTurn,
+    ReferenceTurnRole,
 };
 
 /// The lane's parser: opencode-transcript only; any other kind is refused.
@@ -45,7 +45,9 @@ const _: ReferenceHistoryParser = parse_reference_opencode_history;
 pub fn opencode_store_has_session(db: &Path, session_id: &str) -> Result<bool, String> {
     let connection = open_read_only(db)?;
     connection
-        .query_row("SELECT 1 FROM session WHERE id = ?1", [session_id], |_| Ok(()))
+        .query_row("SELECT 1 FROM session WHERE id = ?1", [session_id], |_| {
+            Ok(())
+        })
         .map(|()| true)
         .or_else(|error| match error {
             rusqlite::Error::QueryReturnedNoRows => Ok(false),
@@ -61,14 +63,22 @@ pub fn opencode_store_projection(db: &Path, session_id: &str) -> Result<String, 
         .prepare("SELECT id, time_created, data FROM message WHERE session_id = ?1 ORDER BY time_created, id")
         .map_err(|error| error.to_string())?;
     let messages = message_rows
-        .query_map([session_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)))
+        .query_map([session_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
         .map_err(|error| error.to_string())?;
     let mut part_rows = connection
         .prepare("SELECT message_id, data FROM part WHERE session_id = ?1 ORDER BY message_id, id")
         .map_err(|error| error.to_string())?;
     let parts = part_rows
-        .query_map([session_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .query_map([session_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
         .map_err(|error| error.to_string())?;
     Ok(opencode_projection(&messages, &parts))
@@ -88,7 +98,10 @@ fn open_read_only(db: &Path) -> Result<rusqlite::Connection, String> {
 
 /// Rows (`(id, time_created, data)` messages in order; `(message_id, data)` parts in order) as
 /// one JSON line per message. A row whose `data` is not JSON is skipped.
-pub fn opencode_projection(messages: &[(String, i64, String)], parts: &[(String, String)]) -> String {
+pub fn opencode_projection(
+    messages: &[(String, i64, String)],
+    parts: &[(String, String)],
+) -> String {
     let mut projection = String::new();
     for (id, time_created, data) in messages {
         let Ok(info) = serde_json::from_str::<Value>(data) else {
@@ -111,7 +124,8 @@ pub fn opencode_line_opens_turn(line: &str) -> bool {
     line.contains("\"user\"")
         && serde_json::from_str::<Value>(line).is_ok_and(|message| {
             message.pointer("/info/role").and_then(Value::as_str) == Some("user")
-                && parts(&message).any(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+                && parts(&message)
+                    .any(|part| part.get("type").and_then(Value::as_str) == Some("text"))
         })
 }
 
@@ -135,7 +149,11 @@ pub fn parse_opencode_projection(text: &str) -> Vec<ReferenceTurn> {
                     log.user(
                         at.map(str::to_string),
                         None,
-                        vec![ReferencePart::Text { text: prompt.join("\n"), phase: None , id: None}],
+                        vec![ReferencePart::Text {
+                            text: prompt.join("\n"),
+                            phase: None,
+                            id: None,
+                        }],
                     );
                 }
             }
@@ -143,8 +161,19 @@ pub fn parse_opencode_projection(text: &str) -> Vec<ReferenceTurn> {
                 for part in parts(&message) {
                     match part.get("type").and_then(Value::as_str) {
                         Some("text") => {
-                            if let Some(text) = part.get("text").and_then(Value::as_str).filter(|text| !text.is_empty()) {
-                                log.part(at, ReferencePart::Text { text: text.to_string(), phase: None , id: None});
+                            if let Some(text) = part
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.is_empty())
+                            {
+                                log.part(
+                                    at,
+                                    ReferencePart::Text {
+                                        text: text.to_string(),
+                                        phase: None,
+                                        id: None,
+                                    },
+                                );
                             }
                         }
                         Some("tool") => {
@@ -154,15 +183,29 @@ pub fn parse_opencode_projection(text: &str) -> Vec<ReferenceTurn> {
                             let key = part.get("callID").and_then(Value::as_str).unwrap_or("");
                             let input = part.pointer("/state/input");
                             let payload = input.cloned().unwrap_or(Value::Null);
-                            let rendered = reference_bounded_tool_input(name, &payload, reference_tool_input(input));
+                            let rendered = reference_bounded_tool_input(
+                                name,
+                                &payload,
+                                reference_tool_input(input),
+                            );
                             log.tool(at, key, name, reference_tool_summary(input), rendered);
-                            let failed = part.pointer("/state/status").and_then(Value::as_str).is_some_and(|status| {
-                                matches!(status.to_ascii_lowercase().as_str(), "error" | "failed" | "failure" | "errored")
-                            });
-                            if let Some(output) = part.pointer("/state/output").and_then(Value::as_str) {
+                            let failed = part
+                                .pointer("/state/status")
+                                .and_then(Value::as_str)
+                                .is_some_and(|status| {
+                                    matches!(
+                                        status.to_ascii_lowercase().as_str(),
+                                        "error" | "failed" | "failure" | "errored"
+                                    )
+                                });
+                            if let Some(output) =
+                                part.pointer("/state/output").and_then(Value::as_str)
+                            {
                                 log.tool_output(at, key, output.to_string(), failed);
                             }
-                            if let Some(status) = part.pointer("/state/status").and_then(Value::as_str) {
+                            if let Some(status) =
+                                part.pointer("/state/status").and_then(Value::as_str)
+                            {
                                 log.tool_status(key, status);
                             }
                         }
@@ -173,7 +216,9 @@ pub fn parse_opencode_projection(text: &str) -> Vec<ReferenceTurn> {
                     ReferenceTurnRole::Assistant,
                     ReferenceNativeHistoryKind::Opencode,
                     reference_native_model(message.pointer("/info/modelID")),
-                    message.pointer("/info/tokens").and_then(reference_usage_from_object),
+                    message
+                        .pointer("/info/tokens")
+                        .and_then(reference_usage_from_object),
                 );
             }
             _ => {}
@@ -183,7 +228,11 @@ pub fn parse_opencode_projection(text: &str) -> Vec<ReferenceTurn> {
 }
 
 fn parts(message: &Value) -> impl Iterator<Item = &Value> {
-    message.get("parts").and_then(Value::as_array).into_iter().flatten()
+    message
+        .get("parts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
 }
 
 #[cfg(test)]
@@ -211,7 +260,10 @@ mod tests {
                     row["time_created"].as_i64().expect("time"),
                     data,
                 )),
-                Some("part") => parts.push((row["message_id"].as_str().expect("message id").to_string(), data)),
+                Some("part") => parts.push((
+                    row["message_id"].as_str().expect("message id").to_string(),
+                    data,
+                )),
                 other => panic!("unexpected table {other:?}"),
             }
         }
@@ -228,25 +280,53 @@ mod tests {
         .expect("opencode reads its own store");
         assert_eq!(turns.len(), 4);
         assert_eq!(turns[0].role, ReferenceTurnRole::User);
-        assert_eq!(turns[0].parts, [ReferencePart::Text { text: "run ls".into(), phase: None , id: None}]);
-        assert_eq!(turns[0].started_at.as_deref(), Some("2026-10-22T07:16:05.533Z"));
-        let ReferencePart::Tool { name, input, output, .. } = &turns[1].parts[0] else {
+        assert_eq!(
+            turns[0].parts,
+            [ReferencePart::Text {
+                text: "run ls".into(),
+                phase: None,
+                id: None
+            }]
+        );
+        assert_eq!(
+            turns[0].started_at.as_deref(),
+            Some("2026-10-22T07:16:05.533Z")
+        );
+        let ReferencePart::Tool {
+            name,
+            input,
+            output,
+            ..
+        } = &turns[1].parts[0]
+        else {
             panic!("the call comes first: {:?}", turns[1].parts);
         };
         assert_eq!(name, "bash");
         assert!(input.contains("\"command\": \"ls\""), "{input}");
         assert_eq!(output, "README.md\n");
-        assert_eq!(turns[1].parts[1], ReferencePart::Text { text: "README.md".into(), phase: None , id: None});
+        assert_eq!(
+            turns[1].parts[1],
+            ReferencePart::Text {
+                text: "README.md".into(),
+                phase: None,
+                id: None
+            }
+        );
         assert_eq!(
             turns[3].parts.last(),
-            Some(&ReferencePart::Text { text: "Created `created.txt`.".into(), phase: None , id: None})
+            Some(&ReferencePart::Text {
+                text: "Created `created.txt`.".into(),
+                phase: None,
+                id: None
+            })
         );
     }
 
     #[test]
     fn opencode_store_is_read_read_only_from_sqlite_rows() {
         let (messages, parts) = rows();
-        let dir = std::env::temp_dir().join(format!("ferryx-opencode-history-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("ferryx-opencode-history-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("a temp dir");
         let db = dir.join("opencode.db");
         {
@@ -258,7 +338,9 @@ mod tests {
                      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT);",
                 )
                 .expect("the measured schema subset");
-            connection.execute("INSERT INTO session (id) VALUES (?1)", [SESSION]).expect("session");
+            connection
+                .execute("INSERT INTO session (id) VALUES (?1)", [SESSION])
+                .expect("session");
             for (id, time, data) in &messages {
                 connection
                     .execute(
@@ -297,13 +379,21 @@ mod tests {
     fn opencode_turns_open_on_user_text_only() {
         let (messages, parts) = rows();
         let projection = opencode_projection(&messages, &parts);
-        assert_eq!(projection.lines().filter(|line| opencode_line_opens_turn(line)).count(), 2);
+        assert_eq!(
+            projection
+                .lines()
+                .filter(|line| opencode_line_opens_turn(line))
+                .count(),
+            2
+        );
     }
 
     #[test]
     fn opencode_parser_refuses_another_family() {
         assert!(parse_reference_opencode_history(ReferenceNativeHistoryKind::Cline, "").is_err());
-        assert!(parse_reference_opencode_history(ReferenceNativeHistoryKind::Unavailable, "").is_err());
+        assert!(
+            parse_reference_opencode_history(ReferenceNativeHistoryKind::Unavailable, "").is_err()
+        );
     }
 
     #[test]
@@ -319,16 +409,37 @@ mod tests {
         assert_eq!(usage.output_tokens, Some(27 + 4));
         assert_eq!(usage.cache_read_tokens, Some(1536 + 17408));
         assert_eq!(usage.cache_write_tokens, Some(0));
-        assert_eq!(turns[1].meta.as_ref().unwrap().model.as_deref(), Some("big-pickle"));
-        let ReferencePart::Tool { status, .. } = &turns[1].parts[0] else { panic!("{:?}", turns[1].parts) };
-        assert_eq!(*status, Some(crate::remote::reference_chat::types::ReferenceToolStatus::Completed));
+        assert_eq!(
+            turns[1].meta.as_ref().unwrap().model.as_deref(),
+            Some("big-pickle")
+        );
+        let ReferencePart::Tool { status, .. } = &turns[1].parts[0] else {
+            panic!("{:?}", turns[1].parts)
+        };
+        assert_eq!(
+            *status,
+            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Completed)
+        );
         let inline = r#"{"time_created":1,"info":{"role":"assistant","modelID":"m"},"parts":[{"type":"tool","tool":"edit","callID":"e1","state":{"status":"error","input":{"old_string":"a","new_string":"b"}}}]}"#;
-        let turns = parse_reference_opencode_history(ReferenceNativeHistoryKind::Opencode, inline).unwrap();
-        let ReferencePart::Tool { status, .. } = &turns[0].parts[0] else { panic!("{:?}", turns[0].parts) };
-        assert_eq!(*status, Some(crate::remote::reference_chat::types::ReferenceToolStatus::Failed));
-        assert!(!turns[0].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })), "diff parts are retired");
+        let turns =
+            parse_reference_opencode_history(ReferenceNativeHistoryKind::Opencode, inline).unwrap();
+        let ReferencePart::Tool { status, .. } = &turns[0].parts[0] else {
+            panic!("{:?}", turns[0].parts)
+        };
+        assert_eq!(
+            *status,
+            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Failed)
+        );
+        assert!(
+            !turns[0]
+                .parts
+                .iter()
+                .any(|part| matches!(part, ReferencePart::Diff { .. })),
+            "diff parts are retired"
+        );
         let prose = r#"{"time_created":1,"info":{"role":"user"},"parts":[{"type":"text","text":"usage input 9 status failed"}]}"#;
-        let turns = parse_reference_opencode_history(ReferenceNativeHistoryKind::Opencode, prose).unwrap();
+        let turns =
+            parse_reference_opencode_history(ReferenceNativeHistoryKind::Opencode, prose).unwrap();
         assert!(turns[0].meta.is_none());
     }
 }

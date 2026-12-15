@@ -2185,8 +2185,12 @@ mod tests {
                     && changes[0].kind == "add"
                     && *status == ToolCallStatus::Completed
         ));
-        let ProviderEvent::Part(PartDraft { payload, .. }) = &events[0] else { unreachable!() };
-        assert!(!serde_json::to_string(payload).unwrap().contains("+fn a(){}"));
+        let ProviderEvent::Part(PartDraft { payload, .. }) = &events[0] else {
+            unreachable!()
+        };
+        assert!(!serde_json::to_string(payload)
+            .unwrap()
+            .contains("+fn a(){}"));
     }
 
     #[test]

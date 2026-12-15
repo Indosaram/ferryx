@@ -4013,16 +4013,25 @@ mod tests {
             r#"{"type":"turnSources","worktreePath":"/repo/wt"}"#,
         ] {
             let request: DaemonRequest = serde_json::from_str(line).unwrap();
-            assert!(matches!(request, DaemonRequest::TurnSources { .. }), "{line}");
+            assert!(
+                matches!(request, DaemonRequest::TurnSources { .. }),
+                "{line}"
+            );
         }
         // An older daemon's reply still carries recorded sources; it decodes without a schema.
         let reply: DaemonResponse = serde_json::from_str(
             r#"{"type":"turnSourcesOk","sources":[{"label":"Terminal","availability":{"state":"unavailable","reason":"NO_TURN_BOUNDARY_SIGNAL"}}]}"#,
         )
         .unwrap();
-        assert!(matches!(reply, DaemonResponse::TurnSourcesOk { ref sources } if sources.len() == 1), "{reply:?}");
+        assert!(
+            matches!(reply, DaemonResponse::TurnSourcesOk { ref sources } if sources.len() == 1),
+            "{reply:?}"
+        );
         assert_eq!(
-            serde_json::to_value(DaemonResponse::TurnSourcesOk { sources: Vec::new() }).unwrap(),
+            serde_json::to_value(DaemonResponse::TurnSourcesOk {
+                sources: Vec::new()
+            })
+            .unwrap(),
             serde_json::json!({ "type": "turnSourcesOk", "sources": [] })
         );
     }

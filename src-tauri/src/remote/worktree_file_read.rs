@@ -202,7 +202,9 @@ pub fn opened_path(file: &std::fs::File) -> Option<PathBuf> {
         return None;
     }
     let length = buffer.iter().position(|byte| *byte == 0)?;
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buffer[..length])))
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(
+        &buffer[..length],
+    )))
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -239,7 +241,12 @@ pub fn opened_path(file: &std::fs::File) -> Option<PathBuf> {
 
 /// No descriptor-to-path query is wired for this target, so containment cannot be proven and
 /// the read is refused rather than trusted.
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android", windows)))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    windows
+)))]
 pub fn opened_path(_file: &std::fs::File) -> Option<PathBuf> {
     None
 }

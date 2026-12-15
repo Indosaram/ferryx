@@ -10,11 +10,11 @@ pub mod control;
 // supervised restart off unless a live PTY keeper is registered (Phase 2; the keeper itself is
 // Phase 3 and is reachable only through `crash_supervisor::KeeperPresence`).
 pub mod crash_supervisor;
-pub mod pid1_init;
 pub mod dag_service;
 pub mod git_hook_install;
 pub mod git_shim_install;
 pub mod handover;
+pub mod pid1_init;
 // Predecessor-authored handover request that authorizes one HandoverCandidate start (todo 8).
 pub(crate) mod handover_request;
 #[cfg(unix)]

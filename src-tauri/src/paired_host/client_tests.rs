@@ -38,7 +38,12 @@ async fn fixture_identity_capabilities(
     extra: Router,
     wrong: std::sync::Arc<std::sync::atomic::AtomicBool>,
     capabilities: Vec<&'static str>,
-) -> (tempfile::TempDir, PairedHostService, HostView, tokio::task::JoinHandle<()>) {
+) -> (
+    tempfile::TempDir,
+    PairedHostService,
+    HostView,
+    tokio::task::JoinHandle<()>,
+) {
     let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
@@ -824,17 +829,39 @@ fn supervisor_refusal_codes_survive_the_projection() {
         json!({"holderMachineId": "mach-c", "holderLabel": "Laptop C"})
     );
     // INVALID_STATE is no SUPERVISOR_* code: the holder's lane pause and setup refusals carry it.
-    for code in ["REMOTE_HOST_UNMAPPED", "REVISION_CONFLICT", "SUPERVISOR_OWNED", "INVENTORY_INCOMPLETE", "SUPERVISOR_PROJECT_UNKNOWN", "INVALID_STATE"] {
+    for code in [
+        "REMOTE_HOST_UNMAPPED",
+        "REVISION_CONFLICT",
+        "SUPERVISOR_OWNED",
+        "INVENTORY_INCOMPLETE",
+        "SUPERVISOR_PROJECT_UNKNOWN",
+        "INVALID_STATE",
+    ] {
         let projected = project_remote_error(error(code, json!({"secret": "fixture-secret"})));
         assert_eq!(projected.code, code);
         assert!(projected.details.is_empty(), "{code}");
     }
-    assert_eq!(project_remote_error(error("STORAGE", json!({}))).code, "PAIRED_HOST_REMOTE_ERROR");
+    assert_eq!(
+        project_remote_error(error("STORAGE", json!({}))).code,
+        "PAIRED_HOST_REMOTE_ERROR"
+    );
     // A prefix code passes only in the wire shape.
-    assert_eq!(project_remote_error(error("MHC_DOWN", json!({}))).code, "MHC_DOWN");
+    assert_eq!(
+        project_remote_error(error("MHC_DOWN", json!({}))).code,
+        "MHC_DOWN"
+    );
     let long = format!("MEMORY_{}", "X".repeat(64));
-    for code in ["MHC_ bearer fixture-secret", "MEMORY_x", "MHC_\nX", long.as_str()] {
-        assert_eq!(project_remote_error(error(code, json!({}))).code, "PAIRED_HOST_REMOTE_ERROR", "{code:?}");
+    for code in [
+        "MHC_ bearer fixture-secret",
+        "MEMORY_x",
+        "MHC_\nX",
+        long.as_str(),
+    ] {
+        assert_eq!(
+            project_remote_error(error(code, json!({}))).code,
+            "PAIRED_HOST_REMOTE_ERROR",
+            "{code:?}"
+        );
     }
 }
 
@@ -2269,16 +2296,27 @@ async fn an_old_paired_host_without_ack_capability_refuses_unsupported() {
 fn episode_ack_body_is_optional_and_requires_the_episode_capability() {
     let route = Operation::AgentControl {
         op: crate::agent_control::AgentControlOp::Acknowledge {
-            session_id: "s-1".into(), expected_episode: Some("prompt:a".into()),
-        }, fence: None,
-    }.route().unwrap();
+            session_id: "s-1".into(),
+            expected_episode: Some("prompt:a".into()),
+        },
+        fence: None,
+    }
+    .route()
+    .unwrap();
     assert_eq!(route.capability, Some("agentControlEpisodeAckV1"));
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(route.body.as_ref().unwrap()).unwrap(), json!({ "expectedEpisode": "prompt:a" }));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(route.body.as_ref().unwrap()).unwrap(),
+        json!({ "expectedEpisode": "prompt:a" })
+    );
     let legacy = Operation::AgentControl {
         op: crate::agent_control::AgentControlOp::Acknowledge {
-            session_id: "s-1".into(), expected_episode: None,
-        }, fence: None,
-    }.route().unwrap();
+            session_id: "s-1".into(),
+            expected_episode: None,
+        },
+        fence: None,
+    }
+    .route()
+    .unwrap();
     assert!(legacy.body.is_none());
     assert_eq!(legacy.capability, Some("agentControlAckV1"));
 }
@@ -2287,17 +2325,35 @@ fn episode_ack_body_is_optional_and_requires_the_episode_capability() {
 async fn episode_ack_never_posts_to_a_v1_only_peer() {
     let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = hits.clone();
-    let extra = Router::new().route("/host/a/api/v1/agent-control/sessions/s-1/ack", post(move || {
-        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        async { Json(json!({"session": {"sessionId": "s-1", "read": true}})) }
-    }));
-    let (root, service, host, task) = fixture_identity_capabilities(extra,
-        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), vec!["agentControlAckV1"]).await;
-    let error = MachineClient::new().execute(&service, request(&host, Operation::AgentControl {
-        op: crate::agent_control::AgentControlOp::Acknowledge {
-            session_id: "s-1".into(), expected_episode: Some("prompt:a".into()),
-        }, fence: None,
-    })).await.unwrap_err();
+    let extra = Router::new().route(
+        "/host/a/api/v1/agent-control/sessions/s-1/ack",
+        post(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Json(json!({"session": {"sessionId": "s-1", "read": true}})) }
+        }),
+    );
+    let (root, service, host, task) = fixture_identity_capabilities(
+        extra,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        vec!["agentControlAckV1"],
+    )
+    .await;
+    let error = MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::AgentControl {
+                    op: crate::agent_control::AgentControlOp::Acknowledge {
+                        session_id: "s-1".into(),
+                        expected_episode: Some("prompt:a".into()),
+                    },
+                    fence: None,
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
     assert_eq!(error.code, "PAIRED_HOST_CAPABILITY_UNAVAILABLE");
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     cleanup(root, task).await;
@@ -2307,32 +2363,61 @@ async fn episode_ack_never_posts_to_a_v1_only_peer() {
 async fn delayed_paired_http_ack_does_not_read_a_newer_episode() {
     let bus = std::sync::Arc::new(crate::agent_control::events::AgentEventBus::new(8));
     let draft = |state, prompt_id| crate::agent_control::events::ObservationDraft {
-        session_id: "s-1".into(), state,
+        session_id: "s-1".into(),
+        state,
         state_source: crate::agent_control::AgentStateSource::Provider,
         tier: crate::agent_control::AgentTier::Native,
-        prompt_id, kind: None, screen_revision: None, workspace_id: None,
-        outcome: None, lease_expires_at_ms: None, interrupted: false,
+        prompt_id,
+        kind: None,
+        screen_revision: None,
+        workspace_id: None,
+        outcome: None,
+        lease_expires_at_ms: None,
+        interrupted: false,
     };
-    bus.publish(draft(crate::agent_control::AgentControlState::Blocked, Some("a".into())));
+    bus.publish(draft(
+        crate::agent_control::AgentControlState::Blocked,
+        Some("a".into()),
+    ));
     let expected = bus.episode_id("s-1").unwrap();
-    bus.publish(draft(crate::agent_control::AgentControlState::Working, None));
+    bus.publish(draft(
+        crate::agent_control::AgentControlState::Working,
+        None,
+    ));
     bus.publish(draft(crate::agent_control::AgentControlState::Idle, None));
     let peer_bus = bus.clone();
-    let extra = Router::new().route("/host/a/api/v1/agent-control/sessions/s-1/ack", post(move |Json(body): Json<serde_json::Value>| {
-        let peer_bus = peer_bus.clone();
-        async move {
-            peer_bus.acknowledge_episode("s-1", body["expectedEpisode"].as_str());
-            Json(json!({"session": {"sessionId": "s-1", "read": peer_bus.read_state("s-1")}}))
-        }
-    }));
-    let (root, service, host, task) = fixture_identity_capabilities(extra,
+    let extra = Router::new().route(
+        "/host/a/api/v1/agent-control/sessions/s-1/ack",
+        post(move |Json(body): Json<serde_json::Value>| {
+            let peer_bus = peer_bus.clone();
+            async move {
+                peer_bus.acknowledge_episode("s-1", body["expectedEpisode"].as_str());
+                Json(json!({"session": {"sessionId": "s-1", "read": peer_bus.read_state("s-1")}}))
+            }
+        }),
+    );
+    let (root, service, host, task) = fixture_identity_capabilities(
+        extra,
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        vec!["agentControlAckV1", "agentControlEpisodeAckV1"]).await;
-    MachineClient::new().execute(&service, request(&host, Operation::AgentControl {
-        op: crate::agent_control::AgentControlOp::Acknowledge {
-            session_id: "s-1".into(), expected_episode: Some(expected),
-        }, fence: None,
-    })).await.unwrap();
+        vec!["agentControlAckV1", "agentControlEpisodeAckV1"],
+    )
+    .await;
+    MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::AgentControl {
+                    op: crate::agent_control::AgentControlOp::Acknowledge {
+                        session_id: "s-1".into(),
+                        expected_episode: Some(expected),
+                    },
+                    fence: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
     assert!(!bus.read_state("s-1"));
     cleanup(root, task).await;
 }
@@ -2604,7 +2689,8 @@ fn agent_control_codes_survive_remote_error_projection_without_leaking_prose() {
             "details": {}
         }))
         .unwrap();
-        let err2 = map_operation_http_error(reqwest::StatusCode::UNPROCESSABLE_ENTITY, None, None, &bare);
+        let err2 =
+            map_operation_http_error(reqwest::StatusCode::UNPROCESSABLE_ENTITY, None, None, &bare);
         assert_eq!(err2.code, code, "expected bare {code} to survive");
     }
 }
@@ -2615,13 +2701,27 @@ fn agent_control_codes_survive_remote_error_projection_without_leaking_prose() {
 fn supervisor_peer_operations_ride_end_to_end_only_peer_routes() {
     use crate::daemon::protocol::SupervisorReadAction;
     let peer = crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY;
-    let read = Operation::SupervisorRead { request: SupervisorReadAction::Snapshot };
-    let converse = Operation::SupervisorConverse { input: json!({"text": "hi", "mentions": [], "requestId": "r1"}) };
-    let control = Operation::SupervisorControl { action: json!({"action": "setPaused", "laneKey": "l", "paused": true}) };
+    let read = Operation::SupervisorRead {
+        request: SupervisorReadAction::Snapshot,
+    };
+    let converse = Operation::SupervisorConverse {
+        input: json!({"text": "hi", "mentions": [], "requestId": "r1"}),
+    };
+    let control = Operation::SupervisorControl {
+        action: json!({"action": "setPaused", "laneKey": "l", "paused": true}),
+    };
     for (operation, path, body) in [
         (&read, "read", json!({"view": "snapshot"})),
-        (&converse, "converse", json!({"text": "hi", "mentions": [], "requestId": "r1"})),
-        (&control, "control", json!({"action": "setPaused", "laneKey": "l", "paused": true})),
+        (
+            &converse,
+            "converse",
+            json!({"text": "hi", "mentions": [], "requestId": "r1"}),
+        ),
+        (
+            &control,
+            "control",
+            json!({"action": "setPaused", "laneKey": "l", "paused": true}),
+        ),
     ] {
         let route = operation.route().expect("peer route");
         assert_eq!(route.segments, vec!["supervisor", "peer", path]);
@@ -2634,7 +2734,8 @@ fn supervisor_peer_operations_ride_end_to_end_only_peer_routes() {
     assert!(!read.is_mutation() && read.route().unwrap().idempotent);
     assert!(converse.is_mutation() && !converse.route().unwrap().idempotent);
     assert!(control.is_mutation() && !control.route().unwrap().idempotent);
-    let decoded: SupervisorReadAction = serde_json::from_slice(read.route().unwrap().body.as_ref().unwrap()).unwrap();
+    let decoded: SupervisorReadAction =
+        serde_json::from_slice(read.route().unwrap().body.as_ref().unwrap()).unwrap();
     assert_eq!(decoded, SupervisorReadAction::Snapshot);
 }
 
@@ -2653,11 +2754,25 @@ fn every_supervisor_read_view_accepts_a_real_holder_panel() {
         SupervisorReadAction::Fleet,
         SupervisorReadAction::Role,
         SupervisorReadAction::Transcript { cursor: None },
-        SupervisorReadAction::Conversation { project_id: "p".into(), after: None },
+        SupervisorReadAction::Conversation {
+            project_id: "p".into(),
+            after: None,
+        },
     ] {
-        let route = Operation::SupervisorRead { request: request.clone() }.route().unwrap();
-        assert_eq!(route.response_limit, m::SUPERVISOR_READ_JSON_MAX_BYTES, "{request:?}");
-        assert!(route.response_limit >= 8 * MEASURED_PANEL_BYTES, "{request:?}");
+        let route = Operation::SupervisorRead {
+            request: request.clone(),
+        }
+        .route()
+        .unwrap();
+        assert_eq!(
+            route.response_limit,
+            m::SUPERVISOR_READ_JSON_MAX_BYTES,
+            "{request:?}"
+        );
+        assert!(
+            route.response_limit >= 8 * MEASURED_PANEL_BYTES,
+            "{request:?}"
+        );
     }
 }
 
@@ -2684,11 +2799,20 @@ async fn a_peer_operation_without_an_attach_key_is_refused_before_anything_is_se
         vec![crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY],
     )
     .await;
-    let operation = Operation::SupervisorRead { request: crate::daemon::protocol::SupervisorReadAction::Snapshot };
-    let error = MachineClient::new().execute(&service, request(&host, operation)).await.unwrap_err();
+    let operation = Operation::SupervisorRead {
+        request: crate::daemon::protocol::SupervisorReadAction::Snapshot,
+    };
+    let error = MachineClient::new()
+        .execute(&service, request(&host, operation))
+        .await
+        .unwrap_err();
     cleanup(root, task).await;
     assert_eq!(error.code, "REPAIR_REQUIRED");
-    assert_eq!(hits.load(Ordering::SeqCst), 0, "a peer read must not reach the plaintext relay");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "a peer read must not reach the plaintext relay"
+    );
 }
 
 /// A holder events socket for the standby supervisor relay is refused with `REPAIR_REQUIRED`
@@ -2706,12 +2830,24 @@ async fn supervisor_events_without_an_attach_key_open_no_socket() {
             Json(json!({"ticket": "t"}))
         }
     });
-    let (root, service, host, task) =
-        fixture_identity_capabilities(any_route, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), vec![])
-            .await;
+    let (root, service, host, task) = fixture_identity_capabilities(
+        any_route,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        vec![],
+    )
+    .await;
     hits.store(0, Ordering::SeqCst);
-    let opened = MachineClient::new().open_supervisor_events(&service, host.host_id.clone(), host.generation).await;
+    let opened = MachineClient::new()
+        .open_supervisor_events(&service, host.host_id.clone(), host.generation)
+        .await;
     cleanup(root, task).await;
-    assert_eq!(opened.err().map(|error| error.code), Some("REPAIR_REQUIRED".to_owned()));
-    assert_eq!(hits.load(Ordering::SeqCst), 0, "the events socket must not reach the plaintext relay");
+    assert_eq!(
+        opened.err().map(|error| error.code),
+        Some("REPAIR_REQUIRED".to_owned())
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "the events socket must not reach the plaintext relay"
+    );
 }

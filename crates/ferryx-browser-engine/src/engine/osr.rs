@@ -17,9 +17,9 @@
 //!
 //! All state lives on CEF's UI thread, where every callback and command here runs.
 
-use super::{browser_settings, emit, key_of, with_pane, EngineClient, Key, Pane, Surface, TABS};
+use super::{EngineClient, Key, Pane, Surface, TABS, browser_settings, emit, key_of, with_pane};
 use cef::*;
-use ferryx_browser_engine_protocol::osr::{self as wire, BufferLayout, SlotDamage, SLOT_COUNT};
+use ferryx_browser_engine_protocol::osr::{self as wire, BufferLayout, SLOT_COUNT, SlotDamage};
 use ferryx_browser_engine_protocol::{
     ClosedReason, Event, ImeAction, KeyAction, MouseAction, MouseButton, Rect as WireRect,
 };
@@ -51,7 +51,11 @@ const FRAME_RATE: i32 = 60;
 /// The Ozone platform of an off-screen engine: X11 when an X server (XWayland) is there, so
 /// the clipboard and Chromium's own windows (DevTools) work, otherwise headless.
 pub fn ozone_platform() -> &'static str {
-    if std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty()) { "x11" } else { "headless" }
+    if std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty()) {
+        "x11"
+    } else {
+        "headless"
+    }
 }
 
 /// A shared buffer file mapped into this process.
@@ -72,7 +76,10 @@ impl SharedBuffer {
         let name = format!(
             "ferryx-osr-{}-{generation}-{}",
             std::process::id(),
-            nonce.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+            nonce
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
         );
         let path = mapping::buffer_dir().join(name);
         let file = mapping::create_file(&path)?;
@@ -82,7 +89,13 @@ impl SharedBuffer {
             Err(error) => Err(error),
         };
         match map {
-            Ok(map) => Ok(Self { slots: SlotDamage::new(&layout), layout, generation, map, path }),
+            Ok(map) => Ok(Self {
+                slots: SlotDamage::new(&layout),
+                layout,
+                generation,
+                map,
+                path,
+            }),
             Err(error) => {
                 let _ = std::fs::remove_file(&path);
                 Err(error)
@@ -94,7 +107,9 @@ impl SharedBuffer {
         let offset = self.layout.slot_offset(slot)?;
         // SAFETY: the slot lies inside the mapping (`slot_offset` checked the index) and only
         // this thread writes to it while Ferryx does not hold it.
-        Some(unsafe { std::slice::from_raw_parts_mut(self.map.ptr().add(offset), self.layout.slot_len()) })
+        Some(unsafe {
+            std::slice::from_raw_parts_mut(self.map.ptr().add(offset), self.layout.slot_len())
+        })
     }
 }
 
@@ -164,7 +179,10 @@ mod mapping {
             if map == libc::MAP_FAILED {
                 return Err(std::io::Error::last_os_error());
             }
-            Ok(Self { ptr: map.cast(), len })
+            Ok(Self {
+                ptr: map.cast(),
+                len,
+            })
         }
 
         pub fn ptr(&self) -> *mut u8 {
@@ -188,7 +206,8 @@ mod mapping {
     use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
     use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE};
     use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+        CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+        PAGE_READWRITE, UnmapViewOfFile,
     };
 
     /// The per-user temporary directory (`%TEMP%`, under the user's profile).
@@ -241,7 +260,11 @@ mod mapping {
                     CloseHandle(section);
                     return Err(error);
                 }
-                Ok(Self { section, view: view.Value.cast(), _file: file })
+                Ok(Self {
+                    section,
+                    view: view.Value.cast(),
+                    _file: file,
+                })
             }
         }
 
@@ -253,7 +276,9 @@ mod mapping {
             // SAFETY: the view and section are the ones `new` made, released once.
             unsafe {
                 if !self.view.is_null() {
-                    UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.view.cast() });
+                    UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: self.view.cast(),
+                    });
                     self.view = std::ptr::null_mut();
                 }
                 if !self.section.is_null() {
@@ -326,7 +351,13 @@ impl Offscreen {
     }
 
     /// Takes a `PET_VIEW` paint: copies its dirty rows into the page copy.
-    fn paint_view(&mut self, dirty: &[Rect], buffer: *const u8, width: u32, height: u32) -> Vec<WireRect> {
+    fn paint_view(
+        &mut self,
+        dirty: &[Rect],
+        buffer: *const u8,
+        width: u32,
+        height: u32,
+    ) -> Vec<WireRect> {
         let len = width as usize * height as usize * 4;
         // SAFETY: CEF hands a `width` x `height` BGRA buffer valid for this callback.
         let source = unsafe { std::slice::from_raw_parts(buffer, len) };
@@ -334,17 +365,30 @@ impl Offscreen {
             self.view = source.to_vec();
             self.view_width = width;
             self.view_height = height;
-            return vec![WireRect { x: 0, y: 0, width: width as i32, height: height as i32 }];
+            return vec![WireRect {
+                x: 0,
+                y: 0,
+                width: width as i32,
+                height: height as i32,
+            }];
         }
         let rects: Vec<WireRect> = dirty.iter().map(wire_rect).collect();
         let rects = wire::normalize(&rects, width, height);
-        copy_rects(&mut self.view, source, width as usize * 4, width as usize * 4, &rects);
+        copy_rects(
+            &mut self.view,
+            source,
+            width as usize * 4,
+            width as usize * 4,
+            &rects,
+        );
         rects
     }
 
     /// Takes a `PET_POPUP` paint: the popup's own pixels.
     fn paint_popup(&mut self, buffer: *const u8, width: u32, height: u32) -> Vec<WireRect> {
-        let Some(popup) = self.popup.as_mut() else { return Vec::new() };
+        let Some(popup) = self.popup.as_mut() else {
+            return Vec::new();
+        };
         let len = width as usize * height as usize * 4;
         // SAFETY: as in `paint_view`.
         let source = unsafe { std::slice::from_raw_parts(buffer, len) };
@@ -361,17 +405,28 @@ impl Offscreen {
     /// for later when none is free or nothing shows the tab.
     fn present(&mut self, damage: Vec<WireRect>) {
         self.pending.extend(damage);
-        let Some(tab) = self.tab.clone().filter(|_| self.visible && !self.view.is_empty()) else {
+        let Some(tab) = self
+            .tab
+            .clone()
+            .filter(|_| self.visible && !self.view.is_empty())
+        else {
             // Nothing shows it now; what changed is kept (bounded) for when something does.
-            self.pending = wire::normalize(&self.pending, self.view_width.max(1), self.view_height.max(1));
+            self.pending = wire::normalize(
+                &self.pending,
+                self.view_width.max(1),
+                self.view_height.max(1),
+            );
             return;
         };
         let (width, height) = (self.view_width, self.view_height);
-        let replace = self.buffer.as_ref().is_none_or(|buffer| {
-            buffer.layout.width != width || buffer.layout.height != height
-        });
+        let replace = self
+            .buffer
+            .as_ref()
+            .is_none_or(|buffer| buffer.layout.width != width || buffer.layout.height != height);
         if replace {
-            let Some(layout) = BufferLayout::new(width, height, SLOT_COUNT) else { return };
+            let Some(layout) = BufferLayout::new(width, height, SLOT_COUNT) else {
+                return;
+            };
             self.generation = self.generation.wrapping_add(1);
             match SharedBuffer::create(layout, self.generation) {
                 Ok(buffer) => {
@@ -388,13 +443,17 @@ impl Offscreen {
                     self.pending = vec![layout.full_rect()];
                 }
                 Err(error) => {
-                    eprintln!("ferryx-engine: osr {tab}: no shared buffer for {width}x{height}: {error}");
+                    eprintln!(
+                        "ferryx-engine: osr {tab}: no shared buffer for {width}x{height}: {error}"
+                    );
                     self.buffer = None;
                     return;
                 }
             }
         }
-        let Some(buffer) = self.buffer.as_mut() else { return };
+        let Some(buffer) = self.buffer.as_mut() else {
+            return;
+        };
         let Some(slot) = buffer.slots.acquire() else {
             buffer.slots.drop_frame(&self.pending);
             return;
@@ -403,17 +462,30 @@ impl Offscreen {
         let copy = buffer.slots.write(slot, &damage);
         let stride = buffer.layout.stride as usize;
         let popup = self.popup.as_ref().filter(|_| self.popup_shown);
-        let Some(target) = buffer.slot_mut(slot) else { return };
+        let Some(target) = buffer.slot_mut(slot) else {
+            return;
+        };
         copy_rects(target, &self.view, stride, width as usize * 4, &copy);
         if let Some(popup) = popup {
             composite_popup(target, stride, width, height, popup, &copy);
         }
         let generation = buffer.generation;
-        emit(Event::OsrFrame { tab, generation, slot, damage });
+        emit(Event::OsrFrame {
+            tab,
+            generation,
+            slot,
+            damage,
+        });
     }
 
     fn release(&mut self, generation: u32, slot: u32) {
-        let Some(buffer) = self.buffer.as_mut().filter(|buffer| buffer.generation == generation) else { return };
+        let Some(buffer) = self
+            .buffer
+            .as_mut()
+            .filter(|buffer| buffer.generation == generation)
+        else {
+            return;
+        };
         let was_starved = buffer.slots.acquire().is_none();
         buffer.slots.release(slot);
         // A frame was dropped for want of a slot: show what it changed now.
@@ -423,22 +495,39 @@ impl Offscreen {
     }
 
     fn popup_rect_damage(&self) -> Vec<WireRect> {
-        self.popup.as_ref().map(|popup| vec![popup.rect]).unwrap_or_default()
+        self.popup
+            .as_ref()
+            .map(|popup| vec![popup.rect])
+            .unwrap_or_default()
     }
 }
 
 fn wire_rect(rect: &Rect) -> WireRect {
-    WireRect { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+    WireRect {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+    }
 }
 
 /// Copies `rects` (pixels, already clipped to both images) from `source` to `target`.
-fn copy_rects(target: &mut [u8], source: &[u8], target_stride: usize, source_stride: usize, rects: &[WireRect]) {
+fn copy_rects(
+    target: &mut [u8],
+    source: &[u8],
+    target_stride: usize,
+    source_stride: usize,
+    rects: &[WireRect],
+) {
     for rect in rects {
         let (x, width) = (rect.x as usize * 4, rect.width as usize * 4);
         for row in rect.y as usize..(rect.y + rect.height) as usize {
             let from = row * source_stride + x;
             let to = row * target_stride + x;
-            if let (Some(source), Some(target)) = (source.get(from..from + width), target.get_mut(to..to + width)) {
+            if let (Some(source), Some(target)) = (
+                source.get(from..from + width),
+                target.get_mut(to..to + width),
+            ) {
                 target.copy_from_slice(source);
             }
         }
@@ -446,8 +535,17 @@ fn copy_rects(target: &mut [u8], source: &[u8], target_stride: usize, source_str
 }
 
 /// Draws `popup` over the parts of `rects` it covers.
-fn composite_popup(target: &mut [u8], stride: usize, width: u32, height: u32, popup: &Popup, rects: &[WireRect]) {
-    let Some(area) = wire::clip(popup.rect, width, height) else { return };
+fn composite_popup(
+    target: &mut [u8],
+    stride: usize,
+    width: u32,
+    height: u32,
+    popup: &Popup,
+    rects: &[WireRect],
+) {
+    let Some(area) = wire::clip(popup.rect, width, height) else {
+        return;
+    };
     for rect in rects {
         let x0 = rect.x.max(area.x);
         let y0 = rect.y.max(area.y);
@@ -458,9 +556,13 @@ fn composite_popup(target: &mut [u8], stride: usize, width: u32, height: u32, po
         }
         let bytes = (x1 - x0) as usize * 4;
         for row in y0..y1 {
-            let from = (row - popup.rect.y) as usize * popup.width as usize * 4 + (x0 - popup.rect.x) as usize * 4;
+            let from = (row - popup.rect.y) as usize * popup.width as usize * 4
+                + (x0 - popup.rect.x) as usize * 4;
             let to = row as usize * stride + x0 as usize * 4;
-            if let (Some(source), Some(target)) = (popup.pixels.get(from..from + bytes), target.get_mut(to..to + bytes)) {
+            if let (Some(source), Some(target)) = (
+                popup.pixels.get(from..from + bytes),
+                target.get_mut(to..to + bytes),
+            ) {
                 target.copy_from_slice(source);
             }
         }
@@ -489,11 +591,15 @@ pub fn is_creating() -> bool {
     CREATING.with_borrow(Option::is_some)
 }
 
-fn with_state_or_creating<T>(browser: Option<&mut Browser>, f: impl FnOnce(&mut Offscreen) -> T) -> Option<T> {
+fn with_state_or_creating<T>(
+    browser: Option<&mut Browser>,
+    f: impl FnOnce(&mut Offscreen) -> T,
+) -> Option<T> {
     let mut f = Some(f);
     if let Some(browser) = browser.as_deref() {
         let id = browser.identifier();
-        let found = VIEWS.with_borrow_mut(|views| views.get_mut(&id).map(|state| (f.take().unwrap())(state)));
+        let found = VIEWS
+            .with_borrow_mut(|views| views.get_mut(&id).map(|state| (f.take().unwrap())(state)));
         if found.is_some() {
             return found;
         }
@@ -558,7 +664,12 @@ pub fn prepare_popup(window_info: Option<&mut WindowInfo>, settings: Option<&mut
 pub fn open(tab: String, rect: WireRect, visible: bool, url: &str) {
     let mut client = EngineClient::new();
     CREATING.with_borrow_mut(|creating| {
-        *creating = Some(Offscreen::new(Some(tab.clone()), rect, visible, SESSION_SCALE.get()));
+        *creating = Some(Offscreen::new(
+            Some(tab.clone()),
+            rect,
+            visible,
+            SESSION_SCALE.get(),
+        ));
     });
     let browser = browser_host_create_browser_sync(
         Some(&window_info()),
@@ -570,11 +681,19 @@ pub fn open(tab: String, rect: WireRect, visible: bool, url: &str) {
     );
     let state = CREATING.with_borrow_mut(Option::take);
     let (Some(browser), Some(state)) = (browser, state) else {
-        emit(Event::Closed { tab, reason: ClosedReason::CreateFailed });
+        emit(Event::Closed {
+            tab,
+            reason: ClosedReason::CreateFailed,
+        });
         return;
     };
     VIEWS.with_borrow_mut(|views| views.insert(browser.identifier(), state));
-    TABS.with_borrow_mut(|tabs| tabs.insert(tab.clone(), Pane::with_surface(Surface::Offscreen(browser.clone()), rect, visible)));
+    TABS.with_borrow_mut(|tabs| {
+        tabs.insert(
+            tab.clone(),
+            Pane::with_surface(Surface::Offscreen(browser.clone()), rect, visible),
+        )
+    });
     if let Some(host) = browser.host() {
         host.was_hidden((!visible) as _);
     }
@@ -588,16 +707,39 @@ pub fn hold_popup(browser: &Browser, disposition: Option<&str>, opener: Option<S
     VIEWS.with_borrow_mut(|views| {
         views.insert(
             browser.identifier(),
-            Offscreen::new(None, WireRect { x: 0, y: 0, width: 800, height: 600 }, false, SESSION_SCALE.get()),
+            Offscreen::new(
+                None,
+                WireRect {
+                    x: 0,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                },
+                false,
+                SESSION_SCALE.get(),
+            ),
         )
     });
-    let url = browser.main_frame().map(|frame| CefString::from(&frame.url()).to_string()).unwrap_or_default();
-    let mut pane = Pane::with_surface(Surface::Offscreen(browser.clone()), WireRect::default(), false);
+    let url = browser
+        .main_frame()
+        .map(|frame| CefString::from(&frame.url()).to_string())
+        .unwrap_or_default();
+    let mut pane = Pane::with_surface(
+        Surface::Offscreen(browser.clone()),
+        WireRect::default(),
+        false,
+    );
     pane.url = url.clone();
     pane.disposition = disposition.map(str::to_string);
     pane.opener = opener.clone();
     super::POPUPS.with_borrow_mut(|popups| popups.insert(id, pane));
-    emit(Event::Popup { popup: id, handle: 0, url, disposition: disposition.map(str::to_string), opener });
+    emit(Event::Popup {
+        popup: id,
+        handle: 0,
+        url,
+        disposition: disposition.map(str::to_string),
+        opener,
+    });
 }
 
 /// The popup became Ferryx tab `tab` (`adopt`): its frames go to that tab from now on.
@@ -660,7 +802,15 @@ fn host_of(tab: &str) -> Option<BrowserHost> {
     with_tab(tab, |browser, _| browser.host()).flatten()
 }
 
-pub fn mouse(tab: &str, action: MouseAction, x: i32, y: i32, button: MouseButton, clicks: u32, modifiers: u32) {
+pub fn mouse(
+    tab: &str,
+    action: MouseAction,
+    x: i32,
+    y: i32,
+    button: MouseButton,
+    clicks: u32,
+    modifiers: u32,
+) {
     let Some(host) = host_of(tab) else { return };
     let event = MouseEvent { x, y, modifiers };
     match action {
@@ -688,7 +838,14 @@ pub fn wheel(tab: &str, x: i32, y: i32, delta_x: i32, delta_y: i32, modifiers: u
     }
 }
 
-pub fn key(tab: &str, action: KeyAction, key_code: i32, native_code: i32, character: u32, modifiers: u32) {
+pub fn key(
+    tab: &str,
+    action: KeyAction,
+    key_code: i32,
+    native_code: i32,
+    character: u32,
+    modifiers: u32,
+) {
     let Some(host) = host_of(tab) else { return };
     let type_ = match action {
         KeyAction::Down => KeyEventType::RAWKEYDOWN,
@@ -712,13 +869,19 @@ pub fn key(tab: &str, action: KeyAction, key_code: i32, native_code: i32, charac
 pub fn ime(tab: &str, action: ImeAction) {
     let Some(host) = host_of(tab) else { return };
     // No replacement: the composition replaces itself.
-    let none = Range { from: u32::MAX, to: u32::MAX };
+    let none = Range {
+        from: u32::MAX,
+        to: u32::MAX,
+    };
     match action {
         ImeAction::Set { text, start, end } => {
             let length = text.encode_utf16().count() as u32;
             let underline = CompositionUnderline {
                 size: std::mem::size_of::<sys::cef_composition_underline_t>(),
-                range: Range { from: 0, to: length },
+                range: Range {
+                    from: 0,
+                    to: length,
+                },
                 color: 0xFF00_0000,
                 background_color: 0,
                 thick: 0,
@@ -728,10 +891,15 @@ pub fn ime(tab: &str, action: ImeAction) {
                 Some(&CefString::from(text.as_str())),
                 Some(&[underline]),
                 Some(&none),
-                Some(&Range { from: start.min(length), to: end.min(length) }),
+                Some(&Range {
+                    from: start.min(length),
+                    to: end.min(length),
+                }),
             );
         }
-        ImeAction::Commit { text } => host.ime_commit_text(Some(&CefString::from(text.as_str())), Some(&none), 0),
+        ImeAction::Commit { text } => {
+            host.ime_commit_text(Some(&CefString::from(text.as_str())), Some(&none), 0)
+        }
         ImeAction::Finish => host.ime_finish_composing_text(0),
         ImeAction::Cancel => host.ime_cancel_composition(),
     }
@@ -789,7 +957,10 @@ pub fn cursor_changed(browser: &mut Browser, cursor: CursorType) -> bool {
         return false;
     }
     if let Some(Key::Tab(tab)) = key_of(browser) {
-        emit(Event::OsrCursor { tab, cursor: cursor_name(cursor).to_string() });
+        emit(Event::OsrCursor {
+            tab,
+            cursor: cursor_name(cursor).to_string(),
+        });
     }
     true
 }
@@ -925,7 +1096,12 @@ mod tests {
     use super::*;
 
     fn r(x: i32, y: i32, width: i32, height: i32) -> WireRect {
-        WireRect { x, y, width, height }
+        WireRect {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     #[test]
@@ -938,7 +1114,11 @@ mod tests {
             for x in 0..4 {
                 let at = y * 16 + x * 4;
                 let inside = (1..3).contains(&x) && (1..3).contains(&y);
-                assert_eq!(&target[at..at + 4] == &source[at..at + 4], inside, "pixel {x},{y}");
+                assert_eq!(
+                    &target[at..at + 4] == &source[at..at + 4],
+                    inside,
+                    "pixel {x},{y}"
+                );
             }
         }
     }
@@ -955,7 +1135,12 @@ mod tests {
 
     #[test]
     fn a_popup_is_drawn_only_where_the_copy_and_the_popup_overlap() {
-        let popup = Popup { rect: r(1, 1, 2, 2), pixels: vec![9u8; 2 * 2 * 4], width: 2, height: 2 };
+        let popup = Popup {
+            rect: r(1, 1, 2, 2),
+            pixels: vec![9u8; 2 * 2 * 4],
+            width: 2,
+            height: 2,
+        };
         let mut target = vec![0u8; 4 * 4 * 4];
         composite_popup(&mut target, 16, 4, 4, &popup, &[r(0, 0, 2, 4)]);
         let pixel = |x: usize, y: usize| target[y * 16 + x * 4];
@@ -967,7 +1152,13 @@ mod tests {
 
     #[test]
     fn cursor_names_are_valid_on_the_wire() {
-        for cursor in [CursorType::POINTER, CursorType::HAND, CursorType::IBEAM, CursorType::EASTWESTRESIZE, CursorType::NONE] {
+        for cursor in [
+            CursorType::POINTER,
+            CursorType::HAND,
+            CursorType::IBEAM,
+            CursorType::EASTWESTRESIZE,
+            CursorType::NONE,
+        ] {
             assert!(wire::is_cursor_name(cursor_name(cursor)), "{cursor:?}");
         }
     }

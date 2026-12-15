@@ -97,7 +97,9 @@ fn validate_revision_input(value: &str) -> Result<(), GitChangeError> {
         || value.starts_with('-')
         || value.chars().any(|c| c.is_control() || c.is_whitespace())
     {
-        return Err(GitChangeError::InvalidRevision { value: value.into() });
+        return Err(GitChangeError::InvalidRevision {
+            value: value.into(),
+        });
     }
     Ok(())
 }
@@ -133,10 +135,17 @@ fn check_fence(
     expected_head: Option<&str>,
     expected_branch: Option<&str>,
 ) -> Result<Fence, GitChangeError> {
-    let fence = Fence { head: current_head(worktree)?, branch: current_branch(worktree)? };
+    let fence = Fence {
+        head: current_head(worktree)?,
+        branch: current_branch(worktree)?,
+    };
     if let Some(expected) = expected_head {
         let expected = expected.trim();
-        if !fence.head.as_deref().is_some_and(|head| head.eq_ignore_ascii_case(expected)) {
+        if !fence
+            .head
+            .as_deref()
+            .is_some_and(|head| head.eq_ignore_ascii_case(expected))
+        {
             return Err(GitChangeError::HeadMoved {
                 expected: expected.into(),
                 actual: fence.head.clone().unwrap_or_default(),
@@ -175,7 +184,10 @@ fn commit_trailers(options: &CommitOptions) -> Result<Vec<String>, GitChangeErro
     if let Some(model) = model {
         match crate::attribution::public_model(model) {
             Some(public) if public == *model => {
-                args.extend(["--trailer".to_string(), format!("{MODEL_TRAILER}: {public}")]);
+                args.extend([
+                    "--trailer".to_string(),
+                    format!("{MODEL_TRAILER}: {public}"),
+                ]);
             }
             _ => return Err(GitChangeError::InvalidAttribution),
         }
@@ -183,7 +195,11 @@ fn commit_trailers(options: &CommitOptions) -> Result<Vec<String>, GitChangeErro
     Ok(args)
 }
 
-fn run_commit(worktree: &Path, message: &str, trailers: &[String]) -> Result<String, GitChangeError> {
+fn run_commit(
+    worktree: &Path,
+    message: &str,
+    trailers: &[String],
+) -> Result<String, GitChangeError> {
     match run_git(worktree, &["diff", "--cached", "--quiet"]) {
         Ok(_) => return Err(GitChangeError::NothingToCommit),
         Err(WorktreeError::GitError { code: Some(1), .. }) => {}
@@ -192,7 +208,9 @@ fn run_commit(worktree: &Path, message: &str, trailers: &[String]) -> Result<Str
     let mut args: Vec<&str> = vec!["commit", "-q", "-m", message];
     args.extend(trailers.iter().map(String::as_str));
     run_git(worktree, &args)?;
-    Ok(run_git(worktree, &["rev-parse", "HEAD"])?.trim().to_string())
+    Ok(run_git(worktree, &["rev-parse", "HEAD"])?
+        .trim()
+        .to_string())
 }
 
 fn validated_request_id(request_id: Option<&str>) -> Result<&str, GitChangeError> {
@@ -224,7 +242,10 @@ struct WriteIntent<'a> {
 
 fn intent_digest(intent: &WriteIntent<'_>) -> String {
     let bytes = serde_json::to_vec(intent).unwrap_or_default();
-    Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// What a receipt row stores in its `worktree_id` string: the checkout it is fenced to, the
@@ -302,8 +323,12 @@ fn claim_receipt(
     match claimed {
         Claimed::Fresh => Ok(None),
         Claimed::Replay(receipt) => Ok(Some(receipt)),
-        Claimed::Conflict => Err(GitChangeError::RequestConflict { request_id: request_id.into() }),
-        Claimed::Unknown => Err(GitChangeError::OutcomeUnknown { request_id: request_id.into() }),
+        Claimed::Conflict => Err(GitChangeError::RequestConflict {
+            request_id: request_id.into(),
+        }),
+        Claimed::Unknown => Err(GitChangeError::OutcomeUnknown {
+            request_id: request_id.into(),
+        }),
     }
 }
 
@@ -412,7 +437,9 @@ pub fn git_commit_with_receipt(
                 return Err(error);
             }
             record_receipt(ledger, &receipt(GitWriteStatus::Unknown, None))?;
-            Err(GitChangeError::OutcomeUnknown { request_id: request_id.into() })
+            Err(GitChangeError::OutcomeUnknown {
+                request_id: request_id.into(),
+            })
         }
     }
 }
@@ -485,11 +512,18 @@ fn plan_push(
     }
     if !destination.starts_with("refs/heads/")
         || destination.contains(':')
-        || destination.chars().any(|c| c.is_control() || c.is_whitespace())
+        || destination
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
     {
         return Err(GitChangeError::InvalidRevision { value: destination });
     }
-    Ok(PushPlan { remote, branch, destination, set_upstream })
+    Ok(PushPlan {
+        remote,
+        branch,
+        destination,
+        set_upstream,
+    })
 }
 
 /// Never forces: no `--force`, no `+` refspec. A GUI-launched Git has no terminal to prompt on,
@@ -525,7 +559,10 @@ pub fn git_push_with_receipt(
         remote: options.remote.as_deref(),
     });
     if let Some(receipt) = claim_receipt(ledger, request_id, &digest)? {
-        return Ok(GitPushOutcome { receipt, set_upstream: false });
+        return Ok(GitPushOutcome {
+            receipt,
+            set_upstream: false,
+        });
     }
     let planned = check_fence(
         worktree,
@@ -558,7 +595,10 @@ pub fn git_push_with_receipt(
         Ok(()) => {
             let applied = receipt(GitWriteStatus::Applied);
             record_receipt(ledger, &applied)?;
-            Ok(GitPushOutcome { receipt: applied, set_upstream: plan.set_upstream })
+            Ok(GitPushOutcome {
+                receipt: applied,
+                set_upstream: plan.set_upstream,
+            })
         }
         Err(GitChangeError::PushRejected { stderr }) => {
             record_receipt(ledger, &receipt(GitWriteStatus::Rejected))?;
@@ -566,7 +606,9 @@ pub fn git_push_with_receipt(
         }
         Err(_) => {
             record_receipt(ledger, &receipt(GitWriteStatus::Unknown))?;
-            Err(GitChangeError::OutcomeUnknown { request_id: request_id.into() })
+            Err(GitChangeError::OutcomeUnknown {
+                request_id: request_id.into(),
+            })
         }
     }
 }
@@ -599,7 +641,11 @@ mod tests {
         fs::write(repo.join("file.txt"), "first\n").unwrap();
         run_git(&repo, &["add", "file.txt"]).unwrap();
         run_git(&repo, &["commit", "-q", "-m", "base"]).unwrap();
-        run_git(dir.path(), &["init", "-q", "--bare", "-b", "main", "remote.git"]).unwrap();
+        run_git(
+            dir.path(),
+            &["init", "-q", "--bare", "-b", "main", "remote.git"],
+        )
+        .unwrap();
         run_git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
         (dir, repo, bare)
     }
@@ -615,14 +661,23 @@ mod tests {
         fs::write(repo.join("file.txt"), "first\nline\n").unwrap();
         stage(&repo, "file.txt");
 
-        let committed = git_commit_with_receipt(&repo, &receipted_commit(&repo, "c1", "msg"), &ledger(&store)).unwrap();
+        let committed = git_commit_with_receipt(
+            &repo,
+            &receipted_commit(&repo, "c1", "msg"),
+            &ledger(&store),
+        )
+        .unwrap();
         let sha = committed.resulting_head.unwrap();
         assert_eq!(sha, head(&repo));
         assert_eq!(run_git(&repo, &["status", "--porcelain"]).unwrap(), "");
 
         // No upstream yet: pushes to origin and records the upstream.
-        let first = git_push_with_receipt(&repo, &receipted_push(&repo, "p1"), &ledger(&store)).unwrap();
-        assert_eq!(first.receipt.remote_ref.as_deref(), Some("origin:refs/heads/main"));
+        let first =
+            git_push_with_receipt(&repo, &receipted_push(&repo, "p1"), &ledger(&store)).unwrap();
+        assert_eq!(
+            first.receipt.remote_ref.as_deref(),
+            Some("origin:refs/heads/main")
+        );
         assert_eq!(first.receipt.branch, "main");
         assert!(first.set_upstream);
         let log = run_git(&bare, &["log", "--format=%H", "main"]).unwrap();
@@ -630,7 +685,8 @@ mod tests {
 
         // With an upstream, the next push goes to it.
         let second_sha = commit_file(&repo, "second.txt", "two\n", "second");
-        let second = git_push_with_receipt(&repo, &receipted_push(&repo, "p2"), &ledger(&store)).unwrap();
+        let second =
+            git_push_with_receipt(&repo, &receipted_push(&repo, "p2"), &ledger(&store)).unwrap();
         assert!(!second.set_upstream);
         let log = run_git(&bare, &["log", "--format=%H", "main"]).unwrap();
         assert!(log.contains(&second_sha), "{log}");
@@ -640,11 +696,23 @@ mod tests {
     fn commit_refuses_an_empty_index_or_message() {
         let (dir, repo, _bare) = repo_with_bare_remote();
         let store = store(&dir);
-        let commit = |message: &str| git_commit_with_receipt(&repo, &receipted_commit(&repo, "c", message), &ledger(&store));
-        assert!(matches!(commit("msg"), Err(GitChangeError::NothingToCommit)));
+        let commit = |message: &str| {
+            git_commit_with_receipt(
+                &repo,
+                &receipted_commit(&repo, "c", message),
+                &ledger(&store),
+            )
+        };
+        assert!(matches!(
+            commit("msg"),
+            Err(GitChangeError::NothingToCommit)
+        ));
         fs::write(repo.join("file.txt"), "changed\n").unwrap();
         // Unstaged edits still leave nothing to commit.
-        assert!(matches!(commit("msg"), Err(GitChangeError::NothingToCommit)));
+        assert!(matches!(
+            commit("msg"),
+            Err(GitChangeError::NothingToCommit)
+        ));
         stage(&repo, "file.txt");
         assert!(matches!(commit("  \n"), Err(GitChangeError::EmptyMessage)));
     }
@@ -655,7 +723,11 @@ mod tests {
         let store = store(&dir);
         git_push_with_receipt(&repo, &receipted_push(&repo, "p1"), &ledger(&store)).unwrap();
         let other = dir.path().join("other");
-        run_git(dir.path(), &["clone", "-q", bare.to_str().unwrap(), "other"]).unwrap();
+        run_git(
+            dir.path(),
+            &["clone", "-q", bare.to_str().unwrap(), "other"],
+        )
+        .unwrap();
         configure_identity(&other);
         commit_file(&other, "theirs.txt", "theirs\n", "theirs");
         run_git(&other, &["push", "-q", "origin", "main"]).unwrap();
@@ -663,7 +735,10 @@ mod tests {
 
         commit_file(&repo, "ours.txt", "ours\n", "ours");
         let result = git_push_with_receipt(&repo, &receipted_push(&repo, "p2"), &ledger(&store));
-        assert!(matches!(result, Err(GitChangeError::PushRejected { .. })), "{result:?}");
+        assert!(
+            matches!(result, Err(GitChangeError::PushRejected { .. })),
+            "{result:?}"
+        );
         assert_eq!(run_git(&bare, &["rev-parse", "main"]).unwrap(), remote_head);
     }
     #[test]
@@ -685,8 +760,17 @@ mod tests {
             "{rejected:?}"
         );
         // A failure with no rejected ref (auth, network) stays a plain Git error.
-        let other = push_error(failed("", "fatal: Authentifizierung fehlgeschlagen [rejected]"));
-        assert!(matches!(other, GitChangeError::Worktree(WorktreeError::GitError { .. })), "{other:?}");
+        let other = push_error(failed(
+            "",
+            "fatal: Authentifizierung fehlgeschlagen [rejected]",
+        ));
+        assert!(
+            matches!(
+                other,
+                GitChangeError::Worktree(WorktreeError::GitError { .. })
+            ),
+            "{other:?}"
+        );
     }
 
     #[test]
@@ -698,9 +782,11 @@ mod tests {
         commit_file(&repo, "a.txt", "a\n", "a");
         let store = store(&dir);
         let result = git_push_with_receipt(&repo, &receipted_push(&repo, "p"), &ledger(&store));
-        assert!(matches!(result, Err(GitChangeError::NoRemote)), "{result:?}");
+        assert!(
+            matches!(result, Err(GitChangeError::NoRemote)),
+            "{result:?}"
+        );
     }
-
 
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -708,7 +794,10 @@ mod tests {
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
     fn head(repo: &Path) -> String {
-        run_git(repo, &["rev-parse", "HEAD"]).unwrap().trim().to_string()
+        run_git(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string()
     }
 
     fn commit_file(repo: &Path, name: &str, text: &str, message: &str) -> String {
@@ -719,22 +808,28 @@ mod tests {
     }
 
     fn store(dir: &TempDir) -> CompanionStateStore {
-        CompanionStateStore::open(dir.path().join("state").join("team-machine-state.v1.json")).unwrap()
+        CompanionStateStore::open(dir.path().join("state").join("team-machine-state.v1.json"))
+            .unwrap()
     }
 
     fn ledger(store: &CompanionStateStore) -> GitWriteLedger<'_> {
-        GitWriteLedger { store, repo_id: "ws1/feature".into(), now_ms: 1_000 }
+        GitWriteLedger {
+            store,
+            repo_id: "ws1/feature".into(),
+            now_ms: 1_000,
+        }
     }
 
     /// Runs `work` while counting the Git invocations whose argv holds `verb`.
     fn counting<T>(verb: &'static str, work: impl FnOnce() -> T) -> (T, usize) {
         let count = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&count);
-        let observer: crate::worktree::git::GitObserver = Arc::new(move |_: &Path, args: &[&str]| {
-            if args.contains(&verb) {
-                seen.fetch_add(1, Ordering::SeqCst);
-            }
-        });
+        let observer: crate::worktree::git::GitObserver =
+            Arc::new(move |_: &Path, args: &[&str]| {
+                if args.contains(&verb) {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+            });
         let result = crate::worktree::git::with_git_observer(observer, work);
         (result, count.load(Ordering::SeqCst))
     }
@@ -782,21 +877,37 @@ mod tests {
         assert_eq!(first.resulting_head.as_deref(), Some(head(&repo).as_str()));
 
         // The receipt is durable: a fresh handle on the same file replays it too.
-        let reopened = CompanionStateStore::open(dir.path().join("state").join("team-machine-state.v1.json")).unwrap();
-        assert_eq!(git_commit_with_receipt(&repo, &options, &ledger(&reopened)).unwrap(), first);
+        let reopened =
+            CompanionStateStore::open(dir.path().join("state").join("team-machine-state.v1.json"))
+                .unwrap();
+        assert_eq!(
+            git_commit_with_receipt(&repo, &options, &ledger(&reopened)).unwrap(),
+            first
+        );
 
         // Same id, different message: a conflict, and nothing is committed.
         fs::write(repo.join("file.txt"), "first\nmore\nagain\n").unwrap();
         stage(&repo, "file.txt");
         let mut altered = options.clone();
         altered.message = "a different message".into();
-        let (conflict, commits) =
-            counting("commit", || git_commit_with_receipt(&repo, &altered, &ledger(&store)));
-        assert!(matches!(conflict, Err(GitChangeError::RequestConflict { .. })), "{conflict:?}");
+        let (conflict, commits) = counting("commit", || {
+            git_commit_with_receipt(&repo, &altered, &ledger(&store))
+        });
+        assert!(
+            matches!(conflict, Err(GitChangeError::RequestConflict { .. })),
+            "{conflict:?}"
+        );
         assert_eq!(commits, 0);
         assert_eq!(head(&repo), first.resulting_head.clone().unwrap());
         assert!(matches!(
-            git_commit_with_receipt(&repo, &CommitOptions { request_id: None, ..options }, &ledger(&store)),
+            git_commit_with_receipt(
+                &repo,
+                &CommitOptions {
+                    request_id: None,
+                    ..options
+                },
+                &ledger(&store)
+            ),
             Err(GitChangeError::InvalidRequestId)
         ));
     }
@@ -813,21 +924,39 @@ mod tests {
             expected_head: Some("1".repeat(40)),
             ..receipted_commit(&repo, "req-stale", "stale")
         };
-        let (result, commits) = counting("commit", || git_commit_with_receipt(&repo, &stale, &ledger(&store)));
-        assert!(matches!(result, Err(GitChangeError::HeadMoved { ref actual, .. }) if *actual == base), "{result:?}");
+        let (result, commits) = counting("commit", || {
+            git_commit_with_receipt(&repo, &stale, &ledger(&store))
+        });
+        assert!(
+            matches!(result, Err(GitChangeError::HeadMoved { ref actual, .. }) if *actual == base),
+            "{result:?}"
+        );
         assert_eq!(commits, 0);
         let wrong_branch = CommitOptions {
             expected_branch: Some("refs/heads/other".into()),
             ..receipted_commit(&repo, "req-branch", "branch")
         };
-        let (result, commits) = counting("commit", || git_commit_with_receipt(&repo, &wrong_branch, &ledger(&store)));
-        assert!(matches!(result, Err(GitChangeError::BranchMoved { ref expected, .. }) if expected == "other"), "{result:?}");
+        let (result, commits) = counting("commit", || {
+            git_commit_with_receipt(&repo, &wrong_branch, &ledger(&store))
+        });
+        assert!(
+            matches!(result, Err(GitChangeError::BranchMoved { ref expected, .. }) if expected == "other"),
+            "{result:?}"
+        );
         assert_eq!(commits, 0);
         assert_eq!(head(&repo), base);
-        assert_eq!(run_git(&repo, &["diff", "--cached", "--name-only"]).unwrap().trim(), "file.txt");
+        assert_eq!(
+            run_git(&repo, &["diff", "--cached", "--name-only"])
+                .unwrap()
+                .trim(),
+            "file.txt"
+        );
 
         // A refused fence releases the claim, so the same id runs once the caller re-reads HEAD.
-        let fixed = CommitOptions { expected_head: Some(base.clone()), ..stale };
+        let fixed = CommitOptions {
+            expected_head: Some(base.clone()),
+            ..stale
+        };
         let receipt = git_commit_with_receipt(&repo, &fixed, &ledger(&store)).unwrap();
         assert_eq!(receipt.status, GitWriteStatus::Applied);
 
@@ -837,8 +966,13 @@ mod tests {
             expected_branch: Some("main".into()),
             remote: None,
         };
-        let (result, pushes) = counting("push", || git_push_with_receipt(&repo, &push, &ledger(&store)));
-        assert!(matches!(result, Err(GitChangeError::HeadMoved { .. })), "{result:?}");
+        let (result, pushes) = counting("push", || {
+            git_push_with_receipt(&repo, &push, &ledger(&store))
+        });
+        assert!(
+            matches!(result, Err(GitChangeError::HeadMoved { .. })),
+            "{result:?}"
+        );
         assert_eq!(pushes, 0);
         assert!(run_git(&bare, &["rev-parse", "--verify", "--quiet", "main"]).is_err());
     }
@@ -856,7 +990,10 @@ mod tests {
         let mut options = receipted_commit(&repo, "req-attributed", "attributed");
         for bad in [
             ("not-a-token".to_string(), None),
-            (TOKEN.to_string(), Some("x\nFerryx-Attribution: forged".to_string())),
+            (
+                TOKEN.to_string(),
+                Some("x\nFerryx-Attribution: forged".to_string()),
+            ),
             (TOKEN.to_string(), Some("two words".to_string())),
         ] {
             options.attribution_trailers = Some(bad);
@@ -868,7 +1005,10 @@ mod tests {
         options.attribution_trailers = Some((TOKEN.into(), Some("claude-opus-4.5".into())));
         git_commit_with_receipt(&repo, &options, &ledger(&store)).unwrap();
         let body = run_git(&repo, &["log", "-1", "--format=%B"]).unwrap();
-        assert!(body.contains(&format!("Ferryx-Attribution: {TOKEN}")), "{body}");
+        assert!(
+            body.contains(&format!("Ferryx-Attribution: {TOKEN}")),
+            "{body}"
+        );
         assert!(body.contains("Ferryx-Model: claude-opus-4.5"), "{body}");
     }
 
@@ -893,7 +1033,10 @@ mod tests {
         assert_eq!(first.receipt, second.receipt);
         assert!(first.set_upstream && !second.set_upstream);
         assert_eq!(first.receipt.status, GitWriteStatus::Applied);
-        assert_eq!(first.receipt.remote_ref.as_deref(), Some("origin:refs/heads/main"));
+        assert_eq!(
+            first.receipt.remote_ref.as_deref(),
+            Some("origin:refs/heads/main")
+        );
         assert_eq!(run_git(&bare, &["rev-parse", "main"]).unwrap().trim(), base);
 
         // The remote vanishes: the push fails without a porcelain verdict, so it may or may not
@@ -905,12 +1048,26 @@ mod tests {
             expected_head: Some(next.clone()),
             ..options.clone()
         };
-        let (result, pushes) = counting("push", || git_push_with_receipt(&repo, &lost, &ledger(&store)));
-        assert!(matches!(result, Err(GitChangeError::OutcomeUnknown { .. })), "{result:?}");
+        let (result, pushes) = counting("push", || {
+            git_push_with_receipt(&repo, &lost, &ledger(&store))
+        });
+        assert!(
+            matches!(result, Err(GitChangeError::OutcomeUnknown { .. })),
+            "{result:?}"
+        );
         assert_eq!(pushes, 1);
-        run_git(dir.path(), &["init", "-q", "--bare", "-b", "main", "remote.git"]).unwrap();
-        let (retry, pushes) = counting("push", || git_push_with_receipt(&repo, &lost, &ledger(&store)));
-        assert!(matches!(retry, Err(GitChangeError::OutcomeUnknown { .. })), "{retry:?}");
+        run_git(
+            dir.path(),
+            &["init", "-q", "--bare", "-b", "main", "remote.git"],
+        )
+        .unwrap();
+        let (retry, pushes) = counting("push", || {
+            git_push_with_receipt(&repo, &lost, &ledger(&store))
+        });
+        assert!(
+            matches!(retry, Err(GitChangeError::OutcomeUnknown { .. })),
+            "{retry:?}"
+        );
         assert_eq!(pushes, 0);
         let row = store.snapshot().unwrap().git_write_receipts["push-2"].clone();
         assert!(row.outcome_unknown);
@@ -934,11 +1091,18 @@ mod tests {
             trailers: &[],
             remote: None,
         });
-        assert_eq!(claim_receipt(&ledger(&store), "req-crash", &digest).unwrap(), None);
+        assert_eq!(
+            claim_receipt(&ledger(&store), "req-crash", &digest).unwrap(),
+            None
+        );
         for _ in 0..2 {
-            let (result, commits) =
-                counting("commit", || git_commit_with_receipt(&repo, &options, &ledger(&store)));
-            assert!(matches!(result, Err(GitChangeError::OutcomeUnknown { .. })), "{result:?}");
+            let (result, commits) = counting("commit", || {
+                git_commit_with_receipt(&repo, &options, &ledger(&store))
+            });
+            assert!(
+                matches!(result, Err(GitChangeError::OutcomeUnknown { .. })),
+                "{result:?}"
+            );
             assert_eq!(commits, 0);
         }
         assert!(store.snapshot().unwrap().git_write_receipts["req-crash"].outcome_unknown);
@@ -950,13 +1114,22 @@ mod tests {
         let store = store(&dir);
         run_git(&repo, &["config", "branch.main.remote", "origin"]).unwrap();
         run_git(&repo, &["config", "branch.main.merge", "refs/notes/ferryx"]).unwrap();
-        let (result, pushes) =
-            counting("push", || git_push_with_receipt(&repo, &receipted_push(&repo, "push-notes"), &ledger(&store)));
-        assert!(matches!(result, Err(GitChangeError::InvalidRevision { .. })), "{result:?}");
+        let (result, pushes) = counting("push", || {
+            git_push_with_receipt(&repo, &receipted_push(&repo, "push-notes"), &ledger(&store))
+        });
+        assert!(
+            matches!(result, Err(GitChangeError::InvalidRevision { .. })),
+            "{result:?}"
+        );
         assert_eq!(pushes, 0);
-        assert!(run_git(&bare, &["for-each-ref", "refs/notes"]).unwrap().trim().is_empty());
-        let hostile =
-            PushOptions { remote: Some("--upload-pack=touch /tmp/pwn".into()), ..receipted_push(&repo, "push-hostile") };
+        assert!(run_git(&bare, &["for-each-ref", "refs/notes"])
+            .unwrap()
+            .trim()
+            .is_empty());
+        let hostile = PushOptions {
+            remote: Some("--upload-pack=touch /tmp/pwn".into()),
+            ..receipted_push(&repo, "push-hostile")
+        };
         assert!(matches!(
             git_push_with_receipt(&repo, &hostile, &ledger(&store)),
             Err(GitChangeError::InvalidRevision { .. })
@@ -965,9 +1138,18 @@ mod tests {
         run_git(&repo, &["config", "--unset", "branch.main.remote"]).unwrap();
 
         // A rejected push is recorded; its replay returns the rejection without pushing.
-        git_push_with_receipt(&repo, &receipted_push(&repo, "push-initial"), &ledger(&store)).unwrap();
+        git_push_with_receipt(
+            &repo,
+            &receipted_push(&repo, "push-initial"),
+            &ledger(&store),
+        )
+        .unwrap();
         let other = dir.path().join("other");
-        run_git(dir.path(), &["clone", "-q", bare.to_str().unwrap(), "other"]).unwrap();
+        run_git(
+            dir.path(),
+            &["clone", "-q", bare.to_str().unwrap(), "other"],
+        )
+        .unwrap();
         configure_identity(&other);
         commit_file(&other, "theirs.txt", "theirs\n", "theirs");
         run_git(&other, &["push", "-q", "origin", "main"]).unwrap();
@@ -979,8 +1161,13 @@ mod tests {
             remote: None,
         };
         let rejected = git_push_with_receipt(&repo, &options, &ledger(&store));
-        assert!(matches!(rejected, Err(GitChangeError::PushRejected { .. })), "{rejected:?}");
-        let (replay, pushes) = counting("push", || git_push_with_receipt(&repo, &options, &ledger(&store)));
+        assert!(
+            matches!(rejected, Err(GitChangeError::PushRejected { .. })),
+            "{rejected:?}"
+        );
+        let (replay, pushes) = counting("push", || {
+            git_push_with_receipt(&repo, &options, &ledger(&store))
+        });
         assert_eq!(replay.unwrap().receipt.status, GitWriteStatus::Rejected);
         assert_eq!(pushes, 0);
     }

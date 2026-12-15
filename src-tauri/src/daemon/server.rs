@@ -4249,13 +4249,26 @@ mod live_inventory_paired_tests {
             Some(crate::daemon::handover_transaction::HandoverState::Retired),
             "the durable decision stays Retired while the process drains"
         );
-        assert!(!daemon.handover_manager.accept_gate_open(), "public listeners accept nothing after commit");
         assert!(
-            *daemon.session_service.workspace_service.machine_events.retirement().borrow(),
+            !daemon.handover_manager.accept_gate_open(),
+            "public listeners accept nothing after commit"
+        );
+        assert!(
+            *daemon
+                .session_service
+                .workspace_service
+                .machine_events
+                .retirement()
+                .borrow(),
             "the commit retires open events sockets so paired holders reconnect to the successor"
         );
-        let manifest = crate::daemon::manifest::HandoverManifest::load_from_path(&root.path().join("handover_routes.json"));
-        assert!(manifest.routes.iter().any(|r| r.legacy_socket_path == legacy && r.sessions.contains(&id)));
+        let manifest = crate::daemon::manifest::HandoverManifest::load_from_path(
+            &root.path().join("handover_routes.json"),
+        );
+        assert!(manifest
+            .routes
+            .iter()
+            .any(|r| r.legacy_socket_path == legacy && r.sessions.contains(&id)));
 
         // The successor adopts the route and restores nothing for the retained session.
         let successor = Arc::new(DaemonServer::new_with_paths(

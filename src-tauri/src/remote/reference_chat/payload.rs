@@ -11,13 +11,11 @@ use serde_json::{Map, Value};
 use crate::scoped_contracts::{ScopeError, ScopeErrorCode};
 
 use super::history::{
-    ensure_reference_history_owner, read_reference_history_window, reference_history_page_from_window,
-    ReferenceHistoryLocation, ReferenceHistoryStream, REFERENCE_HISTORY_MAX_LIMIT,
-    ReferenceHistoryIdentity, REFERENCE_HISTORY_MAX_PI_BYTES,
+    ensure_reference_history_owner, read_reference_history_window,
+    reference_history_page_from_window, ReferenceHistoryIdentity, ReferenceHistoryLocation,
+    ReferenceHistoryStream, REFERENCE_HISTORY_MAX_LIMIT, REFERENCE_HISTORY_MAX_PI_BYTES,
 };
-use super::types::{
-    ReferenceNativeHistoryKind, ReferencePart, ReferencePayloadRef, ReferenceTurn,
-};
+use super::types::{ReferenceNativeHistoryKind, ReferencePart, ReferencePayloadRef, ReferenceTurn};
 
 /// The largest body this route returns. A larger record is a typed truncated response, not an
 /// unbounded read.
@@ -115,7 +113,10 @@ fn scrubbed(code: ScopeErrorCode) -> ScopeError {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn field_is_locator_safe(value: &str, allow_empty: bool) -> bool {
@@ -155,35 +156,64 @@ fn decode_claim(raw: &str) -> Result<PayloadClaim, ScopeError> {
         || raw.contains("..")
         || !raw.starts_with(REF_PREFIX)
     {
-        return Err(scope(ScopeErrorCode::InvalidRequest, "the payload ref is not readable"));
+        return Err(scope(
+            ScopeErrorCode::InvalidRequest,
+            "the payload ref is not readable",
+        ));
     }
     use base64::Engine as _;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(&raw[REF_PREFIX.len()..])
-        .map_err(|_| scope(ScopeErrorCode::InvalidRequest, "the payload ref is not readable"))?;
+        .map_err(|_| {
+            scope(
+                ScopeErrorCode::InvalidRequest,
+                "the payload ref is not readable",
+            )
+        })?;
     if bytes.len() > REF_MAX_LEN {
-        return Err(scope(ScopeErrorCode::InvalidRequest, "the payload ref is not readable"));
+        return Err(scope(
+            ScopeErrorCode::InvalidRequest,
+            "the payload ref is not readable",
+        ));
     }
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| scope(ScopeErrorCode::InvalidRequest, "the payload ref is not readable"))?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| scope(ScopeErrorCode::InvalidRequest, "the payload ref is not readable"))?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        scope(
+            ScopeErrorCode::InvalidRequest,
+            "the payload ref is not readable",
+        )
+    })?;
+    let object = value.as_object().ok_or_else(|| {
+        scope(
+            ScopeErrorCode::InvalidRequest,
+            "the payload ref is not readable",
+        )
+    })?;
     if object.get("v").and_then(Value::as_u64) != Some(1) {
-        return Err(scope(ScopeErrorCode::InvalidRequest, "the payload ref is not readable"));
+        return Err(scope(
+            ScopeErrorCode::InvalidRequest,
+            "the payload ref is not readable",
+        ));
     }
     let kind = object
         .get("k")
         .and_then(Value::as_str)
         .and_then(PayloadKind::parse)
-        .ok_or_else(|| scope(ScopeErrorCode::InvalidRequest, "the payload ref is not readable"))?;
+        .ok_or_else(|| {
+            scope(
+                ScopeErrorCode::InvalidRequest,
+                "the payload ref is not readable",
+            )
+        })?;
     let generation = required_field(object, "g", false)?;
     let turn_id = required_field(object, "t", false)?;
     let part_id = required_field(object, "p", false)?;
     let call_id = required_field(object, "c", true)?;
     let digest = required_field(object, "d", false)?;
     if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(scope(ScopeErrorCode::InvalidRequest, "the payload ref is not readable"));
+        return Err(scope(
+            ScopeErrorCode::InvalidRequest,
+            "the payload ref is not readable",
+        ));
     }
     Ok(PayloadClaim {
         kind,
@@ -195,13 +225,22 @@ fn decode_claim(raw: &str) -> Result<PayloadClaim, ScopeError> {
     })
 }
 
-fn required_field(object: &Map<String, Value>, key: &str, allow_empty: bool) -> Result<String, ScopeError> {
-    let value = object
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| scope(ScopeErrorCode::InvalidRequest, "the payload ref is not readable"))?;
+fn required_field(
+    object: &Map<String, Value>,
+    key: &str,
+    allow_empty: bool,
+) -> Result<String, ScopeError> {
+    let value = object.get(key).and_then(Value::as_str).ok_or_else(|| {
+        scope(
+            ScopeErrorCode::InvalidRequest,
+            "the payload ref is not readable",
+        )
+    })?;
     if !field_is_locator_safe(value, allow_empty) {
-        return Err(scope(ScopeErrorCode::InvalidRequest, "the payload ref is not readable"));
+        return Err(scope(
+            ScopeErrorCode::InvalidRequest,
+            "the payload ref is not readable",
+        ));
     }
     Ok(value.to_string())
 }
@@ -228,7 +267,11 @@ fn text_of(value: &Value) -> Option<String> {
                     parts.push(text.to_string());
                     continue;
                 }
-                if let Some(text) = item.get("text").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+                if let Some(text) = item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                {
                     parts.push(text.to_string());
                 }
             }
@@ -246,7 +289,9 @@ fn record_output(found: &mut Vec<FoundBody>, call_id: Option<&str>, body: String
         return;
     }
     if found.iter().any(|held| {
-        held.kind == PayloadKind::Output && held.call_id.as_deref() == Some(call_id) && held.body == body
+        held.kind == PayloadKind::Output
+            && held.call_id.as_deref() == Some(call_id)
+            && held.body == body
     }) {
         return;
     }
@@ -257,7 +302,12 @@ fn record_output(found: &mut Vec<FoundBody>, call_id: Option<&str>, body: String
     });
 }
 
-fn walk_value(value: &Value, inherited_call: Option<&str>, depth: usize, found: &mut Vec<FoundBody>) {
+fn walk_value(
+    value: &Value,
+    inherited_call: Option<&str>,
+    depth: usize,
+    found: &mut Vec<FoundBody>,
+) {
     if depth > WALK_DEPTH {
         return;
     }
@@ -275,7 +325,10 @@ fn walk_value(value: &Value, inherited_call: Option<&str>, depth: usize, found: 
     if call.is_some()
         && matches!(
             type_name,
-            "function_call_output" | "custom_tool_call_output" | "tool_result" | "tool_result_output"
+            "function_call_output"
+                | "custom_tool_call_output"
+                | "tool_result"
+                | "tool_result_output"
         )
     {
         if let Some(body) = object.get("output").and_then(text_of) {
@@ -334,13 +387,21 @@ fn part_id_of(part: &ReferencePart) -> Option<&str> {
 
 /// Stamp generation, turn, part and call identity onto payload refs this page can re-resolve.
 /// A part whose body is not uniquely present in `bytes` keeps no fetchable ref.
-pub(crate) fn bind_reference_payload_refs(generation: &str, bytes: &[u8], turns: &mut [ReferenceTurn]) {
+pub(crate) fn bind_reference_payload_refs(
+    generation: &str,
+    bytes: &[u8],
+    turns: &mut [ReferenceTurn],
+) {
     if !field_is_locator_safe(generation, false) {
         return;
     }
     let found = collect_bodies(bytes);
     for turn in turns {
-        let Some(turn_id) = turn.id.clone().filter(|id| field_is_locator_safe(id, false)) else {
+        let Some(turn_id) = turn
+            .id
+            .clone()
+            .filter(|id| field_is_locator_safe(id, false))
+        else {
             continue;
         };
         for part in &mut turn.parts {
@@ -363,13 +424,20 @@ pub(crate) fn bind_reference_payload_refs(generation: &str, bytes: &[u8], turns:
             let call = call_id
                 .clone()
                 .filter(|id| field_is_locator_safe(id, false))
-                .or_else(|| output_ref.clone().filter(|id| field_is_locator_safe(id, false)));
+                .or_else(|| {
+                    output_ref
+                        .clone()
+                        .filter(|id| field_is_locator_safe(id, false))
+                });
             let Some(call) = call else {
                 continue;
             };
             let matches: Vec<&FoundBody> = found
                 .iter()
-                .filter(|body| body.kind == PayloadKind::Output && body.call_id.as_deref() == Some(call.as_str()))
+                .filter(|body| {
+                    body.kind == PayloadKind::Output
+                        && body.call_id.as_deref() == Some(call.as_str())
+                })
                 .collect();
             let Some(body) = unique_text(&matches) else {
                 continue;
@@ -454,16 +522,21 @@ pub(crate) fn resolve_reference_payload_from_bytes(
                 continue;
             }
             let digest_ok = match (&claim.kind, part) {
-                (PayloadKind::Output, ReferencePart::Tool { output_payload, call_id, .. }) => {
-                    match output_payload.as_ref() {
-                        Some(payload) => {
-                            payload.digest == claim.digest
-                                && (claim.call_id.is_empty()
-                                    || call_id.as_deref() == Some(claim.call_id.as_str()))
-                        }
-                        None => false,
+                (
+                    PayloadKind::Output,
+                    ReferencePart::Tool {
+                        output_payload,
+                        call_id,
+                        ..
+                    },
+                ) => match output_payload.as_ref() {
+                    Some(payload) => {
+                        payload.digest == claim.digest
+                            && (claim.call_id.is_empty()
+                                || call_id.as_deref() == Some(claim.call_id.as_str()))
                     }
-                }
+                    None => false,
+                },
                 _ => false,
             };
             if digest_ok {
@@ -472,7 +545,10 @@ pub(crate) fn resolve_reference_payload_from_bytes(
         }
     }
     if matched != 1 {
-        return Err(scope(ScopeErrorCode::NotFound, "the payload ref names no part in this generation"));
+        return Err(scope(
+            ScopeErrorCode::NotFound,
+            "the payload ref names no part in this generation",
+        ));
     }
     let found = collect_bodies(bytes);
     let bodies: Vec<&FoundBody> = found
@@ -480,15 +556,22 @@ pub(crate) fn resolve_reference_payload_from_bytes(
         .filter(|body| {
             body.kind == claim.kind
                 && sha256_hex(body.body.as_bytes()) == claim.digest
-                && (claim.call_id.is_empty() || body.call_id.as_deref() == Some(claim.call_id.as_str()))
+                && (claim.call_id.is_empty()
+                    || body.call_id.as_deref() == Some(claim.call_id.as_str()))
         })
         .collect();
     let Some(body) = unique_text(&bodies) else {
-        return Err(scope(ScopeErrorCode::NotFound, "the payload ref names no part in this generation"));
+        return Err(scope(
+            ScopeErrorCode::NotFound,
+            "the payload ref names no part in this generation",
+        ));
     };
     let response = response_for(claim.kind, body);
     if response.digest != claim.digest {
-        return Err(scope(ScopeErrorCode::NotFound, "the payload ref names no part in this generation"));
+        return Err(scope(
+            ScopeErrorCode::NotFound,
+            "the payload ref names no part in this generation",
+        ));
     }
     Ok(response)
 }
@@ -504,30 +587,37 @@ fn load_projected_text(stream: &ReferenceHistoryStream) -> Result<(u64, Vec<u8>)
             .map_err(|_| scrubbed(ScopeErrorCode::NotFound))?;
             Ok((0, text.into_bytes()))
         }
-        ReferenceHistoryLocation::File(path) if stream.kind == ReferenceNativeHistoryKind::Cline => {
+        ReferenceHistoryLocation::File(path)
+            if stream.kind == ReferenceNativeHistoryKind::Cline =>
+        {
             let length = std::fs::metadata(path)
                 .map_err(|_| scrubbed(ScopeErrorCode::NotFound))?
                 .len();
             if length > REFERENCE_HISTORY_MAX_PI_BYTES as u64 {
                 return Err(scrubbed(ScopeErrorCode::PayloadTooLarge));
             }
-            let document = std::fs::read_to_string(path).map_err(|_| scrubbed(ScopeErrorCode::NotFound))?;
+            let document =
+                std::fs::read_to_string(path).map_err(|_| scrubbed(ScopeErrorCode::NotFound))?;
             let projected = super::history_cline::cline_messages_projection(&document)
                 .ok_or_else(|| scrubbed(ScopeErrorCode::NotFound))?;
             Ok((0, projected.into_bytes()))
         }
-        ReferenceHistoryLocation::File(path) if stream.kind == ReferenceNativeHistoryKind::Cursor => {
+        ReferenceHistoryLocation::File(path)
+            if stream.kind == ReferenceNativeHistoryKind::Cursor =>
+        {
             let projected = super::history_cursor::cursor_store_projection(path)
                 .map_err(|_| scrubbed(ScopeErrorCode::NotFound))?;
             Ok((0, projected.into_bytes()))
         }
         ReferenceHistoryLocation::File(path) => {
-            let window = read_reference_history_window(path, stream.kind).map_err(|error| scrubbed(error.code))?;
+            let window = read_reference_history_window(path, stream.kind)
+                .map_err(|error| scrubbed(error.code))?;
             Ok((window.start, window.bytes))
         }
-        ReferenceHistoryLocation::Scrollback | ReferenceHistoryLocation::NotStarted => {
-            Err(scope(ScopeErrorCode::NotFound, "this pane has no native transcript"))
-        }
+        ReferenceHistoryLocation::Scrollback | ReferenceHistoryLocation::NotStarted => Err(scope(
+            ScopeErrorCode::NotFound,
+            "this pane has no native transcript",
+        )),
     }
 }
 
@@ -562,10 +652,12 @@ pub(crate) fn reference_payload_ref_for_missing_part(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::history::reference_history_page_from_bytes;
+    use super::super::types::{
+        ReferenceHistoryAvailability, ReferenceHistorySource, ReferenceTargetRef,
+    };
     use super::*;
     use crate::scoped_contracts::{Epoch, TargetRef};
-    use super::super::history::reference_history_page_from_bytes;
-    use super::super::types::{ReferenceHistoryAvailability, ReferenceHistorySource, ReferenceTargetRef};
 
     fn target() -> ReferenceTargetRef {
         ReferenceTargetRef::without_provider_session(TargetRef {
@@ -608,12 +700,21 @@ mod tests {
 
     fn page_refs(stream_id: &str, bytes: &str) -> (String, String) {
         let owner = target();
-        let page = reference_history_page_from_bytes(&stream(&owner, stream_id), &identity(&owner), bytes.as_bytes(), 50, None)
-            .expect("page");
+        let page = reference_history_page_from_bytes(
+            &stream(&owner, stream_id),
+            &identity(&owner),
+            bytes.as_bytes(),
+            50,
+            None,
+        )
+        .expect("page");
         let mut output_ref = None;
         for turn in &page.turns {
             for part in &turn.parts {
-                assert!(!matches!(part, ReferencePart::Diff { .. }), "diff parts are retired");
+                assert!(
+                    !matches!(part, ReferencePart::Diff { .. }),
+                    "diff parts are retired"
+                );
                 if let ReferencePart::Tool { output_payload, .. } = part {
                     if let Some(payload) = output_payload.as_ref() {
                         output_ref = Some(payload.r#ref.clone());

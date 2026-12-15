@@ -239,7 +239,9 @@ pub fn worktree_settings_set(
         })?;
     }
     let path = manager.settings_path().ok_or_else(|| {
-        IpcError::internal("No Ferryx data directory; set FERRYX_DATA_DIR to store worktree settings")
+        IpcError::internal(
+            "No Ferryx data directory; set FERRYX_DATA_DIR to store worktree settings",
+        )
     })?;
     crate::worktree::naming::write_repo_settings(
         path,
@@ -473,8 +475,7 @@ pub async fn cmd_worktree_status<R: Runtime>(
         let canonical = manager
             .canonical_allowed_path(&worktree.path)
             .map_err(IpcError::from)?;
-        let status =
-            crate::worktree::git_status_porcelain(&canonical).map_err(IpcError::from)?;
+        let status = crate::worktree::git_status_porcelain(&canonical).map_err(IpcError::from)?;
         let changed = record_dirty_snapshot(canonical, status.is_dirty);
         Ok((status, changed))
     })
@@ -539,7 +540,11 @@ fn attribution_trailers(
         return Err(GitChangeError::InvalidAttribution);
     }
     store
-        .update(now_ms, |state| Ok(crate::attribution::attribution_token_for(state, session_id, now_ms)))
+        .update(now_ms, |state| {
+            Ok(crate::attribution::attribution_token_for(
+                state, session_id, now_ms,
+            ))
+        })
         .map(|token| (token, None))
         .map_err(|error| GitChangeError::ReceiptStore(error.to_string()))
 }
@@ -566,10 +571,16 @@ pub(crate) fn remote_worktree_path(
     workspace_id: &str,
     slug: &str,
 ) -> Result<std::path::PathBuf, IpcError> {
-    let identity = WorktreeIdentity { ws_id: workspace_id.to_string(), slug: slug.to_string() };
-    let (manager, worktree) =
-        registry.resolve_worktree(workspace_id, &identity).map_err(IpcError::from)?;
-    manager.canonical_allowed_path(&worktree.path).map_err(IpcError::from)
+    let identity = WorktreeIdentity {
+        ws_id: workspace_id.to_string(),
+        slug: slug.to_string(),
+    };
+    let (manager, worktree) = registry
+        .resolve_worktree(workspace_id, &identity)
+        .map_err(IpcError::from)?;
+    manager
+        .canonical_allowed_path(&worktree.path)
+        .map_err(IpcError::from)
 }
 
 /// Remote commit with a durable receipt (mounted by todo 39). Never takes a path.
@@ -600,11 +611,15 @@ pub(crate) async fn commit_for_remote(
             store: &store,
             repo_id: write_target_id(
                 &workspace_id,
-                &WorktreeIdentity { ws_id: workspace_id.clone(), slug: slug.clone() },
+                &WorktreeIdentity {
+                    ws_id: workspace_id.clone(),
+                    slug: slug.clone(),
+                },
             ),
             now_ms: now,
         };
-        with_write_budget(|| git_commit_with_receipt(&path, &options, &ledger)).map_err(IpcError::from)
+        with_write_budget(|| git_commit_with_receipt(&path, &options, &ledger))
+            .map_err(IpcError::from)
     })
     .await
 }
@@ -630,7 +645,10 @@ pub(crate) async fn push_for_remote(
             store: &store,
             repo_id: write_target_id(
                 &workspace_id,
-                &WorktreeIdentity { ws_id: workspace_id.clone(), slug: slug.clone() },
+                &WorktreeIdentity {
+                    ws_id: workspace_id.clone(),
+                    slug: slug.clone(),
+                },
             ),
             now_ms: now_ms(),
         };
@@ -656,8 +674,9 @@ impl From<GitChangeError> for IpcError {
             GitChangeError::DetachedHead => Self::new(IpcErrorCode::InvalidArgument, message)
                 .with_details(serde_json::json!({ "reason": "detached_head" })),
             GitChangeError::InvalidRevision { value } => {
-                Self::new(IpcErrorCode::InvalidArgument, message)
-                    .with_details(serde_json::json!({ "reason": "invalid_revision", "value": value }))
+                Self::new(IpcErrorCode::InvalidArgument, message).with_details(
+                    serde_json::json!({ "reason": "invalid_revision", "value": value }),
+                )
             }
             GitChangeError::HeadMoved { expected, actual } => {
                 Self::new(IpcErrorCode::Custom(GIT_HEAD_MOVED.into()), message)
@@ -696,11 +715,20 @@ mod git_change_error_tests {
 
     #[test]
     fn git_change_errors_map_to_structured_codes() {
-        let code = |error: GitChangeError| serde_json::to_value(IpcError::from(error).code).unwrap();
-        assert_eq!(code(GitChangeError::NothingToCommit), "GIT_NOTHING_TO_COMMIT");
+        let code =
+            |error: GitChangeError| serde_json::to_value(IpcError::from(error).code).unwrap();
+        assert_eq!(
+            code(GitChangeError::NothingToCommit),
+            "GIT_NOTHING_TO_COMMIT"
+        );
         assert_eq!(code(GitChangeError::NoRemote), "GIT_NO_REMOTE");
-        let rejected = IpcError::from(GitChangeError::PushRejected { stderr: "! [rejected]".into() });
-        assert_eq!(serde_json::to_value(&rejected.code).unwrap(), "GIT_PUSH_REJECTED");
+        let rejected = IpcError::from(GitChangeError::PushRejected {
+            stderr: "! [rejected]".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(&rejected.code).unwrap(),
+            "GIT_PUSH_REJECTED"
+        );
         assert_eq!(rejected.details.unwrap()["stderr"], "! [rejected]");
         assert_eq!(code(GitChangeError::EmptyMessage), "INVALID_ARGUMENT");
         let outside = GitChangeError::Worktree(crate::worktree::WorktreeError::InvalidPath {
@@ -708,27 +736,53 @@ mod git_change_error_tests {
             reason: "parent traversal".into(),
         });
         assert_eq!(code(outside), "INVALID_PATH");
-        for wire in ["GIT_NOTHING_TO_COMMIT", "GIT_PUSH_REJECTED", "GIT_NO_REMOTE"] {
-            assert_eq!(serde_json::to_value(IpcErrorCode::from_code_str(wire)).unwrap(), wire);
+        for wire in [
+            "GIT_NOTHING_TO_COMMIT",
+            "GIT_PUSH_REJECTED",
+            "GIT_NO_REMOTE",
+        ] {
+            assert_eq!(
+                serde_json::to_value(IpcErrorCode::from_code_str(wire)).unwrap(),
+                wire
+            );
         }
     }
 
     #[test]
     fn git_write_fence_errors_map_to_structured_codes() {
-        let code = |error: GitChangeError| serde_json::to_value(IpcError::from(error).code).unwrap();
-        let moved = IpcError::from(GitChangeError::HeadMoved { expected: "a".into(), actual: "b".into() });
+        let code =
+            |error: GitChangeError| serde_json::to_value(IpcError::from(error).code).unwrap();
+        let moved = IpcError::from(GitChangeError::HeadMoved {
+            expected: "a".into(),
+            actual: "b".into(),
+        });
         assert_eq!(serde_json::to_value(&moved.code).unwrap(), "GIT_HEAD_MOVED");
         assert_eq!(moved.details.unwrap()["actual"], "b");
         assert_eq!(
-            code(GitChangeError::BranchMoved { expected: "main".into(), actual: "other".into() }),
+            code(GitChangeError::BranchMoved {
+                expected: "main".into(),
+                actual: "other".into()
+            }),
             "GIT_BRANCH_MOVED"
         );
-        assert_eq!(code(GitChangeError::RequestConflict { request_id: "r".into() }), "REQUEST_CONFLICT");
         assert_eq!(
-            code(GitChangeError::OutcomeUnknown { request_id: "r".into() }),
+            code(GitChangeError::RequestConflict {
+                request_id: "r".into()
+            }),
+            "REQUEST_CONFLICT"
+        );
+        assert_eq!(
+            code(GitChangeError::OutcomeUnknown {
+                request_id: "r".into()
+            }),
             "OPERATION_OUTCOME_UNKNOWN"
         );
-        assert_eq!(code(GitChangeError::InvalidRevision { value: "--exec=x".into() }), "INVALID_ARGUMENT");
+        assert_eq!(
+            code(GitChangeError::InvalidRevision {
+                value: "--exec=x".into()
+            }),
+            "INVALID_ARGUMENT"
+        );
         assert_eq!(code(GitChangeError::InvalidRequestId), "INVALID_ARGUMENT");
         assert_eq!(code(GitChangeError::InvalidAttribution), "INVALID_ARGUMENT");
     }
@@ -747,7 +801,10 @@ mod git_change_error_tests {
 
     #[test]
     fn write_target_ids_name_the_workspace_and_slug_only() {
-        let identity = WorktreeIdentity { ws_id: "ws".into(), slug: "feat".into() };
+        let identity = WorktreeIdentity {
+            ws_id: "ws".into(),
+            slug: "feat".into(),
+        };
         assert_eq!(write_target_id("ws", &identity), "ws/ws/feat");
     }
 }
@@ -776,23 +833,43 @@ mod remote_git_write_tests {
         std::fs::write(repo.join("a.txt"), "base\n").unwrap();
         run_git(&repo, &["add", "a.txt"]).unwrap();
         run_git(&repo, &["commit", "-q", "-m", "base"]).unwrap();
-        run_git(dir.path(), &["init", "-q", "--bare", "-b", "main", "remote.git"]).unwrap();
+        run_git(
+            dir.path(),
+            &["init", "-q", "--bare", "-b", "main", "remote.git"],
+        )
+        .unwrap();
         let bare = dir.path().join("remote.git");
         run_git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
         let registry = WorkspaceRegistry::new();
         registry.register("ws1", &repo).unwrap();
         let manager = registry.manager("ws1").unwrap();
         let path = manager.worktree_path_for("ws1", "feat").unwrap();
-        let worktree = manager.create_worktree(CreateWorktreeOptions::new("ws1", "feat", &path)).unwrap().path;
-        let branch = run_git(&worktree, &["symbolic-ref", "--short", "HEAD"]).unwrap().trim().to_string();
+        let worktree = manager
+            .create_worktree(CreateWorktreeOptions::new("ws1", "feat", &path))
+            .unwrap()
+            .path;
+        let branch = run_git(&worktree, &["symbolic-ref", "--short", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
         let store = Arc::new(
-            CompanionStateStore::open(dir.path().join("state").join("team-machine-state.v1.json")).unwrap(),
+            CompanionStateStore::open(dir.path().join("state").join("team-machine-state.v1.json"))
+                .unwrap(),
         );
-        Fixture { dir, registry, store, worktree, branch }
+        Fixture {
+            dir,
+            registry,
+            store,
+            worktree,
+            branch,
+        }
     }
 
     fn head(path: &std::path::Path) -> String {
-        run_git(path, &["rev-parse", "HEAD"]).unwrap().trim().to_string()
+        run_git(path, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string()
     }
 
     #[tokio::test]
@@ -809,26 +886,57 @@ mod remote_git_write_tests {
             attribute_session_id: Some("backend-session-1".into()),
         };
         let run_commit = |request: RemoteCommitRequest| {
-            commit_for_remote(fx.registry.clone(), Arc::clone(&fx.store), "ws1".into(), "feat".into(), request)
+            commit_for_remote(
+                fx.registry.clone(),
+                Arc::clone(&fx.store),
+                "ws1".into(),
+                "feat".into(),
+                request,
+            )
         };
         let first = run_commit(commit()).await.unwrap();
         let second = run_commit(commit()).await.unwrap();
         assert_eq!(first, second);
-        assert_eq!(first.status, crate::remote::machine_protocol::GitWriteStatus::Applied);
+        assert_eq!(
+            first.status,
+            crate::remote::machine_protocol::GitWriteStatus::Applied
+        );
         assert_eq!(first.repo_id, "ws1/ws1/feat");
-        assert_eq!(first.resulting_head.as_deref(), Some(head(&fx.worktree).as_str()));
-        assert_eq!(run_git(&fx.worktree, &["rev-list", "--count", "HEAD"]).unwrap().trim(), "2");
+        assert_eq!(
+            first.resulting_head.as_deref(),
+            Some(head(&fx.worktree).as_str())
+        );
+        assert_eq!(
+            run_git(&fx.worktree, &["rev-list", "--count", "HEAD"])
+                .unwrap()
+                .trim(),
+            "2"
+        );
         let body = run_git(&fx.worktree, &["log", "-1", "--format=%B"]).unwrap();
         assert!(body.contains("Ferryx-Attribution: "), "{body}");
-        assert!(!body.contains("backend-session-1"), "the session id never reaches the commit: {body}");
+        assert!(
+            !body.contains("backend-session-1"),
+            "the session id never reaches the commit: {body}"
+        );
 
         // A stale head is refused before anything is written.
         std::fs::write(fx.worktree.join("b.txt"), "b\n").unwrap();
         run_git(&fx.worktree, &["add", "b.txt"]).unwrap();
-        let stale = RemoteCommitRequest { request_id: "remote-commit-2".into(), ..commit() };
+        let stale = RemoteCommitRequest {
+            request_id: "remote-commit-2".into(),
+            ..commit()
+        };
         let refused = run_commit(stale).await.unwrap_err();
-        assert_eq!(serde_json::to_value(&refused.code).unwrap(), "GIT_HEAD_MOVED");
-        assert_eq!(run_git(&fx.worktree, &["rev-list", "--count", "HEAD"]).unwrap().trim(), "2");
+        assert_eq!(
+            serde_json::to_value(&refused.code).unwrap(),
+            "GIT_HEAD_MOVED"
+        );
+        assert_eq!(
+            run_git(&fx.worktree, &["rev-list", "--count", "HEAD"])
+                .unwrap()
+                .trim(),
+            "2"
+        );
 
         let pushed_head = head(&fx.worktree);
         let push = || RemotePushRequest {
@@ -838,14 +946,28 @@ mod remote_git_write_tests {
             remote: None,
         };
         let run_push = |request: RemotePushRequest| {
-            push_for_remote(fx.registry.clone(), Arc::clone(&fx.store), "ws1".into(), "feat".into(), request)
+            push_for_remote(
+                fx.registry.clone(),
+                Arc::clone(&fx.store),
+                "ws1".into(),
+                "feat".into(),
+                request,
+            )
         };
         let pushed = run_push(push()).await.unwrap();
         assert_eq!(run_push(push()).await.unwrap(), pushed);
         let bare = fx.dir.path().join("remote.git");
         let remote_head = format!("refs/heads/{}", fx.branch);
-        assert_eq!(run_git(&bare, &["rev-parse", remote_head.as_str()]).unwrap().trim(), pushed_head);
-        assert!(run_git(&bare, &["for-each-ref", "refs/notes"]).unwrap().trim().is_empty());
+        assert_eq!(
+            run_git(&bare, &["rev-parse", remote_head.as_str()])
+                .unwrap()
+                .trim(),
+            pushed_head
+        );
+        assert!(run_git(&bare, &["for-each-ref", "refs/notes"])
+            .unwrap()
+            .trim()
+            .is_empty());
 
         // An unknown worktree slug is refused; a path never addresses a remote write.
         let missing = push_for_remote(
@@ -853,7 +975,10 @@ mod remote_git_write_tests {
             Arc::clone(&fx.store),
             "ws1".into(),
             "nope".into(),
-            RemotePushRequest { request_id: "remote-push-2".into(), ..push() },
+            RemotePushRequest {
+                request_id: "remote-push-2".into(),
+                ..push()
+            },
         )
         .await;
         assert!(missing.is_err(), "{missing:?}");
@@ -909,12 +1034,16 @@ mod worktree_settings_tests {
 
     #[test]
     fn a_request_without_the_setup_command_field_still_parses() {
-        let request: WorktreeSettingsSetRequest =
-            serde_json::from_value(serde_json::json!({ "workspaceId": "ws1", "branchPrefix": null }))
-                .unwrap();
+        let request: WorktreeSettingsSetRequest = serde_json::from_value(
+            serde_json::json!({ "workspaceId": "ws1", "branchPrefix": null }),
+        )
+        .unwrap();
         assert_eq!(request.setup_command, None);
         assert_eq!(
-            serde_json::to_value(IpcErrorCode::from_code_str("WORKTREE_SETUP_COMMAND_INVALID")).unwrap(),
+            serde_json::to_value(IpcErrorCode::from_code_str(
+                "WORKTREE_SETUP_COMMAND_INVALID"
+            ))
+            .unwrap(),
             "WORKTREE_SETUP_COMMAND_INVALID"
         );
     }

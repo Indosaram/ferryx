@@ -2544,7 +2544,9 @@ mod tests {
         let hub = Arc::new(TerminalOutputHub::default());
         let runtime = RemoteRuntime::with_connector(
             hub.clone(),
-            Arc::new(NonConnectingDialer { calls: AtomicUsize::new(0) }),
+            Arc::new(NonConnectingDialer {
+                calls: AtomicUsize::new(0),
+            }),
         );
         let (tx, rx) = mpsc::unbounded_channel();
         let transport = Arc::new(TestTransport {
@@ -2601,7 +2603,11 @@ mod tests {
         .await
         .expect("the burst reaches the machine subscriber");
         assert_eq!(
-            runtime.details("sess-burst").unwrap().descriptor.remote_cursor,
+            runtime
+                .details("sess-burst")
+                .unwrap()
+                .descriptor
+                .remote_cursor,
             RemoteCursor(burst)
         );
     }

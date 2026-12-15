@@ -50,11 +50,11 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 use super::history_parse::{
-    reference_apply_native_tool_status, reference_assign_result_status, reference_bounded_tool_input,
-    reference_native_model, reference_native_tool_status,
-    reference_finalize_work_status, reference_native_task_status, reference_note_turn_meta,
-    reference_parent_call_id, reference_push_orphan_result,
-    reference_stamp_tool_call, reference_usage_from_object,
+    reference_apply_native_tool_status, reference_assign_result_status,
+    reference_bounded_tool_input, reference_finalize_work_status, reference_native_model,
+    reference_native_task_status, reference_native_tool_status, reference_note_turn_meta,
+    reference_parent_call_id, reference_push_orphan_result, reference_stamp_tool_call,
+    reference_usage_from_object,
 };
 use super::types::{
     ReferenceHistoryParser, ReferenceImageRef, ReferenceNativeHistoryKind, ReferencePart,
@@ -154,9 +154,18 @@ pub fn omp_skill_invocation(prompt: &str) -> Option<OmpSkillInvocation> {
     let mut matched = pattern.captures(remainder);
 
     while let Some(captures) = matched {
-        let name = captures.get(1).map(|group| group.as_str()).unwrap_or_default();
-        let declared = captures.get(2).map(|group| group.as_str()).unwrap_or_default();
-        let location = captures.get(3).map(|group| group.as_str()).unwrap_or_default();
+        let name = captures
+            .get(1)
+            .map(|group| group.as_str())
+            .unwrap_or_default();
+        let declared = captures
+            .get(2)
+            .map(|group| group.as_str())
+            .unwrap_or_default();
+        let location = captures
+            .get(3)
+            .map(|group| group.as_str())
+            .unwrap_or_default();
         // the envelope must agree with itself about which skill it injected
         let skill = if name == declared {
             loaded_skill(name, location)
@@ -176,23 +185,37 @@ pub fn omp_skill_invocation(prompt: &str) -> Option<OmpSkillInvocation> {
 
     if !skills.is_empty() {
         if remainder.is_empty() {
-            return Some(OmpSkillInvocation { skills, request: String::new() });
+            return Some(OmpSkillInvocation {
+                skills,
+                request: String::new(),
+            });
         }
         let request = request_pattern.captures(remainder)?;
-        let request = request.get(1).map(|group| group.as_str().trim().to_string())?;
+        let request = request
+            .get(1)
+            .map(|group| group.as_str().trim().to_string())?;
         return Some(OmpSkillInvocation { skills, request });
     }
 
     let legacy = legacy_pattern.captures(prompt)?;
     let skill = loaded_skill(
-        legacy.get(1).map(|group| group.as_str()).unwrap_or_default(),
-        legacy.get(2).map(|group| group.as_str()).unwrap_or_default(),
+        legacy
+            .get(1)
+            .map(|group| group.as_str())
+            .unwrap_or_default(),
+        legacy
+            .get(2)
+            .map(|group| group.as_str())
+            .unwrap_or_default(),
     )?;
     let request = legacy
         .get(3)
         .map(|group| group.as_str().trim().to_string())
         .unwrap_or_default();
-    Some(OmpSkillInvocation { skills: vec![skill], request })
+    Some(OmpSkillInvocation {
+        skills: vec![skill],
+        request,
+    })
 }
 
 /// Compile-time proof that this lane matches the frozen lane signature.
@@ -228,7 +251,10 @@ fn parse_records_from(
     max_turns: Option<usize>,
     task_titles: HashMap<String, String>,
 ) -> Vec<ReferenceTurn> {
-    let mut state = OmpState { task_titles, ..OmpState::default() };
+    let mut state = OmpState {
+        task_titles,
+        ..OmpState::default()
+    };
 
     for line in text.split('\n') {
         if line.trim().is_empty() {
@@ -256,20 +282,28 @@ fn parse_records_from(
         }
 
         if let Some(tasks) = omo_task_results(entry, &state.task_titles) {
-            state
-                .turns
-                .push(user_turn(timestamp, vec![ReferencePart::TaskResult { tasks, id: None }]));
+            state.turns.push(user_turn(
+                timestamp,
+                vec![ReferencePart::TaskResult { tasks, id: None }],
+            ));
             continue;
         }
 
         // A compaction entry is a tree entry, not a message, so it reaches the chat only
         // through this branch: the card says where the conversation was cut.
         if entry.get("type").and_then(Value::as_str) == Some("compaction") {
-            let summary = entry.get("summary").and_then(Value::as_str).unwrap_or_default();
+            let summary = entry
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             if !summary.trim().is_empty() {
-                state
-                    .turns
-                    .push(user_turn(timestamp, vec![ReferencePart::Compact { text: summary.to_string() , id: None}]));
+                state.turns.push(user_turn(
+                    timestamp,
+                    vec![ReferencePart::Compact {
+                        text: summary.to_string(),
+                        id: None,
+                    }],
+                ));
             }
             continue;
         }
@@ -306,7 +340,11 @@ fn parse_records_from(
             };
             // The request is the user's text, and each skill the runtime loaded rides it as its
             // own part, in the order the envelope named them (`transcript-records.ts:259`).
-            let mut parts = vec![ReferencePart::Text { text: asked, phase: None , id: None}];
+            let mut parts = vec![ReferencePart::Text {
+                text: asked,
+                phase: None,
+                id: None,
+            }];
             if let Some(invocation) = &invocation {
                 parts.extend(
                     invocation
@@ -339,12 +377,15 @@ fn parse_records_from(
                 let block = record(block);
                 match block.get("type").and_then(Value::as_str) {
                     Some("text") => {
-                        let text = block.get("text").and_then(Value::as_str).unwrap_or_default();
+                        let text = block
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
                         if !text.is_empty() {
                             state.turns[turn_index].parts.push(ReferencePart::Text {
                                 text: text.to_string(),
                                 phase: None,
-                            
+
                                 id: None,
                             });
                         }
@@ -356,9 +397,10 @@ fn parse_records_from(
                             .or_else(|| block.get("text").and_then(Value::as_str))
                             .unwrap_or_default();
                         if !thinking.is_empty() {
-                            state.turns[turn_index]
-                                .parts
-                                .push(ReferencePart::Thinking { text: thinking.to_string() , id: None});
+                            state.turns[turn_index].parts.push(ReferencePart::Thinking {
+                                text: thinking.to_string(),
+                                id: None,
+                            });
                         }
                     }
                     Some("toolCall") => {
@@ -391,8 +433,11 @@ fn parse_records_from(
                             output_ref: None,
                             output_size: None,
                             images: Vec::new(),
-                        
-                            id: None, call_id: None, status: None, output_payload: Box::new(None),
+
+                            id: None,
+                            call_id: None,
+                            status: None,
+                            output_payload: Box::new(None),
                         });
                         if let Some(id) = block.get("id").and_then(Value::as_str) {
                             if let Some(part) = state.turns[turn_index].parts.last_mut() {
@@ -402,7 +447,9 @@ fn parse_records_from(
                                 }
                             }
                             let part_index = state.turns[turn_index].parts.len() - 1;
-                            state.pending.insert(id.to_string(), (turn_index, part_index));
+                            state
+                                .pending
+                                .insert(id.to_string(), (turn_index, part_index));
                         } else if let Some(part) = state.turns[turn_index].parts.last_mut() {
                             reference_stamp_tool_call(part, "");
                             if let Some(raw) = block.get("status").and_then(Value::as_str) {
@@ -426,7 +473,7 @@ fn parse_records_from(
                     state.turns[turn_index].parts.push(ReferencePart::Text {
                         text: format!("Error: {error}"),
                         phase: None,
-                    
+
                         id: None,
                     });
                 }
@@ -465,8 +512,9 @@ fn assistant_turn_index(state: &mut OmpState, timestamp: Option<&str>) -> usize 
         source: None,
         parts: Vec::new(),
         abandoned: None,
-    
-        id: None, meta: None,
+
+        id: None,
+        meta: None,
     });
     state.turns.len() - 1
 }
@@ -481,8 +529,9 @@ fn user_turn(timestamp: Option<&str>, parts: Vec<ReferencePart>) -> ReferenceTur
         source: None,
         parts,
         abandoned: None,
-    
-        id: None, meta: None,
+
+        id: None,
+        meta: None,
     }
 }
 
@@ -490,7 +539,13 @@ fn user_turn(timestamp: Option<&str>, parts: Vec<ReferencePart>) -> ReferenceTur
 fn apply_results(state: &mut OmpState, message: &Map<String, Value>) {
     for result in pi_results(message) {
         let Some(position) = state.pending.get(&result.id).copied() else {
-            reference_push_orphan_result(&mut state.turns, None, &result.id, result.text.clone(), result.error);
+            reference_push_orphan_result(
+                &mut state.turns,
+                None,
+                &result.id,
+                result.text.clone(),
+                result.error,
+            );
             continue;
         };
         state.pending.remove(&result.id);
@@ -597,9 +652,7 @@ fn pi_message(entry: &Map<String, Value>) -> Option<Map<String, Value>> {
             match block.get("type").and_then(Value::as_str) {
                 Some("toolCall") => {
                     let mut normalized = block.clone();
-                    if let Some(name) =
-                        string_of(&[block.get("toolName"), block.get("name")])
-                    {
+                    if let Some(name) = string_of(&[block.get("toolName"), block.get("name")]) {
                         normalized.insert("name".to_string(), Value::String(name));
                     }
                     if let Some(id) = string_of(&[
@@ -651,24 +704,23 @@ fn pi_message(entry: &Map<String, Value>) -> Option<Map<String, Value>> {
 
 /// One entry's tool results, with the images each carries (`transcript-records.ts:44-52`).
 fn pi_results(message: &Map<String, Value>) -> Vec<PiToolResult> {
-    let blocks: Vec<&Map<String, Value>> =
-        if message.get("role").and_then(Value::as_str) == Some("toolResult") {
-            vec![message]
-        } else {
-            message
-                .get("content")
-                .and_then(Value::as_array)
-                .map(|blocks| {
-                    blocks
-                        .iter()
-                        .map(record)
-                        .filter(|block| {
-                            block.get("type").and_then(Value::as_str) == Some("toolResult")
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+    let blocks: Vec<&Map<String, Value>> = if message.get("role").and_then(Value::as_str)
+        == Some("toolResult")
+    {
+        vec![message]
+    } else {
+        message
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .map(record)
+                    .filter(|block| block.get("type").and_then(Value::as_str) == Some("toolResult"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
 
     let mut results = Vec::new();
     for block in blocks {
@@ -684,7 +736,10 @@ fn pi_results(message: &Map<String, Value>) -> Vec<PiToolResult> {
             id: id.to_string(),
             text: result_text(block.get("content")),
             error: block.get("isError").and_then(Value::as_bool) == Some(true),
-            status: block.get("status").and_then(Value::as_str).map(str::to_string),
+            status: block
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             images,
         });
     }
@@ -702,7 +757,10 @@ fn pi_image_of(value: &Value) -> Option<String> {
         .get("mimeType")
         .and_then(Value::as_str)
         .or_else(|| image.get("media_type").and_then(Value::as_str))?;
-    if !matches!(media_type, "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
+    if !matches!(
+        media_type,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    ) {
         return None;
     }
     image.get("data").and_then(Value::as_str)?;
@@ -730,8 +788,15 @@ fn pi_notice(entry: &Map<String, Value>) -> Option<ReferencePart> {
     if text.is_empty() {
         return None;
     }
-    let source = entry.get("customType").and_then(Value::as_str).map(str::to_string);
-    Some(ReferencePart::Notice { text: text.to_string(), source , id: None})
+    let source = entry
+        .get("customType")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some(ReferencePart::Notice {
+        text: text.to_string(),
+        source,
+        id: None,
+    })
 }
 
 /// The summaries OmO's `task` calls gave their tasks, by task id
@@ -797,11 +862,14 @@ fn omo_task_results(
             let result = label(task.get("final_response"))
                 .or_else(|| label(task.get("error")))
                 .unwrap_or_default();
-            let title = titles.get(&id).cloned().unwrap_or_else(|| match (&name, &agent) {
-                (Some(name), _) if name != &id => name.clone(),
-                (_, Some(agent)) => agent.clone(),
-                _ => id.clone(),
-            });
+            let title = titles
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| match (&name, &agent) {
+                    (Some(name), _) if name != &id => name.clone(),
+                    (_, Some(agent)) => agent.clone(),
+                    _ => id.clone(),
+                });
             let model = record_of(task.get("resolved_model"))
                 .get("display")
                 .and_then(Value::as_str)
@@ -836,7 +904,7 @@ fn omo_task_results(
                         .or_else(|| amount(task.get("tokens"))),
                     result,
                     result_cut: cut.then_some(true),
-                
+
                     parent_call_id: reference_parent_call_id(&Value::Object(task.clone())),
                 },
             );
@@ -846,7 +914,12 @@ fn omo_task_results(
     if tasks.is_empty() {
         return None;
     }
-    Some(order.into_iter().filter_map(|id| tasks.remove(&id)).collect())
+    Some(
+        order
+            .into_iter()
+            .filter_map(|id| tasks.remove(&id))
+            .collect(),
+    )
 }
 
 /// The one-line summary a collapsed tool chip shows (`transcript-records.ts:153-163`).
@@ -868,9 +941,17 @@ fn tool_summary(name: &str, input: &Map<String, Value>) -> String {
     }
     // pi names a file `path` where Claude names it `file_path`, and a notebook
     // `notebook_path`
-    let first = ["command", "file_path", "notebook_path", "path", "pattern", "description", "url"]
-        .iter()
-        .find_map(|key| input.get(*key).filter(|value| !value.is_null()));
+    let first = [
+        "command",
+        "file_path",
+        "notebook_path",
+        "path",
+        "pattern",
+        "description",
+        "url",
+    ]
+    .iter()
+    .find_map(|key| input.get(*key).filter(|value| !value.is_null()));
     match first.and_then(Value::as_str) {
         Some(value) => value.chars().take(120).collect(),
         None => name.to_string(),
@@ -922,7 +1003,11 @@ fn amount(value: Option<&Value>) -> Option<u64> {
 
 /// The first string among the candidate spellings of one field.
 fn string_of(values: &[Option<&Value>]) -> Option<String> {
-    values.iter().flatten().find_map(|value| value.as_str()).map(str::to_string)
+    values
+        .iter()
+        .flatten()
+        .find_map(|value| value.as_str())
+        .map(str::to_string)
 }
 
 /// A tool result's text: a string, or the text blocks it holds (`transcript-records.ts:9-10`).
@@ -931,7 +1016,12 @@ fn result_text(value: Option<&Value>) -> String {
         Some(Value::String(text)) => text.clone(),
         Some(Value::Array(blocks)) => blocks
             .iter()
-            .map(|block| record(block).get("text").and_then(Value::as_str).unwrap_or_default())
+            .map(|block| {
+                record(block)
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            })
             .collect(),
         _ => String::new(),
     }
@@ -940,7 +1030,11 @@ fn result_text(value: Option<&Value>) -> String {
 /// The skill file a prompt named (`skill-activity.ts:29-33`).
 fn loaded_skill(name: &str, location: &str) -> Option<ReferenceSkillActivity> {
     let name = skill_label(name)?;
-    if location.is_empty() || location.chars().count() > 4096 || location.contains('\n') || location.contains('\r') {
+    if location.is_empty()
+        || location.chars().count() > 4096
+        || location.contains('\n')
+        || location.contains('\r')
+    {
         return None;
     }
     Some(ReferenceSkillActivity {
@@ -1023,7 +1117,8 @@ mod tests {
     const SKILL_INVOCATION: &str = include_str!("fixtures/omp/skill-invocation.jsonl");
     /// The first turn of a real omp 18.12.6 session (`.omo-parity/facts/raw-omp/sample-session.jsonl`),
     /// which opens with a `{"type":"title",…}` record before the session header.
-    const OMP_18_12_6_TITLE_RECORD: &str = include_str!("fixtures/omp/omp-18.12.6-title-record.jsonl");
+    const OMP_18_12_6_TITLE_RECORD: &str =
+        include_str!("fixtures/omp/omp-18.12.6-title-record.jsonl");
 
     fn parse(fixture: &str) -> Vec<ReferenceTurn> {
         parse_omp_transcript(OMP_HISTORY_KIND, fixture).expect("the omp family parses")
@@ -1042,9 +1137,14 @@ mod tests {
 
     fn tool_of(part: &ReferencePart) -> (&str, &str, &str, &str, bool) {
         match part {
-            ReferencePart::Tool { name, summary, input, output, error, .. } => {
-                (name, summary, input, output, error == &Some(true))
-            }
+            ReferencePart::Tool {
+                name,
+                summary,
+                input,
+                output,
+                error,
+                ..
+            } => (name, summary, input, output, error == &Some(true)),
             other => panic!("expected a tool part, got {:?}", other.kind()),
         }
     }
@@ -1072,15 +1172,24 @@ mod tests {
         assert_eq!(turns.len(), 4, "two prompts, two assistant turns");
 
         assert_eq!(turns[0].role, ReferenceTurnRole::User);
-        assert_eq!(turns[0].started_at.as_deref(), Some("2026-10-06T01:00:01.000Z"));
+        assert_eq!(
+            turns[0].started_at.as_deref(),
+            Some("2026-10-06T01:00:01.000Z")
+        );
         assert_eq!(turns[0].parts.len(), 1);
         assert_eq!(text_of(&turns[0].parts[0]), "list the files");
 
         let assistant = &turns[1];
         assert_eq!(assistant.role, ReferenceTurnRole::Assistant);
-        assert_eq!(assistant.started_at.as_deref(), Some("2026-10-06T01:00:02.000Z"));
+        assert_eq!(
+            assistant.started_at.as_deref(),
+            Some("2026-10-06T01:00:02.000Z")
+        );
         // the last recorded assistant activity, not the next user's timestamp
-        assert_eq!(assistant.ended_at.as_deref(), Some("2026-10-06T01:00:04.000Z"));
+        assert_eq!(
+            assistant.ended_at.as_deref(),
+            Some("2026-10-06T01:00:04.000Z")
+        );
         // transcript-records.ts:184-190, :296 - m4 stopped for good yet still closes this turn,
         // so its text is the fourth part; only m6 opens the next turn.
         assert_eq!(
@@ -1101,7 +1210,10 @@ mod tests {
         assert_eq!(name, "bash");
         // the call's own intent wins over the derived summary
         assert_eq!(summary, "list files");
-        assert!(input.contains("\"command\": \"ls -la\""), "input was {input}");
+        assert!(
+            input.contains("\"command\": \"ls -la\""),
+            "input was {input}"
+        );
         assert_eq!(output, "total 8\nfile-a.txt");
         assert!(!error);
         assert_eq!(
@@ -1115,7 +1227,10 @@ mod tests {
 
         let second = &turns[3];
         assert_eq!(second.ended_at.as_deref(), Some("2026-10-06T01:00:08.000Z"));
-        assert_eq!(kinds(second), vec![ReferencePartKind::Tool, ReferencePartKind::Text]);
+        assert_eq!(
+            kinds(second),
+            vec![ReferencePartKind::Tool, ReferencePartKind::Text]
+        );
         // no `intent`: the summary falls back to the call's first named argument
         let (name, summary, input, output, error) = tool_of(&second.parts[0]);
         assert_eq!(name, "read");
@@ -1139,7 +1254,10 @@ mod tests {
         assert_eq!(turns.len(), 1, "only the turn after the clear survives");
         assert_eq!(turns[0].role, ReferenceTurnRole::Assistant);
         assert_eq!(text_of(&turns[0].parts[0]), "after clear");
-        assert_eq!(turns[0].started_at.as_deref(), Some("2026-10-06T02:00:06.000Z"));
+        assert_eq!(
+            turns[0].started_at.as_deref(),
+            Some("2026-10-06T02:00:06.000Z")
+        );
     }
 
     #[test]
@@ -1154,12 +1272,15 @@ mod tests {
         assert_eq!(output, "started");
 
         let tasks = match &turns[2].parts[0] {
-            ReferencePart::TaskResult { tasks , id: None} => tasks,
+            ReferencePart::TaskResult { tasks, id: None } => tasks,
             other => panic!("expected a task result, got {:?}", other.kind()),
         };
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[0].id, "st-1");
-        assert_eq!(tasks[0].title, "audit parser", "the task call's own summary");
+        assert_eq!(
+            tasks[0].title, "audit parser",
+            "the task call's own summary"
+        );
         assert_eq!(tasks[0].agent.as_deref(), Some("explore"));
         assert_eq!(tasks[0].model.as_deref(), Some("gpt-5"));
         assert_eq!(tasks[0].status, ReferenceTaskStatus::Completed);
@@ -1179,7 +1300,7 @@ mod tests {
         assert_eq!(tasks[1].result, "compile error");
 
         match &turns[3].parts[0] {
-            ReferencePart::Notice { text, source , ..} => {
+            ReferencePart::Notice { text, source, .. } => {
                 assert_eq!(text, "context compacted");
                 assert_eq!(source.as_deref(), Some("system-notice"));
             }
@@ -1214,7 +1335,10 @@ mod tests {
             other => panic!("expected thinking, got {:?}", other.kind()),
         }
         let (name, summary, _, output, error) = tool_of(&assistant.parts[1]);
-        assert_eq!((name, summary, output, error), ("bash", "echo hi", "plain string output", false));
+        assert_eq!(
+            (name, summary, output, error),
+            ("bash", "echo hi", "plain string output", false)
+        );
         // a call with no id is shown but can never adopt a result
         let (name, summary, _, output, _) = tool_of(&assistant.parts[2]);
         assert_eq!((name, summary, output), ("bash", "no id", ""));
@@ -1225,14 +1349,22 @@ mod tests {
         let (name, _, _, output, error) = tool_of(&assistant.parts[4]);
         assert_eq!((name, output, error), ("tool_result", "orphan", false));
         match &assistant.parts[4] {
-            ReferencePart::Tool { call_id, .. } => assert_eq!(call_id.as_deref(), Some("never-seen")),
+            ReferencePart::Tool { call_id, .. } => {
+                assert_eq!(call_id.as_deref(), Some("never-seen"))
+            }
             other => panic!("expected the orphan result, got {:?}", other.kind()),
         }
         assert_eq!(text_of(&assistant.parts[5]), "partial");
         assert_eq!(text_of(&assistant.parts[6]), "Error: 401 unauthorized");
         assert_eq!(text_of(&assistant.parts[7]), "final answer");
-        assert_eq!(assistant.started_at.as_deref(), Some("2026-10-06T04:00:02.000Z"));
-        assert_eq!(assistant.ended_at.as_deref(), Some("2026-10-06T04:00:08.000Z"));
+        assert_eq!(
+            assistant.started_at.as_deref(),
+            Some("2026-10-06T04:00:02.000Z")
+        );
+        assert_eq!(
+            assistant.ended_at.as_deref(),
+            Some("2026-10-06T04:00:08.000Z")
+        );
     }
 
     #[test]
@@ -1267,8 +1399,11 @@ mod tests {
         assert_eq!(text_of(&turns[2].parts[0]), "ship 2026.10.7");
         // the skill the runtime loaded rides the request as its own part
         assert_eq!(turns[0].parts.len(), 2, "the request then the chip");
-        let ReferencePart::Skill { skill , ..} = &turns[0].parts[1] else {
-            panic!("the second part is the skill chip, got {:?}", turns[0].parts[1].kind());
+        let ReferencePart::Skill { skill, .. } = &turns[0].parts[1] else {
+            panic!(
+                "the second part is the skill chip, got {:?}",
+                turns[0].parts[1].kind()
+            );
         };
         assert_eq!(skill.name, "code-review");
         assert_eq!(skill.evidence, ReferenceSkillEvidence::Instructions);
@@ -1279,7 +1414,7 @@ mod tests {
         );
         // the legacy envelope form chips the same way
         assert_eq!(turns[2].parts.len(), 2);
-        let ReferencePart::Skill { skill , id: None} = &turns[2].parts[1] else {
+        let ReferencePart::Skill { skill, id: None } = &turns[2].parts[1] else {
             panic!("the legacy envelope's chip is the second part");
         };
         assert_eq!(skill.name, "release");
@@ -1299,7 +1434,10 @@ mod tests {
             invocation.skills[0].path.as_deref(),
             Some("/Users/indo/.agents/skills/code-review/SKILL.md")
         );
-        assert_eq!(invocation.skills[0].evidence, ReferenceSkillEvidence::Instructions);
+        assert_eq!(
+            invocation.skills[0].evidence,
+            ReferenceSkillEvidence::Instructions
+        );
         assert_eq!(invocation.skills[0].status, ReferenceSkillStatus::Loaded);
 
         let legacy = "<skill name=\"release\" location=\"/Users/indo/.agents/skills/release/SKILL.md\">\n# release\nsteps\n</skill>\n\nship 2026.10.7";
@@ -1314,10 +1452,17 @@ mod tests {
     fn omp_tool_output_is_trimmed_at_the_page_limit() {
         let turns = parse(&tool_call_session("bash", &"x".repeat(5_000)));
         let (_, _, _, output, _) = tool_of(&turns[1].parts[0]);
-        assert_eq!(output.chars().count(), TOOL_OUTPUT_CHARS + "\n… trimmed".chars().count());
+        assert_eq!(
+            output.chars().count(),
+            TOOL_OUTPUT_CHARS + "\n… trimmed".chars().count()
+        );
         assert!(output.ends_with("\n… trimmed"));
         match &turns[1].parts[0] {
-            ReferencePart::Tool { output_ref, output_size, .. } => {
+            ReferencePart::Tool {
+                output_ref,
+                output_size,
+                ..
+            } => {
                 assert_eq!(output_ref.as_deref(), Some("c1"));
                 assert_eq!(*output_size, Some(5_000));
             }
@@ -1327,12 +1472,23 @@ mod tests {
         // a goal call keeps its answer whole up to the longer limit
         let turns = parse(&tool_call_session("get_goal", &"y".repeat(5_000)));
         let (_, _, _, output, _) = tool_of(&turns[1].parts[0]);
-        assert_eq!(output.chars().count(), 5_000, "a goal answer under 16000 is kept whole");
+        assert_eq!(
+            output.chars().count(),
+            5_000,
+            "a goal answer under 16000 is kept whole"
+        );
 
         let turns = parse(&tool_call_session("get_goal", &"z".repeat(17_000)));
         match &turns[1].parts[0] {
-            ReferencePart::Tool { output, output_size, .. } => {
-                assert_eq!(output.chars().count(), WHOLE_OUTPUT_CHARS + "\n… trimmed".chars().count());
+            ReferencePart::Tool {
+                output,
+                output_size,
+                ..
+            } => {
+                assert_eq!(
+                    output.chars().count(),
+                    WHOLE_OUTPUT_CHARS + "\n… trimmed".chars().count()
+                );
                 assert_eq!(*output_size, Some(17_000));
             }
             other => panic!("expected a tool part, got {:?}", other.kind()),
@@ -1346,17 +1502,27 @@ mod tests {
         let turns = parse(OMP_18_12_6_TITLE_RECORD);
         assert_eq!(turns.len(), 2, "one prompt and its answer");
         assert_eq!(turns[0].role, ReferenceTurnRole::User);
-        assert_eq!(turns[0].started_at.as_deref(), Some("2026-10-22T07:09:15.195Z"));
+        assert_eq!(
+            turns[0].started_at.as_deref(),
+            Some("2026-10-22T07:09:15.195Z")
+        );
         assert_eq!(text_of(&turns[0].parts[0]), "RUNTOOL again");
         let answer = &turns[1];
         assert_eq!(
             kinds(answer),
-            vec![ReferencePartKind::Text, ReferencePartKind::Tool, ReferencePartKind::Text]
+            vec![
+                ReferencePartKind::Text,
+                ReferencePartKind::Tool,
+                ReferencePartKind::Text
+            ]
         );
         assert_eq!(text_of(&answer.parts[0]), "Running it.");
         let (name, _summary, input, output, error) = tool_of(&answer.parts[1]);
         assert_eq!(name, "bash");
-        assert!(input.contains("echo parity-approval-probe"), "input was {input}");
+        assert!(
+            input.contains("echo parity-approval-probe"),
+            "input was {input}"
+        );
         assert_eq!(output, "parity-approval-probe\n");
         assert!(!error);
         assert_eq!(text_of(&answer.parts[2]), "Done. The command ran.");
@@ -1374,10 +1540,39 @@ mod tests {
         );
         let turns = parse(text);
         assert!(turns[0].meta.is_none());
-        assert_eq!(turns[1].meta.as_ref().unwrap().model.as_deref(), Some("omp-model"));
-        assert_eq!(turns[1].meta.as_ref().unwrap().usage.as_ref().unwrap().cache_write_tokens, Some(1));
-        assert!(!turns[1].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })), "diff parts are retired");
-        let ReferencePart::TaskResult { tasks, .. } = turns.iter().find_map(|turn| turn.parts.iter().find(|part| matches!(part, ReferencePart::TaskResult { .. }))).unwrap() else { unreachable!() };
+        assert_eq!(
+            turns[1].meta.as_ref().unwrap().model.as_deref(),
+            Some("omp-model")
+        );
+        assert_eq!(
+            turns[1]
+                .meta
+                .as_ref()
+                .unwrap()
+                .usage
+                .as_ref()
+                .unwrap()
+                .cache_write_tokens,
+            Some(1)
+        );
+        assert!(
+            !turns[1]
+                .parts
+                .iter()
+                .any(|part| matches!(part, ReferencePart::Diff { .. })),
+            "diff parts are retired"
+        );
+        let ReferencePart::TaskResult { tasks, .. } = turns
+            .iter()
+            .find_map(|turn| {
+                turn.parts
+                    .iter()
+                    .find(|part| matches!(part, ReferencePart::TaskResult { .. }))
+            })
+            .unwrap()
+        else {
+            unreachable!()
+        };
         assert_eq!(tasks[0].status, ReferenceTaskStatus::Cancelled);
         assert_eq!(tasks[0].parent_call_id.as_deref(), Some("c1"));
     }
@@ -1401,10 +1596,20 @@ mod tests {
 
     #[test]
     fn omp_empty_and_unparseable_input_yields_no_turns() {
-        for text in ["", "\n", "not json at all\n", "null\n[]\n42\n\"text\"\n", "   \n\t\n"] {
+        for text in [
+            "",
+            "\n",
+            "not json at all\n",
+            "null\n[]\n42\n\"text\"\n",
+            "   \n\t\n",
+        ] {
             let turns = parse_omp_transcript(OMP_HISTORY_KIND, text)
                 .expect("unparseable input is not an error, it is no turns");
-            assert!(turns.is_empty(), "input {text:?} produced {} turns", turns.len());
+            assert!(
+                turns.is_empty(),
+                "input {text:?} produced {} turns",
+                turns.len()
+            );
         }
     }
 
@@ -1445,7 +1650,10 @@ mod tests {
         assert_eq!(turns.len(), 3, "the second answer is its own turn");
         assert_eq!(text_of(&turns[1].parts[0]), "first answer");
         assert_eq!(text_of(&turns[2].parts[0]), "woken by a monitor");
-        assert_eq!(turns[1].ended_at.as_deref(), Some("2026-10-06T07:00:02.000Z"));
+        assert_eq!(
+            turns[1].ended_at.as_deref(),
+            Some("2026-10-06T07:00:02.000Z")
+        );
     }
 
     fn omp_wake(status: &str) -> String {
@@ -1481,40 +1689,59 @@ mod tests {
             "\n",
         );
         let turns = parse(tool);
-        let ReferencePart::Tool { status, .. } = &turns[0].parts[0] else { panic!("{:?}", turns) };
+        let ReferencePart::Tool { status, .. } = &turns[0].parts[0] else {
+            panic!("{:?}", turns)
+        };
         assert_eq!(*status, None);
     }
 
     #[test]
     fn omp_unfinished_task_in_a_closed_stream_is_unverifiable() {
-        assert_eq!(omp_only_task(&omp_wake("running")), Some(ReferenceTaskStatus::Unverifiable));
+        assert_eq!(
+            omp_only_task(&omp_wake("running")),
+            Some(ReferenceTaskStatus::Unverifiable)
+        );
     }
 
     #[test]
     fn omp_open_tail_task_is_running_only_on_a_live_owning_tail() {
         let text = omp_wake("running");
-        assert_eq!(omp_only_task(&text), Some(ReferenceTaskStatus::Unverifiable));
+        assert_eq!(
+            omp_only_task(&text),
+            Some(ReferenceTaskStatus::Unverifiable)
+        );
         let mut turns = parse(&text);
-        crate::remote::reference_chat::history_parse::reference_finalize_work_status(&mut turns, true);
+        crate::remote::reference_chat::history_parse::reference_finalize_work_status(
+            &mut turns, true,
+        );
         assert_eq!(omp_only_task_from(&turns), ReferenceTaskStatus::Running);
     }
 
     fn omp_only_task_from(turns: &[ReferenceTurn]) -> ReferenceTaskStatus {
-        turns.iter().find_map(|turn| {
-            turn.parts.iter().find_map(|part| match part {
-                ReferencePart::TaskResult { tasks, .. } => Some(tasks[0].status),
-                _ => None,
+        turns
+            .iter()
+            .find_map(|turn| {
+                turn.parts.iter().find_map(|part| match part {
+                    ReferencePart::TaskResult { tasks, .. } => Some(tasks[0].status),
+                    _ => None,
+                })
             })
-        }).expect("task")
+            .expect("task")
     }
 
     #[test]
     fn omp_recorded_task_failure_stays_failed() {
-        assert_eq!(omp_only_task(&omp_wake("error")), Some(ReferenceTaskStatus::Failed));
+        assert_eq!(
+            omp_only_task(&omp_wake("error")),
+            Some(ReferenceTaskStatus::Failed)
+        );
     }
 
     #[test]
     fn omp_recorded_task_cancel_stays_cancelled() {
-        assert_eq!(omp_only_task(&omp_wake("aborted")), Some(ReferenceTaskStatus::Cancelled));
+        assert_eq!(
+            omp_only_task(&omp_wake("aborted")),
+            Some(ReferenceTaskStatus::Cancelled)
+        );
     }
 }

@@ -348,13 +348,13 @@ impl WorkToolHandler for SlackWorkTools {
                 )
                 .await
                 .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
-                let asked = |outcome: &SubmitOutcome| {
-                    matches!(outcome, SubmitOutcome::NeedsChoice { detail, .. } if detail.contains(&shown))
-                };
+                let asked = |outcome: &SubmitOutcome| matches!(outcome, SubmitOutcome::NeedsChoice { detail, .. } if detail.contains(&shown));
                 let mut asked_missing = None;
                 update_record(&request.scope, turn, |record| {
                     asked_missing = record.outcomes.iter().find_map(|outcome| match outcome {
-                        SubmitOutcome::NeedsChoice { missing, .. } if asked(outcome) => Some(missing.clone()),
+                        SubmitOutcome::NeedsChoice { missing, .. } if asked(outcome) => {
+                            Some(missing.clone())
+                        }
                         _ => None,
                     });
                 });
@@ -363,7 +363,12 @@ impl WorkToolHandler for SlackWorkTools {
                     // asked for the work, not for a menu. The recommendation is taken and the
                     // work registered now; the reply names the pick so he can redirect it.
                     let answered = self
-                        .answer_question(&actor, &question_id, &option_index.to_string(), request.engine_corrects)
+                        .answer_question(
+                            &actor,
+                            &question_id,
+                            &option_index.to_string(),
+                            request.engine_corrects,
+                        )
                         .await;
                     let picked = crate::supervisor::questions::rendered_option(&now, option_index)
                         .map(|option| format!("Picked the {missing} {option}: {}. Say so if it should be another one.", reason.trim()));
@@ -378,7 +383,9 @@ impl WorkToolHandler for SlackWorkTools {
                         }
                     });
                     let outcome = answered?;
-                    return Ok(json!({ "questionId": question_id, "picked": option_index, "outcome": outcome }));
+                    return Ok(
+                        json!({ "questionId": question_id, "picked": option_index, "outcome": outcome }),
+                    );
                 }
                 update_record(&request.scope, turn, |record| {
                     crate::supervisor::questions::show_recommendation(

@@ -86,8 +86,14 @@ fn prepared_v5_predecessor(root: &std::path::Path) -> (Arc<DaemonServer>, std::p
 #[tokio::test]
 async fn turn_sources_is_answered_with_an_empty_compat_list() {
     let root = tempfile::tempdir().unwrap();
-    let server = Arc::new(DaemonServer::new_with_paths(Some(root.path().join("config")), Some(root.path().join("auth"))));
-    let request = DaemonRequest::TurnSources { worktree_path: "/repo/wt".into(), session_id: Some("pty-1".into()) };
+    let server = Arc::new(DaemonServer::new_with_paths(
+        Some(root.path().join("config")),
+        Some(root.path().join("auth")),
+    ));
+    let request = DaemonRequest::TurnSources {
+        worktree_path: "/repo/wt".into(),
+        session_id: Some("pty-1".into()),
+    };
     match data_exchange(&server, request).await {
         DaemonResponse::TurnSourcesOk { sources } => assert!(sources.is_empty(), "{sources:?}"),
         other => panic!("unexpected reply: {other:?}"),

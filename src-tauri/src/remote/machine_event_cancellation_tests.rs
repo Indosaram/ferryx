@@ -190,7 +190,14 @@ async fn machine_event_retire_closes_an_open_events_socket() {
     .await
     .unwrap();
     let state = owner.remote_state().clone();
-    let events = Arc::clone(&state.machine_services.as_ref().unwrap().workspaces.machine_events);
+    let events = Arc::clone(
+        &state
+            .machine_services
+            .as_ref()
+            .unwrap()
+            .workspaces
+            .machine_events,
+    );
     let mut subscriptions = events.subscription_count();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

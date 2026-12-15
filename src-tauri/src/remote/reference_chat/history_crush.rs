@@ -19,11 +19,12 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use super::history_parse::{
-    reference_bounded_tool_input, reference_native_model,
-    reference_timestamp, reference_tool_input, reference_tool_summary, reference_usage_from_object,
-    ReferenceTurnLog,
+    reference_bounded_tool_input, reference_native_model, reference_timestamp,
+    reference_tool_input, reference_tool_summary, reference_usage_from_object, ReferenceTurnLog,
 };
-use super::types::{ReferenceHistoryParser, ReferenceNativeHistoryKind, ReferencePart, ReferenceTurn};
+use super::types::{
+    ReferenceHistoryParser, ReferenceNativeHistoryKind, ReferencePart, ReferenceTurn,
+};
 
 /// The lane's parser: crush-transcript only; any other kind is refused.
 pub fn parse_reference_crush_history(
@@ -75,7 +76,9 @@ pub fn crush_indexed_stores_in(crush_root: &Path) -> Vec<PathBuf> {
 pub fn crush_store_has_session(db: &Path, session_id: &str) -> Result<bool, String> {
     let connection = open_read_only(db)?;
     connection
-        .query_row("SELECT 1 FROM sessions WHERE id = ?1", [session_id], |_| Ok(()))
+        .query_row("SELECT 1 FROM sessions WHERE id = ?1", [session_id], |_| {
+            Ok(())
+        })
         .map(|()| true)
         .or_else(|error| match error {
             rusqlite::Error::QueryReturnedNoRows => Ok(false),
@@ -91,7 +94,12 @@ pub fn crush_store_projection(db: &Path, session_id: &str) -> Result<String, Str
         .map_err(|error| error.to_string())?;
     let rows = statement
         .query_map([session_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
         })
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
         .map_err(|error| error.to_string())?;
@@ -129,7 +137,8 @@ pub fn crush_projection(rows: &[(String, String, String, i64)]) -> String {
 pub fn crush_line_opens_turn(line: &str) -> bool {
     line.contains("\"user\"")
         && serde_json::from_str::<Value>(line).is_ok_and(|message| {
-            message.get("role").and_then(Value::as_str) == Some("user") && !user_text(&message).is_empty()
+            message.get("role").and_then(Value::as_str) == Some("user")
+                && !user_text(&message).is_empty()
         })
 }
 
@@ -149,7 +158,11 @@ pub fn parse_crush_projection(text: &str) -> Vec<ReferenceTurn> {
                     log.user(
                         at.map(str::to_string),
                         None,
-                        vec![ReferencePart::Text { text: prompt.join("\n"), phase: None , id: None}],
+                        vec![ReferencePart::Text {
+                            text: prompt.join("\n"),
+                            phase: None,
+                            id: None,
+                        }],
                     );
                 }
             }
@@ -171,7 +184,11 @@ pub fn parse_crush_projection(text: &str) -> Vec<ReferenceTurn> {
                                 key,
                                 name,
                                 reference_tool_summary(input.as_ref()),
-                                reference_bounded_tool_input(name, &payload, reference_tool_input(input.as_ref())),
+                                reference_bounded_tool_input(
+                                    name,
+                                    &payload,
+                                    reference_tool_input(input.as_ref()),
+                                ),
                             );
                             if let Some(raw) = data.get("status").and_then(Value::as_str) {
                                 log.tool_status(key, raw);
@@ -199,7 +216,9 @@ pub fn parse_crush_projection(text: &str) -> Vec<ReferenceTurn> {
                         log.annotate(
                             ReferenceNativeHistoryKind::Crush,
                             reference_native_model(data.get("model")),
-                            data.get("tokens").or_else(|| data.get("usage")).and_then(reference_usage_from_object),
+                            data.get("tokens")
+                                .or_else(|| data.get("usage"))
+                                .and_then(reference_usage_from_object),
                         );
                     }
                 }
@@ -213,7 +232,9 @@ pub fn parse_crush_projection(text: &str) -> Vec<ReferenceTurn> {
 /// A user message's visible prompt: its non-hidden, non-blank text parts.
 fn user_text(message: &Value) -> Vec<&str> {
     parts(message)
-        .filter(|(kind, data)| *kind == "text" && data.get("hidden").and_then(Value::as_bool) != Some(true))
+        .filter(|(kind, data)| {
+            *kind == "text" && data.get("hidden").and_then(Value::as_bool) != Some(true)
+        })
         .map(|(_, data)| string(data, "text"))
         .filter(|text| !text.trim().is_empty())
         .collect()
@@ -258,30 +279,77 @@ mod tests {
 
     #[test]
     fn crush_session_parses_prompts_tool_calls_and_answers() {
-        let turns = parse_reference_crush_history(ReferenceNativeHistoryKind::Crush, &crush_projection(&rows()))
-            .expect("crush reads its own store");
+        let turns = parse_reference_crush_history(
+            ReferenceNativeHistoryKind::Crush,
+            &crush_projection(&rows()),
+        )
+        .expect("crush reads its own store");
         let roles: Vec<ReferenceTurnRole> = turns.iter().map(|turn| turn.role).collect();
         assert_eq!(
             roles,
-            [ReferenceTurnRole::User, ReferenceTurnRole::Assistant, ReferenceTurnRole::User, ReferenceTurnRole::Assistant]
+            [
+                ReferenceTurnRole::User,
+                ReferenceTurnRole::Assistant,
+                ReferenceTurnRole::User,
+                ReferenceTurnRole::Assistant
+            ]
         );
-        assert_eq!(turns[0].parts, [ReferencePart::Text { text: "SLOW please answer".into(), phase: None , id: None}]);
-        assert_eq!(turns[0].started_at.as_deref(), Some("2026-10-22T07:06:02.000Z"));
-        assert_eq!(turns[1].parts, [ReferencePart::Text { text: "Mock reply done.".into(), phase: None , id: None}]);
-        assert_eq!(turns[2].parts, [ReferencePart::Text { text: "RUNCMD create the probe file".into(), phase: None , id: None}]);
-        let ReferencePart::Tool { name, input, output, error, .. } = &turns[3].parts[0] else {
+        assert_eq!(
+            turns[0].parts,
+            [ReferencePart::Text {
+                text: "SLOW please answer".into(),
+                phase: None,
+                id: None
+            }]
+        );
+        assert_eq!(
+            turns[0].started_at.as_deref(),
+            Some("2026-10-22T07:06:02.000Z")
+        );
+        assert_eq!(
+            turns[1].parts,
+            [ReferencePart::Text {
+                text: "Mock reply done.".into(),
+                phase: None,
+                id: None
+            }]
+        );
+        assert_eq!(
+            turns[2].parts,
+            [ReferencePart::Text {
+                text: "RUNCMD create the probe file".into(),
+                phase: None,
+                id: None
+            }]
+        );
+        let ReferencePart::Tool {
+            name,
+            input,
+            output,
+            error,
+            ..
+        } = &turns[3].parts[0]
+        else {
             panic!("the call comes first: {:?}", turns[3].parts);
         };
         assert_eq!(name, "bash");
         assert!(input.contains("touch parity-probe.txt"), "{input}");
         assert_eq!(output, "no output");
         assert_eq!(*error, None);
-        assert_eq!(turns[3].parts[1], ReferencePart::Text { text: "Mock reply done.".into(), phase: None , id: None});
+        assert_eq!(
+            turns[3].parts[1],
+            ReferencePart::Text {
+                text: "Mock reply done.".into(),
+                phase: None,
+                id: None
+            }
+        );
     }
 
     #[test]
     fn crush_store_is_found_through_the_index_and_read_read_only() {
-        let home = std::env::temp_dir().join(format!("ferryx-crush-history-{}", uuid::Uuid::new_v4()));
+        let home =
+            std::env::temp_dir().join(format!("ferryx-crush-history-{}", uuid::Uuid::new_v4()));
         let data_dir = home.join("proj").join(".crush");
         std::fs::create_dir_all(&data_dir).expect("a data dir");
         let index_dir = home.join(".local").join("share").join("crush");
@@ -304,7 +372,10 @@ mod tests {
                 )
                 .expect("the measured schema subset");
             connection
-                .execute("INSERT INTO sessions VALUES (?1, NULL, 'Mock reply done.')", [SESSION])
+                .execute(
+                    "INSERT INTO sessions VALUES (?1, NULL, 'Mock reply done.')",
+                    [SESSION],
+                )
                 .expect("session");
             for (id, role, parts, created_at) in &rows {
                 connection
@@ -315,7 +386,10 @@ mod tests {
                     .expect("message");
             }
             connection
-                .execute("INSERT INTO messages VALUES ('m-other', 'other', 'user', '[]', 1)", [])
+                .execute(
+                    "INSERT INTO messages VALUES ('m-other', 'other', 'user', '[]', 1)",
+                    [],
+                )
                 .expect("foreign message");
         }
         assert_eq!(crush_indexed_stores(&home), vec![db.clone()]);
@@ -331,7 +405,13 @@ mod tests {
     #[test]
     fn crush_turns_open_on_user_text_only() {
         let projection = crush_projection(&rows());
-        assert_eq!(projection.lines().filter(|line| crush_line_opens_turn(line)).count(), 2);
+        assert_eq!(
+            projection
+                .lines()
+                .filter(|line| crush_line_opens_turn(line))
+                .count(),
+            2
+        );
         assert!(!crush_line_opens_turn(
             r#"{"role":"user","parts":[{"type":"text","data":{"text":"continue","hidden":true}}]}"#
         ));
@@ -340,7 +420,9 @@ mod tests {
     #[test]
     fn crush_parser_refuses_another_family() {
         assert!(parse_reference_crush_history(ReferenceNativeHistoryKind::Opencode, "").is_err());
-        assert!(parse_reference_crush_history(ReferenceNativeHistoryKind::Unavailable, "").is_err());
+        assert!(
+            parse_reference_crush_history(ReferenceNativeHistoryKind::Unavailable, "").is_err()
+        );
     }
 
     #[test]
@@ -355,8 +437,19 @@ mod tests {
         );
         let turns = parse_crush_projection(text);
         assert!(turns[0].meta.is_none());
-        let ReferencePart::Tool { status, .. } = &turns[1].parts[0] else { panic!("{:?}", turns[1].parts) };
-        assert_eq!(*status, Some(crate::remote::reference_chat::types::ReferenceToolStatus::Cancelled));
-        assert!(!turns[1].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })), "diff parts are retired");
+        let ReferencePart::Tool { status, .. } = &turns[1].parts[0] else {
+            panic!("{:?}", turns[1].parts)
+        };
+        assert_eq!(
+            *status,
+            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Cancelled)
+        );
+        assert!(
+            !turns[1]
+                .parts
+                .iter()
+                .any(|part| matches!(part, ReferencePart::Diff { .. })),
+            "diff parts are retired"
+        );
     }
 }

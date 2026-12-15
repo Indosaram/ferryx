@@ -457,10 +457,18 @@ fn concurrent_first_reads_share_one_reveal() {
         .collect();
     for reader in readers {
         assert_eq!(
-            reader.join().expect("reader").get("E2B_API_KEY").map(String::as_str),
+            reader
+                .join()
+                .expect("reader")
+                .get("E2B_API_KEY")
+                .map(String::as_str),
             Some("k")
         );
     }
-    assert_eq!(reveals.load(Ordering::SeqCst), 1, "one prompt for every concurrent reader");
+    assert_eq!(
+        reveals.load(Ordering::SeqCst),
+        1,
+        "one prompt for every concurrent reader"
+    );
     cache_clear();
 }

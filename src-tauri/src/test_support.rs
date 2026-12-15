@@ -227,7 +227,10 @@ mod tests {
         // SAFETY: geteuid has no arguments, pointers, or caller preconditions.
         let euid = unsafe { libc::geteuid() };
         if euid != 0 {
-            assert!(file_modes_are_enforced(), "uid {euid} must be held to file modes");
+            assert!(
+                file_modes_are_enforced(),
+                "uid {euid} must be held to file modes"
+            );
         }
     }
 

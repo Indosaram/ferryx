@@ -1288,9 +1288,13 @@ pub fn git_worktree_move(repo: &Path, from: &Path, to: &Path) -> Result<(), Work
             #[cfg(windows)]
             if let WorktreeError::GitError { stderr, .. } = &error {
                 let message = stderr.to_ascii_lowercase();
-                if message.contains("permission denied") || message.contains("access is denied")
-                    || message.contains("sharing violation") {
-                    return Err(WorktreeError::RetirementHandleBusy { path: from.to_path_buf() });
+                if message.contains("permission denied")
+                    || message.contains("access is denied")
+                    || message.contains("sharing violation")
+                {
+                    return Err(WorktreeError::RetirementHandleBusy {
+                        path: from.to_path_buf(),
+                    });
                 }
             }
             Err(error)
@@ -1302,7 +1306,11 @@ pub fn git_worktree_move(repo: &Path, from: &Path, to: &Path) -> Result<(), Work
 /// directory, then points the admin `gitdir`, the checkout's `.git` file and every initialized
 /// submodule's `.git` file and `core.worktree` at the new location. A failure after the rename
 /// moves the directory back and restores every rewritten file.
-fn relocate_worktree_with_submodules(repo: &Path, from: &Path, to: &Path) -> Result<(), WorktreeError> {
+fn relocate_worktree_with_submodules(
+    repo: &Path,
+    from: &Path,
+    to: &Path,
+) -> Result<(), WorktreeError> {
     let admin = PathBuf::from(run_git(from, &["rev-parse", "--absolute-git-dir"])?.trim());
     if admin.parent().and_then(Path::file_name) != Some(std::ffi::OsStr::new("worktrees")) {
         return Err(WorktreeError::InvalidPath {
@@ -1317,7 +1325,9 @@ fn relocate_worktree_with_submodules(repo: &Path, from: &Path, to: &Path) -> Res
         });
     }
     if to.try_exists()? {
-        return Err(WorktreeError::WorktreeAlreadyExists { path: to.to_path_buf() });
+        return Err(WorktreeError::WorktreeAlreadyExists {
+            path: to.to_path_buf(),
+        });
     }
     let mut submodules = Vec::new();
     collect_submodules(from, Path::new(""), &mut submodules)?;
@@ -1327,20 +1337,44 @@ fn relocate_worktree_with_submodules(repo: &Path, from: &Path, to: &Path) -> Res
         (from.join(".git"), std::fs::read(from.join(".git"))?),
     ];
     for (rel, gitdir) in &submodules {
-        backups.push((from.join(rel).join(".git"), std::fs::read(from.join(rel).join(".git"))?));
+        backups.push((
+            from.join(rel).join(".git"),
+            std::fs::read(from.join(rel).join(".git"))?,
+        ));
         backups.push((gitdir.join("config"), std::fs::read(gitdir.join("config"))?));
     }
     std::fs::rename(from, to).map_err(|error| relocation_rename_error(error, from))?;
     let rewrite = || -> Result<(), WorktreeError> {
-        std::fs::write(admin.join("gitdir"), format!("{}\n", git_path_text(&to.join(".git"))))?;
-        std::fs::write(to.join(".git"), format!("gitdir: {}\n", git_path_text(&admin)))?;
+        std::fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", git_path_text(&to.join(".git"))),
+        )?;
+        std::fs::write(
+            to.join(".git"),
+            format!("gitdir: {}\n", git_path_text(&admin)),
+        )?;
         for (rel, gitdir) in &submodules {
             let dir = to.join(rel);
-            std::fs::write(dir.join(".git"), format!("gitdir: {}\n", git_path_text(gitdir)))?;
+            std::fs::write(
+                dir.join(".git"),
+                format!("gitdir: {}\n", git_path_text(gitdir)),
+            )?;
             let config = git_path_text(&gitdir.join("config"));
-            match run_git(repo, &["config", "--file", &config, "--get", "core.worktree"]) {
+            match run_git(
+                repo,
+                &["config", "--file", &config, "--get", "core.worktree"],
+            ) {
                 Ok(_) => {
-                    run_git(repo, &["config", "--file", &config, "core.worktree", &git_path_text(&dir)])?;
+                    run_git(
+                        repo,
+                        &[
+                            "config",
+                            "--file",
+                            &config,
+                            "core.worktree",
+                            &git_path_text(&dir),
+                        ],
+                    )?;
                 }
                 Err(WorktreeError::GitError { code: Some(1), .. }) => {}
                 Err(error) => return Err(error),
@@ -1369,7 +1403,9 @@ fn relocation_rename_error(error: std::io::Error, from: &Path) -> WorktreeError 
     // ERROR_ACCESS_DENIED and ERROR_SHARING_VIOLATION: another process holds a handle inside.
     #[cfg(windows)]
     if matches!(error.raw_os_error(), Some(5 | 32)) {
-        return WorktreeError::RetirementHandleBusy { path: from.to_path_buf() };
+        return WorktreeError::RetirementHandleBusy {
+            path: from.to_path_buf(),
+        };
     }
     if error.kind() == std::io::ErrorKind::CrossesDevices {
         return WorktreeError::InvalidPath {
@@ -1382,21 +1418,32 @@ fn relocation_rename_error(error: std::io::Error, from: &Path) -> WorktreeError 
 
 /// Every initialized submodule below `checkout` (recursively) as (path relative to the
 /// top-level checkout, absolute submodule git dir).
-fn collect_submodules(checkout: &Path, rel: &Path, out: &mut Vec<(PathBuf, PathBuf)>)
-    -> Result<(), WorktreeError> {
+fn collect_submodules(
+    checkout: &Path,
+    rel: &Path,
+    out: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), WorktreeError> {
     let listing = run_git(checkout, &["ls-files", "--stage", "-z"])?;
     for entry in listing.split('\0') {
-        let Some((meta, path)) = entry.split_once('\t') else { continue };
-        if !meta.starts_with("160000 ") { continue; }
+        let Some((meta, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        if !meta.starts_with("160000 ") {
+            continue;
+        }
         let dir = checkout.join(path);
         let marker = dir.join(".git");
-        if !std::fs::symlink_metadata(&marker).is_ok_and(|info| info.is_file()) { continue; }
+        if !std::fs::symlink_metadata(&marker).is_ok_and(|info| info.is_file()) {
+            continue;
+        }
         let pointer = std::fs::read_to_string(&marker)?;
         let gitdir = pointer.trim().strip_prefix("gitdir:").ok_or_else(|| {
             WorktreeError::ParseError(format!("Invalid gitdir pointer in '{}'", marker.display()))
         })?;
         let gitdir = lexical_normalize(&dir.join(gitdir.trim()));
-        if out.iter().any(|(_, known)| known == &gitdir) { continue; }
+        if out.iter().any(|(_, known)| known == &gitdir) {
+            continue;
+        }
         let child = rel.join(path);
         out.push((child.clone(), gitdir));
         collect_submodules(&dir, &child, out)?;
@@ -1409,7 +1456,9 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => { normalized.pop(); }
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
             other => normalized.push(other.as_os_str()),
         }
     }
@@ -1418,7 +1467,11 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 
 fn git_path_text(path: &Path) -> String {
     let text = strip_verbatim_prefix(&path.to_string_lossy());
-    if cfg!(windows) { text.replace('\\', "/") } else { text }
+    if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text
+    }
 }
 
 pub fn git_worktree_remove(
@@ -1519,8 +1572,10 @@ mod tests {
             r"C:\Users\orca\repo\.ferryx-worktrees\ws\task"
         );
         assert_eq!(
-            validate_git_path_argument(Path::new("//?/C:/Users/orca/repo/.ferryx-worktrees/ws/task"))
-                .unwrap(),
+            validate_git_path_argument(Path::new(
+                "//?/C:/Users/orca/repo/.ferryx-worktrees/ws/task"
+            ))
+            .unwrap(),
             "C:/Users/orca/repo/.ferryx-worktrees/ws/task"
         );
         assert_eq!(

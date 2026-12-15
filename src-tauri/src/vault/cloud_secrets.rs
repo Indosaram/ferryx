@@ -503,7 +503,9 @@ fn cached_or_reveal_with(
     reveal: impl FnOnce() -> Result<BTreeMap<String, String>, CloudSecretsError>,
 ) -> Result<BTreeMap<String, String>, CloudSecretsError> {
     static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _gate = GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _gate = GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(values) = cache_snapshot() {
         return Ok(values);
     }

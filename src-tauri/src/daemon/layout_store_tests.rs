@@ -84,12 +84,21 @@ async fn layout_store_drops_retired_changes_panes_instead_of_rejecting_them() {
     let tabs = vec![mixed, only_changes, changes_tab, tab("t4", "s4")];
     // An older publisher's document is still valid input.
     assert!(validate_layout_tabs(&tabs));
-    let stored = service.put_layout("ws", 0, tabs).expect("a changes pane is not a refusal");
+    let stored = service
+        .put_layout("ws", 0, tabs)
+        .expect("a changes pane is not a refusal");
     assert_eq!(stored.revision, 1);
     let ids: Vec<&str> = stored.tabs.iter().map(|tab| tab.id.as_str()).collect();
-    assert_eq!(ids, ["t1", "t4"], "the Changes tab and the tab left empty are dropped");
+    assert_eq!(
+        ids,
+        ["t1", "t4"],
+        "the Changes tab and the tab left empty are dropped"
+    );
     // The split collapses to the sibling of the cut Changes leaf.
-    assert_eq!(stored.tabs[0].pane_tree, Some(SharedPane::leaf("leaf-t1-a", "session-a")));
+    assert_eq!(
+        stored.tabs[0].pane_tree,
+        Some(SharedPane::leaf("leaf-t1-a", "session-a"))
+    );
     assert_eq!(stored.tabs[1], tab("t4", "s4"));
     assert_eq!(service.layout("ws"), stored);
 }

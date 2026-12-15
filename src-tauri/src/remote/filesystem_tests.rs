@@ -617,7 +617,11 @@ async fn directory_http_fixture(inject_send_failure: bool) {
                 .await
                 .unwrap()
                 .status(),
-            if crate::test_support::file_modes_are_enforced() { 403 } else { 200 }
+            if crate::test_support::file_modes_are_enforced() {
+                403
+            } else {
+                200
+            }
         );
         for (credential, expected) in [("invalid", 401), (mirror.as_str(), 403)] {
             assert_eq!(

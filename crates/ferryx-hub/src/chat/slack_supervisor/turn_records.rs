@@ -196,5 +196,9 @@ pub(super) async fn referenced_question(
             "That clarification is stale or the answer is invalid.",
         ));
     }
-    Ok(Some((question_id, actor.source_body.trim().to_owned(), explicitly)))
+    Ok(Some((
+        question_id,
+        actor.source_body.trim().to_owned(),
+        explicitly,
+    )))
 }
