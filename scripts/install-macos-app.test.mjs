@@ -7,6 +7,7 @@ import {
   decideInstallStrategy,
   evaluateNotarizationEvidence,
   evaluateVersionProgression,
+  formatNextSteps,
   liveExecutorCommand,
   timestampedBackupDir,
   UNSIGNED_OVERRIDE_ENV,
@@ -161,4 +162,13 @@ test("bundleVersionCommand reads the marketing version from the bundle's Info.pl
     "Print :CFBundleShortVersionString",
     "/Applications/Ferryx.app/Contents/Info.plist",
   ]);
+});
+
+test("formatNextSteps directs control-v1 RequestUpgrade via Ferryx Daemon.app instead of legacy upgradeBinary", () => {
+  const steps = formatNextSteps("/Applications/Ferryx.app");
+  assert.match(steps, /open -a "\/Applications\/Ferryx\.app"/);
+  assert.match(steps, /Ferryx Daemon\.app/);
+  assert.match(steps, /RequestUpgrade/);
+  assert.match(steps, /control\.sock/);
+  assert.doesNotMatch(steps, /"type":"upgradeBinary"/);
 });

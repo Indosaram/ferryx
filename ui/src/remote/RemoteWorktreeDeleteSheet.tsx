@@ -1,0 +1,234 @@
+// The phone's worktree delete confirm: reads what the computer knows about the worktree, then
+// sends DELETE /api/v1/workspace/worktrees through the same gateway that created it.
+import { useEffect, useRef, useState } from "react";
+
+import { MobileSheet } from "./chat/MobileSheet";
+import { userFacingError } from "./userFacingError";
+
+export const WORKTREES_ROUTE = "/api/v1/workspace/worktrees";
+
+/** One managed worktree row the phone can delete. The main checkout never becomes one. */
+export type WorktreeDeleteTarget = {
+  readonly machineId: string | null;
+  readonly workspaceId: string;
+  readonly wsId: string;
+  readonly slug: string;
+  readonly label: string;
+};
+
+export type WorktreeResponse = { readonly status: number; readonly body: string };
+
+/** One request to the target machine's worktree routes; null when that computer is unreachable. */
+export type WorktreeSend = (
+  machineId: string | null,
+  path: string,
+  init: { readonly method: "GET" | "DELETE"; readonly body?: string },
+) => Promise<WorktreeResponse | null>;
+
+/** What `GET /worktrees/status` reported. Phone-paired devices are refused it, so it is optional. */
+type Preview = {
+  readonly revision: unknown;
+  readonly dirtyCount: number | null;
+  readonly liveSessions: number;
+  readonly branchMerged: boolean | null;
+};
+
+type PreviewState =
+  | { readonly kind: "loading" }
+  | { readonly kind: "ready"; readonly preview: Preview }
+  | { readonly kind: "unavailable" };
+
+/** Partial removals: the worktree is gone, so the phone treats them as a delete with a note. */
+const PARTIAL_NOTES: Record<string, string> = {
+  WORKTREE_REMOVED_BRANCH_RETAINED: "The worktree was deleted, but its branch was kept.",
+  WORKTREE_REMOVED_PRUNE_FAILED: "The worktree was deleted. Git will finish cleaning it up later.",
+};
+
+const REFUSAL_COPY: Record<string, string> = {
+  WORKTREE_BUSY: "A terminal is still open in this worktree. Close its terminals, then try again.",
+  WORKTREE_LOCKED: "This worktree is locked on your computer. Unlock it there, then try again.",
+  DIRTY_WORKTREE: "This worktree has uncommitted changes. Commit or discard them first.",
+  UNMERGED_BRANCH: "Its branch has commits that aren't merged. Keep the branch, or merge it first.",
+  WORKTREE_NOT_FOUND: "That worktree no longer exists.",
+  STALE_REVISION: "The worktree list changed on your computer. Try again.",
+};
+
+function errorCode(body: string): string | null {
+  try {
+    const parsed = JSON.parse(body) as { error?: { code?: unknown } } | null;
+    const code = parsed?.error?.code;
+    return typeof code === "string" && code ? code : null;
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
+function parsePreview(body: string): Preview | null {
+  try {
+    const value = JSON.parse(body) as Record<string, unknown> | null;
+    if (!value || typeof value !== "object") return null;
+    const branch = value.branchDeletion as { merged?: unknown } | null | undefined;
+    return {
+      revision: value.revision ?? null,
+      dirtyCount: typeof value.dirtyCount === "number" ? value.dirtyCount : null,
+      liveSessions: Array.isArray(value.liveSessionIds) ? value.liveSessionIds.length : 0,
+      branchMerged: typeof branch?.merged === "boolean" ? branch.merged : null,
+    };
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
+function plural(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+export type RemoteWorktreeDeleteSheetProps = {
+  readonly target: WorktreeDeleteTarget | null;
+  readonly send: WorktreeSend;
+  readonly onClose: () => void;
+  /** The worktree is gone; `note` names what was left behind by a partial removal. */
+  readonly onDeleted: (target: WorktreeDeleteTarget, note: string | null) => void;
+  /** A refusal that means the list is out of date (the row is already gone, or it moved). */
+  readonly onListStale?: (target: WorktreeDeleteTarget) => void;
+};
+
+export function RemoteWorktreeDeleteSheet({ target, send, onClose, onDeleted, onListStale }: RemoteWorktreeDeleteSheetProps) {
+  const [preview, setPreview] = useState<PreviewState>({ kind: "loading" });
+  const [deleteBranch, setDeleteBranch] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const sendRef = useRef(send);
+  sendRef.current = send;
+
+  useEffect(() => {
+    setDeleteBranch(false);
+    setBusy(false);
+    setError(null);
+    if (!target) return;
+    setPreview({ kind: "loading" });
+    let alive = true;
+    const query = new URLSearchParams({ workspaceId: target.workspaceId, wsId: target.wsId, slug: target.slug });
+    sendRef.current(target.machineId, `${WORKTREES_ROUTE}/status?${query.toString()}`, { method: "GET" })
+      .then((response) => {
+        if (!alive) return;
+        const parsed = response && response.status === 200 ? parsePreview(response.body) : null;
+        setPreview(parsed ? { kind: "ready", preview: parsed } : { kind: "unavailable" });
+      })
+      .catch((reason: unknown) => {
+        console.warn("Worktree status read failed", reason);
+        if (alive) setPreview({ kind: "unavailable" });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [target]);
+
+  const ready = preview.kind === "ready" ? preview.preview : null;
+  const dirty = ready?.dirtyCount ?? 0;
+  const live = ready?.liveSessions ?? 0;
+  const branchUnmerged = ready?.branchMerged === false;
+  // The computer never deletes uncommitted work or a worktree with open terminals in the normal
+  // flow, so the phone does not offer a delete it knows will be refused.
+  const blocked = dirty > 0 || live > 0;
+
+  const submit = async () => {
+    if (!target || busy || blocked) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const response = await send(target.machineId, WORKTREES_ROUTE, {
+        method: "DELETE",
+        body: JSON.stringify({
+          requestId: crypto.randomUUID(),
+          workspaceId: target.workspaceId,
+          worktree: { wsId: target.wsId, slug: target.slug },
+          deleteBranch,
+          ...(ready && ready.revision !== null ? { expectedRevision: ready.revision } : {}),
+        }),
+      });
+      if (!response) {
+        setError("Couldn't reach that computer. Check that Ferryx is running on it.");
+        return;
+      }
+      if (response.status >= 200 && response.status < 300) {
+        onDeleted(target, null);
+        return;
+      }
+      const code = errorCode(response.body);
+      const partial = code ? PARTIAL_NOTES[code] : undefined;
+      if (partial) {
+        onDeleted(target, partial);
+        return;
+      }
+      console.warn("Worktree delete refused", response.status, code);
+      if (code === "WORKTREE_NOT_FOUND" || code === "STALE_REVISION") onListStale?.(target);
+      setError((code && REFUSAL_COPY[code]) ?? userFacingError({ status: response.status, ...(code ? { code } : {}) }, { action: "delete the worktree" }));
+    } catch (reason) {
+      console.warn("Worktree delete failed", reason);
+      setError(userFacingError(reason, { action: "delete the worktree" }));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <MobileSheet
+      open={target !== null}
+      onOpenChange={(open) => {
+        if (!open && !busy) onClose();
+      }}
+      title="Delete worktree"
+      ariaLabel="Delete worktree"
+      testId="delete-worktree-sheet"
+    >
+      <div className="space-y-3 px-2 pb-3">
+        <p className="text-sm text-chat-foreground">
+          Delete <span className="font-medium">{target?.label}</span> from your computer? Its files are removed.
+        </p>
+        {preview.kind === "loading" ? (
+          <p role="status" className="text-sm text-chat-foreground-secondary">Checking for uncommitted changes…</p>
+        ) : null}
+        {dirty > 0 ? (
+          <p data-testid="delete-worktree-dirty" className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground">
+            {plural(dirty, "file has", "files have")} uncommitted changes. Commit or discard them before deleting this worktree.
+          </p>
+        ) : null}
+        {live > 0 ? (
+          <p data-testid="delete-worktree-live" className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground">
+            {plural(live, "terminal is", "terminals are")} still open in this worktree. Close them before deleting it.
+          </p>
+        ) : null}
+        <label className="flex min-h-11 items-center gap-3 text-sm text-chat-foreground">
+          <input
+            type="checkbox"
+            checked={deleteBranch}
+            onChange={(event) => setDeleteBranch(event.target.checked)}
+            disabled={busy || branchUnmerged}
+            className="size-5 shrink-0 accent-chat-danger"
+          />
+          <span>
+            Also delete its branch
+            {branchUnmerged ? (
+              <span className="block text-chat-foreground-secondary">The branch has unmerged commits, so it is kept.</span>
+            ) : null}
+          </span>
+        </label>
+        {error ? (
+          <p role="alert" className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground">{error}</p>
+        ) : null}
+        <button
+          type="button"
+          data-testid="delete-worktree-confirm"
+          disabled={busy || blocked || preview.kind === "loading"}
+          onClick={() => void submit()}
+          className="flex h-11 w-full items-center justify-center rounded-lg bg-chat-danger px-4 text-sm font-medium text-chat-screen transition-colors hover:bg-chat-danger/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+        >
+          {busy ? "Deleting..." : "Delete worktree"}
+        </button>
+      </div>
+    </MobileSheet>
+  );
+}

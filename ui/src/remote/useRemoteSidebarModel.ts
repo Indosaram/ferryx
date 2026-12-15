@@ -194,15 +194,17 @@ export type RemoteSidebarModelInput = {
   readonly supervisors?: Readonly<Record<string, RemoteSidebarSupervisor>>;
   /** Each machine's daemon attention groups by backend session id (its supervisor panel snapshot). */
   readonly attention?: Readonly<Record<string, AttentionBySessionId>>;
+  /** Changing it refetches every machine's sidebar, e.g. after this client deleted a worktree. */
+  readonly refreshKey?: number;
 };
 
-export function useRemoteSidebarModel({ machines, supervisors, attention }: RemoteSidebarModelInput): RemoteSidebarSection[] {
+export function useRemoteSidebarModel({ machines, supervisors, attention, refreshKey = 0 }: RemoteSidebarModelInput): RemoteSidebarSection[] {
   const machinesRef = useRef(machines);
   machinesRef.current = machines;
   const [settled, setSettled] = useState<Record<string, Settled>>({});
   const settledRef = useRef(settled);
   settledRef.current = settled;
-  const key = machines.map((m) => `${m.machineId}\u0000${m.connectionId ?? ""}`).join("\u0001");
+  const key = `${refreshKey}\u0002${machines.map((m) => `${m.machineId}\u0000${m.connectionId ?? ""}`).join("\u0001")}`;
 
   useEffect(() => {
     const cleanups: Array<() => void> = [];

@@ -11,8 +11,9 @@
  * Session safety: the live bundle is never deleted or re-signed. If any
  * process is executing the installed bundle, the existing bundle is renamed
  * (inode-preserving) into /Applications/.ferryx-previous-<ts>/ so running
- * daemons keep their PTY sessions, and the caller is reminded to trigger the
- * UDS `upgradeBinary` handover before launching the GUI.
+ * daemons keep their PTY sessions, and the caller is reminded to launch the
+ * GUI so it stages `Ferryx Daemon.app` and triggers the `control-v1`
+ * `RequestUpgrade` handover (never legacy `upgradeBinary` with the GUI binary).
  */
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, renameSync } from "node:fs";
@@ -196,6 +197,15 @@ function parseArgs(argv) {
   return parsed;
 }
 
+export function formatNextSteps(dest = DEFAULT_DEST) {
+  return (
+    "Next steps:\n" +
+    `  1. Launch the GUI (open -a ${JSON.stringify(dest)}). On startup it stages Contents/Helpers/Ferryx Daemon.app into ~/Library/Application Support/Ferryx/daemon-runtime/<key>/Ferryx Daemon.app and requests a control-v1 RequestUpgrade handover over /tmp/ferryx-<uid>/control.sock so the launchd job com.ferryx.daemon.<key> (com.ferryx.app.daemon) takes over.\n` +
+    `  2. Do NOT send legacy upgradeBinary with ${dest}/Contents/MacOS/ferryx: that bypasses Ferryx Daemon.app, runs the daemon under com.ferryx.app outside launchd, and breaks macOS TCC grants (such as Remote Desktop Accessibility) held by com.ferryx.app.daemon.\n` +
+    "  3. If a manual handover is needed after staging (for example when the live daemon is stuck on the GUI binary), send control-v1 RequestUpgrade to /tmp/ferryx-<uid>/control.sock naming the staged Ferryx Daemon.app/Contents/MacOS/ferryx and its generation_key. Never kill draining daemons; they retire when their sessions end."
+  );
+}
+
 export function main(argv = process.argv.slice(2), { exec = run, env = process.env } = {}) {
   const options = parseArgs(argv);
   if (!options.bundle || !existsSync(options.bundle)) {
@@ -299,11 +309,7 @@ export function main(argv = process.argv.slice(2), { exec = run, env = process.e
   }
 
   console.log(strategy.reasons.length ? `Notes:\n  - ${strategy.reasons.join("\n  - ")}` : "");
-  console.log(
-    "Next steps:\n" +
-      `  1. Trigger handover over UDS: {"type":"upgradeBinary","newBinaryPath":"${options.dest}/Contents/MacOS/ferryx"}\n` +
-      "  2. Then launch the GUI (open -a Ferryx). Never kill draining daemons; they retire when their sessions end.",
-  );
+  console.log(formatNextSteps(options.dest));
 }
 
 if (process.argv[1] && import.meta.url.endsWith(path.basename(process.argv[1]))) {

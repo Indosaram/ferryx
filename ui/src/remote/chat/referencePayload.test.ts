@@ -40,7 +40,7 @@ describe("loadReferencePayload", () => {
       if (ref === "loaded") {
         return jsonResponse(200, {
           status: "loaded",
-          kind: "diff",
+          kind: "output",
           body: "*** Begin Patch",
           byteLength: 16,
           digest: "a".repeat(64),
