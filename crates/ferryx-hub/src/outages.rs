@@ -386,12 +386,16 @@ async fn close_recovered_in(
 
 /// The time-based half of the hysteresis, for a periodic sweep: a failure [`CONFIRM_AFTER_MINUTES`]
 /// old is confirmed although no second observation came (a daily job), and a recovery clean for as
-/// long is reported. Returns `(subject, cause, notice)` per changed outage; the cause of a
-/// confirmed failure is the subject's latest one.
+/// long is reported. Only the outages of `subjects` are swept; any other subject is left to its
+/// own caller. Returns `(subject, cause, notice)` per changed outage; the cause of a confirmed
+/// failure is the subject's latest one.
 pub async fn confirm_due(
     pool: &SqlitePool,
+    subjects: &[String],
     now: DateTime<Utc>,
 ) -> Result<Vec<(String, String, Notice)>> {
+    let scope = serde_json::to_string(subjects)
+        .map_err(|error| crate::HubError::message(error.to_string()))?;
     let at = stamp(now);
     let cutoff = stamp(now - Duration::minutes(CONFIRM_AFTER_MINUTES));
     let mut tx = pool.begin_write().await?;
@@ -399,9 +403,11 @@ pub async fn confirm_due(
         "SELECT id, subject, cause FROM outages
           WHERE state = 'active' AND reported_at IS NULL AND fail_streak > 0
             AND julianday(failing_since) <= julianday(?)
+            AND subject IN (SELECT value FROM json_each(?))
           ORDER BY subject, last_seen DESC",
     )
     .bind(&cutoff)
+    .bind(&scope)
     .fetch_all(&mut *tx)
     .await?;
     let mut notices: Vec<(String, String, Notice)> = Vec::new();
@@ -421,9 +427,11 @@ pub async fn confirm_due(
     }
     let subjects: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT subject FROM outages WHERE state = 'active' AND reported_at IS NOT NULL
-            AND ok_streak > 0 AND julianday(ok_since) <= julianday(?)",
+            AND ok_streak > 0 AND julianday(ok_since) <= julianday(?)
+            AND subject IN (SELECT value FROM json_each(?))",
     )
     .bind(&cutoff)
+    .bind(&scope)
     .fetch_all(&mut *tx)
     .await?;
     let mut amends = Vec::new();
@@ -685,17 +693,18 @@ mod tests {
             "no later run: alert now"
         );
 
+        let swept = vec!["daily".to_owned()];
         assert_eq!(
             observe(&pool, "daily", "boom", true, at("2026-12-08T00:00:00Z"))
                 .await
                 .unwrap(),
             None
         );
-        assert!(confirm_due(&pool, at("2026-12-08T00:09:59Z"))
+        assert!(confirm_due(&pool, &swept, at("2026-12-08T00:09:59Z"))
             .await
             .unwrap()
             .is_empty());
-        let due = confirm_due(&pool, at("2026-12-08T00:10:00Z"))
+        let due = confirm_due(&pool, &swept, at("2026-12-08T00:10:00Z"))
             .await
             .unwrap();
         println!("sweep after 10 minutes: {due:?}");
@@ -705,7 +714,7 @@ mod tests {
             ("daily", "boom", OutageState::Active)
         );
         assert!(
-            confirm_due(&pool, at("2026-12-08T00:20:00Z"))
+            confirm_due(&pool, &swept, at("2026-12-08T00:20:00Z"))
                 .await
                 .unwrap()
                 .is_empty(),
@@ -717,7 +726,7 @@ mod tests {
                 .unwrap(),
             None
         );
-        let due = confirm_due(&pool, at("2026-12-09T00:10:00Z"))
+        let due = confirm_due(&pool, &swept, at("2026-12-09T00:10:00Z"))
             .await
             .unwrap();
         assert_eq!(due.len(), 1, "{due:?}");

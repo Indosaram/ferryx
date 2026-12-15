@@ -2622,9 +2622,14 @@ async fn announce_outage(pool: &SqlitePool, job_id: &str, detail: &str) {
 }
 
 /// The scheduler tick's half of the outage hysteresis: a cron failure 10 minutes old is
-/// announced although its job has not run again, and a recovery clean as long is reported.
+/// announced although its job has not run again, and a recovery clean as long is reported. Only
+/// enabled cron jobs are swept: another subject (the PR lane) is no cron job, and a paused or
+/// deleted job runs no more, so neither is announced as a cron outage here.
 pub(crate) async fn confirm_due_outages(pool: &SqlitePool, now: DateTime<Utc>) -> Result<()> {
-    for (job_id, cause, notice) in crate::outages::confirm_due(pool, now).await? {
+    let jobs: Vec<String> = sqlx::query_scalar("SELECT id FROM scheduled_jobs WHERE enabled = 1")
+        .fetch_all(pool)
+        .await?;
+    for (job_id, cause, notice) in crate::outages::confirm_due(pool, &jobs, now).await? {
         let detail: Option<String> = sqlx::query_scalar(
             "SELECT detail FROM cron_problems WHERE job_id = ? AND signature = ?
               ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 1",
@@ -4028,6 +4033,18 @@ mod tests {
             .await
             .unwrap();
         }
+        // A PR-lane outage, a paused job and a deleted job each fail once: the sweep is for
+        // enabled cron jobs only, so none of them is announced as a cron outage.
+        sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at) VALUES('paused','0 9 * * *','{}',0,?)")
+            .bind(&tomorrow)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for subject in ["GitHub pull requests", "paused", "gone"] {
+            crate::outages::observe(&pool, subject, "boom", true, Utc::now())
+                .await
+                .unwrap();
+        }
         let lines = logged(pool.clone()).await;
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(
@@ -4043,6 +4060,17 @@ mod tests {
             .unwrap();
         let lines = logged(pool.clone()).await;
         println!("hub_log after the 10-minute sweep: {lines:?}");
+        let foreign = ["GitHub", "paused", "gone"];
+        assert!(
+            !lines.iter().any(|line| foreign.iter().any(|word| line.contains(word))),
+            "only enabled cron jobs are swept: {lines:?}"
+        );
+        const UNREPORTED: &str = "SELECT subject FROM outages WHERE reported_at IS NULL ORDER BY 1";
+        let unreported: Vec<String> = sqlx::query_scalar(UNREPORTED)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(unreported, vec!["GitHub pull requests", "gone", "paused"]);
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(
             lines[1].starts_with("[크론 daily] 실행이 실패했습니다. 오류: disk full"),
