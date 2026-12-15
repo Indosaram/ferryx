@@ -160,6 +160,11 @@ pub async fn track(pid: Option<u32>) -> Tracked {
 pub async fn start(pool: &SqlitePool) {
     let generation = uuid::Uuid::new_v4().to_string();
     let owner_pid = std::process::id();
+    #[cfg(target_os = "linux")]
+    if boot_id().is_none() {
+        tracing::warn!("boot_id unreadable; skipping reap");
+        return;
+    }
     let Some(owner) = tokio::task::spawn_blocking(move || probe(owner_pid))
         .await
         .ok()
@@ -344,11 +349,17 @@ fn reap_rows(candidates: Vec<Candidate>) -> (ReapReport, Vec<i64>) {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     for (row, pid, leads_group) in doomed {
-        // Re-probed right before SIGKILL: a leader that exited, or whose pid now runs something
-        // else (exec, reuse), proves nothing about the group any more, so nothing is killed.
-        if matches_row(&row) {
-            report.killed += 1;
-            signal(pid, leads_group, libc::SIGKILL);
+        // Re-probed right before SIGKILL. A pid that now runs another program (exec, reuse)
+        // proves nothing about the group any more, so nothing is killed. A leader that is gone
+        // leaves its group id reserved while any member lives, so the group is still killed.
+        match u32::try_from(row.pid).ok().and_then(probe) {
+            Some(now) if !same_identity(&now, &row.identity) => {}
+            Some(_) => {
+                report.killed += 1;
+                signal(pid, leads_group, libc::SIGKILL);
+            }
+            None if leads_group => signal(pid, true, libc::SIGKILL),
+            None => {}
         }
     }
     (report, handled)
@@ -380,9 +391,12 @@ fn matches_row(row: &Row) -> bool {
     u32::try_from(row.pid)
         .ok()
         .and_then(probe)
-        .is_some_and(|now| {
-            now.started == row.identity.started && now.command_sha256 == row.identity.command_sha256
-        })
+        .is_some_and(|now| same_identity(&now, &row.identity))
+}
+
+#[cfg(unix)]
+fn same_identity(now: &Identity, recorded: &Identity) -> bool {
+    now.started == recorded.started && now.command_sha256 == recorded.command_sha256
 }
 
 #[cfg(unix)]
@@ -670,10 +684,24 @@ mod tests {
     async fn engine_children_identity_change_after_term_is_not_group_killed() {
         let pool = crate::storage::memory().await.unwrap();
         let mut child = Command::new("sh")
-            .args(["-c", "trap 'exec sleep 301' TERM; while :; do sleep 0.1; done"])
+            .args([
+                "-c",
+                "trap 'exec sleep 301' TERM; echo READY; while :; do sleep 0.1; done",
+            ])
+            .stdout(std::process::Stdio::piped())
             .process_group(0)
             .spawn()
             .expect("sh spawns");
+        let stdout = child.stdout.take().unwrap();
+        let ready = tokio::task::spawn_blocking(move || {
+            use std::io::BufRead;
+            let mut line = String::new();
+            std::io::BufReader::new(stdout).read_line(&mut line).unwrap();
+            line
+        })
+        .await
+        .unwrap();
+        assert_eq!(ready.trim(), "READY", "the TERM trap is installed");
         record_under(&pool, "old-generation", "a hub that has exited", &child).await;
 
         let report = reap_previous(&pool, "current-generation").await.unwrap();
