@@ -253,8 +253,7 @@ pub async fn try_handle(
     let mut question_posted = false;
     if let Ok(Some((question_id, _))) = open_question {
         let outgoing = super::slack_turn::outgoing_text(&text);
-        let posted =
-            super::slack_web::post_returning_ts(answer.channel, answer.thread, &outgoing);
+        let posted = super::slack_web::post_returning_ts(answer.channel, answer.thread, &outgoing);
         if let Ok(Some(ts)) = crate::outbound_rate::keep(posted).await {
             question_posted = true;
             if let Err(error) = sqlx::query(

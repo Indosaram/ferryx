@@ -1567,7 +1567,15 @@ pub async fn outbound_overflow(State(state): State<HttpState>) -> ApiResult<Json
     Ok(Json(json!({"items": items})))
 }
 
-type OverflowRow = (i64, String, String, Option<String>, String, String, Option<String>);
+type OverflowRow = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+);
 
 /// The dashboard web root: `DASHBOARD_WEB_ROOT` (the omo plist name) unless
 /// `FERRYX_HUB_WEB_ROOT` overrides it, else `~/.ferryx/hub/web`.

@@ -65,13 +65,12 @@ impl crate::supervisor::obligations::ObligationNotifier for SlackObligationNotif
         text: &str,
     ) -> crate::error::Result<bool> {
         let Some(channel) = obligation.channel_id.as_deref() else { return Ok(false) };
-        let outcome =
-            crate::outbound_rate::keep(super::slack_turn::post_checked(
-                channel,
-                obligation.thread_id.as_deref(),
-                text,
-            ))
-            .await?;
+        let outcome = crate::outbound_rate::keep(super::slack_turn::post_checked(
+            channel,
+            obligation.thread_id.as_deref(),
+            text,
+        ))
+        .await?;
         Ok(outcome.answered_owner())
     }
 }
