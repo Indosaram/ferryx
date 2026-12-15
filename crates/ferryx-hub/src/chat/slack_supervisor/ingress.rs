@@ -603,12 +603,20 @@ pub async fn try_dashboard(
             );
             let cause = crate::usage::CallCause::new("owner_message:dashboard")
                 .events([format!("dashboard:{storage_key}")]);
+            // The owner typed this in the dashboard: it closes the record items it names.
+            let message = crate::supervisor::project_record::owner_turn_message(
+                pool,
+                text,
+                text,
+                chrono::Utc::now(),
+            )
+            .await;
             let answer = crate::usage::with_cause(
                 cause,
                 conversation.converse(
                     &crate::supervisor::app_work::app_scope(),
                     guard.token(),
-                    text,
+                    &message,
                 ),
             )
             .await;

@@ -1311,3 +1311,57 @@ async fn the_dashboard_chat_is_a_supervisor_turn() {
         .unwrap();
     assert_eq!(adapter, ChannelProvider::Desktop.as_str());
 }
+
+/// The dashboard chat is the owner's own words: naming a record item with a dismiss word
+/// closes it and the turn is told so, as in the app transcript; a question closes nothing.
+#[tokio::test]
+async fn the_dashboard_chat_closes_the_record_items_the_owner_names() {
+    use crate::supervisor::project_record::{self, NewEntry, Origin};
+    let (pool, _, project) = owner_pool().await;
+    let entry = NewEntry {
+        project_id: &project,
+        kind: "risk",
+        text: "Disk filling",
+        source: "observed",
+        evidence: &[],
+        follow_up_at: None,
+    };
+    let id = project_record::add(&pool, &entry, Origin::Hub, chrono::Utc::now())
+        .await
+        .unwrap();
+    let fake = FakeConversation::new(&pool, false, "Noted.");
+    let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+    let key = crate::chat::session::SessionKey::new(
+        "web",
+        None::<String>,
+        "dash",
+        None::<String>,
+        "UOWNER",
+    );
+    let question = format!("R{id} 어떻게 됐어?");
+    let dismiss = format!("R{id} 무시해");
+    TEST_CONVERSATION
+        .scope(conversation, async {
+            try_dashboard(&pool, &key, &question).await;
+            assert_eq!(
+                project_record::open_entries(&pool, &project)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+            try_dashboard(&pool, &key, &dismiss).await;
+        })
+        .await;
+    assert!(project_record::open_entries(&pool, &project)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        fake.messages(),
+        [
+            question,
+            format!("Owner closed R{id} (declined).\n\n{dismiss}")
+        ]
+    );
+}
