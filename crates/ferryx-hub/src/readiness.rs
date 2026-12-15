@@ -1181,7 +1181,11 @@ mod tests {
     fn disk_levels_follow_the_percent_and_gigabyte_watermarks() {
         assert_eq!(disk_level(TB, TB / 100 * 9), Some(DiskLevel::Low));
         assert_eq!(disk_level(TB, TB / 100 * 12), Some(DiskLevel::Holding));
-        assert_eq!(disk_level(TB, TB / 100 * 15), Some(DiskLevel::Holding), "re-arm is above 15%");
+        assert_eq!(
+            disk_level(TB, TB / 100 * 15),
+            Some(DiskLevel::Holding),
+            "re-arm is above 15%"
+        );
         assert_eq!(disk_level(TB, TB / 100 * 16), Some(DiskLevel::Clear));
         // A small volume: the gigabyte levels decide although the share is high.
         let small = 100 * DISK_GB;
@@ -1202,14 +1206,30 @@ mod tests {
         for (step, percent) in [9u64, 9, 12, 16, 9].into_iter().enumerate() {
             let sample = Some((TB, TB / 100 * percent));
             let hour = 2 * i64::try_from(step).unwrap();
-            told.push(watch_disk(&pool, "owner-dm", sample, at_hour(hour)).await.unwrap());
+            told.push(
+                watch_disk(&pool, "owner-dm", sample, at_hour(hour))
+                    .await
+                    .unwrap(),
+            );
         }
-        assert_eq!(told, vec![Some(Active), None, None, Some(Recovered), Some(Active)]);
+        assert_eq!(
+            told,
+            vec![Some(Active), None, None, Some(Recovered), Some(Active)]
+        );
         let lines = disk_alert_lines(&pool).await;
-        assert_eq!(lines.iter().filter(|line| line.contains("⚠️")).count(), 2, "{lines:?}");
+        assert_eq!(
+            lines.iter().filter(|line| line.contains("⚠️")).count(),
+            2,
+            "{lines:?}"
+        );
         assert_eq!(lines.len(), 3, "two alerts and one recovery: {lines:?}");
         // An unreadable sample changes nothing.
-        assert_eq!(watch_disk(&pool, "owner-dm", None, at_hour(12)).await.unwrap(), None);
+        assert_eq!(
+            watch_disk(&pool, "owner-dm", None, at_hour(12))
+                .await
+                .unwrap(),
+            None
+        );
         assert_eq!(disk_alert_lines(&pool).await.len(), 3);
     }
 
@@ -1220,14 +1240,26 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let start = at_hour(0);
         let low = Some((TB, TB / 100 * 9));
-        assert_eq!(watch_disk(&pool, "owner-dm", low, start).await.unwrap(), Some(Active));
+        assert_eq!(
+            watch_disk(&pool, "owner-dm", low, start).await.unwrap(),
+            Some(Active)
+        );
         let clear = Some((TB, TB / 100 * 20));
         let later = start + chrono::Duration::minutes(10);
-        assert_eq!(watch_disk(&pool, "owner-dm", clear, later).await.unwrap(), Some(Recovered));
+        assert_eq!(
+            watch_disk(&pool, "owner-dm", clear, later).await.unwrap(),
+            Some(Recovered)
+        );
         let relapse = start + chrono::Duration::minutes(20);
-        assert_eq!(watch_disk(&pool, "owner-dm", low, relapse).await.unwrap(), None);
+        assert_eq!(
+            watch_disk(&pool, "owner-dm", low, relapse).await.unwrap(),
+            None
+        );
         let lines = disk_alert_lines(&pool).await;
         assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[0].contains("🔁"), "the first alert carries the flap line: {lines:?}");
+        assert!(
+            lines[0].contains("🔁"),
+            "the first alert carries the flap line: {lines:?}"
+        );
     }
 }

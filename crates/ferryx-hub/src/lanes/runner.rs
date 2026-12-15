@@ -102,7 +102,12 @@ impl LaneRunner {
             if cap > 0 && super::guard::lane_mentions_build(&title, &brief_path).await {
                 let working = super::guard::working_build_lanes(&self.pool).await?;
                 if working >= cap {
-                    tracing::info!(lane = key, working, cap, "build lane stays queued at the build lane limit");
+                    tracing::info!(
+                        lane = key,
+                        working,
+                        cap,
+                        "build lane stays queued at the build lane limit"
+                    );
                     return Err(HubError::message(format!(
                         "{BUILD_LANES_FULL}: lane {key} stays queued: {working} build lanes already work on this machine, the limit is {cap} ({MAX_BUILD_LANES_KEY})"
                     )));
@@ -674,26 +679,67 @@ mod tests {
                 .unwrap();
         }
         let control = Arc::new(RecordingControl::default());
-        *control.result.lock().unwrap() = json!({"session": {"screen": {"text": "", "revision": "1"}}});
+        *control.result.lock().unwrap() =
+            json!({"session": {"screen": {"text": "", "revision": "1"}}});
         let runner = LaneRunner {
             pool: pool.clone(),
             runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane-build")),
-            load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 0 },
-            thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 10, build_lanes_max: 2 },
+            load: HostLoad {
+                load: 0.1,
+                mem_free_pct: 50,
+                disk_free_gb: 100,
+                active_lanes: 0,
+            },
+            thresholds: GuardThresholds {
+                load_alert: 10.0,
+                mem_free_min_pct: 10,
+                disk_free_min_gb: 1,
+                lanes_max: 10,
+                build_lanes_max: 2,
+            },
         };
-        assert_eq!(runner.drive("build-a").await.unwrap().status, LaneStatus::Working);
-        assert_eq!(runner.drive("build-b").await.unwrap().status, LaneStatus::Working);
+        assert_eq!(
+            runner.drive("build-a").await.unwrap().status,
+            LaneStatus::Working
+        );
+        assert_eq!(
+            runner.drive("build-b").await.unwrap().status,
+            LaneStatus::Working
+        );
         let launched = control.ops().len();
         let held = runner.drive("build-c").await.unwrap_err().to_string();
         assert!(held.starts_with(BUILD_LANES_FULL), "{held}");
-        assert!(held.contains("2 build lanes") && held.contains(MAX_BUILD_LANES_KEY), "{held}");
-        assert_eq!(state::status_of(&pool, "build-c").await.unwrap(), Some(LaneStatus::Queued));
-        assert_eq!(control.ops().len(), launched, "nothing was launched or sent for the held lane");
-        assert_eq!(runner.drive("docs-d").await.unwrap().status, LaneStatus::Working);
-        transition(&pool, "build-a", LaneStatus::Blocked, Some("waiting on review")).await.unwrap();
-        assert_eq!(runner.drive("build-c").await.unwrap().status, LaneStatus::Working);
+        assert!(
+            held.contains("2 build lanes") && held.contains(MAX_BUILD_LANES_KEY),
+            "{held}"
+        );
+        assert_eq!(
+            state::status_of(&pool, "build-c").await.unwrap(),
+            Some(LaneStatus::Queued)
+        );
+        assert_eq!(
+            control.ops().len(),
+            launched,
+            "nothing was launched or sent for the held lane"
+        );
+        assert_eq!(
+            runner.drive("docs-d").await.unwrap().status,
+            LaneStatus::Working
+        );
+        transition(
+            &pool,
+            "build-a",
+            LaneStatus::Blocked,
+            Some("waiting on review"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            runner.drive("build-c").await.unwrap().status,
+            LaneStatus::Working
+        );
     }
 
     async fn brief_lane(name: &str) -> (SqlitePool, LaneRunner, Arc<RecordingControl>, std::path::PathBuf) {

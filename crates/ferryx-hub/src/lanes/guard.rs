@@ -252,7 +252,13 @@ mod tests {
         ] {
             assert!(mentions_build(text), "{text}");
         }
-        for text in ["write the docs", "bun test", "cargoship lane", "rebuild the index", ""] {
+        for text in [
+            "write the docs",
+            "bun test",
+            "cargoship lane",
+            "rebuild the index",
+            "",
+        ] {
             assert!(!mentions_build(text), "{text}");
         }
     }
