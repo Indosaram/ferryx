@@ -198,6 +198,8 @@ describe("ComposeWindow", () => {
     render(<ComposeWindow />, { wrapper: TestProviders });
 
     const { before, after } = await composeAndSend();
+    // The queued message is frozen during the undo window: Send cannot queue a second copy.
+    expect(screen.getByRole("button", { name: /^send$/i })).toBeDisabled();
 
     // Queued as a ScheduleSend row due undoSendDelay (1 s here) after the click.
     expect(scheduleSendMock).toHaveBeenCalledTimes(1);

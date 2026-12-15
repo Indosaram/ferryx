@@ -333,7 +333,7 @@ import { requestOpenMailEmail, type MailOpenTarget } from "./mail/shellTransport
 import { MailOtpBanner } from "./components/MailOtpBanner";
 import { getCloseBatchTabIds, getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectNotificationWorkspaceLabel, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, useWorkspaceActivity, LANE_LIFECYCLE_UNDO_MS, pendingLaneLifecycleState, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceActivitySource, type WorkspaceActivityViews, type WorkspaceState } from "./state/workspaceStore";
 import { useExternalSelector } from "./state/workspaceStateStore";
-import { activityStateOfGroup, groupOf, LOCAL_HOST_ID, type AttentionBySessionId } from "./lib/attentionGroup";
+import { activityStateOfGroup, backendSessionIdOf, groupOf, hostIdOf, isLocalHostId, LOCAL_HOST_ID, type AttentionBySessionId } from "./lib/attentionGroup";
 
 export { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY, SIDEBAR_OPEN_STORAGE_KEY };
 const DEFAULT_PROJECT: RegisteredProject = { workspaceId: DEFAULT_WORKSPACE_ID, repoRoot: ".", gitRoot: null };
@@ -1980,10 +1980,13 @@ function WorkspaceApp({
   markSessionActivitySeenRef.current = markSessionActivitySeen;
 
   const acknowledgeSessionAttention = useCallback(({
-    workspaceId, sessionId, backendSessionId, sessionRef, episodeId, promptId,
+    workspaceId, sessionId, backendSessionId, sessionRef, ownerRef, episodeId, promptId,
   }: {
     workspaceId: string; sessionId: string; backendSessionId?: string | null;
-    sessionRef?: string; episodeId?: string | null; promptId?: string | null;
+    sessionRef?: string;
+    /** The `<hostId>:<backendSessionId>` handle of the session, when the caller has one. */
+    ownerRef?: string | null;
+    episodeId?: string | null; promptId?: string | null;
   }) => {
     const activeWorkspaceId = stateRef.current.workspaceId ?? activeProjectRef.current.workspaceId;
     const snapshot = workspaceId
@@ -2001,13 +2004,19 @@ function WorkspaceApp({
       markSessionActivitySeenRef.current?.(sessionId, workspaceId);
     }
     if (sessionRef) recordOptimisticAck(sessionRef, episodeId, promptId);
-    if (backendSessionId) {
+    // A paired computer's session is read on that computer: this daemon does not judge it, so a
+    // local mark would be gone on the next panel read.
+    const ownerHost = ownerRef ? hostIdOf(ownerRef) : null;
+    const pairedRef = ownerRef && ownerHost && !isLocalHostId(ownerHost) ? ownerRef : null;
+    const ackSessionId = pairedRef ? backendSessionIdOf(pairedRef) : backendSessionId;
+    if (ackSessionId) {
       // Local clearing above does not wait on the native bridge or an online peer.
       acknowledgeOutcomeOnce(
-        backendSessionId,
+        ackSessionId,
         agentOutcomeKey({ episodeId, outcome: activity?.outcome, completedAtMs: activity?.completedAtMs }) ??
           localOutcomeAckKey(activity),
         episodeId,
+        pairedRef,
       );
     }
     if (workspaceId && sessionId) {
@@ -4225,6 +4234,7 @@ function WorkspaceApp({
       sessionId: item.sessionId ?? "",
       backendSessionId: item.backendSessionId,
       sessionRef: ackRef,
+      ownerRef: item.sessionRef,
       episodeId: item.episodeId,
       promptId: item.promptId,
     });

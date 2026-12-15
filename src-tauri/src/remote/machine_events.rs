@@ -82,6 +82,49 @@ pub(crate) fn panel_session_frame(
     frame.to_string()
 }
 
+/// The event type that tells a subscriber a session left this host (closed here, or its pane
+/// went away): its row goes, at once rather than at the next resync.
+pub(crate) const PANEL_SESSION_REMOVED_EVENT: &str = "panel.sessionRemoved";
+
+/// The `panel.sessionRemoved` frame for one removed session. Ids only, as the slim frame.
+pub(crate) fn panel_session_removed_frame(host_id: &str, session_id: &str) -> String {
+    json!({
+        "type": PANEL_SESSION_REMOVED_EVENT,
+        "sessionRef": ferryx_hub::supervisor::panel_contract::SessionRef::new(host_id, session_id),
+    })
+    .to_string()
+}
+
+/// Whether `text` is a peer's heartbeat, which the host answers itself on the socket.
+fn is_heartbeat_ping(text: &str) -> bool {
+    serde_json::from_str::<Value>(text)
+        .is_ok_and(|frame| frame["type"] == "heartbeat.ping")
+}
+
+/// Sessions removed while this socket ran, each with the agent bus head at its removal.
+/// A reading of the session at or below that sequence is older than the removal: it is dropped,
+/// so a `panel.session` still queued or in the owner read never follows `panel.sessionRemoved`
+/// and brings the row back. A later reading (a reused id) passes.
+#[derive(Default)]
+pub(crate) struct PanelTombstones {
+    removed: std::collections::HashMap<String, u64>,
+}
+
+impl PanelTombstones {
+    pub(crate) fn removed(&mut self, session_id: &str, sequence: u64) {
+        if self.removed.len() >= PANEL_TRANSITIONS_MAX {
+            self.removed.clear();
+        }
+        self.removed.insert(session_id.to_owned(), sequence);
+    }
+
+    pub(crate) fn admits(&self, observation: &crate::agent_control::events::AgentObservation) -> bool {
+        self.removed
+            .get(&observation.session_id)
+            .is_none_or(|floor| observation.sequence > *floor)
+    }
+}
+
 /// The event type that tells a subscriber it may have missed panel frames and must re-read
 /// `GET /api/v1/supervisor/panel`. It never carries a prompt body.
 pub(crate) const PANEL_RESYNC_EVENT: &str = "panel.resync";
@@ -376,11 +419,14 @@ pub(crate) async fn serve(
     let (owner_changed, mut owner_changes) = tokio::sync::mpsc::channel(64);
     let mut agent_rx = state.agent_events.subscribe();
     let mut agent_open = true;
+    let mut removed_rx = state.agent_events.subscribe_removals();
+    let mut removed_open = true;
     // Subscribed before the inventory boundary, so a frame published after that boundary is queued.
     let mut history_rx = state.agent_events.subscribe_history();
     let mut history_open = true;
     let mut prompts = crate::agent_control::events::PromptChangeFilter::default();
     let mut panel = PanelTransitions::default();
+    let mut tombstones = PanelTombstones::default();
     // Decision, action and rule frames go to owner subscribers only. Ownership is the device's
     // current agent-control permission under the same-account machine peer rule, asked again
     // for every frame, so `exclude` (and, for a device without the account mark,
@@ -615,6 +661,10 @@ pub(crate) async fn serve(
             tokio::select! {
                 incoming = socket.next() => match incoming {
                     None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return,
+                    Some(Ok(Message::Text(text))) if is_heartbeat_ping(text.as_str()) => {
+                        let pong = crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_PONG;
+                        if !push_text(&mut socket, pong.to_owned()).await { return; }
+                    },
                     _ => {},
                 },
                 Some(change) = owner_changes.recv() => { reason = change; break; },
@@ -631,6 +681,7 @@ pub(crate) async fn serve(
                 _ = watch.changed() => { reason = "filesystem"; break; },
                 observation = agent_rx.recv(), if agent_open => match observation {
                     Ok(observation) => {
+                        if !tombstones.admits(&observation) { continue; }
                         if let Some(frame) = prompts.frame(&observation) {
                             if !matches!(tokio::time::timeout(std::time::Duration::from_secs(10), socket.send(Message::Text(frame.into()))).await, Ok(Ok(()))) { return; }
                         }
@@ -648,7 +699,22 @@ pub(crate) async fn serve(
                     },
                     Err(broadcast::error::RecvError::Closed) => agent_open = false,
                 },
+                removed = removed_rx.recv(), if removed_open => match removed {
+                    Ok((session_id, head)) => {
+                        // A session id that comes back is a new session: its first reading is a
+                        // transition again.
+                        panel.remove(&session_id);
+                        tombstones.removed(&session_id, head);
+                        if !push_text(&mut socket, panel_session_removed_frame(&host_id, &session_id)).await { return; }
+                    },
+                    // Removals were lost: the subscriber reads the whole list again.
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        if !push_text(&mut socket, panel_resync_frame("lagged", Some(skipped), None)).await { return; }
+                    },
+                    Err(broadcast::error::RecvError::Closed) => removed_open = false,
+                },
                 Some(work) = out_rx.recv() => {
+                    if !tombstones.admits(&work.observation) { continue; }
                     let owner = is_owner();
                     let frame = panel_work_frame(&host_id, &work, owner);
                     if !push_text(&mut socket, frame).await { return; }
@@ -746,6 +812,24 @@ mod panel_frame_tests {
         assert_eq!(events.initial_boundary_reason(), "subscribe");
         events.resume_sequence(9);
         assert_eq!(events.initial_boundary_reason(), "restart");
+    }
+
+    #[test]
+    fn a_tombstone_drops_readings_older_than_the_removal_and_admits_later_ones() {
+        let mut tombstones = PanelTombstones::default();
+        let mut older = observation();
+        older.sequence = 5;
+        assert!(tombstones.admits(&older));
+        tombstones.removed("s1", 6);
+        assert!(!tombstones.admits(&older), "queued before the removal: dropped");
+        older.sequence = 6;
+        assert!(!tombstones.admits(&older));
+        let mut later = observation();
+        later.sequence = 7;
+        assert!(tombstones.admits(&later), "a reused id after the removal passes");
+        later.session_id = "s2".into();
+        later.sequence = 1;
+        assert!(tombstones.admits(&later), "other sessions are untouched");
     }
 
     #[test]

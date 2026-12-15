@@ -1,12 +1,14 @@
 import { useState, useEffect, useRef, useId } from "react";
-import { X, ChevronDown, ChevronUp, Loader2, Clock, FileText, Code, Paperclip, Lock, Shield, Maximize2, Minimize2 } from "lucide-react";
+import { X, ChevronDown, ChevronUp, Loader2, Clock, FileText, Code, Paperclip, Lock, Shield, Maximize2, Minimize2, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import i18next from "i18next";
 import { ToneAdjustButton } from "./ToneAdjustButton";
 import * as api from "../../api";
 import type { ReplyContext, AccountSummary, ComposeEmailRequest, Signature, ComposeAttachment, EmailTemplate, SendRequestedOptions } from "../../types";
 import { useToast } from "../ui/Toast";
 import { useConfirm } from "../ui/ConfirmDialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/Tooltip";
+import { formatFileSize } from "../ui/utils";
 import { RichTextEditor } from "./RichTextEditor";
 import { SchedulePicker } from "../common/SchedulePicker";
 import { ContactAutocomplete } from "./ContactAutocomplete";
@@ -38,11 +40,35 @@ export interface BodySplit {
   quoteHtml: string;
 }
 
+/** The attribution line above a quoted reply/forward, in the current UI language. */
+function quoteHeaderLine(date: string, from: string): string {
+  return i18next.t("compose.quoteHeader", { date, from, interpolation: { escapeValue: false } });
+}
+
+const QUOTE_DATE_SLOT = "\u0001";
+const QUOTE_FROM_SLOT = "\u0002";
+
+/**
+ * Regex source matching a plain-text attribution line: the English "On ..., X wrote:" every
+ * build wrote before the header was localized (already-sent mail and saved drafts keep it),
+ * plus the current language's header.
+ */
+function quoteHeaderPattern(): string {
+  const localized = quoteHeaderLine(QUOTE_DATE_SLOT, QUOTE_FROM_SLOT)
+    .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    .replace(QUOTE_DATE_SLOT, "[^\\n]+?")
+    .replace(QUOTE_FROM_SLOT, "[^\\n]+?");
+  return `(?:On [^\\n]+ wrote:|${localized})`;
+}
+
 export function splitBodyForTone(body: string, bodyHtml: string): BodySplit {
-  const sigRegexText = /\n\n--\n[\s\S]*?(?=\n\nOn [^\n]+ wrote:\n|\n\n---------- Forwarded|$)/;
+  const header = quoteHeaderPattern();
+  const sigRegexText = new RegExp(`\\n\\n--\\n[\\s\\S]*?(?=\\n\\n${header}\\n|\\n\\n---------- Forwarded|$)`);
   const sigRegexHtml = /<br><br><div data-maho-signature="true"[\s\S]*?<\/div>/;
-  const quoteRegexText = /\n\nOn [^\n]+ wrote:\n[\s\S]*$|\n\n---------- Forwarded[\s\S]*$/;
-  const quoteRegexHtml = /<br><br><p>On [^\n<]+ wrote:[\s\S]*$|<br><br><p>---------- Forwarded[\s\S]*$/;
+  const quoteRegexText = new RegExp(`\\n\\n${header}\\n[\\s\\S]*$|\\n\\n---------- Forwarded[\\s\\S]*$`);
+  // The HTML header is found by its data-maho-quote marker in any language; the English
+  // text rule stays for quotes written before the marker existed.
+  const quoteRegexHtml = /<br><br><p data-maho-quote="true">[\s\S]*$|<br><br><p>On [^\n<]+ wrote:[\s\S]*$|<br><br><p>---------- Forwarded[\s\S]*$/;
 
   let userText = body;
   let userHtml = bodyHtml;
@@ -131,7 +157,7 @@ function buildQuoteText(
   if (!ctx) return "";
 
   const dateStr = new Date(ctx.original_date).toLocaleString();
-  const header = `\n\nOn ${dateStr}, ${ctx.original_from} wrote:\n> `;
+  const header = `\n\n${quoteHeaderLine(dateStr, ctx.original_from)}\n> `;
   const quoted = (ctx.original_body_text ?? "").replace(/\n/g, "\n> ");
   return header + quoted;
 }
@@ -144,14 +170,14 @@ function buildQuoteHtml(
   if (!ctx) return "";
 
   const dateStr = new Date(ctx.original_date).toLocaleString();
-  const header = `<br><br><p>On ${escapeHtml(dateStr)}, ${escapeHtml(ctx.original_from)} wrote:</p>`;
+  // data-maho-quote marks the quote so signature edits can find it after the
+  // rich-text editor re-serializes the body.
+  const header = `<br><br><p data-maho-quote="true">${escapeHtml(quoteHeaderLine(dateStr, ctx.original_from))}</p>`;
   const rawBody = ctx.original_body_html ?? plainTextToHtml(ctx.original_body_text ?? "");
   // The quote renders in the editor (TipTap Image) the moment compose opens: remote images and
   // tracking pixels would load there even when the reader blocked them (F5).
   const body = blockExternalResources(sanitizeEmailHtml(rawBody), { blockImages: true, blockTrackers: true }).html;
-  // data-maho-quote marks the quote so signature edits can find it after the
-  // rich-text editor re-serializes the body.
-  return header.replace("<p>", '<p data-maho-quote="true">') + `<blockquote data-maho-quote="true">${body}</blockquote>`;
+  return header + `<blockquote data-maho-quote="true">${body}</blockquote>`;
 }
 
 function buildSignatureHtml(sig: Signature): string {
@@ -232,6 +258,12 @@ function buildSignatureText(sig: Signature): string {
   return `\n\n--\n${sig.body_text}`;
 }
 
+/** Decoded size of a base64 attachment payload. */
+function base64ByteLength(data: string): number {
+  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((data.length * 3) / 4) - padding);
+}
+
 export interface ComposeFormProps {
   onClose: () => void;
   replyTo?: ReplyContext;
@@ -261,6 +293,8 @@ export interface ComposeFormProps {
   fullscreen?: boolean;
   onToggleFullscreen?: () => void;
   isPopout?: boolean;
+  /** Id for the heading, so a surrounding dialog can name itself with aria-labelledby. */
+  titleId?: string;
 }
 
 export function ComposeForm({
@@ -292,6 +326,7 @@ export function ComposeForm({
   fullscreen = false,
   onToggleFullscreen,
   isPopout = false,
+  titleId,
 }: ComposeFormProps) {
   const { toast } = useToast();
   const confirm = useConfirm();
@@ -305,6 +340,8 @@ export function ComposeForm({
   const messageInputId = useId();
   const sendErrorId = useId();
   const attachmentsHeadingId = useId();
+  const composeStatusId = useId();
+  const templateMenuId = useId();
   
   const [subject, setSubject] = useState("");
   const [pendingTo, setPendingTo] = useState("");
@@ -342,6 +379,7 @@ export function ComposeForm({
   const [showTemplatePicker, setShowTemplatePicker] = useState(false);
   const [templates, setTemplates] = useState<EmailTemplate[]>([]);
   const templatePickerRef = useRef<HTMLDivElement>(null);
+  const templateTriggerRef = useRef<HTMLButtonElement>(null);
   const { keyboardVisible, keyboardHeight } = useVirtualKeyboard();
   const mobile = isMobile();
 
@@ -410,7 +448,7 @@ export function ComposeForm({
       if (e.key === "Escape") {
         e.preventDefault();
         if (showSchedule) { setShowSchedule(false); return; }
-        if (showTemplatePicker) { setShowTemplatePicker(false); return; }
+        if (showTemplatePicker) { setShowTemplatePicker(false); templateTriggerRef.current?.focus(); return; }
         void handleEscapeCloseRef.current();
         return;
       }
@@ -617,6 +655,29 @@ export function ComposeForm({
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
+  // An opened template menu takes focus on its first item so arrow keys work at once.
+  useEffect(() => {
+    if (!showTemplatePicker) return;
+    templatePickerRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+  }, [showTemplatePicker]);
+
+  function handleTemplateMenuKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    const items = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+    if (items.length === 0) return;
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    let next: number;
+    switch (e.key) {
+      case "ArrowDown": next = (current + 1) % items.length; break;
+      case "ArrowUp": next = (current - 1 + items.length) % items.length; break;
+      case "Home": next = 0; break;
+      case "End": next = items.length - 1; break;
+      case "Tab": setShowTemplatePicker(false); return;
+      default: return;
+    }
+    e.preventDefault();
+    items[next]?.focus();
+  }
+
   const handleSignatureChange = (sigId: string) => {
     const prevSig = signatures.find((s) => s.id === selectedSignatureId);
     const newSig = signatures.find((s) => s.id === sigId);
@@ -638,8 +699,14 @@ export function ComposeForm({
   };
 
   const handleApplyTemplate = async (tpl: EmailTemplate) => {
-    const isDirty = subject || body || attach.attachments.length > 0;
-    if (isDirty) {
+    // Only what the user wrote counts: the reply prefix, the quote, the signature and
+    // forwarded files are not content a template would destroy.
+    const defaultSubject = initialSubject ?? buildInitialSubject(replyTo, forwardFrom);
+    const hasUserContent =
+      subject.trim() !== defaultSubject.trim() ||
+      splitBodyForTone(body, bodyHtml).userText.trim() !== "" ||
+      attach.attachments.some((file) => !forwardedAttachmentsRef.current.has(file));
+    if (hasUserContent) {
       const confirmed = await confirm({
         title: t("compose.templateReplaceTitle"),
         message: t("compose.templateReplaceMessage"),
@@ -674,7 +741,7 @@ export function ComposeForm({
   };
 
   async function handleSend(scheduledAt?: string) {
-    if (submitRef.current || attach.readingRef.current || loadingAttachments || attachmentLoadError) return;
+    if (submitRef.current || pendingSend || attach.readingRef.current || loadingAttachments || attachmentLoadError) return;
     const autocompleteInputs = document.querySelectorAll('input[role="combobox"]');
     let blurredAny = false;
     autocompleteInputs.forEach((el) => {
@@ -858,6 +925,10 @@ export function ComposeForm({
       }
       draft.draftIdRef.current = null;
       draft.setDraftId(null);
+      // The queued message is frozen until Undo: nothing typed now would be in it.
+      if (document.activeElement instanceof HTMLElement && composeRootRef.current?.contains(document.activeElement)) {
+        document.activeElement.blur();
+      }
       setPendingSend({ id: scheduledId, request });
       return;
     }
@@ -989,6 +1060,7 @@ export function ComposeForm({
       } else {
         await api.saveDraft(request);
       }
+      toast("success", t("compose.savedToDrafts"));
       onClose();
     } catch (err) {
       const message = err instanceof Error ? err.message : t("compose.failedToSaveDraft");
@@ -1007,7 +1079,8 @@ export function ComposeForm({
     }
     const confirmed = await confirm({
       title: t("compose.discardDraft"),
-      message: t("compose.discardWarning"),
+      // Discarding also deletes the copy autosave already put in Drafts.
+      message: draft.draftIdRef.current ? t("compose.discardSavedWarning") : t("compose.discardWarning"),
       confirmLabel: t("compose.discard"),
       danger: true,
     });
@@ -1027,8 +1100,14 @@ export function ComposeForm({
    */
   async function handleEscapeClose() {
     if (submitRef.current || sending) return;
-    if (!draft.isDirtyRef.current) {
+    // During the undo window the backend owns the queued send; closing leaves it to deliver.
+    if (pendingSend || !draft.isDirtyRef.current) {
       onClose();
+      return;
+    }
+    // An encrypted message is never stored as a draft, so closing it means discarding it.
+    if (encrypting) {
+      await handleDiscard();
       return;
     }
     await handleSaveDraft();
@@ -1039,6 +1118,24 @@ export function ComposeForm({
   }
 
   const CcBccIcon = showCcBcc ? ChevronUp : ChevronDown;
+  const encrypting = Boolean(security.pgpEncrypt || security.smimeEncrypt);
+  const sendBlockedReason = !effectiveAccountId
+    ? t("compose.selectAccountRequired")
+    : attach.isReading || loadingAttachments
+      ? t("compose.loadingAttachments")
+      : null;
+  const frozen = !!pendingSend;
+  const blockFrozenInput = (e: React.SyntheticEvent) => {
+    if (frozen) e.preventDefault();
+  };
+  const dragHandlers = frozen || sending
+    ? {}
+    : {
+        onDragEnter: attach.handleDragEnter,
+        onDragOver: attach.handleDragOver,
+        onDragLeave: attach.handleDragLeave,
+        onDrop: attach.handleDrop,
+      };
 
   function handleFileSelected(e: React.ChangeEvent<HTMLInputElement>) {
     const files = e.target.files;
@@ -1049,15 +1146,23 @@ export function ComposeForm({
   return (
     <div
       ref={composeRootRef}
+      {...dragHandlers}
       className={cn(
-        "flex flex-1 flex-col overflow-hidden bg-background text-foreground",
+        "relative flex flex-1 flex-col overflow-hidden bg-background text-foreground",
         fullscreen && !isPopout && "h-full w-full",
         isPopout && "h-full w-full"
       )}
     >
+      {attach.isDragActive && (
+        <div className="pointer-events-none absolute inset-2 z-40 flex items-center justify-center gap-2 rounded-xl border-2 border-dashed border-primary/60 bg-background/90 text-sm font-medium text-primary">
+          <Paperclip size={16} aria-hidden="true" />
+          {t("compose.dropFilesHere")}
+        </div>
+      )}
+
       {/* Header */}
       <div className="flex shrink-0 items-center justify-between border-b border-border/60 px-5 py-3">
-        <h2 className="text-base font-semibold text-foreground">
+        <h2 id={titleId} className="text-base font-semibold text-foreground">
           {replyTo
             ? replyTo.reply_all
               ? t("compose.replyAll")
@@ -1080,9 +1185,13 @@ export function ComposeForm({
             </button>
           )}
           <button
-            onClick={() => void handleDiscard()}
+            type="button"
+            onClick={() => void handleEscapeClose()}
             disabled={sending}
-            className="mail-pressable flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11 pointer-coarse:w-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className={cn(
+              "mail-pressable flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11 pointer-coarse:w-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              mobile && "h-11 w-11",
+            )}
             aria-label={t("common.close")}
             title={t("common.close")}
           >
@@ -1093,7 +1202,11 @@ export function ComposeForm({
 
       {/* Main Compose Area */}
       <div
-        className="flex-1 overflow-y-auto px-5 py-3 space-y-3"
+        className={cn("flex-1 overflow-y-auto px-5 py-3 space-y-3", frozen && "pointer-events-none select-none opacity-60")}
+        aria-disabled={frozen || undefined}
+        onKeyDownCapture={(e) => { if (frozen && e.key !== "Tab" && e.key !== "Escape") e.preventDefault(); }}
+        onPasteCapture={blockFrozenInput}
+        onDropCapture={blockFrozenInput}
         style={{
           paddingBottom: mobile && keyboardVisible ? `${keyboardHeight + 16}px` : "16px",
         }}
@@ -1277,6 +1390,7 @@ export function ComposeForm({
                 setBodyHtml(plainTextToHtml(e.target.value));
               }}
               placeholder={t("compose.writeMessage")}
+              aria-label={t("compose.messageBody")}
               autoFocus={!!replyTo}
               className="w-full flex-1 resize-none bg-transparent px-1 py-4 text-[15px] leading-7 text-foreground focus:outline-none placeholder:text-muted-foreground"
             />
@@ -1294,14 +1408,22 @@ export function ComposeForm({
                 <div
                   key={idx}
                   role="listitem"
-                  className="flex h-8 pointer-coarse:h-11 pointer-coarse:pr-0 items-center gap-2 rounded-lg border border-border bg-card/50 pl-3 pr-1 text-xs text-foreground animate-scale-in"
+                  title={file.filename}
+                  className={cn(
+                    "flex h-8 max-w-full min-w-0 pointer-coarse:h-11 pointer-coarse:pr-0 items-center gap-2 rounded-lg border border-border bg-card/50 pl-3 pr-1 text-xs text-foreground animate-scale-in",
+                    mobile && "h-11 pr-0",
+                  )}
                 >
-                  <Paperclip size={12} className="text-muted-foreground" />
-                  <span className="max-w-[150px] truncate">{file.filename}</span>
+                  <Paperclip size={12} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+                  <span className="min-w-0 max-w-[200px] truncate">{file.filename}</span>
+                  <span className="shrink-0 tabular-nums text-muted-foreground">{formatFileSize(base64ByteLength(file.data))}</span>
                   <button
                     type="button"
                     onClick={() => attach.removeAttachment(idx)}
-                    className="mail-pressable flex h-6 w-6 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+                    className={cn(
+                      "mail-pressable flex h-6 w-6 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      mobile && "h-11 w-11",
+                    )}
                     title={t("compose.removeAttachment", { filename: file.filename })}
                     aria-label={t("compose.removeAttachment", { filename: file.filename })}
                   >
@@ -1320,20 +1442,36 @@ export function ComposeForm({
           {/* Send Buttons */}
           <button
             onClick={() => void handleSend()}
-            disabled={sending || attach.isReading || !effectiveAccountId || loadingAttachments || !!attachmentLoadError}
+            disabled={sending || frozen || attach.isReading || !effectiveAccountId || loadingAttachments || !!attachmentLoadError}
+            title={sendBlockedReason ?? undefined}
+            aria-describedby={sendBlockedReason ? composeStatusId : undefined}
             className="mail-pressable flex h-10 items-center gap-1.5 rounded-lg bg-primary px-5 pointer-coarse:h-11 text-sm font-semibold text-primary-foreground shadow-sm hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 disabled:opacity-50"
           >
             {sending ? <Loader2 size={14} className="animate-spin" /> : null}
             {t("compose.send")}
           </button>
 
-          <div className="ml-1 min-w-[7rem] text-xs tabular-nums text-muted-foreground" aria-live="polite">
-            {draft.draftSavedAt ? t("compose.savedAt", { time: draft.draftSavedAt }) : autoSaveDrafts ? t("compose.draftAutosaves") : t("compose.notSaved")}
+          <div
+            id={composeStatusId}
+            className="ml-1 flex min-w-[7rem] items-center gap-1.5 text-xs tabular-nums text-muted-foreground"
+            aria-live="polite"
+            title={!sendBlockedReason && encrypting ? t("compose.encryptedDraftNotSaved") : undefined}
+          >
+            {(attach.isReading || loadingAttachments) && <Loader2 size={12} className="animate-spin" aria-hidden="true" />}
+            {sendBlockedReason
+              ?? (encrypting
+                ? t("compose.encryptedNoDraft")
+                : draft.draftSavedAt
+                  ? t("compose.savedAt", { time: draft.draftSavedAt })
+                  : autoSaveDrafts
+                    ? t("compose.draftAutosaves")
+                    : t("compose.notSaved"))}
           </div>
 
           <button
             onClick={() => void handleSaveDraft()}
-            disabled={sending || attach.isReading || !effectiveAccountId}
+            disabled={sending || frozen || encrypting || attach.isReading || !effectiveAccountId}
+            title={encrypting ? t("compose.encryptedDraftNotSaved") : undefined}
             className="mail-pressable flex h-10 items-center rounded-lg px-3 text-sm font-medium text-muted-foreground pointer-coarse:h-11 hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
           >
             {t("compose.saveDraft")}
@@ -1341,7 +1479,7 @@ export function ComposeForm({
 
           <button
             onClick={() => setShowSchedule(!showSchedule)}
-            disabled={sending || attach.isReading || !effectiveAccountId || loadingAttachments || !!attachmentLoadError}
+            disabled={sending || frozen || attach.isReading || !effectiveAccountId || loadingAttachments || !!attachmentLoadError}
             className="mail-pressable flex h-10 items-center gap-1.5 rounded-lg px-3 text-muted-foreground pointer-coarse:h-11 pointer-coarse:min-w-11 hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
             aria-label={t("compose.schedule")}
             title={t("compose.schedule")}
@@ -1353,7 +1491,7 @@ export function ComposeForm({
           {/* Attach Button */}
           <button
             onClick={() => fileInputRef.current?.click()}
-            disabled={sending}
+            disabled={sending || frozen}
             className="mail-pressable flex h-10 w-10 items-center justify-center rounded-lg text-muted-foreground pointer-coarse:h-11 pointer-coarse:w-11 hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             title={t("compose.attachFiles")}
             aria-label={t("compose.attachFiles")}
@@ -1372,20 +1510,41 @@ export function ComposeForm({
           {templates.length > 0 && (
             <div className="relative" ref={templatePickerRef}>
               <button
+                ref={templateTriggerRef}
+                type="button"
                 onClick={() => setShowTemplatePicker(!showTemplatePicker)}
-                className="mail-pressable flex h-10 w-10 items-center justify-center rounded-lg text-muted-foreground pointer-coarse:h-11 pointer-coarse:w-11 hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                disabled={sending || frozen}
+                className={cn(
+                  "mail-pressable flex h-10 w-10 items-center justify-center rounded-lg text-muted-foreground pointer-coarse:h-11 pointer-coarse:w-11 hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  mobile && "h-11 w-11",
+                )}
                 title={t("compose.insertTemplate")}
                 aria-label={t("compose.insertTemplate")}
+                aria-haspopup="menu"
+                aria-expanded={showTemplatePicker}
+                aria-controls={showTemplatePicker ? templateMenuId : undefined}
               >
                 <FileText size={16} />
               </button>
               {showTemplatePicker && (
-                <div className="absolute bottom-full left-0 z-50 mb-2 w-52 max-h-56 overflow-y-auto rounded-xl border border-border bg-popover p-1 shadow-xl animate-scale-in">
+                <div
+                  id={templateMenuId}
+                  role="menu"
+                  aria-label={t("compose.insertTemplate")}
+                  onKeyDown={handleTemplateMenuKeyDown}
+                  className="absolute bottom-full left-0 z-50 mb-2 w-56 max-h-56 overflow-y-auto rounded-xl border border-border bg-popover p-1 shadow-xl animate-scale-in"
+                >
                   {templates.map((tpl) => (
                     <button
                       key={tpl.id}
-                      onClick={() => handleApplyTemplate(tpl)}
-                      className="flex h-8 w-full items-center rounded-md px-2.5 text-left text-xs text-foreground transition-colors hover:bg-surface-hover"
+                      type="button"
+                      role="menuitem"
+                      tabIndex={-1}
+                      onClick={() => void handleApplyTemplate(tpl)}
+                      className={cn(
+                        "flex h-8 w-full items-center truncate rounded-md px-2.5 text-left text-xs text-foreground transition-colors hover:bg-surface-hover focus:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:h-11 pointer-coarse:text-sm",
+                        mobile && "h-11 text-sm",
+                      )}
                     >
                       {tpl.name}
                     </button>
@@ -1410,8 +1569,13 @@ export function ComposeForm({
             <select
               value={selectedSignatureId}
               onChange={(e) => handleSignatureChange(e.target.value)}
-              className="h-8 cursor-pointer rounded-lg border border-border/40 bg-transparent px-2 text-xs text-muted-foreground transition-colors hover:border-border hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              disabled={frozen}
+              className={cn(
+                "h-8 cursor-pointer rounded-lg border border-border/40 bg-transparent px-2 text-xs text-muted-foreground transition-colors hover:border-border hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:h-11",
+                mobile && "h-11",
+              )}
               title={t("compose.selectSignature")}
+              aria-label={t("compose.selectSignature")}
             >
               <option value="" className="bg-background text-foreground">
                 {t("compose.noSignature")}
@@ -1443,6 +1607,7 @@ export function ComposeForm({
         </div>
 
         {/* Security Controls: a narrow pane wraps them onto their own lines instead of clipping. */}
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
           <Tooltip>
             <TooltipTrigger asChild>
@@ -1519,10 +1684,20 @@ export function ComposeForm({
             <TooltipContent>{t("compose.smimeEncryptTooltip")}</TooltipContent>
           </Tooltip>
 
+        </div>
+
+          {/* Discard is destructive, so it stands apart from the security toggles. */}
+          <span aria-hidden="true" className="mx-1 h-6 w-px bg-border/60" />
           <button
+            type="button"
             onClick={() => void handleDiscard()}
-            className="mail-pressable flex h-10 items-center rounded-lg px-4 text-sm text-muted-foreground hover:bg-destructive/10 hover:text-destructive pointer-coarse:h-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            disabled={sending || frozen}
+            className={cn(
+              "mail-pressable flex h-10 items-center gap-1.5 rounded-lg px-3 text-sm text-muted-foreground hover:bg-destructive/10 hover:text-destructive pointer-coarse:h-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50",
+              mobile && "h-11",
+            )}
           >
+            <Trash2 size={14} aria-hidden="true" />
             {t("compose.discard")}
           </button>
         </div>

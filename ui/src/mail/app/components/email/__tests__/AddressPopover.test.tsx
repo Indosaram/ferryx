@@ -1,9 +1,10 @@
-import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 const mockToast = vi.fn();
+const mockToastAction = vi.fn();
 vi.mock("../../ui/Toast", () => ({
-  useToast: () => ({ toast: mockToast }),
+  useToast: () => ({ toast: mockToast, toastAction: mockToastAction }),
   ToastProvider: ({ children }: { children: React.ReactNode }) => children,
 }));
 
@@ -18,6 +19,7 @@ vi.mock("../../../api", async (importOriginal) => {
 import { AddressPopover } from "../AddressPopover";
 import { ConfirmProvider } from "../../ui/ConfirmDialog";
 import * as api from "../../../api";
+import { UNDO_WINDOW_MS } from "../../../hooks/useDeferredCommits";
 
 const mockWriteText = vi.fn().mockResolvedValue(undefined);
 Object.defineProperty(globalThis.navigator, "clipboard", {
@@ -42,8 +44,12 @@ describe("AddressPopover", () => {
     mockWriteText.mockClear();
   });
 
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("renders the trigger child and opens popover content on click", async () => {
-    renderPopover();
+    renderPopover({ onCompose: vi.fn() });
     fireEvent.click(screen.getByTestId("trigger"));
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /compose an email/i })).toBeInTheDocument();
@@ -107,35 +113,63 @@ describe("AddressPopover", () => {
     );
   });
 
-  it("shows 'Coming soon' info toast for the Block Sender stub", async () => {
+  it("offers neither Compose nor Block Sender when the surface cannot perform them", async () => {
     renderPopover({ address: "zap@example.com" });
     fireEvent.click(screen.getByTestId("trigger"));
-    const blockBtn = await screen.findByRole("button", { name: /block sender/i });
-    fireEvent.click(blockBtn);
-    expect(mockToast).toHaveBeenCalledWith("info", "Coming soon", expect.any(String));
+    await screen.findByRole("button", { name: /search emails from/i });
+    expect(screen.queryByRole("button", { name: /compose an email/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /block sender/i })).not.toBeInTheDocument();
   });
 
-  it("asks for confirmation before blocking the sender via Gatekeeper", async () => {
-    const blockSender = vi.spyOn(api, "blockSender").mockResolvedValue({ moved: 1 });
+  /** Opens the popover, asks to block and confirms; answers the Undo toast's action. */
+  async function confirmBlock(): Promise<{ onClick: () => void }> {
     vi.spyOn(api, "searchContacts").mockResolvedValue([]);
     renderPopover({ address: "zap@example.com", accountId: "acc-1" });
     fireEvent.click(screen.getByTestId("trigger"));
     fireEvent.click(await screen.findByRole("button", { name: /block sender/i }));
     const dialog = await screen.findByRole("alertdialog");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: /block sender/i }));
+    });
+    expect(mockToastAction).toHaveBeenCalledWith(
+      "success",
+      "Blocked zap@example.com",
+      expect.objectContaining({ label: "Undo" }),
+      UNDO_WINDOW_MS,
+    );
+    return mockToastAction.mock.calls[0][2];
+  }
+
+  it("asks for confirmation, then blocks the sender once the Undo window closes", async () => {
+    const blockSender = vi.spyOn(api, "blockSender").mockResolvedValue({ moved: 1 });
+    await confirmBlock();
     expect(blockSender).not.toHaveBeenCalled();
-    fireEvent.click(within(dialog).getByRole("button", { name: /block sender/i }));
-    await waitFor(() => expect(blockSender).toHaveBeenCalledWith("acc-1", "zap@example.com", true));
+    await act(async () => {
+      vi.advanceTimersByTime(UNDO_WINDOW_MS);
+    });
+    expect(blockSender).toHaveBeenCalledWith("acc-1", "zap@example.com", true);
   });
 
-  it("renders all six stub action rows (Group / Priority / Show in Primary / Notifications / Block / Category)", async () => {
-    renderPopover();
+  it("never blocks the sender when Undo is pressed inside the window", async () => {
+    const blockSender = vi.spyOn(api, "blockSender").mockResolvedValue({ moved: 1 });
+    const undo = await confirmBlock();
+    act(() => undo.onClick());
+    await act(async () => {
+      vi.advanceTimersByTime(UNDO_WINDOW_MS);
+    });
+    expect(blockSender).not.toHaveBeenCalled();
+  });
+
+  it("does not render controls that have no working feature behind them", async () => {
+    renderPopover({ accountId: "acc-1", onCompose: vi.fn() });
     fireEvent.click(screen.getByTestId("trigger"));
     await screen.findByRole("button", { name: /compose an email/i });
-    expect(screen.getByText("Group Emails")).toBeInTheDocument();
     expect(screen.getByText("Mark as Priority")).toBeInTheDocument();
-    expect(screen.getByText("Show in Primary List")).toBeInTheDocument();
-    expect(screen.getByText("Notifications")).toBeInTheDocument();
     expect(screen.getByText("Block Sender")).toBeInTheDocument();
-    expect(screen.getByText("Uncategorized")).toBeInTheDocument();
+    expect(screen.queryByText("Group Emails")).not.toBeInTheDocument();
+    expect(screen.queryByText("Show in Primary List")).not.toBeInTheDocument();
+    expect(screen.queryByText("Notifications")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /change category/i })).not.toBeInTheDocument();
   });
 });

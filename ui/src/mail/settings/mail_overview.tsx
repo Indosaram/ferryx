@@ -72,24 +72,48 @@ const NOTIFICATION_PREVIEW_OPTIONS: Array<{
   },
 ];
 
-function settingIsEnabled(settings: SettingValue[], key: string): boolean {
+function settingIsEnabled(settings: readonly SettingValue[], key: string): boolean {
   return settings.some(setting => setting.key === key && setting.value === 'true');
 }
 
-function settingExists(settings: SettingValue[], key: string): boolean {
+function settingExists(settings: readonly SettingValue[], key: string): boolean {
   return settings.some(setting => setting.key === key);
 }
 
 export function MailPane(
-    {pane, settings, store, onOpenPane}: {
+    {pane, settings, store, onOpenPane, onSettingSaved}: {
       pane: PaneDefinition;
-      settings: SettingValue[];
+      /** Null while the settings are still being read. */
+      settings: readonly SettingValue[] | null;
       store: MahoSettingsStore;
       /** Shows another Mail settings pane, e.g. `mail-accounts`. */
       onOpenPane?: (key: string) => void;
+      /** Tells the owner of `settings` that a switch was saved. */
+      onSettingSaved?: (key: string, value: string) => void;
     }) {
   const {t} = useTranslation();
-  const mailEnabled = settingIsEnabled(settings, 'mail.enabled');
+  const savedMailEnabled = settings !== null && settingIsEnabled(settings, 'mail.enabled');
+  // The switch moves at once and returns to the saved value if the save fails.
+  const [mailEnabled, setMailEnabled] = useState(savedMailEnabled);
+  const [enableError, setEnableError] = useState('');
+  useEffect(() => {
+    setMailEnabled(savedMailEnabled);
+  }, [savedMailEnabled]);
+
+  if (settings === null) {
+    return (
+      <PaneShell pane={pane}>
+        <div
+          className="flex items-center gap-3 rounded-xl border border-border/60 bg-card/60 px-6 py-6 text-sm text-muted-foreground"
+          data-mail-pane="overview"
+          role="status">
+          <Loader2 aria-hidden="true" className="size-4 animate-spin" />
+          {t('mailSettings.overview.loadingSettings')}
+        </div>
+      </PaneShell>
+    );
+  }
+
   const mailReadAllowed = settingIsEnabled(settings, 'ai.mail_read_allowed');
   const hasMailReadSetting = settingExists(settings, 'ai.mail_read_allowed');
 
@@ -102,14 +126,32 @@ export function MailPane(
           <ManagedSettingRow
             title={t('mailSettings.overview.enableMail')}
             description={t('mailSettings.overview.enableMailDescription')}>
-            <Toggle
-              enabled={mailEnabled}
-              label={t('mailSettings.overview.enableMail')}
-              onToggle={async next => {
-                await store.commitSettingValue(
-                    'mail.enabled', next ? 'true' : 'false');
-              }}
-            />
+            <div className="flex flex-col items-end gap-2">
+              <Toggle
+                enabled={mailEnabled}
+                label={t('mailSettings.overview.enableMail')}
+                onToggle={async next => {
+                  const value = next ? 'true' : 'false';
+                  setEnableError('');
+                  setMailEnabled(next);
+                  let saved = false;
+                  try {
+                    saved = await store.commitSettingValue('mail.enabled', value);
+                  } catch {
+                    saved = false;
+                  }
+                  if (saved) {
+                    onSettingSaved?.('mail.enabled', value);
+                  } else {
+                    setMailEnabled(savedMailEnabled);
+                    setEnableError(t('mailSettings.overview.enableSaveError'));
+                  }
+                }}
+              />
+              {enableError ? (
+                <p className="max-w-72 text-right text-xs text-destructive" role="alert">{enableError}</p>
+              ) : null}
+            </div>
           </ManagedSettingRow>
           <ManagedSettingRow
             title={t('mailSettings.overview.accountsTitle')}
@@ -131,8 +173,12 @@ export function MailPane(
           {hasMailReadSetting ? (
             <AiMailReadConsentSetting
               allowed={mailReadAllowed}
-              onSave={async allowed => store.commitSettingValue(
-                  'ai.mail_read_allowed', allowed ? 'true' : 'false')}
+              onSave={async allowed => {
+                const value = allowed ? 'true' : 'false';
+                const saved = await store.commitSettingValue('ai.mail_read_allowed', value);
+                if (saved) onSettingSaved?.('ai.mail_read_allowed', value);
+                return saved;
+              }}
             />
           ) : (
             <ManagedSettingRow
@@ -158,8 +204,8 @@ export function MailPane(
 }
 
 // Notification, badge, and sync rows backed by the mail helper's behavior
-// prefs. Mutations are optimistic with revision-checked reconciliation, matching
-// MailBehaviorPane so the two surfaces cannot disagree.
+// prefs. This pane is their only home; the behavior pane links here. Mutations
+// are optimistic with revision-checked reconciliation.
 function MailDeliverySection({store}: {store: MahoSettingsStore}) {
   const {t} = useTranslation();
   const handler = store.getHandler();

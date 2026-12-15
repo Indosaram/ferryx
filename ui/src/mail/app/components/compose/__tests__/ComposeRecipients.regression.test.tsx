@@ -22,7 +22,7 @@ it("C08 selects a comma-named contact as one valid chip", async () => {
   fireEvent.change(screen.getByRole("combobox"), { target: { value: "ja" } });
   await act(async () => { await vi.advanceTimersByTimeAsync(200); });
   fireEvent.click(screen.getByRole("option"));
-  expect(screen.queryByText(/^Invalid:/)).toBeNull();
+  expect(screen.queryByText(/^Invalid email addresses:/)).toBeNull();
   expect(screen.getByText('"Doe, Jane" <jane@example.com>')).toBeInTheDocument();
 });
 it("C09 autocomplete Escape belongs to the suggestion layer", async () => {

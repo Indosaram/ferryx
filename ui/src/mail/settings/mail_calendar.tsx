@@ -102,6 +102,12 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
   const [statusMessage, setStatusMessage] = useState('');
   const [modelState, setModelState] = useState<MailSettingsState<CalendarPrefs>>({status: 'loading'});
   const [error, setError] = useState('');
+  // The card whose action failed shows the error, so it appears next to what the user just changed.
+  const [errorCard, setErrorCard] = useState<'prefs' | 'calendars' | 'caldav'>('prefs');
+  const showError = (card: 'prefs' | 'calendars' | 'caldav', message: string) => {
+    setErrorCard(card);
+    setError(message);
+  };
   useEffect(() => {
     // StrictMode mounts, unmounts and mounts again; a ref set false by the first cleanup must come back.
     mountedRef.current = true;
@@ -121,7 +127,7 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
       const {ok: okPrefs, resultJson: prefsJson, error: prefsError} = await handler.mailGetCalendarPrefs();
       if (!mountedRef.current) return;
       if (!okPrefs) {
-        setModelState(classifyMailSettingsFailure(prefsError ?? {message: prefsJson}, t('mailSettings.calendar.loadFailed')));
+        setModelState(classifyMailSettingsFailure(prefsError, t('mailSettings.calendar.loadFailed'), t('mailSettings.common.serviceUnavailable')));
         return;
       }
       const nextPrefs = normalizeCalendarPrefs(prefsJson);
@@ -132,7 +138,7 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
         if (okCal && calJson) {
           setCalendars(JSON.parse(calJson) as AccountCalendar[]);
         } else {
-          setError(t('mailSettings.calendar.calendarsLoadFailed'));
+          showError('calendars', t('mailSettings.calendar.calendarsLoadFailed'));
         }
         if (typeof handler.mailListAccounts === 'function') {
           try {
@@ -182,14 +188,24 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
       const {ok} = await handler.mailSetCalendarPrefs(JSON.stringify(newPrefs));
       if (!ok) {
         setPrefs(previous);
-        setError(t('mailSettings.calendar.updateFailed'));
+        showError('prefs', t('mailSettings.calendar.updateFailed'));
       }
     } catch {
       if (mountedRef.current) {
         setPrefs(previous);
-        setError(t('mailSettings.calendar.updateFailed'));
+        showError('prefs', t('mailSettings.calendar.updateFailed'));
       }
     }
+  };
+
+  const updateWorkingHours = (start: string, end: string) => {
+    if (!start || !end) return;
+    if (start >= end) {
+      setPrefs({...prefs, working_hours_start: start, working_hours_end: end});
+      showError('prefs', t('mailSettings.calendar.workingHoursInvalid'));
+      return;
+    }
+    void updatePrefs({...prefs, working_hours_start: start, working_hours_end: end});
   };
 
   const toggleCalendarVisibility = async (id: string, currentVisible: boolean) => {
@@ -197,7 +213,7 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
     if (ok) {
       void loadCalendarData();
     } else {
-      setError(t('mailSettings.calendar.visibilityFailed'));
+      showError('calendars', t('mailSettings.calendar.visibilityFailed'));
     }
   };
 
@@ -218,7 +234,7 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
       setStatusMessage(t('mailSettings.calendar.caldavSaved'));
       await loadCalendarData();
     } catch {
-      setError(t('mailSettings.calendar.caldavFailed'));
+      showError('caldav', t('mailSettings.calendar.caldavFailed'));
     } finally {
       setCaldavSaving(false);
     }
@@ -236,7 +252,7 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
       setStatusMessage(t('mailSettings.calendar.syncSuccess'));
       await loadCalendarData();
     } catch {
-      setError(t('mailSettings.calendar.syncFailed'));
+      showError('calendars', t('mailSettings.calendar.syncFailed'));
     } finally {
       setSyncingAll(false);
     }
@@ -256,7 +272,7 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
       ) : (
         <div className="space-y-6">
           <SectionCard title={t('mailSettings.calendar.preferences')}>
-            {error && <p className="p-4 text-sm text-destructive">{error}</p>}
+            {error && errorCard === 'prefs' && <p className="p-4 text-sm text-destructive" role="alert">{error}</p>}
 
             <div className="divide-y divide-border">
               <div className="flex items-center justify-between p-4">
@@ -301,6 +317,30 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
                   </SelectContent>
                 </Select>
               </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 p-4">
+                <div>
+                  <h4 className="font-semibold text-sm">{t('mailSettings.calendar.workingHours')}</h4>
+                  <p className="text-xs text-muted-foreground">{t('mailSettings.calendar.workingHoursDescription')}</p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Input
+                    type="time"
+                    className="w-[120px] pointer-coarse:h-11"
+                    aria-label={t('mailSettings.calendar.workingHoursStart')}
+                    value={prefs.working_hours_start}
+                    onChange={(e) => updateWorkingHours(e.target.value, prefs.working_hours_end)}
+                  />
+                  <span className="text-sm text-muted-foreground" aria-hidden="true">–</span>
+                  <Input
+                    type="time"
+                    className="w-[120px] pointer-coarse:h-11"
+                    aria-label={t('mailSettings.calendar.workingHoursEnd')}
+                    value={prefs.working_hours_end}
+                    onChange={(e) => updateWorkingHours(prefs.working_hours_start, e.target.value)}
+                  />
+                </div>
+              </div>
             </div>
           </SectionCard>
 
@@ -320,15 +360,21 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
             ) : undefined}
           >
             {statusMessage && <p className="px-4 pt-3 text-xs text-primary">{statusMessage}</p>}
+            {error && errorCard === 'calendars' && <p className="px-4 pt-3 text-sm text-destructive" role="alert">{error}</p>}
             <div className="divide-y divide-border">
-              {calendars.map((cal) => (
-                <div key={cal.id} className="flex items-center justify-between p-4">
-                  <div>
-                    <h4 className="font-semibold text-sm">{cal.name}</h4>
+              {calendars.map((cal) => {
+                // Two accounts often both have a calendar named "Calendar": the account tells them apart.
+                const accountEmail = accounts.find((acc) => acc.id === cal.account_id)?.email;
+                return (
+                  <div key={cal.id} className="flex items-center justify-between gap-3 p-4">
+                    <div className="min-w-0">
+                      <h4 className="truncate font-semibold text-sm">{cal.name}</h4>
+                      {accountEmail ? <p className="truncate text-xs text-muted-foreground">{accountEmail}</p> : null}
+                    </div>
+                    <Switch aria-label={accountEmail ? `${cal.name} (${accountEmail})` : cal.name} checked={cal.visible} onCheckedChange={() => toggleCalendarVisibility(cal.id, cal.visible)} />
                   </div>
-                  <Switch aria-label={cal.name} checked={cal.visible} onCheckedChange={() => toggleCalendarVisibility(cal.id, cal.visible)} />
-                </div>
-              ))}
+                );
+              })}
               {calendars.length === 0 && (
                 <p className="p-4 text-center text-sm text-muted-foreground">{t('mailSettings.calendar.empty')}</p>
               )}
@@ -345,7 +391,7 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
                       type="button"
                       variant="outline"
                       size="sm"
-                      onClick={() => void api.startCalendarOAuth('outlook', acc.id).catch(() => setError(t('mailSettings.calendar.syncFailed')))}
+                      onClick={() => void api.startCalendarOAuth('outlook', acc.id).catch(() => showError('calendars', t('mailSettings.calendar.syncFailed')))}
                     >
                       {t('mailSettings.calendar.connectMicrosoftCalendar')}
                     </Button>
@@ -361,6 +407,7 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
               description={t('mailSettings.calendar.caldavDescription')}
             >
               <div className="space-y-4 p-4">
+                {error && errorCard === 'caldav' && <p className="text-sm text-destructive" role="alert">{error}</p>}
                 <div className="flex flex-wrap gap-1.5">
                   <Button type="button" size="sm" variant="outline" onClick={() => setCaldavUrl('https://caldav.icloud.com/')}>
                     {t('mailSettings.calendar.caldavPresetIcloud')}

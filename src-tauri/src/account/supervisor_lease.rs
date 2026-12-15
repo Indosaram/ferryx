@@ -18,6 +18,7 @@ use crate::account::store::store_sqlite::codec::{
     supervisor_lease_from_row, table_exists, SUPERVISOR_LEASE_SELECT,
 };
 use crate::account::store::SupervisorLeaseRecord;
+use crate::remote::protocol::SupervisorLeaseReleased;
 
 pub use crate::account::store::store_sqlite::{lease_read, lease_transaction};
 
@@ -46,19 +47,11 @@ pub enum LeaseError {
     /// The machine is not enrolled to this account.
     NotEnrolled,
     /// Another machine holds a live (or in-grace) lease.
-    Held {
-        holder_machine_id: String,
-        expires_at: u64,
-    },
+    Held { holder_machine_id: String, expires_at: u64 },
     /// The released lease is reserved for another machine until `until` (a move in flight).
-    Reserved {
-        reserved_for: String,
-        until: u64,
-    },
+    Reserved { reserved_for: String, until: u64 },
     /// The lease is free but the candidate's checkpoint is not the last recorded one.
-    CheckpointMismatch {
-        expected: Option<String>,
-    },
+    CheckpointMismatch { expected: Option<String> },
     /// Renew refused: wrong holder or fence, released row, or a fence from an older epoch.
     NotHolder,
     /// The fence space cannot advance (recorded fence from a later epoch, or counter exhausted).
@@ -93,15 +86,8 @@ impl std::fmt::Display for LeaseError {
                 "{}: held by {holder_machine_id} until {expires_at}",
                 self.code()
             ),
-            LeaseError::Reserved {
-                reserved_for,
-                until,
-            } => {
-                write!(
-                    f,
-                    "{}: reserved for {reserved_for} until {until}",
-                    self.code()
-                )
+            LeaseError::Reserved { reserved_for, until } => {
+                write!(f, "{}: reserved for {reserved_for} until {until}", self.code())
             }
             _ => f.write_str(self.code()),
         }
@@ -136,9 +122,7 @@ fn ensure_lease_tables(conn: &Connection) -> Result<(), LeaseError> {
 pub fn relay_epoch(conn: &Connection) -> Result<u64, LeaseError> {
     ensure_lease_tables(conn)?;
     let epoch: Option<i64> = conn
-        .query_row("SELECT MAX(epoch) FROM supervisor_relay_epoch", [], |row| {
-            row.get(0)
-        })
+        .query_row("SELECT MAX(epoch) FROM supervisor_relay_epoch", [], |row| row.get(0))
         .map_err(sql_error("Failed to read relay epoch"))?;
     Ok(epoch.unwrap_or(0) as u64)
 }
@@ -157,10 +141,7 @@ pub fn bump_relay_epoch(conn: &Connection) -> Result<u64, LeaseError> {
 }
 
 /// The account's lease row, released or not.
-pub fn current(
-    conn: &Connection,
-    user_id: &str,
-) -> Result<Option<SupervisorLeaseRecord>, LeaseError> {
+pub fn current(conn: &Connection, user_id: &str) -> Result<Option<SupervisorLeaseRecord>, LeaseError> {
     ensure_lease_tables(conn)?;
     conn.query_row(
         &format!("{SUPERVISOR_LEASE_SELECT} WHERE user_id = ?1"),
@@ -260,9 +241,7 @@ fn granted(
 ) -> SupervisorLeaseRecord {
     let (checkpoint_id, checkpoint_at) = match checkpoint {
         Some(checkpoint) => (Some(checkpoint.to_string()), Some(now)),
-        None => previous.map_or((None, None), |row| {
-            (row.checkpoint_id.clone(), row.checkpoint_at)
-        }),
+        None => previous.map_or((None, None), |row| (row.checkpoint_id.clone(), row.checkpoint_at)),
     };
     SupervisorLeaseRecord {
         user_id: user_id.to_string(),
@@ -303,17 +282,8 @@ pub fn acquire(
     let existing = current(conn, user_id)?;
 
     if let Some(row) = &existing {
-        if let Some(target) = row
-            .reserved_for
-            .as_deref()
-            .filter(|target| *target != machine_id)
-        {
-            let until = row.expires_at.saturating_add(RESERVATION_SECS);
-            if row.released
-                && row.reserved_fence == Some(row.fence)
-                && fence_epoch(row.fence) == epoch
-                && now < until
-            {
+        if let Some((target, until)) = reservation(row).filter(|(target, _)| *target != machine_id) {
+            if fence_epoch(row.fence) == epoch && now < until {
                 return Err(LeaseError::Reserved {
                     reserved_for: target.to_string(),
                     until,
@@ -321,20 +291,14 @@ pub fn acquire(
             }
         }
         if row.holder_machine_id == machine_id && fence_epoch(row.fence) == epoch {
-            let lease = granted(
-                user_id,
-                machine_id,
-                row.fence,
-                now,
-                candidate_checkpoint,
-                Some(row),
-            );
+            let lease = granted(user_id, machine_id, row.fence, now, candidate_checkpoint, Some(row));
             write_lease(conn, &lease)?;
             return Ok(lease);
         }
 
         // The row's own holder across a promotion: the restored row may lag its checkpoint.
-        let own_older_epoch = row.holder_machine_id == machine_id && fence_epoch(row.fence) < epoch;
+        let own_older_epoch =
+            row.holder_machine_id == machine_id && fence_epoch(row.fence) < epoch;
         let free = row.released
             || now >= row.expires_at.saturating_add(GRACE_SECS)
             || fence_epoch(row.fence) < epoch;
@@ -344,10 +308,8 @@ pub fn acquire(
                 expires_at: row.expires_at,
             });
         }
-        let reserved_here = row.released
-            && row.reserved_for.as_deref() == Some(machine_id)
-            && row.reserved_fence == Some(row.fence)
-            && row.reserved_fence.map(fence_epoch) == Some(epoch);
+        let reserved_here = reservation(row).is_some_and(|(target, _)| target == machine_id)
+            && fence_epoch(row.fence) == epoch;
         let checkpoint_ok = own_older_epoch
             || row.checkpoint_id.is_none()
             || candidate_checkpoint == row.checkpoint_id.as_deref()
@@ -372,6 +334,34 @@ pub fn acquire(
     );
     write_lease(conn, &lease)?;
     Ok(lease)
+}
+
+/// A move's reservation of `row` (a [`release_to`] at the row's own fence): the target and the
+/// relay time it lapses at. It binds only in the epoch of the row's fence. `None` for any other
+/// row.
+pub fn reservation(row: &SupervisorLeaseRecord) -> Option<(&str, u64)> {
+    let target = row.reserved_for.as_deref()?;
+    (row.released && row.reserved_fence == Some(row.fence))
+        .then(|| (target, row.expires_at.saturating_add(RESERVATION_SECS)))
+}
+
+/// What a lease ack reports about a released `row` at relay time `now` in `epoch`: the move
+/// target it is reserved for, if any, and the seconds left of that reservation (0 once lapsed).
+/// A row from an older epoch reports no target: a restored or replicated row may lag what its
+/// holder ran, so it must never read as a move's final checkpoint. `None` for a row that is not
+/// released.
+pub fn release_report(row: &SupervisorLeaseRecord, epoch: u64, now: u64) -> Option<SupervisorLeaseReleased> {
+    if !row.released {
+        return None;
+    }
+    let Some((target, until)) = reservation(row).filter(|_| fence_epoch(row.fence) == epoch) else {
+        return Some(SupervisorLeaseReleased::default());
+    };
+    Some(SupervisorLeaseReleased {
+        reserved_for: Some(target.to_string()),
+        reserved_for_label: None,
+        reservation_expires_in_secs: Some(until.saturating_sub(now)),
+    })
 }
 
 /// Extends the lease by `TTL_SECS` from `now`. Granted iff holder and fence match, the row is
@@ -519,9 +509,7 @@ mod tests {
         );
         for id in [A, B] {
             let record = machine(id);
-            store
-                .machines
-                .insert(record.machine_record_id.clone(), record);
+            store.machines.insert(record.machine_record_id.clone(), record);
         }
         store.save(dir.path()).expect("seed store");
         dir
@@ -534,9 +522,7 @@ mod tests {
         checkpoint: Option<&str>,
         force: bool,
     ) -> Result<SupervisorLeaseRecord, LeaseError> {
-        lease_transaction(dir, |tx| {
-            acquire(tx, USER, machine_id, now, checkpoint, force)
-        })
+        lease_transaction(dir, |tx| acquire(tx, USER, machine_id, now, checkpoint, force))
     }
 
     fn ren(
@@ -546,9 +532,7 @@ mod tests {
         now: u64,
         checkpoint: Option<&str>,
     ) -> Result<SupervisorLeaseRecord, LeaseError> {
-        lease_transaction(dir, |tx| {
-            renew(tx, USER, machine_id, fence, now, checkpoint)
-        })
+        lease_transaction(dir, |tx| renew(tx, USER, machine_id, fence, now, checkpoint))
     }
 
     fn rel(
@@ -558,9 +542,7 @@ mod tests {
         now: u64,
         checkpoint: Option<&str>,
     ) -> Result<bool, LeaseError> {
-        lease_transaction(dir, |tx| {
-            release(tx, USER, machine_id, fence, now, checkpoint)
-        })
+        lease_transaction(dir, |tx| release(tx, USER, machine_id, fence, now, checkpoint))
     }
 
     fn rel_to(dir: &Path, machine_id: &str, fence: u64, now: u64, target: &str) -> bool {
@@ -575,9 +557,7 @@ mod tests {
     }
 
     fn row(dir: &Path) -> SupervisorLeaseRecord {
-        current_in(dir, USER)
-            .expect("read lease")
-            .expect("lease row")
+        current_in(dir, USER).expect("read lease").expect("lease row")
     }
 
     fn past_grace(lease: &SupervisorLeaseRecord) -> u64 {
@@ -613,13 +593,7 @@ mod tests {
         ));
         // Expired but still inside the grace window.
         assert!(matches!(
-            acq(
-                dir.path(),
-                B,
-                lease.expires_at + GRACE_SECS - 1,
-                Some("ck1"),
-                false
-            ),
+            acq(dir.path(), B, lease.expires_at + GRACE_SECS - 1, Some("ck1"), false),
             Err(LeaseError::Held { .. })
         ));
     }
@@ -790,10 +764,7 @@ mod tests {
         assert_eq!(rel(dir.path(), A, lease.fence, T0 + 1, None), Ok(true));
         assert_eq!(row(dir.path()).checkpoint_id.as_deref(), Some("ck1"));
         let again = acq(dir.path(), A, T0 + 2, None, false).expect("A re-acquires");
-        assert_eq!(
-            rel(dir.path(), A, again.fence, T0 + 3, Some("ck2")),
-            Ok(true)
-        );
+        assert_eq!(rel(dir.path(), A, again.fence, T0 + 3, Some("ck2")), Ok(true));
         assert_eq!(row(dir.path()).checkpoint_id.as_deref(), Some("ck2"));
     }
 
@@ -847,14 +818,8 @@ mod tests {
         let mut max_issued = first.fence;
         let mut holder = first.clone();
         for machine_id in [B, A, B] {
-            holder = acq(
-                primary.path(),
-                machine_id,
-                past_grace(&holder),
-                Some("ck1"),
-                false,
-            )
-            .expect("takeover on primary");
+            holder = acq(primary.path(), machine_id, past_grace(&holder), Some("ck1"), false)
+                .expect("takeover on primary");
             assert!(holder.fence > max_issued);
             max_issued = holder.fence;
         }
@@ -864,25 +829,13 @@ mod tests {
         let restored = row(replica.path());
         assert_eq!(restored.fence, first.fence);
         assert_eq!(
-            ren(
-                replica.path(),
-                A,
-                restored.fence,
-                past_grace(&restored) + 1,
-                None
-            ),
+            ren(replica.path(), A, restored.fence, past_grace(&restored) + 1, None),
             Err(LeaseError::NotHolder)
         );
         let mut holder = restored;
         for machine_id in [B, A, B] {
-            holder = acq(
-                replica.path(),
-                machine_id,
-                past_grace(&holder),
-                Some("ck1"),
-                false,
-            )
-            .expect("grant on promoted replica");
+            holder = acq(replica.path(), machine_id, past_grace(&holder), Some("ck1"), false)
+                .expect("grant on promoted replica");
             assert!(
                 holder.fence > max_issued,
                 "fence {} must exceed every pre-restore fence {max_issued}",
@@ -991,9 +944,7 @@ mod tests {
         assert_eq!(snapshot.supervisor_leases.get(USER), Some(&first));
         let renewed = ren(dir.path(), A, first.fence, T0 + 20, Some("ck2")).expect("renew");
         snapshot.save(dir.path()).expect("save older snapshot");
-        stale_store
-            .save(dir.path())
-            .expect("save store without lease");
+        stale_store.save(dir.path()).expect("save store without lease");
         assert_eq!(row(dir.path()), renewed);
     }
 }

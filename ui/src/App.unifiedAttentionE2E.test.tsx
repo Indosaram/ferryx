@@ -78,6 +78,7 @@ const native = vi.hoisted(() => ({
   dispatchNotification: vi.fn(),
   withdrawNotification: vi.fn(),
   acknowledgeAgentOutcome: vi.fn(),
+  acknowledgeSession: vi.fn(),
   playNotificationSound: vi.fn(),
   getSupervisorPanel: vi.fn(),
   panelHandlers: [] as Array<(event: PanelEvent) => void>,
@@ -106,6 +107,7 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   dispatchNotification: native.dispatchNotification,
   withdrawNotification: native.withdrawNotification,
   acknowledgeAgentOutcome: native.acknowledgeAgentOutcome,
+  acknowledgeSession: native.acknowledgeSession,
   playNotificationSound: native.playNotificationSound,
   getNotificationPermissionStatus: vi.fn(async () => ({ authorization: "authorized" as const })),
   requestNotificationPermission: vi.fn(async () => ({ granted: true })),
@@ -785,6 +787,7 @@ describe("App unified attention E2E", () => {
     native.dispatchNotification.mockResolvedValue({ submitted: true });
     native.withdrawNotification.mockResolvedValue(undefined);
     native.acknowledgeAgentOutcome.mockResolvedValue(undefined);
+    native.acknowledgeSession.mockResolvedValue(undefined);
     native.playNotificationSound.mockResolvedValue({ played: true });
     native.getSupervisorPanel.mockImplementation(async () => currentPanelSnapshot);
   });
@@ -1258,6 +1261,44 @@ describe("App unified attention E2E", () => {
 
     const popup = await openInboxPopover();
     expect(within(popup).getByText("Unopened daemon task")).toBeInTheDocument();
+  }, 20_000);
+
+  it("marks a paired computer's dismissed Inbox row read on that computer, not on this daemon", async () => {
+    await mountApp();
+    const host = "https://relay.ferryx.dev/host/machine-a";
+    const sessionRef = `${host}:remote-1`;
+    const completedAt = Date.now();
+    act(() => {
+      emitPanel({
+        type: "panel.session",
+        session: makeFleetSession({
+          sessionRef,
+          hostId: host,
+          hostLabel: "maho-mac",
+          workspaceId: undefined,
+          cwd: "/Users/me/code/daas",
+          title: "Remote task",
+          state: "idle",
+          episodeId: "done:42",
+          completedAtMs: completedAt,
+          lastSeenAtMs: null,
+          outcome: "done",
+          updatedAtMs: completedAt,
+          attention: {
+            axes: { demand: "none", activity: "stopped", completion: "reported", read: "unread", ownership: "owner" },
+            group: "unread",
+          },
+        }),
+      });
+    });
+    await flushUntil(() => expect(lastDockBadgeCount()).toBe(1));
+
+    const popup = await openInboxPopover();
+    fireEvent.click(within(popup).getByRole("button", { name: "Dismiss Remote task" }));
+    await flushUntil(() => expect(lastDockBadgeCount()).toBe(0));
+
+    expect(native.acknowledgeSession).toHaveBeenCalledWith(sessionRef, "done:42");
+    expect(native.acknowledgeAgentOutcome).not.toHaveBeenCalled();
   }, 20_000);
 
   it("never auto-marks seen while OS window is blurred, and acknowledges active leaf on focus return", async () => {

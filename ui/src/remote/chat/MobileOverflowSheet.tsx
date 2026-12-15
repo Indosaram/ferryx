@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Bell, Eye, GitBranch, GitMerge, GitPullRequest, Globe, LogOut, Mail, Plus, Server } from "lucide-react";
 import { GIT_ACTION_LABEL, type WriteAction } from "../../components/GitLandingConfirmModal";
 import { MobileSheet, MobileSheetItem } from "./MobileSheet";
+import { formatMailUnread, remoteMailLabels } from "../RemoteMailSurface";
 
 const GIT_ACTIONS: readonly { action: WriteAction; icon: typeof GitMerge }[] = [
   { action: "prCreate", icon: GitPullRequest },
@@ -24,6 +25,8 @@ export interface MobileOverflowSheetProps {
   onOpenBrowser?: () => void;
   onOpenMail?: () => void;
   mailUnreadCount?: number;
+  /** The secure channel is reconnecting: Open mail stays listed but disabled, with the reason. */
+  mailReconnecting?: boolean;
   onOpenPhoneAlerts?: () => void;
   /** Opens the dev-server preview of the connected computer. */
   onOpenPreview?: () => void;
@@ -44,6 +47,7 @@ export function MobileOverflowSheet({
   onOpenBrowser,
   onOpenMail,
   mailUnreadCount,
+  mailReconnecting = false,
   onOpenPhoneAlerts,
   onOpenPreview,
   onGitAction,
@@ -58,6 +62,7 @@ export function MobileOverflowSheet({
     if (!next) setConfirmingSignOut(false);
     onOpenChange(next);
   };
+  const mailLabels = remoteMailLabels();
 
   return (
     <MobileSheet
@@ -122,9 +127,11 @@ export function MobileOverflowSheet({
           icon={Mail}
           label={
             mailUnreadCount && mailUnreadCount > 0
-              ? `Open mail (${mailUnreadCount > 99 ? "99+" : mailUnreadCount})`
-              : "Open mail"
+              ? `${mailLabels.open} (${formatMailUnread(mailUnreadCount)})`
+              : mailLabels.open
           }
+          description={mailReconnecting ? mailLabels.unavailable : undefined}
+          disabled={mailReconnecting}
           onSelect={() => {
             onOpenMail();
             changeOpen(false);

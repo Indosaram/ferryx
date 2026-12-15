@@ -104,6 +104,8 @@ export function OutgoingQueuePanel({ hiddenScheduledIds, accountLabel, refreshKe
         const answer = (await api.cancelScheduledSend(id)) as unknown as SendLaterChange | undefined;
         if (answer && answer.changed === false && answer.status === "sending") {
           toast("warning", t("outgoing.alreadySending"));
+        } else {
+          toast("success", t("outgoing.scheduledCancelled"));
         }
       },
       t("outgoing.cancelFailed"),
@@ -142,17 +144,20 @@ export function OutgoingQueuePanel({ hiddenScheduledIds, accountLabel, refreshKe
   return (
     <section aria-label={t("outgoing.title")} className="w-full border-b border-border bg-muted/30 text-sm" data-mail-outgoing-queue>
       {agentQueue.length > 0 && (
+        // The live region announces a send when it appears; the per-second countdown is visual only,
+        // in its own badge that the subject cannot push out of view.
         <ul aria-live="polite" className="divide-y divide-border">
           {agentQueue.map((item) => {
             const seconds = Math.max(0, Math.ceil((item.send_at_ms - now) / 1000));
+            const sentence = t("outgoing.agentSendingTo", {
+              subject: item.subject || t("outgoing.noSubject"),
+              to: recipients(item.to),
+            });
             return (
               <li key={item.id} className="flex min-h-11 items-center gap-3 px-4 py-2" data-agent-send-id={item.id}>
-                <span className="min-w-0 flex-1 truncate">
-                  {t("outgoing.agentSending", {
-                    subject: item.subject || t("outgoing.noSubject"),
-                    to: recipients(item.to),
-                    count: seconds,
-                  })}
+                <span className="min-w-0 flex-1 truncate" title={sentence}>{sentence}</span>
+                <span aria-hidden="true" className="shrink-0 rounded-md bg-background px-1.5 py-0.5 text-xs font-medium tabular-nums text-muted-foreground">
+                  {t("outgoing.secondsLeft", { count: seconds })}
                 </span>
                 <button type="button" className={button} disabled={busy.has(item.id)} onClick={() => void cancelAgent(item.id)}>
                   {busy.has(item.id) && <Loader2 size={12} className="animate-spin" />}
@@ -174,7 +179,8 @@ export function OutgoingQueuePanel({ hiddenScheduledIds, accountLabel, refreshKe
                     to: recipients(item.to_addresses),
                   })}
                 </span>
-                {item.last_error && <span className="block truncate text-xs opacity-80">{item.last_error}</span>}
+                {/* The whole failure reason is readable (two lines, full text on hover), not cut at one line. */}
+                {item.last_error && <span className="line-clamp-2 break-words text-xs opacity-80" title={item.last_error}>{item.last_error}</span>}
                 {accountLabel?.(item.account_id) && <span className="block truncate text-xs opacity-80">{accountLabel(item.account_id)}</span>}
               </span>
               <button type="button" className={button} disabled={busy.has(item.id)} onClick={() => void retryScheduled(item)}>

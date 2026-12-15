@@ -3,6 +3,7 @@ import { useApplyAppearanceSettings } from "@/lib/appearanceSettings";
 import { MailHostContext, MailPaneVisibleContext, MailPortalContainerContext } from "./app/pane_scope";
 import { MailPaneWidthContext, paneWidthStep } from "./app/pane_width";
 import { resolveMailLanguage } from "./app/i18n/language";
+import { MailPaneSkeleton } from "@/components/MailPaneSkeleton";
 
 const MailRoot = lazy(() => import("./app/app").then((m) => ({ default: m.MailRoot })));
 
@@ -50,13 +51,7 @@ export function MailPopoutShell() {
         <MailPaneVisibleContext.Provider value={true}>
           <MailPortalContainerContext.Provider value={portalContainer}>
             <MailPaneWidthContext.Provider value={width}>
-              <Suspense
-                fallback={
-                  <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-                    {LOADING_LABEL[resolveMailLanguage()]}
-                  </div>
-                }
-              >
+              <Suspense fallback={<MailPaneSkeleton label={LOADING_LABEL[resolveMailLanguage()]} />}>
                 <MailRoot />
               </Suspense>
             </MailPaneWidthContext.Provider>

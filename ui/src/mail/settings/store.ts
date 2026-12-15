@@ -18,9 +18,10 @@ async function okOnly(method: string, args: unknown[]): Promise<{ ok: boolean }>
   return { ok: (await callMail(method, args)).ok };
 }
 
-async function okOrError(method: string, args: unknown[]): Promise<{ ok: boolean; error: string | null }> {
+/** The structured error of a failed call; the panes pick a translated message by its code. */
+async function okOrError(method: string, args: unknown[]): Promise<{ ok: boolean; error: MailErrorInfo | null; resultJson: string }> {
   const result = await callMail(method, args);
-  return { ok: result.ok, error: result.ok ? null : result.resultJson };
+  return { ok: result.ok, error: result.ok ? null : result.error ?? null, resultJson: result.ok ? result.resultJson : "" };
 }
 
 function permission(): MailNotificationPermission {
@@ -85,7 +86,7 @@ function upsert(create: string, update: string) {
     try {
       id = (JSON.parse(requestJson) as { id?: unknown }).id;
     } catch {
-      return { ok: false, error: "invalid request" };
+      return { ok: false, error: null, resultJson: "" };
     }
     return typeof id === "string" && id
       ? okOrError(update, update === "UpdateSignature" ? [id, requestJson] : [requestJson])

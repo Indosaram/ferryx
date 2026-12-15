@@ -208,6 +208,16 @@ async function openChannels(name, count, socketPath, retryDelayMs = DEFAULT_RETR
   }
 }
 
+/**
+ * `path` as the host would canonicalize it, for comparison only: a macOS daemon reports the real
+ * path of `/tmp`, `/var` and `/etc`, which live under `/private`, so `/private/tmp` is `/tmp`.
+ */
+function canonicalHostPath(path) {
+  if (typeof path !== "string") return path;
+  const trimmed = path.length > 1 ? path.replace(/\/+$/, "") : path;
+  return trimmed.replace(/^\/private(?=\/(?:tmp|var|etc)(?:\/|$))/, "");
+}
+
 function closeChannels(channels) {
   for (const channel of channels) channel.connection.close();
 }
@@ -227,7 +237,7 @@ function closeChannels(channels) {
  */
 async function withShell(channel, body, { pollIntervalMs, cleanupTimeoutMs }) {
   const { projects = [] } = await channel.op({ kind: "projects" });
-  let project = projects.find((entry) => entry.repoRoot === "/tmp");
+  let project = projects.find((entry) => canonicalHostPath(entry.repoRoot) === "/tmp");
   let registered = false;
   if (!project) {
     project = await channel.op({ kind: "registerProject", request: { requestId: randomUUID(), repoPath: "/tmp" } });

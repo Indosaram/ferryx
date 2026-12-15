@@ -26,7 +26,7 @@ it("C07 does not encrypt to sender alone when recipient certificate is unavailab
  vi.mocked(api.sendEmail).mockClear();
  vi.mocked(api.encryptEmailSmime).mockClear().mockRejectedValueOnce(new Error("No usable recipient certificate"));
  await act(async () => { render(<ComposeForm accountId="a" accounts={[]} onClose={vi.fn()} initialTo="recipient@example.com" initialBody="private" />, { wrapper: TestProviders }); });
- fireEvent.click(screen.getByRole("button", { name: "S/MIME" }));
+ fireEvent.click(screen.getByRole("button", { name: "S/MIME Encrypt" }));
  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Send" })); });
  expect(api.sendEmail).not.toHaveBeenCalled();
  expect(api.encryptEmailSmime).toHaveBeenCalledOnce();
@@ -40,7 +40,7 @@ it("C07 forwards all recipients and complete content without plaintext leakage",
    initialTo="to@example.com" initialCc="cc@example.com" initialBcc="bcc@example.com"
    initialBody="private" initialBodyHtml="<p>private</p>" initialAttachments={attachments}
  />, { wrapper: TestProviders }); });
- fireEvent.click(screen.getByRole("button", { name: "S/MIME" }));
+ fireEvent.click(screen.getByRole("button", { name: "S/MIME Encrypt" }));
 
  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Send" })); });
 

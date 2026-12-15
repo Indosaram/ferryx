@@ -13,8 +13,11 @@ import { RefreshCw, Search, ChevronLeft, ChevronRight, X, Calendar as CalendarIc
 import { Button } from "../ui/Button";
 import { useToast } from "../ui/Toast";
 import * as api from "../../api";
-import type { AccountSummary, CalendarEvent, GoogleCalendarEntry } from "../../types";
+import type { AccountSummary, CalendarEvent } from "../../types";
 import { toZonedTime } from "date-fns-tz";
+import { isCalendarReadOnly, isEventReadOnly } from "./eventReadOnly";
+import { mailIntlLocale } from "../ui/utils";
+import { parseAllDayDate } from "../../utils/calendarDate";
 import { MiniCalendar } from "./MiniCalendar";
 import { YearView } from "./YearView";
 import { useCalendarClient } from "../../hooks/useCalendarClient";
@@ -151,13 +154,27 @@ function isRecurring(event: CalendarEvent): boolean {
   return !!(event.recurrence_rule || event.recurring_event_id);
 }
 
-function isCalendarReadOnly(calendarId: string | null | undefined, calendars: readonly GoogleCalendarEntry[]): boolean {
-  const calendar = calendars.find(c => c.calendar_id === calendarId);
-  return calendar ? !["owner", "writer"].includes(calendar.access_role || "") : false;
-}
+export { isEventReadOnly };
 
-export function isEventReadOnly(event: CalendarEvent, calendars: readonly GoogleCalendarEntry[]): boolean {
-  return isCalendarReadOnly(event.google_calendar_id, calendars);
+function formatEventRange(event: CalendarEvent, timeZone: string): string {
+  const locale = mailIntlLocale();
+  if (event.all_day) {
+    const dayOptions = { weekday: "short", month: "short", day: "numeric" } as const;
+    const start = parseAllDayDate(event.dtstart);
+    // dtend of an all-day event is exclusive.
+    const lastDay = event.dtend ? subDays(parseAllDayDate(event.dtend), 1) : start;
+    const startLabel = start.toLocaleDateString(locale, dayOptions);
+    return lastDay > start ? `${startLabel} – ${lastDay.toLocaleDateString(locale, dayOptions)}` : startLabel;
+  }
+  const day = new Intl.DateTimeFormat(locale, { timeZone, weekday: "short", month: "short", day: "numeric" });
+  const time = new Intl.DateTimeFormat(locale, { timeZone, hour: "2-digit", minute: "2-digit" });
+  const start = new Date(event.dtstart);
+  const startLabel = `${day.format(start)} ${time.format(start)}`;
+  if (!event.dtend) return startLabel;
+  const end = new Date(event.dtend);
+  return day.format(end) === day.format(start)
+    ? `${startLabel} – ${time.format(end)}`
+    : `${startLabel} – ${day.format(end)} ${time.format(end)}`;
 }
 
 export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, requestRecurringScope, onCreateEvent, onReauthorize }: CalendarGridProps) {
@@ -273,9 +290,11 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
         const lastEvent = events.find((ev) => ev.id === lastSelectedId);
         const lastEventReadOnly = !!lastEvent && isEventReadOnly(lastEvent, calendars);
         
-        if (e.key === "d" || e.key === "D") {
+        if (e.key === "Delete" || e.key === "Backspace") {
           e.preventDefault();
-          if (lastEvent && !lastEventReadOnly) {
+          if (selectedEventIds.length > 1) {
+            handleDeleteSelectedEvents();
+          } else if (lastEvent && !lastEventReadOnly) {
             void deleteEvent(lastEvent);
           }
           return;
@@ -335,7 +354,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
       window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("keyup", handleKeyUp);
     };
-  }, [selectedEventIds, events, deleteEvent, handleDuplicateEvent, editEvent, handleNavigate, onCreateEvent]);
+  }, [selectedEventIds, events, calendars, deleteEvent, handleDeleteSelectedEvents, handleDuplicateEvent, editEvent, handleNavigate, onCreateEvent]);
 
   // The calendar sits in the mail pane, which can be narrower than the window.
   const paneWidth = useMailPaneWidth();
@@ -355,6 +374,8 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<CalendarEvent[]>([]);
   const [searchFocused, setSearchFocused] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const [activeResultIndex, setActiveResultIndex] = useState(-1);
 
   const gmailAccounts = useMemo(
     () => (accounts ?? []).filter((a) => a.auth_type === "oauth2_gmail" || a.provider === "gmail"),
@@ -395,23 +416,53 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
   useEffect(() => () => { if (searchTimerRef.current) clearTimeout(searchTimerRef.current); }, []);
   const handleSearchChange = useCallback((val: string) => {
     setSearchQuery(val);
+    setActiveResultIndex(-1);
     latestSearchRef.current = val;
     if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
     if (!val.trim()) {
       setSearchResults([]);
+      setSearching(false);
       return;
     }
+    setSearching(true);
     searchTimerRef.current = setTimeout(async () => {
       try {
         const results = await api.searchCalendarEvents(effectiveAccountId, val);
         if (latestSearchRef.current === val) setSearchResults(results);
       } catch (err) {
         if (latestSearchRef.current === val) {
+          setSearchResults([]);
           toast("error", err instanceof Error ? err.message : String(err));
         }
+      } finally {
+        if (latestSearchRef.current === val) setSearching(false);
       }
     }, 200);
   }, [effectiveAccountId, toast]);
+
+  const openSearchResult = useCallback((ev: CalendarEvent) => {
+    setDate(ev.all_day ? parseAllDayDate(ev.dtstart) : new Date(ev.dtstart));
+    onSelectEvent(ev);
+    handleSearchChange("");
+  }, [onSelectEvent, handleSearchChange]);
+
+  const handleSearchKeyDown = useCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (searchResults.length === 0) return;
+      e.preventDefault();
+      const step = e.key === "ArrowDown" ? 1 : -1;
+      setActiveResultIndex((i) => (i + step + searchResults.length) % searchResults.length);
+    } else if (e.key === "Enter") {
+      const picked = searchResults[activeResultIndex] ?? (searchResults.length === 1 ? searchResults[0] : undefined);
+      if (picked) {
+        e.preventDefault();
+        openSearchResult(picked);
+      }
+    } else if (e.key === "Escape" && searchQuery) {
+      e.preventDefault();
+      handleSearchChange("");
+    }
+  }, [searchResults, activeResultIndex, openSearchResult, searchQuery, handleSearchChange]);
 
   const rbcEvents = useMemo(() => events.map(e => toRbcEvent(e, selectedTimezone)), [events, selectedTimezone]);
 
@@ -610,7 +661,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
       link.click();
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
-      toast("success", t("calendar.grid.exported", { count: selectedEventIds.length }));
+      toast("success", t("calendar.grid.exported", { count: parts.length }));
       setSelectedEventIds([]);
     } catch (err) {
       toast("error", err instanceof Error ? err.message : String(err));
@@ -658,7 +709,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                 return (
                   <div key={acc.id} className="space-y-1">
                     <div className="flex items-center justify-between px-1 py-0.5">
-                      <span className="text-[10px] font-semibold text-muted-foreground truncate max-w-[150px]">
+                      <span className="text-[10px] font-semibold text-muted-foreground truncate max-w-[150px]" title={acc.email}>
                         {acc.email}
                       </span>
                       {isReauth && (
@@ -681,7 +732,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                             className={`flex items-center gap-2 w-full text-left px-2 py-1.5 rounded-lg text-xs transition-colors hover:bg-surface-hover ${
                               active ? "text-foreground font-medium" : "text-muted-foreground line-through opacity-60"
                             }`}
-                            title={cal.calendar_id}
+                            title={cal.summary}
                           >
                             <span
                               className="inline-block h-3 w-3 rounded-md flex-shrink-0"
@@ -703,10 +754,10 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
         )}
 
         {/* Legend */}
-        <div className="pt-2 border-t border-border/60 text-[10px] text-muted-foreground flex flex-wrap gap-x-2 gap-y-1">
-          <span>○ {t("calendar.grid.legendMeeting")}</span>
-          <span>⧗ {t("calendar.grid.legendFocus")}</span>
-          <span>◇ {t("calendar.grid.legendOoo")}</span>
+        <div className="pt-2 border-t border-border/60 text-[10px] text-muted-foreground flex flex-wrap gap-x-3 gap-y-1">
+          <span className="flex items-center gap-1"><span aria-hidden="true" className="inline-block h-2.5 w-2.5 rounded-sm bg-primary" />{t("calendar.grid.legendMeeting")}</span>
+          <span className="flex items-center gap-1"><span aria-hidden="true" className="inline-block h-2.5 w-2.5 rounded-sm border border-status-working-border/35 bg-status-working-container" />{t("calendar.grid.legendFocus")}</span>
+          <span className="flex items-center gap-1"><span aria-hidden="true" className="inline-block h-2.5 w-2.5 rounded-sm border border-status-warning-border/35 bg-status-warning-container" />{t("calendar.grid.legendOoo")}</span>
         </div>
 
         {/* Today Panel */}
@@ -723,47 +774,69 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
           </h2>
           <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
             {/* Search Input Box */}
-            <div className="relative min-w-0 w-48 max-w-full sm:w-64">
+            <div
+              className="relative min-w-0 w-48 max-w-full sm:w-64"
+              onFocus={() => setSearchFocused(true)}
+              onBlur={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setSearchFocused(false);
+              }}
+            >
               <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" size={14} />
               <input
                 type="text"
+                role="combobox"
+                aria-expanded={searchFocused && !!searchQuery.trim()}
+                aria-controls="calendar-search-results"
+                aria-autocomplete="list"
+                aria-activedescendant={activeResultIndex >= 0 ? `calendar-search-result-${activeResultIndex}` : undefined}
+                aria-label={t("calendar.searchPlaceholder")}
                 placeholder={t("calendar.searchPlaceholder") || "Search events..."}
                 value={searchQuery}
                 onChange={(e) => handleSearchChange(e.target.value)}
-                onFocus={() => setSearchFocused(true)}
-                onBlur={() => setTimeout(() => setSearchFocused(false), 200)}
-                className="w-full pl-8 pr-8 py-1.5 text-xs bg-muted/65 hover:bg-surface-hover text-foreground border border-border rounded-xl focus:outline-none focus:ring-1 focus:ring-primary focus:border-primary"
+                onKeyDown={handleSearchKeyDown}
+                className={cn("w-full pl-8 pr-8 py-1.5 text-xs bg-muted/65 hover:bg-surface-hover text-foreground border border-border rounded-xl focus:outline-none focus:ring-1 focus:ring-primary focus:border-primary", isMobile && "min-h-11")}
               />
               {searchQuery && (
                 <button
                   type="button"
                   onClick={() => handleSearchChange("")}
                   aria-label={t("calendar.clearSearch")}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                  className="absolute right-1 top-1/2 -translate-y-1/2 flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:text-foreground pointer-coarse:h-11 pointer-coarse:w-11"
                 >
                   <X size={14} />
                 </button>
               )}
 
-              {searchFocused && searchResults.length > 0 && (
-                <div className="absolute top-full left-0 right-0 mt-1 max-h-60 overflow-y-auto border border-border bg-popover text-popover-foreground rounded-lg shadow-lg z-50 p-1">
-                  {searchResults.map((ev) => (
+              {searchFocused && searchQuery.trim() && (
+                <div
+                  id="calendar-search-results"
+                  role="listbox"
+                  aria-label={t("calendar.searchPlaceholder")}
+                  className="absolute top-full left-0 right-0 mt-1 max-h-60 overflow-y-auto border border-border bg-popover text-popover-foreground rounded-lg shadow-lg z-50 p-1"
+                >
+                  {searchResults.length === 0 ? (
+                    <p className="px-3 py-2 text-xs text-muted-foreground" role="status">
+                      {searching ? t("common.loading") : t("common.noResults")}
+                    </p>
+                  ) : searchResults.map((ev, index) => (
                     <button
                       key={ev.id}
+                      id={`calendar-search-result-${index}`}
                       type="button"
-                      onMouseDown={() => {
-                        const d = new Date(ev.dtstart);
-                        setDate(d);
-                        onSelectEvent(ev);
-                        setSearchQuery("");
-                        setSearchResults([]);
-                      }}
-                      className="w-full text-left px-3 py-2 text-xs rounded-md hover:bg-surface-hover transition-colors flex flex-col gap-0.5"
+                      role="option"
+                      aria-selected={index === activeResultIndex}
+                      tabIndex={-1}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => openSearchResult(ev)}
+                      className={cn(
+                        "w-full text-left px-3 py-2 text-xs rounded-md hover:bg-surface-hover transition-colors flex flex-col gap-0.5 pointer-coarse:min-h-11",
+                        index === activeResultIndex && "bg-surface-hover",
+                      )}
                     >
                       <span className="font-semibold text-foreground truncate">{ev.summary || t("calendar.untitled")}</span>
-                      <span className="text-[10px] text-muted-foreground">
-                        {ev.dtstart.substring(0, 10)}
-                        {ev.location ? ` @ ${ev.location}` : ""}
+                      <span className="text-[11px] text-muted-foreground">
+                        {formatEventRange(ev, selectedTimezone)}
+                        {ev.location ? ` · ${ev.location}` : ""}
                       </span>
                     </button>
                   ))}
@@ -842,6 +915,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                 </Button>
                 {calendars.length > 1 && (
                   <select
+                    aria-label={t("calendar.grid.moveSelectedTo")}
                     onChange={async (e) => {
                       const newCalId = e.target.value;
                       if (newCalId) {
@@ -903,6 +977,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                   value={quickAddText}
                   onChange={(e) => setQuickAddText(e.target.value)}
                   placeholder={t("calendar.grid.quickAddPlaceholder")}
+                  aria-label={t("calendar.grid.quickAddLabel")}
                   className="flex h-8 w-full rounded-lg border border-input bg-transparent px-3 py-1 text-xs shadow-sm transition-colors placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring"
                 />
                 <Button type="submit" size="sm" className="h-8 px-3 text-xs shrink-0 bg-primary/15 hover:bg-primary/25 border border-primary/35 text-foreground hover:text-foreground">
@@ -922,6 +997,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
               <select
                 value={selectedTimezone}
                 onChange={(e) => setSelectedTimezone(e.target.value)}
+                aria-label={t("calendar.grid.displayTimeZone")}
                 className="h-8 rounded-lg border border-input bg-background/50 px-2 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
               >
                 <option value={Intl.DateTimeFormat().resolvedOptions().timeZone}>{t("calendar.grid.localZone", { zone: Intl.DateTimeFormat().resolvedOptions().timeZone.split("/").pop() })}</option>
@@ -941,13 +1017,13 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                   key={v}
                   type="button"
                   onClick={() => setView(v)}
-                  className={`px-3 py-1 text-xs font-medium rounded-lg transition-colors pointer-coarse:min-h-11 ${
+                  className={`px-3 py-1 text-xs font-medium rounded-lg transition-colors min-h-11 ${
                     view === v || (v === "day" && view !== "agenda")
                       ? "bg-background text-foreground shadow-sm"
                       : "text-muted-foreground hover:text-foreground hover:bg-surface-hover"
                   }`}
                 >
-                  {v === "day" ? "Day" : "Agenda"}
+                  {t(`calendar.view.${v}`)}
                 </button>
               ))}
             </div>
@@ -1023,6 +1099,8 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                 slotPropGetter={slotPropGetter}
                 onEventDrop={handleEventDrop}
                 onEventResize={handleEventResize}
+                draggableAccessor={(event: any) => !isEventReadOnly((event as RbcCalendarEvent).resource, calendars)}
+                resizableAccessor={(event: any) => !isEventReadOnly((event as RbcCalendarEvent).resource, calendars)}
                 resizable
                 selectable
                 step={15}
@@ -1046,7 +1124,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                                   <div className="w-full h-full truncate text-xs font-medium flex items-center justify-between gap-1">
                                     <span className="truncate flex items-center gap-1">
                                       {isReadOnly && <Lock size={11} className="shrink-0" aria-label={t("calendar.grid.readOnly")} />}
-                                      {resource.event_type === "outOfOffice" && <span className="text-[9px] font-bold text-status-warning-on bg-status-warning-container px-0.5 rounded shrink-0">OOO</span>}
+                                      {resource.event_type === "outOfOffice" && <span className="text-[9px] font-bold text-status-warning-on bg-status-warning-container px-0.5 rounded shrink-0">{t("calendar.grid.oooBadge")}</span>}
                                       {resource.event_type === "focusTime" && <span className="text-[9px] font-bold text-status-working-on bg-status-working-container px-0.5 rounded shrink-0">{t("calendar.grid.focusBadge")}</span>}
                                       {event.title}
                                     </span>
@@ -1059,7 +1137,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                                       )}
                                       {attSummary && (
                                         <span className="text-[9px] bg-muted/60 px-1 rounded select-none font-semibold text-muted-foreground" title={t("calendar.grid.attendeeSummary", { accepted: attSummary.accepted, declined: attSummary.declined, pending: attSummary.pending })}>
-                                          ✓{attSummary.accepted} ✗{attSummary.declined} ?{attSummary.pending}
+                                          {t("calendar.grid.attendeeGoing", { accepted: attSummary.accepted, total: attSummary.accepted + attSummary.declined + attSummary.pending })}
                                         </span>
                                       )}
                                     </div>
@@ -1068,8 +1146,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                                 <TooltipContent side="top" className="p-3 max-w-sm space-y-1 bg-popover text-popover-foreground border border-border shadow-md rounded-md z-50">
                                   <p className="font-semibold text-sm">{resource.summary || t("calendar.untitled")}</p>
                                   <p className="text-xs text-muted-foreground">
-                                    {resource.dtstart.substring(0, 10)}
-                                    {resource.dtend && ` - ${resource.dtend.substring(0, 10)}`}
+                                    {formatEventRange(resource, selectedTimezone)}
                                   </p>
                                   {resource.location && (
                                     <p className="text-xs flex items-center gap-1 text-muted-foreground">
@@ -1112,7 +1189,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                               <ContextMenuSeparator />
                               <ContextMenuItem onClick={() => void deleteEvent(resource)} disabled={isReadOnly} className="text-destructive focus:bg-destructive/10 focus:text-destructive">
                                 <Trash2 size={14} className="mr-2" aria-hidden="true" />{t("common.delete")}
-                                <ContextMenuShortcut>D</ContextMenuShortcut>
+                                <ContextMenuShortcut>{t("calendar.grid.deleteShortcut")}</ContextMenuShortcut>
                               </ContextMenuItem>
 
                               {calendars.length > 1 && (
@@ -1159,7 +1236,7 @@ export function CalendarGrid({ accountId, accounts, onSelectEvent, onEditEvent, 
                               </ContextMenuItem>
                               <ContextMenuItem onClick={() => void handleDeleteSelectedEvents()} className="text-destructive focus:bg-destructive/10 focus:text-destructive">
                                 <Trash2 size={14} className="mr-2" aria-hidden="true" />{t("calendar.grid.deleteMany", { count: selectedEventIds.length })}
-                                <ContextMenuShortcut>D</ContextMenuShortcut>
+                                <ContextMenuShortcut>{t("calendar.grid.deleteShortcut")}</ContextMenuShortcut>
                               </ContextMenuItem>
 
                               {calendars.length > 1 && (

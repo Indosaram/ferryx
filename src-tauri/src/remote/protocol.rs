@@ -213,6 +213,26 @@ pub struct SupervisorLeaseAck {
     /// field, so a daemon never reads an older relay's silence as "no peer supports leases".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_capable_machines: Option<Vec<String>>,
+    /// Set when the described row was released (not merely lapsed). `None` for a held or lapsed
+    /// row, and from a relay that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released: Option<SupervisorLeaseReleased>,
+}
+
+/// How a released lease row was released: by a move (`reservedFor` set, the releasing holder
+/// stood down and recorded its final checkpoint) or plainly.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorLeaseReleased {
+    /// The move target the release reserved the row for (kept after the reservation lapsed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_for: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_for_label: Option<String>,
+    /// Seconds until only `reserved_for` may take the row no longer; 0 once the reservation
+    /// lapsed (or the relay epoch moved past it). Set with `reserved_for`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_expires_in_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -821,6 +841,7 @@ mod tests {
                 account_machine_count: None,
                 reason_code: Some("LEASE_UNSUPPORTED".into()),
                 lease_capable_machines: None,
+                released: None,
             },
             json!({"type": "SupervisorLeaseAck", "requestId": "r1", "outcome": "unavailable", "reasonCode": "LEASE_UNSUPPORTED"}),
         );
@@ -837,8 +858,32 @@ mod tests {
                 account_machine_count: Some(2),
                 reason_code: None,
                 lease_capable_machines: Some(vec!["mach-a".into()]),
+                released: None,
             },
             json!({"type": "SupervisorLeaseAck", "requestId": "q", "outcome": "released", "accountMachineCount": 2, "leaseCapableMachines": ["mach-a"]}),
+        );
+        assert_wire(
+            SupervisorLeaseAck {
+                request_id: "q".into(),
+                outcome: SupervisorLeaseOutcome::Released,
+                fence: Some(3),
+                holder_machine_id: Some("mach-a".into()),
+                holder_label: None,
+                expires_in_secs: Some(0),
+                previous_expires_in_secs: None,
+                checkpoint_id: None,
+                account_machine_count: None,
+                reason_code: None,
+                lease_capable_machines: None,
+                released: Some(SupervisorLeaseReleased {
+                    reserved_for: Some("mach-b".into()),
+                    reserved_for_label: Some("Laptop B".into()),
+                    reservation_expires_in_secs: Some(90),
+                }),
+            },
+            json!({"type": "SupervisorLeaseAck", "requestId": "q", "outcome": "released", "fence": 3,
+                "holderMachineId": "mach-a", "expiresInSecs": 0,
+                "released": {"reservedFor": "mach-b", "reservedForLabel": "Laptop B", "reservationExpiresInSecs": 90}}),
         );
     }
 

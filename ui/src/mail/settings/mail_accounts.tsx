@@ -15,7 +15,10 @@ import {
   Check,
   Cloud,
   Loader2,
+  ChevronDown,
+  ChevronRight,
   Mail,
+  Pencil,
   Plus,
   RefreshCw,
   Server,
@@ -25,11 +28,13 @@ import {
 import {Alert, AlertDescription} from '../common/ui/alert';
 import {Button} from '../common/ui/button';
 import {Input} from '../common/ui/input';
+import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from '../common/ui/select';
 import {cn} from '../common/lib/utils';
+import {EditAccountModal} from '../app/components/account/EditAccountModal';
 import type {PaneDefinition} from './models';
 import type {MailSettingsHandler} from './store';
 import {PaneShell, SectionCard} from './shell';
-import {classifyMailSettingsFailure, createMailSettingsContentState, type MailSettingsState} from './mail_settings_state';
+import {classifyMailSettingsFailure, createMailSettingsContentState, mailSettingsFailureKey, type MailSettingsState} from './mail_settings_state';
 import type {MahoSettingsStore} from './store';
 import {
   ACCOUNT_COLOR_NAMES,
@@ -58,6 +63,18 @@ interface MailAccount {
 
 type View = 'list' | 'picker' | 'oauth' | 'imap';
 type OAuthProvider = 'gmail' | 'outlook';
+type Encryption = 'Tls' | 'StartTls' | 'None';
+const ENCRYPTIONS: readonly Encryption[] = ['Tls', 'StartTls', 'None'];
+
+function parsePort(text: string): number | null {
+  const port = /^\d+$/.test(text.trim()) ? Number.parseInt(text, 10) : Number.NaN;
+  return port >= 1 && port <= 65535 ? port : null;
+}
+
+/** The SMTP host a provider usually pairs with `imapHost`, used while the SMTP field is left empty. */
+function guessSmtpHost(imapHost: string): string {
+  return imapHost.startsWith('imap.') ? `smtp.${imapHost.slice(5)}` : imapHost;
+}
 type Feedback = {readonly kind: 'error' | 'success'; readonly message: string} | null;
 
 
@@ -97,7 +114,8 @@ function parseMailAccounts(resultJson: string): MailAccount[] | null {
 }
 
 interface OAuthStartResponse {
-  readonly authUrl: string;
+  /** Null when the transport already opened the consent page itself (the desktop app does). */
+  readonly authUrl: string | null;
   readonly state: string | null;
 }
 
@@ -111,20 +129,17 @@ function parseOAuthStartResponse(resultJson: string): OAuthStartResponse | null 
     }
     throw error;
   }
-  if (typeof parsed !== 'object' || parsed === null ||
-      !('auth_url' in parsed) || typeof parsed.auth_url !== 'string') {
+  if (typeof parsed !== 'object' || parsed === null) {
     return null;
   }
-
-  const authUrl = parseHttpsUrl(parsed.auth_url);
-  if (authUrl === null) {
-    return null;
-  }
-
-  const state = 'state' in parsed && typeof parsed.state === 'string'
+  const state = 'state' in parsed && typeof parsed.state === 'string' && parsed.state
     ? parsed.state
     : null;
-  return {authUrl, state};
+  if (!('auth_url' in parsed) || parsed.auth_url === undefined) {
+    return state === null ? null : {authUrl: null, state};
+  }
+  const authUrl = typeof parsed.auth_url === 'string' ? parseHttpsUrl(parsed.auth_url) : null;
+  return authUrl === null ? null : {authUrl, state};
 }
 
 function parseHttpsUrl(candidate: string): string | null {
@@ -154,6 +169,16 @@ export function MailAccountsPane(
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [imapHost, setImapHost] = useState('');
+  const [smtpHost, setSmtpHost] = useState('');
+  const [imapPort, setImapPort] = useState('993');
+  const [smtpPort, setSmtpPort] = useState('587');
+  const [imapEncryption, setImapEncryption] = useState<Encryption>('Tls');
+  const [smtpEncryption, setSmtpEncryption] = useState<Encryption>('StartTls');
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
+  const hasLoadedRef = useRef(false);
+  const viewRef = useRef<View>(view);
+  viewRef.current = view;
   const preOAuthIds = useRef<ReadonlySet<string>>(new Set());
   const activeOAuthState = useRef<string | null>(null);
   const oauthAttempt = useRef(0);
@@ -192,14 +217,15 @@ export function MailAccountsPane(
   };
 
   const loadAccounts = useCallback(async (): Promise<MailAccount[] | null> => {
-    setModelState({status: 'loading'});
+    // Only the first load shows the loading row; focus and change events refresh in place.
+    if (!hasLoadedRef.current) setModelState({status: 'loading'});
     try {
       const {ok, resultJson, error} = await handler.mailListAccounts();
       if (!mountedRef.current) {
         return null;
       }
       if (!ok) {
-        setModelState(classifyMailSettingsFailure(error ?? {message: resultJson}, t('mailSettings.accounts.loadFailed')));
+        setModelState(classifyMailSettingsFailure(error, t('mailSettings.accounts.loadFailed'), t('mailSettings.common.serviceUnavailable')));
         return null;
       }
       const parsed = parseMailAccounts(resultJson);
@@ -207,10 +233,11 @@ export function MailAccountsPane(
         setModelState({status: 'error', message: t('mailSettings.accounts.invalidData')});
         return null;
       }
+      hasLoadedRef.current = true;
       setAccounts(parsed);
       setModelState(createMailSettingsContentState(parsed));
 
-      if (view === 'oauth' && activeOAuthState.current) {
+      if (viewRef.current === 'oauth' && activeOAuthState.current) {
         const connected = parsed.some(account => !preOAuthIds.current.has(account.id));
         if (connected) {
           activeOAuthState.current = null;
@@ -225,7 +252,7 @@ export function MailAccountsPane(
       }
       return null;
     }
-  }, [handler, view, t]);
+  }, [handler, t]);
 
   useEffect(() => {
     void loadAccounts();
@@ -286,9 +313,9 @@ export function MailAccountsPane(
     if (!remove) return;
     setBusy(true);
     try {
-      const {ok, resultJson} = await handler.mailDeleteAccount(account.id);
+      const {ok, error} = await handler.mailDeleteAccount(account.id);
       if (!ok) {
-        setFeedback({kind: 'error', message: resultJson || t('mailSettings.accounts.removeFailed')});
+        setFeedback({kind: 'error', message: t(mailSettingsFailureKey(error, 'mailSettings.accounts.removeFailed'))});
         return;
       }
       setFeedback({kind: 'success', message: t('mailSettings.accounts.removed', {email: account.email})});
@@ -302,9 +329,9 @@ export function MailAccountsPane(
 
   const reconnectAccount = async (account: MailAccount) => {
     try {
-      const {ok, resultJson} = await handler.mailReconnectAccount(account.id);
+      const {ok, error} = await handler.mailReconnectAccount(account.id);
       if (!ok) {
-        setFeedback({kind: 'error', message: resultJson || t('mailSettings.accounts.reconnectFailed')});
+        setFeedback({kind: 'error', message: t(mailSettingsFailureKey(error, 'mailSettings.accounts.reconnectFailed'))});
         return;
       }
       setFeedback({kind: 'success', message: t('mailSettings.accounts.reconnecting', {email: account.email})});
@@ -323,7 +350,7 @@ export function MailAccountsPane(
     try {
       const {ok, resultJson} = await handler.mailBeginOAuth(provider);
       if (!ok) {
-        setFeedback({kind: 'error', message: resultJson || t('mailSettings.accounts.oauthUnavailable')});
+        setFeedback({kind: 'error', message: t('mailSettings.accounts.oauthUnavailable')});
         return;
       }
       const oauthStart = parseOAuthStartResponse(resultJson);
@@ -336,13 +363,31 @@ export function MailAccountsPane(
         return;
       }
       activeOAuthState.current = oauthStart.state;
-      window.open(oauthStart.authUrl, '_blank', 'noopener,noreferrer');
+      if (oauthStart.authUrl) window.open(oauthStart.authUrl, '_blank', 'noopener,noreferrer');
       setView('oauth');
     } catch {
       setFeedback({kind: 'error', message: t('mailSettings.accounts.oauthUnavailable')});
     } finally {
       setBusy(false);
     }
+  };
+
+  // A closed or blocked sign-in tab must not strand the user: start a fresh sign-in, which opens it again.
+  const reopenOAuth = async () => {
+    const state = activeOAuthState.current;
+    activeOAuthState.current = null;
+    if (state) await handler.mailOAuthCancel(state);
+    await startOAuth(oauthProvider);
+  };
+
+  const resetImapForm = () => {
+    setPassword('');
+    setSmtpHost('');
+    setImapPort('993');
+    setSmtpPort('587');
+    setImapEncryption('Tls');
+    setSmtpEncryption('StartTls');
+    setShowAdvanced(false);
   };
 
   const connectImap = async () => {
@@ -352,26 +397,33 @@ export function MailAccountsPane(
       setFeedback({kind: 'error', message: t('mailSettings.accounts.imapRequired')});
       return;
     }
+    const imapPortNumber = parsePort(imapPort);
+    const smtpPortNumber = parsePort(smtpPort);
+    if (imapPortNumber === null || smtpPortNumber === null) {
+      setShowAdvanced(true);
+      setFeedback({kind: 'error', message: t('account.portRange')});
+      return;
+    }
     setBusy(true);
     setFeedback(null);
-    const smtpHost = host.startsWith('imap.') ? `smtp.${host.slice(5)}` : host;
-    const requestJson = JSON.stringify({email: username, display_name: username, auth_type: 'password', imap_host: host, imap_port: 993, imap_encryption: 'Tls', smtp_host: smtpHost, smtp_port: 587, smtp_encryption: 'StartTls', username, password});
+    const outgoingHost = smtpHost.trim() || guessSmtpHost(host);
+    const requestJson = JSON.stringify({email: username, display_name: username, auth_type: 'password', imap_host: host, imap_port: imapPortNumber, imap_encryption: imapEncryption, smtp_host: outgoingHost, smtp_port: smtpPortNumber, smtp_encryption: smtpEncryption, username, password});
     try {
       const probe = await handler.mailTestConnection(JSON.stringify({
-        imap_host: host, imap_port: 993, imap_encryption: 'Tls',
+        imap_host: host, imap_port: imapPortNumber, imap_encryption: imapEncryption,
         username, auth_type: 'password', password,
       }));
       if (!probe.ok) {
-        setFeedback({kind: 'error', message: probe.resultJson || t('mailSettings.accounts.imapConnectFailed')});
+        setFeedback({kind: 'error', message: t(mailSettingsFailureKey(probe.error, 'mailSettings.accounts.imapConnectFailed'))});
         return;
       }
-      const {ok, resultJson} = await handler.mailAddAccount(requestJson);
+      const {ok, error} = await handler.mailAddAccount(requestJson);
       if (!ok) {
-        setFeedback({kind: 'error', message: resultJson || t('mailSettings.accounts.addFailed')});
+        setFeedback({kind: 'error', message: t(mailSettingsFailureKey(error, 'mailSettings.accounts.addFailed'))});
         return;
       }
       setEmail('');
-      setPassword('');
+      resetImapForm();
       setImapHost('');
       setFeedback({kind: 'success', message: t('mailSettings.accounts.added')});
       setView('list');
@@ -495,6 +547,9 @@ export function MailAccountsPane(
                   <ArrowDown aria-hidden="true" />
                 </Button>
               </div>
+              <Button type="button" size="icon" variant="ghost" className="size-8 shrink-0 pointer-coarse:size-11 text-muted-foreground hover:text-foreground" aria-label={t('mailSettings.accounts.editFor', {email: account.email})} title={t('common.edit')} onClick={() => { setEditingAccountId(account.id); }}>
+                <Pencil aria-hidden="true" />
+              </Button>
               {needsAttention ? (
                 <Button type="button" size="sm" variant="outline" aria-label={t('mailSettings.accounts.reconnectFor', {email: account.email})} onClick={() => { void reconnectAccount(account); }}>
                   <RefreshCw aria-hidden="true" />
@@ -554,7 +609,13 @@ export function MailAccountsPane(
                 {t('mailSettings.accounts.finishSignIn', {provider: oauthProvider === 'gmail' ? 'Google' : 'Microsoft'})}
               </p>
             </div>
-            <Button type="button" size="sm" variant="outline" onClick={cancelOAuth}>{t('common.cancel')}</Button>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => { void reopenOAuth(); }}>
+                {busy ? <Loader2 className="animate-spin" aria-hidden="true" /> : <RefreshCw aria-hidden="true" />}
+                {t('onboarding.oauthReopen')}
+              </Button>
+              <Button type="button" size="sm" variant="ghost" onClick={cancelOAuth}>{t('common.cancel')}</Button>
+            </div>
           </div>
         ) : null}
 
@@ -563,11 +624,41 @@ export function MailAccountsPane(
             <MailField id="mail-account-email" label={t('mailSettings.accounts.email')} type="email" value={email} placeholder="you@example.com" onChange={setEmail} />
             <MailField id="mail-account-app-password" label={t('mailSettings.accounts.appPassword')} type="password" value={password} placeholder={t('mailSettings.accounts.appPasswordPlaceholder')} onChange={setPassword} />
             <MailField id="mail-account-imap-host" label={t('mailSettings.accounts.imapHost')} value={imapHost} placeholder="imap.example.com" onChange={setImapHost} />
+            <button
+              type="button"
+              aria-expanded={showAdvanced}
+              className="flex w-fit items-center gap-1 text-sm text-muted-foreground hover:text-foreground pointer-coarse:min-h-11"
+              onClick={() => setShowAdvanced(!showAdvanced)}>
+              {showAdvanced ? <ChevronDown className="size-4" aria-hidden="true" /> : <ChevronRight className="size-4" aria-hidden="true" />}
+              {t('onboarding.advancedSettings')}
+            </button>
+            {showAdvanced ? (
+              <div className="grid gap-4 border-l border-border pl-3 sm:grid-cols-2">
+                <ServerFields
+                  idPrefix="mail-account-imap"
+                  title={t('account.imapIncoming')}
+                  host={null}
+                  port={imapPort}
+                  encryption={imapEncryption}
+                  onPortChange={setImapPort}
+                  onEncryptionChange={setImapEncryption}
+                />
+                <ServerFields
+                  idPrefix="mail-account-smtp"
+                  title={t('account.smtpOutgoing')}
+                  host={{value: smtpHost, placeholder: guessSmtpHost(imapHost.trim()) || 'smtp.example.com', onChange: setSmtpHost}}
+                  port={smtpPort}
+                  encryption={smtpEncryption}
+                  onPortChange={setSmtpPort}
+                  onEncryptionChange={setSmtpEncryption}
+                />
+              </div>
+            ) : null}
             <div className="flex items-center gap-2">
               <Button type="button" disabled={busy} onClick={() => { void connectImap(); }}>
                 {busy ? t('mailSettings.accounts.testingConnection') : t('mailSettings.accounts.connectAccount')}
               </Button>
-              <Button type="button" variant="ghost" disabled={busy} onClick={() => { setPassword(''); setView('picker'); }}>
+              <Button type="button" variant="ghost" disabled={busy} onClick={() => { resetImapForm(); setView('picker'); }}>
                 <ArrowLeft aria-hidden="true" />
                 {t('common.back')}
               </Button>
@@ -576,7 +667,53 @@ export function MailAccountsPane(
         ) : null}
       </SectionCard>
       </div>
+      {editingAccountId ? (
+        <EditAccountModal
+          accountId={editingAccountId}
+          isOpen
+          onClose={() => setEditingAccountId(null)}
+          onAccountUpdated={() => { void loadAccounts(); }}
+        />
+      ) : null}
     </PaneShell>
+  );
+}
+
+/** Port and encryption (and, for outgoing mail, the host) of one mail server. */
+function ServerFields(
+    {idPrefix, title, host, port, encryption, onPortChange, onEncryptionChange}: {
+      readonly idPrefix: string;
+      readonly title: string;
+      readonly host: {readonly value: string; readonly placeholder: string; readonly onChange: (value: string) => void} | null;
+      readonly port: string;
+      readonly encryption: Encryption;
+      readonly onPortChange: (value: string) => void;
+      readonly onEncryptionChange: (value: Encryption) => void;
+    }) {
+  const {t} = useTranslation();
+  const encryptionLabel = (value: Encryption) =>
+    value === 'Tls' ? 'TLS' : value === 'StartTls' ? 'STARTTLS' : t('account.encryptionNone');
+  return (
+    <fieldset className="min-w-0 space-y-3">
+      <legend className="mb-2 text-xs font-semibold text-muted-foreground">{title}</legend>
+      {host ? (
+        <MailField id={`${idPrefix}-host`} label={t('account.host')} value={host.value} placeholder={host.placeholder} onChange={host.onChange} />
+      ) : null}
+      <div className="grid grid-cols-[6rem_minmax(0,1fr)] gap-2">
+        <MailField id={`${idPrefix}-port`} label={t('account.port')} type="number" value={port} placeholder="" onChange={onPortChange} />
+        <div className="space-y-1.5">
+          <label htmlFor={`${idPrefix}-encryption`} className="text-sm font-medium text-foreground">{t('account.encryption')}</label>
+          <Select value={encryption} onValueChange={value => { if ((ENCRYPTIONS as readonly string[]).includes(value)) onEncryptionChange(value as Encryption); }}>
+            <SelectTrigger id={`${idPrefix}-encryption`} className="h-10 bg-background/70">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {ENCRYPTIONS.map(value => <SelectItem key={value} value={value}>{encryptionLabel(value)}</SelectItem>)}
+            </SelectContent>
+          </Select>
+        </div>
+      </div>
+    </fieldset>
   );
 }
 

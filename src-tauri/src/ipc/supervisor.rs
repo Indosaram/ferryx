@@ -762,6 +762,28 @@ fn stop_request(
     })
 }
 
+/// The request that marks one session's current attention episode read on the computer that
+/// owns it. A pane of this computer takes the same `AcknowledgeAgentOutcome` a focused pane
+/// sends; a paired computer's pane is forwarded there as agent control, because this daemon's
+/// own read store does not judge that pane and a local mark would be lost on the next read.
+fn acknowledge_request(
+    session_ref: &str,
+    local_host_id: &str,
+    expected_episode: Option<String>,
+) -> Result<DaemonRequest, IpcError> {
+    let (host_id, session_id) = agent_target(session_ref, local_host_id)?;
+    Ok(match host_id {
+        None => DaemonRequest::AcknowledgeAgentOutcome { session_id, expected_episode },
+        Some(host_id) => DaemonRequest::AgentControl {
+            request: AgentControlOp::Acknowledge { session_id, expected_episode },
+            host_id: Some(host_id),
+            // The owner's own read: never a supervisor request, so it carries no lease fence.
+            supervisor_fence: None,
+            supervisor_account: None,
+        },
+    })
+}
+
 /// The agent-control request for an owner's tap on a decision card. The screen revision is the
 /// stale guard: an answer for a screen that moved on types nothing.
 fn answer_request(
@@ -829,6 +851,23 @@ pub async fn cmd_session_stop(
         uuid::Uuid::new_v4().to_string(),
     )?;
     control_result(daemon_client.send_request(request).await?)
+}
+
+/// The owner dismissed one session's attention (an Inbox row): its current episode is marked
+/// read on the computer that owns the session, so it stays read after a reload or restart and
+/// on every other client.
+#[tauri::command]
+pub async fn cmd_session_acknowledge(
+    daemon_client: tauri::State<'_, Arc<DaemonClient>>,
+    session_ref: String,
+    expected_episode: Option<String>,
+) -> Result<(), IpcError> {
+    let request = acknowledge_request(&session_ref, &local_host_id(), expected_episode)?;
+    match daemon_client.send_request(request).await? {
+        DaemonResponse::AcknowledgeAgentOutcomeOk | DaemonResponse::AgentControlOk { .. } => Ok(()),
+        DaemonResponse::Error { message, code, .. } => Err(failure(message, code)),
+        _ => Err(IpcError::internal("Unexpected daemon acknowledge response")),
+    }
 }
 
 /// The owner taps an option on a decision card. No answer gate: it is the owner's own tap.
@@ -1204,6 +1243,33 @@ mod tests {
             DaemonRequest::AgentControl { host_id: Some(ref host), request: AgentControlOp::Stop { ref session_id, .. }, .. }
                 if host == "omarchy" && session_id == "pane:7"
         ));
+    }
+
+    #[test]
+    fn a_local_acknowledgement_stays_on_this_daemon_and_a_paired_one_forwards_to_its_host() {
+        let local = acknowledge_request("local:pane-1", "studio", Some("done:1".into())).unwrap();
+        assert!(matches!(
+            local,
+            DaemonRequest::AcknowledgeAgentOutcome { ref session_id, expected_episode: Some(ref episode) }
+                if session_id == "pane-1" && episode == "done:1"
+        ));
+        let own = acknowledge_request("studio:pane-1", "studio", None).unwrap();
+        assert!(matches!(own, DaemonRequest::AcknowledgeAgentOutcome { expected_episode: None, .. }));
+        let host = "https://relay.ferryx.dev/host/36b219b4-88e1-4612-9ac2-d41bd4830064";
+        let remote = acknowledge_request(&format!("{host}:aba9777f"), "studio", Some("done:7".into())).unwrap();
+        assert!(matches!(
+            remote,
+            DaemonRequest::AgentControl {
+                host_id: Some(ref target),
+                request: AgentControlOp::Acknowledge { ref session_id, expected_episode: Some(ref episode) },
+                supervisor_fence: None,
+                ..
+            } if target == host && session_id == "aba9777f" && episode == "done:7"
+        ));
+        assert_eq!(
+            acknowledge_request("nohost", "studio", None).unwrap_err().code,
+            IpcErrorCode::InvalidArgument
+        );
     }
 
     #[test]

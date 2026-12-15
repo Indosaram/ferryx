@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach, afterAll } from "vitest";
 import { CreateEventDialog } from "../CreateEventDialog";
 import { TestProviders } from "../../../test/mocks";
@@ -9,9 +9,6 @@ vi.mock("react-i18next", () => ({
     t: (key: string) => {
       if (key === "calendar.createEvent") return "Create Event";
       if (key === "calendar.details") return "Details";
-      if (key === "calendar.findTime") return "Find a Time";
-      if (key === "calendar.dialog.busy") return "Busy";
-      if (key === "calendar.dialog.free") return "Free";
       if (key === "calendar.dialog.timeZone") return "Event Time Zone";
       return key;
     },
@@ -40,69 +37,61 @@ describe("CreateEventDialog - Timezone handling (DEFECT-04 and DEFECT-05)", () =
     process.env.TZ = originalTz;
   });
 
-  it("DEFECT-04: checkSlotBusy evaluates attendee working hours in local time rather than appending literal Z", async () => {
-    // In America/New_York (EDT, UTC-4), 09:00 EDT corresponds to 13:00 UTC.
-    // Colleague is busy 09:00 - 10:00 local time on 2026-09-08.
-    const busyStartIso = new Date("2026-09-08T09:00:00").toISOString(); // 2026-09-08T13:00:00.000Z in EDT
-    const busyEndIso = new Date("2026-09-08T10:00:00").toISOString();   // 2026-09-08T14:00:00.000Z in EDT
-
+  it("DEFECT-04: Find a time searches from the entered start and reads working hours in the event's zone", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-09-01T12:00:00Z"));
+    vi.mocked(api.getAppSetting).mockImplementation(async (key: string) =>
+      key === "calendar.default_reminder_minutes" ? "10" : null,
+    );
+    // Colleague is busy 09:00-10:00 London time (BST, UTC+1) on 2026-09-08.
     vi.mocked(api.googleCalendarFreeBusy).mockResolvedValue({
       calendars: {
         "colleague@example.com": {
-          busy: [{ start: busyStartIso, end: busyEndIso }],
+          busy: [{ start: "2026-09-08T08:00:00Z", end: "2026-09-08T09:00:00Z" }],
         },
       },
     } as any);
 
-    render(
-      <CreateEventDialog
-        isOpen
-        onClose={vi.fn()}
-        accountId="acc-1"
-        onEventSaved={vi.fn()}
-      />,
-      { wrapper: TestProviders },
-    );
-
-    // Set start date to 2026-09-08T09:00
-    fireEvent.change(document.querySelectorAll('input[type="datetime-local"]')[0], {
-      target: { value: "2026-09-08T09:00" },
-    });
-
-    // Add colleague attendee via ContactAutocomplete
-    const attendeeInput = screen.getByPlaceholderText("e.g. boss@company.com, client@example.com");
-    fireEvent.change(attendeeInput, { target: { value: "colleague@example.com" } });
-    fireEvent.keyDown(attendeeInput, { key: "Enter" });
-
-    // Click "Find a Time" tab button to trigger handleFetchFreeBusy
-    fireEvent.click(screen.getByRole("button", { name: /^Find a Time$/i }));
-
-    await waitFor(() => {
-      expect(api.googleCalendarFreeBusy).toHaveBeenCalledWith(
-        "acc-1",
-        ["colleague@example.com"],
-        "2026-09-08T04:00:00.000Z",
-        "2026-09-09T03:59:59.000Z",
+    try {
+      render(
+        <CreateEventDialog
+          isOpen
+          onClose={vi.fn()}
+          accountId="acc-1"
+          onEventSaved={vi.fn()}
+        />,
+        { wrapper: TestProviders },
       );
-    });
 
-    // Wait for the free/busy table to appear
-    const table = await screen.findByRole("table");
-    const rows = within(table).getAllByRole("row");
+      fireEvent.change(screen.getByLabelText(/Event Time Zone/i), { target: { value: "Europe/London" } });
+      fireEvent.change(document.querySelectorAll('input[type="datetime-local"]')[0], {
+        target: { value: "2026-09-08T09:00" },
+      });
 
-    // Row for 09:00 - 10:00 local time
-    const row9am = rows.find(r => r.textContent?.includes("09:00 - 10:00"));
-    expect(row9am).toBeDefined();
+      const attendeeInput = screen.getByPlaceholderText("calendar.fields.attendeesPlaceholder");
+      fireEvent.change(attendeeInput, { target: { value: "colleague@example.com" } });
+      fireEvent.keyDown(attendeeInput, { key: "Enter" });
 
-    // With the bug (literal "Z" on local hours), slotStart was parsed as 09:00:00Z (05:00 EDT).
-    // The busy block is 13:00:00Z - 14:00:00Z (09:00 - 10:00 EDT).
-    // So 09:00 - 10:00 displays "Free" instead of "Busy".
-    expect(within(row9am!).getByText("Busy")).toBeInTheDocument();
+      // The single scheduler: no separate "Find a time" tab or hour table remains.
+      expect(screen.queryByRole("table")).toBeNull();
+      fireEvent.click(await screen.findByRole("button", { name: "calendar.scheduling.open" }));
+      fireEvent.click(screen.getByRole("button", { name: "common.search" }));
 
-    // Colleague is free at 13:00 - 14:00 local time (1:00 PM EDT = 17:00:00Z), so that row must be Free
-    const row1pm = rows.find(r => r.textContent?.includes("13:00 - 14:00"));
-    expect(row1pm).toBeDefined();
-    expect(within(row1pm!).getByText("Free")).toBeInTheDocument();
+      await waitFor(() => {
+        expect(api.googleCalendarFreeBusy).toHaveBeenCalledWith(
+          "acc-1",
+          ["colleague@example.com"],
+          "2026-09-08T08:00:00.000Z",
+          "2026-09-15T08:00:00.000Z",
+        );
+      });
+
+      // Device zone is New York; the first free slot must be 10:00-11:00 London time.
+      const firstSlot = await screen.findByRole("button", { name: /10:00 – 11:00/ });
+      expect(firstSlot).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("DEFECT-05: handleSubmit converts datetime-local using selected timeZone before toISOString", async () => {

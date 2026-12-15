@@ -197,6 +197,9 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
 
   function handleKeyDown(e: React.KeyboardEvent) {
     if (e.key === 'Escape') {
+      // Close only this dialog, not the settings overlay it may sit in.
+      e.preventDefault();
+      e.stopPropagation();
       onClose();
       return;
     }

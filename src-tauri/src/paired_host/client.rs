@@ -1532,6 +1532,9 @@ pub struct PairedMachineEvents {
     /// The host's own reference host id: besides `local`, the only host a session ref on this
     /// socket may name. `None` from a host that does not publish one.
     pub reference_host_id: Option<String>,
+    /// The host answers the text heartbeat
+    /// ([`m::MACHINE_EVENTS_HEARTBEAT_CAPABILITY`]).
+    pub heartbeat: bool,
 }
 
 /// A live holder events socket for a standby's supervisor relay
@@ -2234,6 +2237,10 @@ impl MachineClient {
         Ok(PairedMachineEvents {
             socket,
             lease,
+            heartbeat: caps
+                .capabilities
+                .iter()
+                .any(|capability| capability == m::MACHINE_EVENTS_HEARTBEAT_CAPABILITY),
             reference_host_id: caps.reference_host_id,
         })
     }

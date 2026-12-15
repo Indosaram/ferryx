@@ -82,7 +82,9 @@ function renderCurrentStep(model: MailOnboardingViewModel) {
         <MailOnboardingOAuthWaiting
           copy={model.copy}
           selectedProvider={model.selectedProvider}
+          error={model.providerState.error}
           onCancel={model.onCancelOAuth}
+          onRetry={model.onRetryOAuth}
         />
       );
     case 'credentials':

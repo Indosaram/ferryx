@@ -127,12 +127,12 @@ describe("createRemoteMailTransport", () => {
       requireE2E: true,
     });
 
-    const blob = await transport.downloadAttachmentBlob?.("cached-token-1", "preview.png");
+    const blob = await transport.downloadAttachmentBlob?.("cached-token-1");
     expect(blob).toBeDefined();
     expect(blob?.size).toBe(4);
     expect(Array.from(new Uint8Array(await blob!.arrayBuffer()))).toEqual([0x89, 0x50, 0x4e, 0x47]);
     const [, path] = remoteFetchE2EMock.mock.calls[0];
-    expect(path).toBe("/api/v1/mail/attachments/download?token=cached-token-1&filename=preview.png");
+    expect(path).toBe("/api/v1/mail/attachments/download?token=cached-token-1");
   });
 
   it("subscribes to /api/v1/mail/events (including passive mode) and closes on unsubscribe", async () => {
@@ -240,5 +240,42 @@ describe("PhoneHomeView Mail destination", () => {
     expect(screen.getByTestId("remote-mail-view")).toBeTruthy();
     expect(screen.getByTestId("phone-home-nav-mail-badge").textContent).toBe("7");
     expect(screen.getByTestId("mobile-home").getAttribute("data-home")).toBe("mail");
+  });
+
+  it("keeps Mail mounted but hidden across tab switches so its state survives", () => {
+    const props = {
+      panel: basePanel,
+      onSelectTab: vi.fn(),
+      worktrees: <div>Worktrees</div>,
+      mail: <div data-testid="remote-mail-view">Mail Inbox</div>,
+    };
+    const { rerender } = render(<PhoneHomeView {...props} destination="supervisor" />);
+    // Never visited: Mail is not mounted yet.
+    expect(screen.queryByTestId("remote-mail-view")).toBeNull();
+
+    rerender(<PhoneHomeView {...props} destination="mail" />);
+    const mailNode = screen.getByTestId("remote-mail-view");
+    expect(screen.getByTestId("phone-home-mail-slot").className).not.toContain("hidden");
+
+    rerender(<PhoneHomeView {...props} destination="supervisor" />);
+    expect(screen.getByTestId("remote-mail-view")).toBe(mailNode);
+    expect(screen.getByTestId("phone-home-mail-slot").className).toContain("hidden");
+    expect(screen.getByTestId("mock-supervisor-home")).toBeTruthy();
+  });
+
+  it("disables the Mail tab while reconnecting unless Mail is already open", () => {
+    const props = {
+      panel: basePanel,
+      onSelectTab: vi.fn(),
+      worktrees: <div>Worktrees</div>,
+      mail: <div data-testid="remote-mail-view">Mail Inbox</div>,
+      mailReconnecting: true,
+    };
+    const { rerender } = render(<PhoneHomeView {...props} destination="supervisor" />);
+    expect((screen.getByTestId("phone-home-nav-mail") as HTMLButtonElement).disabled).toBe(true);
+
+    rerender(<PhoneHomeView {...props} destination="mail" />);
+    expect((screen.getByTestId("phone-home-nav-mail") as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByTestId("remote-mail-view")).toBeTruthy();
   });
 });

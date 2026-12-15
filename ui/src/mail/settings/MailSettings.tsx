@@ -13,6 +13,7 @@ import { MailSignaturesPane } from "./mail_signatures";
 import type { PaneDefinition, SettingValue } from "./models";
 import { mailSettingsStore } from "./store";
 import { ConfirmProvider } from "../app/components/ui/ConfirmDialog";
+import { useBackDismiss, useBackDismissEnabled } from "../app/hooks/useBackDismiss";
 import { useFocusTrap } from "../app/hooks/useFocusTrap";
 import { useMailPaneWidth } from "../app/pane_width";
 
@@ -46,7 +47,8 @@ export const MAIL_SETTINGS_PANES: readonly PaneDefinition[] = [
 /** The settings overlay of the mail pane. */
 export function MailSettings({ initialPane, onClose }: { initialPane: string; onClose: () => void }) {
   const [current, setCurrent] = useState(initialPane);
-  const [settings, setSettings] = useState<SettingValue[]>([]);
+  // Null until the first read: the Mail pane shows its loading state rather than "Mail is off".
+  const [settings, setSettings] = useState<SettingValue[] | null>(null);
   useEffect(() => setCurrent(initialPane), [initialPane]);
   useEffect(() => {
     let active = true;
@@ -57,6 +59,12 @@ export function MailSettings({ initialPane, onClose }: { initialPane: string; on
       active = false;
     };
   }, [current]);
+  // A saved switch updates the rows the panes read, so the control moves without a pane change.
+  const handleSettingSaved = (key: string, value: string) => {
+    setSettings((rows) => (rows ?? []).filter((row) => row.key !== key).concat({ key, value }));
+  };
+  // On a phone, the back gesture closes settings instead of leaving Mail.
+  useBackDismiss(true, onClose, useBackDismissEnabled());
 
   const { t } = useTranslation();
   // Titles are translated at render; the English in MAIL_SETTINGS_PANES is the fallback.
@@ -131,12 +139,12 @@ export function MailSettings({ initialPane, onClose }: { initialPane: string; on
         ))}
       </nav>
       <div className="min-w-0 flex-1 overflow-y-auto">
-        {pane.key === "mail" ? <MailOverviewPane pane={pane} settings={settings} store={store} onOpenPane={setCurrent} /> : null}
+        {pane.key === "mail" ? <MailOverviewPane pane={pane} settings={settings} store={store} onOpenPane={setCurrent} onSettingSaved={handleSettingSaved} /> : null}
         {pane.key === "mail-accounts" ? <MailAccountsPane pane={pane} store={store} /> : null}
         {pane.key === "mail-signatures" ? <MailSignaturesPane pane={pane} store={store} /> : null}
         {pane.key === "mail-rules" ? <MailRulesPane pane={pane} store={store} /> : null}
         {pane.key === "mail-calendar" ? <MailCalendarPane pane={pane} store={store} /> : null}
-        {pane.key === "mail-behavior" ? <MailBehaviorPane pane={pane} store={store} /> : null}
+        {pane.key === "mail-behavior" ? <MailBehaviorPane pane={pane} store={store} onOpenPane={setCurrent} /> : null}
         {pane.key === "mail-security" ? <MailSecurityPane pane={pane} store={store} /> : null}
       </div>
     </div>

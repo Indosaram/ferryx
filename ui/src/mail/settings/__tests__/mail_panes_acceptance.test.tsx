@@ -155,10 +155,12 @@ type PaneCase = {
   readyText: string;
   emptyText: string;
   configureReady(handler: ReturnType<typeof createHarness>['handler']): void;
+  /** Data every render of this pane needs, whatever the test configures (rules belong to an account). */
+  prepare?(handler: ReturnType<typeof createHarness>['handler']): void;
 };
 
 const ACCOUNT = JSON.stringify([{id: 'account-1', email: 'mail@example.test', display_name: 'Work', provider: 'gmail', status: 'connected'}]);
-const RULE = JSON.stringify([{id: 'rule-1', account_id: '', name: 'Archive newsletters', conditions_json: '{}', actions_json: '{}', priority: 1, enabled: true}]);
+const RULE = JSON.stringify([{id: 'rule-1', account_id: 'account-1', name: 'Archive newsletters', conditions: [{field: 'from', operator: 'contains', value: 'news@'}], actions: [{type: 'move_to_folder', value: 'Archive'}], priority: 0, is_enabled: true, stop_processing: false}]);
 const SIGNATURE = JSON.stringify([{id: 'sig-1', account_id: 'account-1', name: 'Work signature', body_html: 'Regards', body_text: 'Regards', is_default: true}]);
 
 const CASES: PaneCase[] = [
@@ -179,6 +181,7 @@ const CASES: PaneCase[] = [
     loadMethod: 'mailListRules', route: 'onMailRulesChanged',
     readyText: 'Archive newsletters', emptyText: 'No rules found.',
     configureReady: handler => handler.mailListRules.mockResolvedValue({ok: true, resultJson: RULE}),
+    prepare: handler => handler.mailListAccounts.mockResolvedValue({ok: true, resultJson: ACCOUNT}),
   },
   {
     key: 'mail-calendar', title: 'Calendar', component: MailCalendarPane,
@@ -225,14 +228,15 @@ afterEach(() => {
 });
 
 function renderPane(entry: PaneCase, harness: ReturnType<typeof createHarness>): void {
+  entry.prepare?.(harness.handler);
   const Component = entry.component;
   act(() => root.render(<ConfirmProvider><Component pane={paneDefinition(entry)} store={harness.store} /></ConfirmProvider>));
 }
 
 async function flush(): Promise<void> {
+  // A pane may chain two helper calls (rules: the account list, then that account's rules).
   await act(async () => {
-    await Promise.resolve();
-    await Promise.resolve();
+    for (let tick = 0; tick < 6; tick += 1) await Promise.resolve();
   });
 }
 
@@ -356,17 +360,23 @@ describe.each(CASES)('$title rendered acceptance states', entry => {
 describe('Mail behavior rendered mutation semantics', () => {
   const entry = CASES.find(candidate => candidate.key === 'mail-behavior')!;
 
-  it('renders the canonical fresh sync interval as a valid option', async () => {
+  it('points notification and sync settings to their one home, the Mail pane', async () => {
     const harness = createHarness();
     harness.handler.mailGetBehaviorPrefs.mockResolvedValueOnce({
       ok: true,
       snapshot: behaviorSnapshot({...DEFAULT_BEHAVIOR_PREFS, revision: 0}),
     });
-    renderPane(entry, harness);
+    const onOpenPane = vi.fn();
+    act(() => root.render(
+        <ConfirmProvider>
+          <MailBehaviorPane pane={paneDefinition(entry)} store={harness.store} onOpenPane={onOpenPane} />
+        </ConfirmProvider>));
     await flush();
 
     expect(state()).toBe('ready');
-    expect(button('Every 15 minutes')).toBeTruthy();
+    expect(container.querySelector('[aria-label="Sync interval"]')).toBeNull();
+    await click(button('Open notification settings'));
+    expect(onOpenPane).toHaveBeenCalledWith('mail');
   });
 
   it('ignores an older load that completes after a newer snapshot', async () => {
@@ -496,6 +506,71 @@ describe('Mail behavior rendered mutation semantics', () => {
     await flush();
     expect(switchFor('Block Email Trackers').getAttribute('data-state')).toBe('unchecked');
     expect(container.textContent).toContain('Failed to update behavior preference');
+  });
+});
+
+describe('Mail rules form', () => {
+  const entry = CASES.find(candidate => candidate.key === 'mail-rules')!;
+
+  function typeInto(input: HTMLInputElement, value: string): void {
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    act(() => {
+      setValue.call(input, value);
+      input.dispatchEvent(new Event('input', {bubbles: true}));
+    });
+  }
+
+  it('saves a new rule in the backend shape for the selected account', async () => {
+    const harness = createHarness();
+    renderPane(entry, harness);
+    await flush();
+
+    await click(button('Add Rule'));
+    typeInto(container.querySelector<HTMLInputElement>('#mail-rule-name')!, 'Newsletters');
+    typeInto(container.querySelector<HTMLInputElement>('[aria-label="Condition 1 value"]')!, ' news@example.test ');
+    typeInto(container.querySelector<HTMLInputElement>('[aria-label="Action 1 folder"]')!, 'Archive');
+    await click(button('Save'));
+    await flush();
+
+    expect(JSON.parse(harness.handler.mailUpsertRule.mock.calls[0][0])).toEqual({
+      account_id: 'account-1',
+      name: 'Newsletters',
+      conditions: [{field: 'from', operator: 'contains', value: 'news@example.test'}],
+      actions: [{type: 'move_to_folder', value: 'Archive'}],
+      stop_processing: false,
+    });
+  });
+
+  it('refuses a rule with no condition value instead of saving a no-op', async () => {
+    const harness = createHarness();
+    renderPane(entry, harness);
+    await flush();
+
+    await click(button('Add Rule'));
+    typeInto(container.querySelector<HTMLInputElement>('#mail-rule-name')!, 'Empty');
+    await click(button('Save'));
+
+    expect(harness.handler.mailUpsertRule).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')).not.toBeNull();
+  });
+
+  it('edits an existing rule through the same form', async () => {
+    const harness = createHarness();
+    harness.handler.mailListRules.mockResolvedValue({ok: true, resultJson: RULE});
+    renderPane(entry, harness);
+    await flush();
+
+    await click(container.querySelector<HTMLButtonElement>('[aria-label="Edit rule Archive newsletters"]')!);
+    expect(container.querySelector<HTMLInputElement>('[aria-label="Condition 1 value"]')?.value).toBe('news@');
+    await click(button('Save'));
+    await flush();
+
+    expect(JSON.parse(harness.handler.mailUpsertRule.mock.calls[0][0])).toMatchObject({
+      id: 'rule-1',
+      is_enabled: true,
+      conditions: [{field: 'from', operator: 'contains', value: 'news@'}],
+      actions: [{type: 'move_to_folder', value: 'Archive'}],
+    });
   });
 });
 

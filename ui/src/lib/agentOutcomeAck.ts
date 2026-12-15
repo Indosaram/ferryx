@@ -1,6 +1,6 @@
 import type { TerminalActivity } from "./activity";
 import { noteAck } from "./recoveryPerf";
-import { acknowledgeAgentOutcome, isStructuredIpcError } from "./tauri";
+import { acknowledgeAgentOutcome, acknowledgeSession, isStructuredIpcError } from "./tauri";
 
 const KEYS_PER_SESSION = 8;
 const RETRY_BASE_MS = 2_000;
@@ -39,22 +39,28 @@ export function localOutcomeAckKey(activity: TerminalActivity | undefined): stri
   return unseen ? `local:${activity.state}:${activity.outcome ?? ""}:${activity.episodeAtMs ?? ""}` : null;
 }
 
-function isCurrent(backendSessionId: string, key: string, round: AckRound): boolean {
+function isCurrent(owner: string, key: string, round: AckRound): boolean {
   // An evicted or replaced round is stale: its late result must not touch a newer round's entry.
-  return sessions.get(backendSessionId)?.get(key) === round;
+  return sessions.get(owner)?.get(key) === round;
 }
 
 function send(
   backendSessionId: string,
+  pairedSessionRef: string | null,
   key: string,
   round: AckRound,
   episodeId: string | null | undefined,
   attempt: number,
 ): void {
+  const owner = pairedSessionRef ?? backendSessionId;
   noteAck(backendSessionId, "sent");
   let pending: Promise<void>;
   try {
-    pending = Promise.resolve(acknowledgeAgentOutcome(backendSessionId, episodeId));
+    pending = Promise.resolve(
+      pairedSessionRef
+        ? acknowledgeSession(pairedSessionRef, episodeId)
+        : acknowledgeAgentOutcome(backendSessionId, episodeId),
+    );
   } catch (error) {
     // A missing native bridge throws synchronously; it is retried like any other transient failure.
     pending = Promise.reject(error);
@@ -62,24 +68,24 @@ function send(
   pending.then(
     () => {
       noteAck(backendSessionId, "ok");
-      if (isCurrent(backendSessionId, key, round)) round.state = "done";
+      if (isCurrent(owner, key, round)) round.state = "done";
     },
     (error: unknown) => {
       const code = isStructuredIpcError(error) ? error.code : undefined;
       noteAck(backendSessionId, "error", code);
       if (code === "SESSION_NOT_FOUND") {
-        if (isCurrent(backendSessionId, key, round)) round.state = "stopped";
+        if (isCurrent(owner, key, round)) round.state = "stopped";
         return;
       }
       if (attempt >= MAX_ATTEMPTS) {
         // Give up this round but forget the key, so a later focus or input starts one new round.
         // Only this round's entry: a key evicted and added again belongs to a newer round.
-        if (isCurrent(backendSessionId, key, round)) sessions.get(backendSessionId)?.delete(key);
+        if (isCurrent(owner, key, round)) sessions.get(owner)?.delete(key);
         return;
       }
       const timer = setTimeout(() => {
         retryTimers.delete(timer);
-        send(backendSessionId, key, round, episodeId, attempt + 1);
+        send(backendSessionId, pairedSessionRef, key, round, episodeId, attempt + 1);
       }, RETRY_BASE_MS * 2 ** (attempt - 1));
       retryTimers.add(timer);
     },
@@ -91,10 +97,19 @@ function send(
  * is in flight, acknowledged or gone from the daemon are skipped, and refresh its recency. A transient
  * failure retries after 2, 4, 8 and 16 s; after the fifth the key is forgotten, so the next trigger
  * starts a new bounded round. A session the daemon no longer knows is never retried.
+ *
+ * `pairedSessionRef` names a paired computer's session (`<hostId>:<backendSessionId>`): that computer
+ * judges whether it was read, so the acknowledgement is sent to it instead of this daemon.
  */
-export function acknowledgeOutcomeOnce(backendSessionId: string, key: string | null, episodeId?: string | null): void {
+export function acknowledgeOutcomeOnce(
+  backendSessionId: string,
+  key: string | null,
+  episodeId?: string | null,
+  pairedSessionRef?: string | null,
+): void {
   if (key === null) return;
-  let keys = sessions.get(backendSessionId);
+  const owner = pairedSessionRef ?? backendSessionId;
+  let keys = sessions.get(owner);
   const known = keys?.get(key);
   if (keys && known !== undefined) {
     keys.delete(key);
@@ -104,12 +119,12 @@ export function acknowledgeOutcomeOnce(backendSessionId: string, key: string | n
   }
   if (!keys) {
     keys = new Map();
-    sessions.set(backendSessionId, keys);
+    sessions.set(owner, keys);
   }
   const round: AckRound = { state: "inflight" };
   keys.set(key, round);
   if (keys.size > KEYS_PER_SESSION) keys.delete(keys.keys().next().value as string);
-  send(backendSessionId, key, round, episodeId, 1);
+  send(backendSessionId, pairedSessionRef ?? null, key, round, episodeId, 1);
 }
 
 export function resetAgentOutcomeAcksForTest(): void {

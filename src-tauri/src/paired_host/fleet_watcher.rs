@@ -9,8 +9,9 @@
 //!   applied to the row in place; the session is read only when it is new to the watcher or its
 //!   prompt id changed, one read per session at a time;
 //! - an owner `panel.session` frame carries the whole session and replaces the row;
-//! - `sessionExited`, and a session that drops out between two complete inventory boundaries,
-//!   removes the row;
+//! - `panel.sessionRemoved` (the host removed the session, a local close included),
+//!   `sessionExited`, and a session that drops out between two complete inventory boundaries,
+//!   remove the row;
 //! - `panel.resync` reads the whole list again.
 //!
 //! Session refs on the host's socket name the host's own id (`local` unless it set
@@ -18,6 +19,11 @@
 //! any other host is dropped. A host that does not advertise
 //! [`PANEL_SESSION_EVENTS_CAPABILITY`](crate::remote::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY) is polled with `list` every
 //! [`FALLBACK_POLL_INTERVAL`] instead.
+//!
+//! The socket is pinged every [`PING_INTERVAL`] and the host answers each ping, so a socket
+//! nothing was heard from for [`LIVENESS_LIMIT`] (three missed heartbeats) marks the host's rows
+//! `stale` without waiting for the relay to notice the host is gone; the next frame or pong makes
+//! them fresh again.
 //!
 //! An unreachable or offline host keeps its last rows, marked `stale`. A socket the relay cuts
 //! after it delivered its boundary (the hourly session limit) reconnects after a short jitter and
@@ -71,10 +77,18 @@ pub const ATTACH_TIMEOUT: Duration = Duration::from_secs(45);
 /// A socket silent for this long is dropped and reconnected. The relay cuts every session at
 /// 3600 s, so a healthy relayed socket never reaches it.
 pub const SOCKET_IDLE_LIMIT: Duration = Duration::from_secs(3660);
-/// How often an idle event socket is pinged.
-pub const PING_INTERVAL: Duration = Duration::from_secs(30);
+/// How often an event socket nothing was heard from is pinged. The host answers every ping, so
+/// its pongs are the socket's end-to-end heartbeat.
+pub const PING_INTERVAL: Duration = Duration::from_secs(5);
+/// An event socket nothing (frame or pong) was heard from for this long (three heartbeats
+/// missed) marks its host's rows stale; they turn fresh with the next thing heard.
+pub const LIVENESS_LIMIT: Duration = Duration::from_secs(15);
 /// An event socket nothing (frame or pong) was heard from for this long is dropped.
 pub const SILENCE_LIMIT: Duration = Duration::from_secs(45);
+/// The frame the socket reader yields when nothing was heard for [`LIVENESS_LIMIT`].
+pub(crate) const SILENT_FRAME: &str = r#"{"type":"socket.silent"}"#;
+/// The frame the socket reader yields when a pong ends a silence; a text frame ends it too.
+pub(crate) const HEARD_FRAME: &str = r#"{"type":"socket.heard"}"#;
 /// How often the paired-host inventory (a local file) is re-read for hosts and their state.
 pub const HOST_REFRESH: Duration = Duration::from_secs(5);
 /// Least time between two writes of the persisted rows.
@@ -230,20 +244,14 @@ impl PairedFleetWatcher {
             .lock()
             .iter()
             .map(|(host_id, stale)| {
-                let host = PairedHost {
-                    host_id: host_id.clone(),
-                    stale: *stale,
-                    sessions: Vec::new(),
-                };
+                let host = PairedHost { host_id: host_id.clone(), stale: *stale, sessions: Vec::new() };
                 (host_id.clone(), host)
             })
             .collect();
         for (host_id, sessions) in rows {
-            let host = hosts.entry(host_id.clone()).or_insert_with(|| PairedHost {
-                host_id,
-                stale: true,
-                sessions: Vec::new(),
-            });
+            let host = hosts
+                .entry(host_id.clone())
+                .or_insert_with(|| PairedHost { host_id, stale: true, sessions: Vec::new() });
             host.stale |= sessions.values().any(|session| session.stale);
             host.sessions = sessions.into_values().collect();
         }
@@ -311,10 +319,7 @@ impl PairedFleetWatcher {
     }
 
     fn has_row(&self, host_id: &str, id: &str) -> bool {
-        self.rows
-            .lock()
-            .get(host_id)
-            .is_some_and(|sessions| sessions.contains_key(id))
+        self.rows.lock().get(host_id).is_some_and(|sessions| sessions.contains_key(id))
     }
 
     /// Changes one row in place; answers the row as it was, `None` when there is none.
@@ -359,12 +364,7 @@ impl PairedFleetWatcher {
             .rows
             .lock()
             .get(host_id)
-            .map(|rows| {
-                rows.keys()
-                    .filter(|id| !keep.contains(*id))
-                    .cloned()
-                    .collect()
-            })
+            .map(|rows| rows.keys().filter(|id| !keep.contains(*id)).cloned().collect())
             .unwrap_or_default();
         for id in gone {
             self.remove(host_id, &id);
@@ -380,9 +380,7 @@ impl PairedFleetWatcher {
         }
         let changed: Vec<FleetChange> = {
             let mut rows = self.rows.lock();
-            let Some(sessions) = rows.get_mut(host_id) else {
-                return;
-            };
+            let Some(sessions) = rows.get_mut(host_id) else { return };
             sessions
                 .values_mut()
                 .filter(|session| !session.stale)
@@ -400,6 +398,24 @@ impl PairedFleetWatcher {
         if let Some(stale) = self.followed.lock().get_mut(host_id) {
             *stale = false;
         }
+    }
+
+    /// The host was heard again on a socket that missed nothing meanwhile: its rows are current.
+    fn set_fresh(&self, host_id: &str) {
+        self.reached(host_id);
+        let changed: Vec<FleetChange> = {
+            let mut rows = self.rows.lock();
+            let Some(sessions) = rows.get_mut(host_id) else { return };
+            sessions
+                .values_mut()
+                .filter(|session| session.stale)
+                .map(|session| {
+                    session.stale = false;
+                    FleetChange::Upserted(session.clone())
+                })
+                .collect()
+        };
+        self.emit(changed);
     }
 
     fn drop_host(&self, host_id: &str) {
@@ -432,11 +448,8 @@ impl PairedFleetWatcher {
             HashMap::new();
         while alive() {
             if let Ok(Some(hosts)) = tokio::time::timeout(HOST_REFRESH, transport.hosts()).await {
-                let current: HashSet<String> =
-                    hosts.iter().map(|host| host.host_id.clone()).collect();
-                self.followed
-                    .lock()
-                    .retain(|host_id, _| current.contains(host_id));
+                let current: HashSet<String> = hosts.iter().map(|host| host.host_id.clone()).collect();
+                self.followed.lock().retain(|host_id, _| current.contains(host_id));
                 watched.retain(|host_id, (_, task)| {
                     let keep = current.contains(host_id);
                     if !keep {
@@ -514,9 +527,7 @@ impl PairedFleetWatcher {
                     .rows
                     .lock()
                     .iter()
-                    .map(|(host_id, sessions)| {
-                        (host_id.clone(), sessions.values().cloned().collect())
-                    })
+                    .map(|(host_id, sessions)| (host_id.clone(), sessions.values().cloned().collect()))
                     .collect(),
             };
             let target = path.clone();
@@ -552,9 +563,7 @@ fn same_row(old: &FleetSession, new: &FleetSession) -> bool {
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
-        })
+        .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
 }
 
 async fn sleep_until_some(deadline: Option<Instant>) {
@@ -641,11 +650,7 @@ fn apply_slim(row: &mut FleetSession, frame: &Value, now_ms: i64) {
             _ => AttentionActivity::Unknown,
         };
         if let Some(read) = read {
-            axes.read = if read {
-                AttentionRead::Read
-            } else {
-                AttentionRead::Unread
-            };
+            axes.read = if read { AttentionRead::Read } else { AttentionRead::Unread };
         }
         if frame.get("completedAtMs").is_some() {
             axes.completion = if row.completed_at_ms.is_some() {
@@ -655,10 +660,7 @@ fn apply_slim(row: &mut FleetSession, frame: &Value, now_ms: i64) {
             };
         }
         if row.pending_prompt.is_none()
-            && matches!(
-                axes.demand,
-                AttentionDemand::Question | AttentionDemand::Approval
-            )
+            && matches!(axes.demand, AttentionDemand::Question | AttentionDemand::Approval)
         {
             axes.demand = AttentionDemand::None;
         }
@@ -717,6 +719,8 @@ struct HostTask {
     /// When contact with the host was lost; rows go stale [`CUT_GRACE`] later.
     lost_at: Option<Instant>,
     stale: bool,
+    /// The open socket said nothing was heard for [`LIVENESS_LIMIT`].
+    silent: bool,
     reads: JoinSet<ReadDone>,
     inflight: HashMap<String, InFlight>,
 }
@@ -734,6 +738,7 @@ impl HostTask {
             backoff: BACKOFF_MIN,
             lost_at: None,
             stale: false,
+            silent: false,
             reads: JoinSet::new(),
             inflight: HashMap::new(),
         }
@@ -853,10 +858,7 @@ impl HostTask {
         let host = self.host();
         let transport = Arc::clone(&self.transport);
         let listed = self
-            .guarded(tokio::time::timeout(
-                AGENT_CALL_TIMEOUT,
-                transport.list(&host.host_id),
-            ))
+            .guarded(tokio::time::timeout(AGENT_CALL_TIMEOUT, transport.list(&host.host_id)))
             .await;
         let value = match listed {
             Ok(Ok(value)) => value,
@@ -873,8 +875,7 @@ impl HostTask {
             tracing::debug!(host_id = %host.host_id, "paired host session list has no sessions array");
             return false;
         };
-        self.watcher
-            .replace_host(&host.host_id, rows_of(&host, sessions.clone()));
+        self.watcher.replace_host(&host.host_id, rows_of(&host, sessions.clone()));
         self.watcher.reached(&host.host_id);
         self.lost_at = None;
         self.stale = false;
@@ -886,10 +887,7 @@ impl HostTask {
         let host_id = self.host().host_id;
         let transport = Arc::clone(&self.transport);
         let attached = self
-            .guarded(tokio::time::timeout(
-                ATTACH_TIMEOUT,
-                transport.attach(&host_id),
-            ))
+            .guarded(tokio::time::timeout(ATTACH_TIMEOUT, transport.attach(&host_id)))
             .await;
         let events = match attached {
             Ok(Ok(events)) => events,
@@ -910,11 +908,9 @@ impl HostTask {
                 return Next::Wait(self.next_backoff());
             }
         };
-        let HostEvents {
-            own_host_id,
-            mut frames,
-        } = events;
+        let HostEvents { own_host_id, mut frames } = events;
         let own_host_id = own_host_id.as_deref();
+        self.silent = false;
         // Seeded at the socket's first inventory boundary: from there on, every change reaches
         // this socket, and a close counts as a cut rather than a refusal.
         let mut established = false;
@@ -959,12 +955,26 @@ impl HostTask {
         established: &mut bool,
         boundary: &mut Option<HashSet<String>>,
     ) -> bool {
+        if text == SILENT_FRAME {
+            self.silent = true;
+            if !self.stale {
+                self.go_stale();
+            }
+            return true;
+        }
+        if self.silent {
+            self.silent = false;
+            // A socket delivers in order, so one that went quiet and speaks again lost nothing.
+            // Before its seed the rows wait for the seed instead.
+            if *established && self.stale {
+                self.watcher.set_fresh(&self.host.borrow().host_id);
+                self.stale = false;
+            }
+        }
         if text.len() > MAX_FRAME_BYTES {
             return true;
         }
-        let Ok(frame) = serde_json::from_str::<Value>(text) else {
-            return true;
-        };
+        let Ok(frame) = serde_json::from_str::<Value>(text) else { return true };
         match frame.get("type").and_then(Value::as_str) {
             Some("inventoryInvalidated") if frame.get("reason").is_some() => {
                 if !*established {
@@ -990,12 +1000,20 @@ impl HostTask {
                 }
                 true
             }
-            Some("panel.session") => {
-                // Bound outside the macro: its expansion imports tracing's own `Value`.
-                let session_ref = frame
+            Some("panel.sessionRemoved") => {
+                if let Some(reference) = frame
                     .get("sessionRef")
                     .and_then(Value::as_str)
-                    .unwrap_or("");
+                    .and_then(|raw| SessionRef::parse(raw).ok())
+                    .filter(|reference| names_this_host(reference.host_id(), own_host_id))
+                {
+                    self.forget(reference.backend_session_id());
+                }
+                true
+            }
+            Some("panel.session") => {
+                // Bound outside the macro: its expansion imports tracing's own `Value`.
+                let session_ref = frame.get("sessionRef").and_then(Value::as_str).unwrap_or("");
                 let sequence = frame.get("sequence").and_then(Value::as_u64);
                 let state = frame.get("state").and_then(Value::as_str).unwrap_or("");
                 tracing::info!(
@@ -1044,15 +1062,9 @@ impl HostTask {
             self.watcher.put(remap(session, &host));
             return;
         }
-        let prompt = frame
-            .get("promptId")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let prompt = frame.get("promptId").and_then(Value::as_str).map(str::to_owned);
         let now = now_ms();
-        match self
-            .watcher
-            .update(&host.host_id, &id, |row| apply_slim(row, frame, now))
-        {
+        match self.watcher.update(&host.host_id, &id, |row| apply_slim(row, frame, now)) {
             Some(before) => {
                 let before = before.pending_prompt.map(|pending| pending.prompt_id);
                 // A read in flight answers with the state it saw; a frame after it needs another.
@@ -1101,9 +1113,7 @@ impl HostTask {
                 return;
             }
         };
-        let Some(flight) = self.inflight.remove(&id) else {
-            return;
-        };
+        let Some(flight) = self.inflight.remove(&id) else { return };
         if flight.cancelled {
             return;
         }
@@ -1201,8 +1211,7 @@ impl FleetTransport for DaemonTransport {
     }
 
     async fn list(&self, host_id: &str) -> Result<Value, String> {
-        self.agent(host_id, crate::agent_control::AgentControlOp::List)
-            .await
+        self.agent(host_id, crate::agent_control::AgentControlOp::List).await
     }
 
     async fn read(&self, host_id: &str, session_id: &str) -> Result<Value, String> {
@@ -1250,15 +1259,27 @@ fn attach_error(code: String, relay_origin: &str) -> AttachError {
 /// The text frames of a machine event socket. The lease rides along, so a forget or re-pair of
 /// the host ends the stream.
 fn text_frames(events: super::client::PairedMachineEvents) -> FrameStream {
-    let super::client::PairedMachineEvents { socket, lease, .. } = events;
+    let super::client::PairedMachineEvents { socket, lease, heartbeat, .. } = events;
     let cancelled = lease.cancellation();
-    live_text_frames(socket, lease, cancelled)
+    live_text_frames(socket, lease, cancelled, heartbeat)
 }
 
-/// Reads text frames off `socket`, pinging it every [`PING_INTERVAL`]. A socket nothing has
-/// been heard from for [`SILENCE_LIMIT`] (a half-open route) ends the stream, so the watcher
-/// reconnects and its rows go stale after [`CUT_GRACE`] if the host stays unreachable.
-fn live_text_frames<S, K>(socket: S, keep: K, cancelled: watch::Receiver<bool>) -> FrameStream
+/// Reads text frames off `socket`, pinging it every [`PING_INTERVAL`] while nothing is heard.
+/// After [`LIVENESS_LIMIT`] of silence it yields [`SILENT_FRAME`] once, so the watcher marks the
+/// host's rows stale while the socket waits, and [`HEARD_FRAME`] when a pong ends the silence (a
+/// text frame ends it too). A socket nothing has been heard from for [`SILENCE_LIMIT`] (a
+/// half-open route) ends the stream, so the watcher reconnects.
+///
+/// With `heartbeat` (the host advertises
+/// [`MACHINE_EVENTS_HEARTBEAT_CAPABILITY`](crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY))
+/// the pings are text frames the host answers itself, and only text frames count as heard: a
+/// relay answers WebSocket pings on its own, so its pongs prove nothing about the host.
+fn live_text_frames<S, K>(
+    socket: S,
+    keep: K,
+    cancelled: watch::Receiver<bool>,
+    heartbeat: bool,
+) -> FrameStream
 where
     S: Stream<Item = Result<tungstenite::Message, tungstenite::Error>>
         + futures_util::Sink<tungstenite::Message>
@@ -1267,49 +1288,73 @@ where
         + 'static,
     K: Send + 'static,
 {
+    use crate::remote::machine_protocol::{MACHINE_EVENTS_HEARTBEAT_PING, MACHINE_EVENTS_HEARTBEAT_PONG};
     use futures_util::SinkExt;
     use tungstenite::Message;
-    let heard = Instant::now();
-    Box::pin(futures_util::stream::unfold(
-        (socket, keep, cancelled, heard),
-        |(mut socket, keep, mut cancelled, mut heard)| async move {
-            loop {
-                let ping_at = heard + PING_INTERVAL;
-                let woke = tokio::select! { biased;
-                    _ = cancelled.wait_for(|cancelled| *cancelled) => None,
-                    message = socket.next() => Some(Some(message)),
-                    () = tokio::time::sleep_until(ping_at.max(Instant::now())) => Some(None),
-                };
-                let message = match woke {
-                    None => return None,
-                    Some(Some(message)) => message,
-                    Some(None) => {
-                        if heard.elapsed() >= SILENCE_LIMIT {
-                            return None;
-                        }
-                        let ping = socket.send(Message::Ping(Vec::new().into()));
-                        if !matches!(tokio::time::timeout(PING_INTERVAL, ping).await, Ok(Ok(()))) {
-                            return None;
-                        }
-                        // Next wake: the silence deadline, unless a frame arrives first.
-                        tokio::select! { biased;
-                            _ = cancelled.wait_for(|cancelled| *cancelled) => return None,
-                            message = socket.next() => message,
-                            () = tokio::time::sleep_until(heard + SILENCE_LIMIT) => return None,
-                        }
-                    }
-                };
-                heard = Instant::now();
-                match message {
-                    Some(Ok(Message::Text(text))) => {
-                        return Some((text.to_string(), (socket, keep, cancelled, heard)));
-                    }
-                    Some(Ok(Message::Close(_)) | Err(_)) | None => return None,
-                    Some(Ok(_)) => {}
-                }
+    struct Reader<S, K> {
+        socket: S,
+        /// Held for as long as the stream lives.
+        _keep: K,
+        cancelled: watch::Receiver<bool>,
+        heard: Instant,
+        pinged: Instant,
+        silent: bool,
+    }
+    let now = Instant::now();
+    let reader = Reader { socket, _keep: keep, cancelled, heard: now, pinged: now, silent: false };
+    Box::pin(futures_util::stream::unfold(reader, move |mut reader| async move {
+        loop {
+            let quiet = reader.heard.elapsed();
+            if quiet >= SILENCE_LIMIT {
+                return None;
             }
-        },
-    ))
+            if !reader.silent && quiet >= LIVENESS_LIMIT {
+                reader.silent = true;
+                return Some((SILENT_FRAME.to_owned(), reader));
+            }
+            let ping_at = reader.heard.max(reader.pinged) + PING_INTERVAL;
+            let limit = if reader.silent { SILENCE_LIMIT } else { LIVENESS_LIMIT };
+            let wake = ping_at.min(reader.heard + limit);
+            let woke = tokio::select! { biased;
+                _ = reader.cancelled.wait_for(|cancelled| *cancelled) => return None,
+                message = reader.socket.next() => Some(message),
+                () = tokio::time::sleep_until(wake) => None,
+            };
+            let Some(message) = woke else {
+                if Instant::now() >= ping_at {
+                    let ping = reader.socket.send(if heartbeat {
+                        Message::Text(MACHINE_EVENTS_HEARTBEAT_PING.into())
+                    } else {
+                        Message::Ping(Vec::new().into())
+                    });
+                    if !matches!(tokio::time::timeout(PING_INTERVAL, ping).await, Ok(Ok(()))) {
+                        return None;
+                    }
+                    reader.pinged = Instant::now();
+                }
+                continue;
+            };
+            let text = match message {
+                Some(Ok(Message::Text(text))) => Some(text),
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return None,
+                // A relay pongs by itself: with the heartbeat, only the host's text is heard.
+                Some(Ok(_)) if heartbeat => continue,
+                Some(Ok(_)) => None,
+            };
+            reader.heard = Instant::now();
+            match text {
+                Some(text) if !(heartbeat && text.as_str() == MACHINE_EVENTS_HEARTBEAT_PONG) => {
+                    reader.silent = false;
+                    return Some((text.to_string(), reader));
+                }
+                _ if reader.silent => {
+                    reader.silent = false;
+                    return Some((HEARD_FRAME.to_owned(), reader));
+                }
+                _ => {}
+            }
+        }
+    }))
 }
 
 #[cfg(test)]

@@ -28,6 +28,9 @@ import { UndoSendToast } from "../common/UndoSendToast";
 import { queueUndoableSend, undoQueuedSend } from "../../undo_send";
 import { mailErrorMessage } from "../../mail_errors";
 import { useTranslation } from "react-i18next";
+import { fetchReplyThreading } from "../../hooks/useQuickReply";
+import { AddressPopover } from "../email/AddressPopover";
+import { parseAddressList } from "../../utils/addresses";
 
 /** A quick reply held as a backend ScheduleSend row during the undo window. */
 interface PendingQuickReply {
@@ -66,9 +69,10 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
     autoResizeTextarea();
   }, [quickReplyText, autoResizeTextarea]);
 
-  const fetchEmail = useCallback(async () => {
+  /** A background refresh (another window changed this email) keeps the shown message instead of flashing the skeleton. */
+  const fetchEmail = useCallback(async (background = false) => {
     try {
-      setLoading(true);
+      if (!background) setLoading(true);
       setError(null);
       const detail = await api.getEmail(emailId);
       setEmailDetail(detail);
@@ -80,11 +84,15 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
         void emitMailUpdated(emailId, "markRead");
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("reader.loadFailed"));
+      if (background) {
+        toast("error", mailErrorMessage(err, t("reader.loadFailed")));
+      } else {
+        setError(mailErrorMessage(err, t("reader.loadFailed")));
+      }
     } finally {
       setLoading(false);
     }
-  }, [emailId]);
+  }, [emailId, t, toast]);
 
   useEffect(() => {
     void fetchEmail();
@@ -92,7 +100,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
 
   useMailUpdatedListener((payload) => {
     if (payload.emailId === emailId) {
-      void fetchEmail();
+      void fetchEmail(true);
     }
   });
 
@@ -187,18 +195,22 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
   const handleQuickReply = async () => {
     if (!quickReplyText.trim() || !emailDetail) return;
     const { email } = emailDetail;
-    const request: ComposeEmailRequest = {
-      account_id: email.account_id,
-      to: [email.from_address],
-      subject: email.subject.startsWith("Re:") ? email.subject : `Re: ${email.subject}`,
-      body_text: quickReplyText,
-    };
+    // The undo window starts at the click, not after the threading lookup below.
+    const sentAtMs = Date.now();
     try {
       setQuickReplySending(true);
+      const request: ComposeEmailRequest = {
+        account_id: email.account_id,
+        to: [email.from_address],
+        subject: email.subject.startsWith("Re:") ? email.subject : `Re: ${email.subject}`,
+        body_text: quickReplyText,
+        // Without these headers the recipient's client shows the reply as a new conversation.
+        ...(await fetchReplyThreading(email)),
+      };
       if (undoSendDelay && undoSendDelay > 0) {
         // The backend scheduler owns the delayed send (contract C5): closing the reader during
         // the undo window still delivers it, and Undo cancels the scheduled row.
-        const id = await queueUndoableSend(api, request, undoSendDelay);
+        const id = await queueUndoableSend(api, request, undoSendDelay, sentAtMs);
         setPendingSend({ id, accountId: email.account_id, text: quickReplyText });
         setQuickReplyText("");
         return;
@@ -252,12 +264,47 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
     return (
       <div className="flex h-screen flex-col items-center justify-center bg-background text-foreground">
         <div className="absolute inset-x-0 top-0 h-8" data-tauri-drag-region />
-        <p className="text-sm text-destructive">{error ?? t("reader.notFound")}</p>
+        <p role="alert" className="max-w-sm px-6 text-center text-sm text-destructive">{error ?? t("reader.notFound")}</p>
+        <div className="mt-4 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void fetchEmail()}
+            className="mail-pressable flex h-9 items-center rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {t("common.retry")}
+          </button>
+          <button
+            type="button"
+            onClick={closeSelf}
+            className="mail-pressable flex h-9 items-center rounded-lg px-4 text-sm text-foreground hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {t("common.close")}
+          </button>
+        </div>
       </div>
     );
   }
 
   const { email } = emailDetail;
+
+  const composeTo = (to: string) => {
+    void openCompose({ to, accountId: email.account_id });
+  };
+
+  const renderRecipients = (addresses: string[], kind: "to" | "cc") =>
+    addresses.map((addr, idx) => (
+      <span key={`${kind}-${addr}`} className="inline-flex min-w-0 items-center">
+        <AddressPopover address={addr} accountId={email.account_id} onCompose={composeTo}>
+          <button
+            type="button"
+            className="min-w-0 break-all rounded-md -mx-1 px-1 text-left transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {addr}
+          </button>
+        </AddressPopover>
+        {idx < addresses.length - 1 ? <span>,</span> : null}
+      </span>
+    ));
 
   return (
     <div className="flex h-screen flex-col bg-background text-foreground">
@@ -274,7 +321,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
           <div className="min-w-0 flex-1">
             <div className="flex items-start gap-3">
               <div className="min-w-0 flex-1">
-                <h2 className="truncate text-lg font-semibold text-foreground">
+                <h2 className="break-words text-lg font-semibold leading-snug text-foreground [text-wrap:balance]">
                   {email.subject}
                 </h2>
                 <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -288,9 +335,16 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
                     {formatRelativeDate(email.date)}
                   </span>
                 </div>
-                <p className="mt-2 text-sm text-muted-foreground">
-                  To: {email.to_addresses}
-                  {email.cc_addresses ? ` · Cc: ${email.cc_addresses}` : ""}
+                <p className="mt-2 flex flex-wrap items-center gap-x-1 gap-y-1 text-sm text-muted-foreground">
+                  <span>{t("email.toLabel")}</span>
+                  {renderRecipients(parseAddressList(email.to_addresses), "to")}
+                  {parseAddressList(email.cc_addresses).length > 0 && (
+                    <>
+                      <span>·</span>
+                      <span>{t("email.ccLabel")}</span>
+                      {renderRecipients(parseAddressList(email.cc_addresses), "cc")}
+                    </>
+                  )}
                 </p>
               </div>
               <button
@@ -322,6 +376,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
             value={quickReplyText}
             onChange={(e) => setQuickReplyText(e.target.value)}
             placeholder={t("reader.quickReplyPlaceholder")}
+            aria-label={t("a11y.quickReply")}
             rows={2}
             className="flex-1 resize-none rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
             onKeyDown={(e) => {

@@ -5,8 +5,11 @@ import type { EmailDetail, EmailSummary } from "../../types";
 import * as api from "../../api";
 import { useTranslation } from "react-i18next";
 import { Avatar } from "../ui/Avatar";
-import { useToast } from "../ui/Toast";
+import { Skeleton } from "../ui/Skeleton";
 import { mailIntlLocale } from "../ui/utils";
+import { mailErrorMessage } from "../../mail_errors";
+import { cn } from "../../lib/utils";
+import { useIsMobile } from "../../utils/platform";
 import { EmailBodyView } from "./EmailBodyView";
 
 interface ConversationThreadProps {
@@ -56,8 +59,8 @@ export function ConversationThread({
   onForward,
   onToggleStar,
 }: ConversationThreadProps) {
-  const { toast } = useToast();
   const { t } = useTranslation();
+  const isMobile = useIsMobile();
 
   const ordered = useMemo(
     () =>
@@ -81,6 +84,9 @@ export function ConversationThread({
   }, [ordered, selectedEmailId, latestId]);
 
   const [details, setDetails] = useState<Record<string, EmailDetail>>({});
+  // A message whose detail failed to load shows the reason and a retry in place, instead of
+  // a loading line that never ends.
+  const [loadErrors, setLoadErrors] = useState<Record<string, string>>({});
   const inFlight = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -98,23 +104,35 @@ export function ConversationThread({
 
   useEffect(() => {
     for (const id of expanded) {
-      if (details[id] || inFlight.current.has(id)) continue;
+      if (details[id] || loadErrors[id] || inFlight.current.has(id)) continue;
       inFlight.current.add(id);
       api
         .getEmail(id)
         .then((detail) => {
           if (mountedRef.current) setDetails((prev) => ({ ...prev, [id]: detail }));
         })
-        .catch((err) => {
+        .catch((err: unknown) => {
           if (mountedRef.current) {
-            toast("error", err instanceof Error ? err.message : t("email.thread.loadFailed"));
+            setLoadErrors((prev) => ({ ...prev, [id]: mailErrorMessage(err, t("email.thread.loadFailed")) }));
           }
         })
         .finally(() => {
           inFlight.current.delete(id);
         });
     }
-  }, [expanded, details, toast, t]);
+  }, [expanded, details, loadErrors, t]);
+
+  const retryLoad = (id: string) =>
+    setLoadErrors((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+
+  const actionClassName = cn(
+    "mail-pressable inline-flex items-center gap-1.5 rounded-md text-xs font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+    isMobile ? "h-11 min-w-11 px-3" : "h-7 px-2.5 pointer-coarse:h-11 pointer-coarse:min-w-11",
+  );
 
   const toggle = (id: string) =>
     setExpanded((prev) => {
@@ -201,9 +219,9 @@ export function ConversationThread({
                           <button
                             type="button"
                             onClick={() => onReply(m.id)}
-                            className="mail-pressable inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground"
+                            className={actionClassName}
                           >
-                            <Reply size={13} />
+                            <Reply size={isMobile ? 16 : 13} />
                             <span>{t("email.reply")}</span>
                           </button>
                         )}
@@ -211,9 +229,9 @@ export function ConversationThread({
                           <button
                             type="button"
                             onClick={() => onForward(m.id)}
-                            className="mail-pressable inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground"
+                            className={actionClassName}
                           >
-                            <Forward size={13} />
+                            <Forward size={isMobile ? 16 : 13} />
                             <span>{t("email.actions.forward")}</span>
                           </button>
                         )}
@@ -222,10 +240,11 @@ export function ConversationThread({
                             type="button"
                             onClick={() => onToggleStar(m.id)}
                             aria-label={m.is_starred ? t("email.row.unstar") : t("email.row.star")}
-                            className="mail-pressable ml-auto inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground"
+                            title={m.is_starred ? t("email.row.unstar") : t("email.row.star")}
+                            className={cn(actionClassName, "ml-auto justify-center")}
                           >
                             <Star
-                              size={13}
+                              size={isMobile ? 16 : 13}
                               className={m.is_starred ? "fill-amber-400 text-amber-400" : undefined}
                             />
                           </button>
@@ -233,8 +252,23 @@ export function ConversationThread({
                       </div>
                     )}
                   </>
+                ) : loadErrors[m.id] ? (
+                  <div role="alert" className="flex flex-wrap items-center gap-3 px-6 py-6 text-sm">
+                    <span className="min-w-0 flex-1 text-destructive">{loadErrors[m.id]}</span>
+                    <button
+                      type="button"
+                      onClick={() => retryLoad(m.id)}
+                      className={cn(actionClassName, "border border-border text-foreground")}
+                    >
+                      {t("common.retry")}
+                    </button>
+                  </div>
                 ) : (
-                  <div className="px-6 py-8 text-sm text-muted-foreground">{t("email.thread.loadingMessage")}</div>
+                  <div role="status" aria-label={t("email.thread.loadingMessage")} className="space-y-3 px-6 py-6">
+                    <Skeleton className="h-4 w-full" />
+                    <Skeleton className="h-4 w-5/6" />
+                    <Skeleton className="h-4 w-2/3" />
+                  </div>
                 )}
               </div>
             )}

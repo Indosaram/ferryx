@@ -240,10 +240,6 @@ const StructuredChatPane = lazy(() =>
   import("./chat/structured/StructuredChatPane").then((m) => ({ default: m.StructuredChatPane }))
 );
 
-const RemoteMailSurface = lazy(() =>
-  import("./RemoteMailSurface").then((m) => ({ default: m.RemoteMailSurface }))
-);
-
 const REMOTE_STRUCTURED_PROVIDERS = new Set([
   "codex",
   "claude",
@@ -347,6 +343,7 @@ import { userFacingError } from "./userFacingError";
 import { remoteVoicePort, type VoiceFetch } from "../lib/voiceCallPort";
 import { useVoiceConversation } from "../lib/useVoiceConversation";
 import { createRemoteMailTransport } from "./remoteMailTransport";
+import { MailUnreadBadge, RemoteMailSurface, remoteMailLabels } from "./RemoteMailSurface";
 import { getMailTransport, setMailTransport, type MailUnreadSummary } from "../mail/shellTransport";
 
 const REMOTE_MAIL_CAPABILITY = "mailV1";
@@ -7408,27 +7405,32 @@ export const RemoteHostConnection: React.FC<{
      has no route to name; a browser page through the relay is locked there. */
   const routeViaRelay = Boolean(activeTunnelConnection) || Boolean(activeHost?.relayOrigin) || pageIsRelay;
   const mailRequiresE2E = routeViaRelay || transportBaseUrl.includes("/host/");
-  const canOpenMail =
+  /* Mail is offered whenever the host advertises it. A dropped secure channel is transient: an open
+     Mail stays mounted and says it is reconnecting, and entry points stay visible but disabled. */
+  const mailSupported =
     Boolean(token && transportBaseUrl) &&
-    chatGateway?.capabilities.includes(REMOTE_MAIL_CAPABILITY) === true &&
-    (!mailRequiresE2E || e2eChannelUp);
+    chatGateway?.capabilities.includes(REMOTE_MAIL_CAPABILITY) === true;
+  const mailReconnecting = mailSupported && mailRequiresE2E && !e2eChannelUp;
+  const canOpenMail = mailSupported && !mailReconnecting;
+  const mailLabels = remoteMailLabels();
   const [mailUnreadCount, setMailUnreadCount] = useState(0);
+  const [remoteMailTransport, setRemoteMailTransport] = useState<ReturnType<typeof createRemoteMailTransport> | null>(null);
 
   useEffect(() => {
-    if (!canOpenMail && viewMode === "mail") {
+    if (!mailSupported && viewMode === "mail") {
       setViewMode("chat");
     }
-  }, [canOpenMail, setViewMode, viewMode]);
+  }, [mailSupported, setViewMode, viewMode]);
 
   useEffect(() => {
-    if (!canOpenMail && phoneHome && phoneNav.destination === "mail") {
+    if (!mailSupported && phoneHome && phoneNav.destination === "mail") {
       phoneNav.selectTab("supervisor");
     }
-  }, [canOpenMail, phoneHome, phoneNav.destination, phoneNav.selectTab]);
+  }, [mailSupported, phoneHome, phoneNav.destination, phoneNav.selectTab]);
 
   useEffect(() => {
-    if (!canOpenMail || !token || !transportBaseUrl) {
-      setMailUnreadCount(0);
+    if (!mailSupported || !token || !transportBaseUrl) {
+      setRemoteMailTransport(null);
       return;
     }
     const previousTransport = getMailTransport();
@@ -7438,6 +7440,21 @@ export const RemoteHostConnection: React.FC<{
       requireE2E: mailRequiresE2E,
     });
     setMailTransport(mailTransport);
+    setRemoteMailTransport(mailTransport);
+    return () => {
+      setRemoteMailTransport(null);
+      setMailTransport(previousTransport);
+    };
+  }, [mailSupported, mailRequiresE2E, token, transportBaseUrl]);
+
+  useEffect(() => {
+    if (!remoteMailTransport) {
+      setMailUnreadCount(0);
+      return;
+    }
+    // While reconnecting keep the last known count; the channel coming back refreshes it.
+    if (!canOpenMail) return;
+    const mailTransport = remoteMailTransport;
     let disposed = false;
 
     const refreshUnread = async () => {
@@ -7475,9 +7492,9 @@ export const RemoteHostConnection: React.FC<{
     return () => {
       disposed = true;
       unsubscribe();
-      setMailTransport(previousTransport);
     };
-  }, [canOpenMail, mailRequiresE2E, token, transportBaseUrl]);
+  }, [canOpenMail, remoteMailTransport]);
+
   if ((!token && !accountSessionToken) || magicLinkActive) {
     return (
       <AccountLoginPage
@@ -8067,16 +8084,16 @@ export const RemoteHostConnection: React.FC<{
           worktrees={phoneWorktrees}
           fleet={<PhoneFleetView hosts={fleetHosts} call={fleetInvoke} accounts={fleetAccounts} toggleAccountOnHost={fleetAccountToggle} />}
           mail={
-            canOpenMail
-              ? renderLazy(
-                  <RemoteMailSurface
-                    host="remote-phone"
-                    visible={phoneNav.destination === "mail"}
-                  />,
-                )
-              : undefined
+            mailSupported ? (
+              <RemoteMailSurface
+                host="remote-phone"
+                visible={phoneNav.destination === "mail"}
+                reconnecting={mailReconnecting}
+              />
+            ) : undefined
           }
           mailUnreadCount={mailUnreadCount}
+          mailReconnecting={mailReconnecting}
           onRefresh={() =>
             // The Worktrees list reads account discovery, so a pull re-probes each computer.
             Promise.allSettled(accountDiscovery.machines.map((machine) => accountDiscovery.retryMachine(machine.machineId)))
@@ -8189,27 +8206,22 @@ export const RemoteHostConnection: React.FC<{
                 Browser
               </button>
             ) : null}
-            {canOpenMail ? (
+            {mailSupported ? (
               <button
                 type="button"
                 data-testid="remote-view-mode-mail"
                 aria-pressed={viewMode === "mail"}
+                disabled={mailReconnecting && viewMode !== "mail"}
+                title={mailReconnecting ? mailLabels.unavailable : undefined}
                 onClick={() => setViewMode("mail")}
-                className={`flex h-5 [@media(pointer:coarse)]:h-11 items-center gap-1 rounded px-1.5 [@media(pointer:coarse)]:px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
+                className={`flex h-5 [@media(pointer:coarse)]:h-11 items-center gap-1 rounded px-1.5 [@media(pointer:coarse)]:px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 ${
                   viewMode === "mail"
                     ? "bg-chat-surface-raised text-chat-foreground"
                     : "text-chat-foreground-secondary hover:text-chat-foreground"
                 }`}
               >
-                <span>Mail</span>
-                {mailUnreadCount > 0 ? (
-                  <span
-                    data-testid="remote-view-mode-mail-badge"
-                    className="rounded-full bg-secondary px-1 text-[10px] font-medium tabular-nums leading-tight text-foreground"
-                  >
-                    {mailUnreadCount > 99 ? "99+" : mailUnreadCount}
-                  </span>
-                ) : null}
+                <span>{mailLabels.tab}</span>
+                <MailUnreadBadge count={mailUnreadCount} testId="remote-view-mode-mail-badge" />
               </button>
             ) : null}
           </div>
@@ -8228,7 +8240,7 @@ export const RemoteHostConnection: React.FC<{
           pickerOpen={selectorOpen}
           onTogglePicker={() => setSelectorOpen((open) => !open)}
           attention={mobileAttention}
-          viewMode={viewMode === "browser" || viewMode === "mail" ? "chat" : viewMode}
+          viewMode={viewMode === "chat" || viewMode === "terminal" ? viewMode : null}
           onViewModeChange={setViewMode}
           sessionCount={terminalTabs.length >= 1 ? terminalTabs.length : undefined}
           switcherOpen={switcherOpen}
@@ -8685,8 +8697,8 @@ export const RemoteHostConnection: React.FC<{
                 </div>
               )}
             </div>
-          ) : viewMode === "mail" && canOpenMail ? renderLazy(
-            <RemoteMailSurface host={desktopSidebar ? "remote-web" : "remote-phone"} visible />
+          ) : viewMode === "mail" && mailSupported ? (
+            <RemoteMailSurface host={desktopSidebar ? "remote-web" : "remote-phone"} visible reconnecting={mailReconnecting} />
           ) : effectiveSessionId && token ? renderLazy(
             <RemoteTerminal
               key={`${effectiveSessionId}:${terminalRetry.generation}`}
@@ -8776,8 +8788,9 @@ export const RemoteHostConnection: React.FC<{
         onNewWorktree={createWorktree}
         onOpenMachines={isAccountMode ? undefined : () => setHostDrawerOpen(true)}
         onOpenBrowser={canOpenBrowser ? () => setViewMode("browser") : undefined}
-        onOpenMail={canOpenMail ? () => setViewMode("mail") : undefined}
+        onOpenMail={mailSupported ? () => setViewMode("mail") : undefined}
         mailUnreadCount={mailUnreadCount}
+        mailReconnecting={mailReconnecting}
         onOpenPhoneAlerts={token && phoneAlertsSupported ? () => setPhoneAlertsOpen(true) : undefined}
         onOpenPreview={token ? () => setPreviewOpen(true) : undefined}
         onGitAction={canRunGitActions ? setGitAction : undefined}

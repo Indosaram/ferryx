@@ -3,6 +3,19 @@ import * as api from "../api";
 import type { Email, EmailDetail, ComposeEmailRequest, SendRequestedOptions } from "../types";
 import { parseStoredRecipients } from "./useComposeRecipients";
 
+/**
+ * The In-Reply-To / References headers of a reply to `email`, so the recipient's client threads
+ * it under the original. Shared by every quick-reply surface (reader pane and pop-out window).
+ */
+export async function fetchReplyThreading(
+  email: Pick<Email, "id" | "message_id">,
+): Promise<Pick<ComposeEmailRequest, "in_reply_to" | "references">> {
+  const context = await api.getReplyContext(email.id);
+  const messageId = context.original_message_id ?? email.message_id;
+  const references = [...new Set([...(context.original_references?.split(/\s+/).filter(Boolean) ?? []), ...(messageId ? [messageId] : [])])].join(" ");
+  return { in_reply_to: messageId || undefined, references: references || undefined };
+}
+
 type ToastFn = (type: "success" | "error", message: string) => void;
 
 interface UseQuickReplyOptions {
@@ -72,23 +85,20 @@ export function useQuickReply({
       }
 
       const isSelf = (address: string) => (address.match(/<([^>]+)>/)?.[1] ?? address).trim().toLowerCase() === accountEmail?.toLowerCase();
-      let context;
+      let threading;
       try {
-        context = await api.getReplyContext(email.id);
+        threading = await fetchReplyThreading(email);
       } catch (error) {
         toast("error", error instanceof Error ? error.message : t("email.quickReplyFailed"));
         return;
       }
-      const messageId = context.original_message_id ?? email.message_id;
-      const references = [...new Set([...(context.original_references?.split(/\s+/).filter(Boolean) ?? []), ...(messageId ? [messageId] : [])])].join(" ");
       const request: ComposeEmailRequest = {
         account_id: email.account_id,
         to: (() => { const filtered = toAddresses.filter(address => !isSelf(address)); return filtered.length > 0 ? filtered : toAddresses; })(),
         cc: ccAddresses.length > 0 ? ccAddresses.filter(address => !isSelf(address)) : undefined,
         subject: email.subject.startsWith("Re:") ? email.subject : `Re: ${email.subject}`,
         body_text: quickReplyText,
-        in_reply_to: messageId || undefined,
-        references: references || undefined,
+        ...threading,
       };
 
       if (onSendRequested) {

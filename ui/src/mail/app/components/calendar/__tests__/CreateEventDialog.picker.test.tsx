@@ -1,4 +1,4 @@
-import { render, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { CreateEventDialog } from "../CreateEventDialog";
 import { TestProviders } from "../../../test/mocks";
@@ -45,6 +45,8 @@ describe("CreateEventDialog - Picker and Conflict", () => {
     await waitFor(() => {
       expect(api.listAccountCalendars).toHaveBeenCalledWith("acc-1");
     });
+    expect(await screen.findByRole("option", { name: "My Writable Cal" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /Subscribed Holiday Cal/ })).toBeNull();
   });
 
   it("renders a conflict warning when overlapping events are detected", async () => {

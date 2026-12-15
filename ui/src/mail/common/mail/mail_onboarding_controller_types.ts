@@ -80,6 +80,7 @@ export type MailOnboardingViewModel = {
   readonly credentialsActions: CredentialsStepActions;
   readonly translationState: TranslationStepState;
   readonly onCancelOAuth: () => void;
+  readonly onRetryOAuth: () => void;
   readonly onDeleteAccount: (account: MailAccount) => Promise<void>;
   readonly onSelectTranslationProvider: (provider: TranslationProviderChoice) => Promise<void>;
   readonly onComplete: () => void;

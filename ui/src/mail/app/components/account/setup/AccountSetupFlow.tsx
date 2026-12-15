@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Check } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { OAuthStep } from './OAuthStep';
 import { CredentialsStep } from './CredentialsStep';
@@ -50,6 +51,8 @@ export function AccountSetupFlow({ onComplete, onAccountCreated }: AccountSetupF
     },
   ];
 
+  const activeIndex = steps.findIndex((stepItem) => stepItem.active);
+
   function handleProviderSelect(provider: ProviderId) {
     setSelectedProvider(provider);
     if (isOAuthProvider(provider)) {
@@ -80,34 +83,37 @@ export function AccountSetupFlow({ onComplete, onAccountCreated }: AccountSetupF
 
   return (
     <div className="flex w-full flex-col rounded-2xl border border-border bg-card/40 p-5 shadow-sm backdrop-blur-sm sm:p-6">
-      <div className="mb-6 flex items-start sm:mb-7">
+      <ol className="mb-6 flex items-start sm:mb-7">
         {steps.map((stepItem, index) => {
           const isActive = stepItem.active;
+          const isDone = activeIndex > index;
 
           return (
-            <div key={stepItem.key} className="flex min-w-0 flex-1 items-center last:flex-none">
+            <li key={stepItem.key} className="flex min-w-0 flex-1 items-center last:flex-none" aria-current={isActive ? 'step' : undefined}>
               <div className="flex flex-col items-center gap-2">
                 <div
                   className={`flex h-8 w-8 items-center justify-center rounded-full border text-sm font-semibold transition-colors ${
                     isActive
                       ? 'border-primary bg-primary text-primary-foreground'
-                      : 'border-border bg-card text-muted-foreground'
+                      : isDone
+                        ? 'border-primary/40 bg-primary/10 text-primary'
+                        : 'border-border bg-card text-muted-foreground'
                   }`}
                 >
-                  {index + 1}
+                  {isDone ? <Check size={16} strokeWidth={3} aria-hidden="true" /> : index + 1}
                 </div>
-                <span className={`text-xs font-medium ${isActive ? 'text-primary' : 'text-muted-foreground'}`}>
+                <span className={`text-xs font-medium ${isActive ? 'text-primary' : isDone ? 'text-foreground' : 'text-muted-foreground'}`}>
                   {stepItem.label}
                 </span>
               </div>
 
               {index < steps.length - 1 && (
-                <div className="mx-3 mt-4 h-px min-w-3 flex-1 bg-border" aria-hidden="true" />
+                <div className={`mx-3 mt-4 h-px min-w-3 flex-1 ${isDone ? 'bg-primary/40' : 'bg-border'}`} aria-hidden="true" />
               )}
-            </div>
+            </li>
           );
         })}
-      </div>
+      </ol>
 
       <div>
         {step === 'provider' && <ProviderStep onSelect={handleProviderSelect} />}

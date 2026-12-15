@@ -6268,6 +6268,8 @@ fn gateway_capability_names(
         capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
         // The machine event socket carries a `panel.session` frame for every agent transition.
         capabilities.push(super::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY);
+        // ... and answers the peer's text heartbeat itself.
+        capabilities.push(super::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY);
         // One browser command per request, on the same backend the remote UI already drives.
         capabilities.push(BROWSER_REMOTE_CAPABILITY);
         if supervisor {

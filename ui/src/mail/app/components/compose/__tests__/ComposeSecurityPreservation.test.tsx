@@ -27,7 +27,7 @@ beforeEach(() => {
   vi.mocked(api.encryptEmailSmime).mockResolvedValue("encrypted-smime-wire");
 });
 
-it.each(['PGP', 'S/MIME', 'S/MIME Sign'])('reapplies %s after a snapshot is remounted', async (mode) => {
+it.each(['PGP', 'S/MIME Encrypt', 'S/MIME Sign'])('reapplies %s after a snapshot is remounted', async (mode) => {
   const accepted = vi.fn();
   let view: ReturnType<typeof render>;
   await act(async () => {
@@ -46,7 +46,7 @@ it.each(['PGP', 'S/MIME', 'S/MIME Sign'])('reapplies %s after a snapshot is remo
   });
   await send();
   expect(vi.mocked(api.sendEmail).mock.calls[0][0].body_text).toBe(
-    mode === 'PGP' ? 'pgp-wire' : mode === 'S/MIME' ? 'encrypted-smime-wire' : 'signed-wire');
+    mode === 'PGP' ? 'pgp-wire' : mode === 'S/MIME Encrypt' ? 'encrypted-smime-wire' : 'signed-wire');
 });
 
 it('restores a complete reply body without reintroducing its removed quote', async () => {
@@ -146,7 +146,7 @@ it("does not dispatch when the sign-only native operation fails", async () => {
 it("keeps signing, S/MIME encryption and PGP mutually exclusive", async () => {
   await compose();
   const signed = screen.getByRole("button", {name: "S/MIME Sign"});
-  const smime = screen.getByRole("button", {name: "S/MIME"});
+  const smime = screen.getByRole("button", {name: "S/MIME Encrypt"});
   const pgp = screen.getByRole("button", {name: "PGP"});
   fireEvent.click(signed);
   expect(signed).toHaveAttribute("aria-pressed", "true");

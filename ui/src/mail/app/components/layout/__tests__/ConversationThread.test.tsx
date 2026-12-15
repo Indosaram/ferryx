@@ -80,4 +80,16 @@ describe("ConversationThread", () => {
     await user.click(bobToggle);
     await waitFor(() => expect(screen.getByTestId("body-b")).toBeInTheDocument());
   });
+
+  it("shows the load error with a Retry in place of a never-ending loading line", async () => {
+    const user = userEvent.setup();
+    getEmail.mockRejectedValueOnce(new Error("server unreachable"));
+    render(
+      <ConversationThread threadEmails={[C, A, B]} selectedEmailId="a" selectedDetail={selectedDetail} />,
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent("server unreachable");
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.getByTestId("body-c")).toBeInTheDocument());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
 });
