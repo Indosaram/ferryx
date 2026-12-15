@@ -3134,6 +3134,8 @@ async fn deliver_run_output(
         }
     }
     let error = (!errors.is_empty()).then(|| errors.join("; "));
+    // A digest the report gate held back (not Sent) reached nobody: it is not acknowledged.
+    let sent = error.is_none() && !delivered.is_empty();
     // omo's attach_to_session (default on): what the job posted joins that conversation.
     if payload
         .get("attach_to_session")
@@ -3155,7 +3157,7 @@ async fn deliver_run_output(
             }
         }
     }
-    if let Err(record) = remember_delivery(pool, job_id, error.as_deref()).await {
+    if let Err(record) = record_delivery(pool, job_id, error.as_deref(), sent).await {
         return Some(record.to_string());
     }
     if error.is_none() {
@@ -3220,7 +3222,18 @@ async fn post_discord_target(channel: &str, text: &str) -> Result<bool> {
 }
 
 pub async fn remember_delivery(pool: &SqlitePool, job_id: &str, error: Option<&str>) -> Result<()> {
-    if error.is_none() && job_id == crate::inbox::DIGEST_JOB_ID {
+    record_delivery(pool, job_id, error, error.is_none()).await
+}
+
+/// [`remember_delivery`]; `sent` says the output reached the owner, so a digest is
+/// acknowledged only then.
+async fn record_delivery(
+    pool: &SqlitePool,
+    job_id: &str,
+    error: Option<&str>,
+    sent: bool,
+) -> Result<()> {
+    if sent && job_id == crate::inbox::DIGEST_JOB_ID {
         crate::cron_remediate::acknowledge_digest(pool).await?;
         crate::inbox::acknowledge_digest_items(pool).await?;
     }

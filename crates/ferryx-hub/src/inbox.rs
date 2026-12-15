@@ -657,10 +657,21 @@ macro_rules! digest_item_key {
 /// - open or proposed bot decisions older than [`BOT_DECISION_EXPIRY_DAYS`] (both the item and
 ///   its decision) are dismissed with [`BOT_EXPIRED_SUFFIX`] on their reason;
 /// - open owner items the owner already answered are done: a Slack or Discord item whose thread
-///   got an owner message after it, or an item whose owner alert got an owner reply in its
-///   thread. Rows are never deleted.
+///   got an owner reply after it, or an item whose owner alert got an owner reply in its thread
+///   after both the alert and the item (an item coalesced into a posted alert is not closed by
+///   a reply written before it arrived). Only the owner's replies count: his Slack transcript
+///   messages and the turns admitted for the installation's supervisor owner.
+///   Rows are never deleted.
 pub async fn settle_digest_items(pool: &SqlitePool, now: DateTime<Utc>) -> Result<(u64, u64)> {
     let cutoff = (now - TimeDelta::days(BOT_DECISION_EXPIRY_DAYS)).to_rfc3339();
+    // The owner's Slack user id: the user of the supervisor owner `slack:<team>:<user>`.
+    let owner_slack_user = crate::supervisor::admission::installation_owner(pool)
+        .await
+        .ok()
+        .and_then(|owner| {
+            let (_, user) = owner.strip_prefix("slack:")?.rsplit_once(':')?;
+            Some(user.to_owned())
+        });
     let mut tx = pool.begin_write().await?;
     let expired = sqlx::query(
         "UPDATE inbox_decisions SET status = 'dismissed', reason = reason || ?1
@@ -673,45 +684,44 @@ pub async fn settle_digest_items(pool: &SqlitePool, now: DateTime<Utc>) -> Resul
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    // The owner's reply is a role 'user' transcript message, whose key opens with
-    // "<len>:<platform>|" and holds each id as "|<len>:<id>|"
-    // (`chat::session::SessionKey::storage_key`), or an admitted owner turn: the transcript is
-    // cleared with its session, `owner_answer_obligations` keeps every owner message's thread.
+    // Each owner item's threads, with the time a reply has to follow. A Slack transcript key
+    // holds the thread and then the user as "|<len>:<thread>|<len>:<user>"
+    // (`chat::session::SessionKey::storage_key`); a turn counts when the supervisor admitted it
+    // for its owner (`supervisor_requests`), since only the owner's messages are admitted.
     let answered = sqlx::query(
-        "UPDATE inbox_decisions SET status = 'done'
+        "WITH threads(item_id, platform, thread, since) AS (
+             SELECT i.id, i.source, i.thread_ref, julianday(i.received_at) FROM inbox_items i
+              WHERE i.source IN ('slack', 'discord') AND COALESCE(i.thread_ref, '') != ''
+             UNION ALL
+             SELECT i.id, o.platform, o.posted_ts,
+                    MAX(julianday(o.created_at), julianday(i.received_at))
+               FROM delivery_obligations b
+               JOIN inbox_items i ON i.id = substr(b.id, length(?1) + 1)
+               JOIN report_delivery_parts p ON p.report_id = b.report_id
+               JOIN chat_outbox o ON o.id = p.outbox_id
+              WHERE substr(b.id, 1, length(?1)) = ?1 AND COALESCE(o.posted_ts, '') != '')
+         UPDATE inbox_decisions SET status = 'done'
           WHERE class = 'owner' AND status IN ('open', 'proposed')
-            AND (item_id IN (
-                    SELECT i.id FROM inbox_items i
-                     WHERE i.source IN ('slack', 'discord') AND COALESCE(i.thread_ref, '') != ''
-                       AND (EXISTS (
+            AND item_id IN (
+                SELECT t.item_id FROM threads t
+                 WHERE EXISTS (
                            SELECT 1 FROM messages m
-                            WHERE m.role = 'user'
-                              AND substr(m.session_key, 1, length(length(i.source) || ':' || i.source || '|'))
-                                  = length(i.source) || ':' || i.source || '|'
-                              AND instr(m.session_key, '|' || length(i.thread_ref) || ':' || i.thread_ref || '|') > 0
-                              AND julianday(m.created_at) > julianday(i.received_at))
-                            OR EXISTS (
+                            WHERE ?2 IS NOT NULL AND t.platform = 'slack' AND m.role = 'user'
+                              AND substr(m.session_key, 1, 8) = '5:slack|'
+                              AND instr(m.session_key, '|' || length(t.thread) || ':' || t.thread
+                                        || '|' || length(?2) || ':' || ?2) > 0
+                              AND julianday(m.created_at) > t.since)
+                    OR EXISTS (
                            SELECT 1 FROM owner_answer_obligations a
-                            WHERE a.adapter = i.source AND a.thread_id = i.thread_ref
-                              AND julianday(a.admitted_at) > julianday(i.received_at))))
-                 OR item_id IN (
-                    SELECT substr(b.id, length(?1) + 1) FROM delivery_obligations b
-                      JOIN report_delivery_parts p ON p.report_id = b.report_id
-                      JOIN chat_outbox o ON o.id = p.outbox_id
-                     WHERE substr(b.id, 1, length(?1)) = ?1 AND COALESCE(o.posted_ts, '') != ''
-                       AND (EXISTS (
-                           SELECT 1 FROM messages m
-                            WHERE m.role = 'user'
-                              AND substr(m.session_key, 1, length(length(o.platform) || ':' || o.platform || '|'))
-                                  = length(o.platform) || ':' || o.platform || '|'
-                              AND instr(m.session_key, '|' || length(o.posted_ts) || ':' || o.posted_ts || '|') > 0
-                              AND julianday(m.created_at) > julianday(o.created_at))
-                            OR EXISTS (
-                           SELECT 1 FROM owner_answer_obligations a
-                            WHERE a.adapter = o.platform AND a.thread_id = o.posted_ts
-                              AND julianday(a.admitted_at) > julianday(o.created_at)))))",
+                             JOIN supervisor_requests r
+                               ON r.source_adapter = a.adapter
+                              AND r.source_message_id = a.source_message_id
+                            WHERE a.adapter = t.platform AND a.thread_id = t.thread
+                              AND r.owner_principal IN (SELECT owner_principal FROM supervisor_identity)
+                              AND julianday(a.admitted_at) > t.since))",
     )
     .bind(crate::owner_alert::OBLIGATION_PREFIX)
+    .bind(owner_slack_user)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -2423,8 +2433,9 @@ mod tests {
 
     /// An owner item the owner already answered in Slack is done at digest build: a Slack item
     /// whose thread got his message after it, and a mail item whose owner alert got his reply
-    /// in the alert's thread. An unanswered item, a reply in another thread and a message older
-    /// than the item leave items open.
+    /// (or an admitted owner turn) in the alert's thread. An unanswered item, a reply in another
+    /// thread, a message older than the item, another user's reply, a turn the supervisor did
+    /// not admit, and an item coalesced into the alert after the owner replied stay open.
     #[tokio::test]
     async fn an_owner_item_answered_in_its_thread_or_alert_thread_is_done() {
         use crate::chat::session::SessionKey;
@@ -2433,6 +2444,16 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         let hours_ago = |h: i64| (now - TimeDelta::hours(h)).to_rfc3339();
+        let supervisor = "00000000-0000-0000-0000-000000000001";
+        sqlx::query(
+            "INSERT INTO supervisor_identity(supervisor_id, owner_principal, created_at)
+             VALUES(?, 'slack:T1:UOWNER', ?)",
+        )
+        .bind(supervisor)
+        .bind(hours_ago(100))
+        .execute(&pool)
+        .await
+        .unwrap();
         owner_row(
             &pool,
             "slack-asked",
@@ -2473,15 +2494,17 @@ mod tests {
             "open",
         )
         .await;
-        let say = |id: &'static str, thread: &'static str, at: String| {
+        let say_as = |user: &'static str, id: &'static str, thread: &'static str, at: String| {
             let pool = pool.clone();
             async move {
-                let key = SessionKey::new("slack", None::<String>, "C1", Some(thread), "UOWNER")
+                let key = SessionKey::new("slack", None::<String>, "C1", Some(thread), user)
                     .storage_key();
                 sqlx::query("INSERT INTO messages(id, session_key, role, content, created_at) VALUES(?, ?, 'user', 'done', ?)")
                     .bind(id).bind(key).bind(at).execute(&pool).await.unwrap();
             }
         };
+        let say =
+            |id: &'static str, thread: &'static str, at: String| say_as("UOWNER", id, thread, at);
         say("m1", "1700.1", hours_ago(4)).await;
         // Older than the item it would answer.
         say("m2", "1700.9", hours_ago(3)).await;
@@ -2504,10 +2527,40 @@ mod tests {
         sqlx::query("INSERT INTO chat_outbox(id, session_key, platform, text, created_at, delivered_at, posted_channel, posted_ts)
                      VALUES(3, 'owner', 'slack', 'alert', ?, ?, 'D1', '1900.1')")
             .bind(&alert_at).bind(&alert_at).execute(&pool).await.unwrap();
+        // 1950.2 was admitted for the owner; 1960.3 (in mail-quiet's alert thread) was not.
         sqlx::query("INSERT INTO owner_answer_obligations(adapter, conversation_id, source_message_id, channel_id, thread_id, admitted_at)
-                     VALUES('slack', 'D1', '1950.2', 'D1', '1900.1', ?)")
-            .bind(hours_ago(1)).execute(&pool).await.unwrap();
-        for (outbox, item) in [(1, "mail-alerted"), (2, "mail-quiet"), (3, "mail-admitted")] {
+                     VALUES('slack', 'D1', '1950.2', 'D1', '1900.1', ?), ('slack', 'D1', '1960.3', 'D1', '1800.7', ?)")
+            .bind(hours_ago(1)).bind(hours_ago(1)).execute(&pool).await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF").execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_requests(source_adapter, source_message_id, body, body_sha256,
+                    supervisor_id, goal_id, owner_principal, admitted_revision, created_at)
+             VALUES('slack', '1950.2', 'paid', ?, ?, 'g1', 'slack:T1:UOWNER', 1, ?)",
+        )
+        .bind("a".repeat(64))
+        .bind(supervisor)
+        .bind(hours_ago(1))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("PRAGMA foreign_keys = ON").execute(&pool).await.unwrap();
+        // mail-later arrived after the owner's reply and was coalesced into alert 1800.5.
+        owner_row(
+            &pool,
+            "mail-later",
+            "mail",
+            "t-mail",
+            ("Ann", "one more page"),
+            &hours_ago(3),
+            "open",
+        )
+        .await;
+        for (outbox, item) in [
+            (1, "mail-alerted"),
+            (2, "mail-quiet"),
+            (3, "mail-admitted"),
+            (1, "mail-later"),
+        ] {
             let report = format!("r-{item}");
             sqlx::query("INSERT INTO delivery_obligations(id, state, body, updated_at, report_id) VALUES(?, 'delivered', '{}', ?, ?)")
                 .bind(format!("{}{item}", crate::owner_alert::OBLIGATION_PREFIX)).bind(&alert_at).bind(&report)
@@ -2515,11 +2568,16 @@ mod tests {
             sqlx::query("INSERT INTO report_delivery_parts(outbox_id, report_id, report_json) VALUES(?, ?, '{}')")
                 .bind(outbox).bind(&report).execute(&pool).await.unwrap();
         }
-        say("m3", "1800.5", hours_ago(1)).await;
+        say("m3", "1800.5", hours_ago(4)).await;
         // Another user's thread id that merely contains the alert ts is not its thread.
         say("m4", "11800.7", hours_ago(1)).await;
+        // Another allowed user replied in mail-quiet's alert thread.
+        say_as("UOTHER", "m5", "1800.7", hours_ago(1)).await;
         assert_eq!(settle_digest_items(&pool, now).await.unwrap(), (0, 3));
-        assert_eq!(open_ids(&pool).await, vec!["mail-quiet", "slack-early"]);
+        assert_eq!(
+            open_ids(&pool).await,
+            vec!["mail-later", "mail-quiet", "slack-early"]
+        );
     }
 
     /// An owner item listed in two delivered digests without change is not listed in the
