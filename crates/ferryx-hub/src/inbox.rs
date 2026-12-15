@@ -55,6 +55,39 @@ pub fn classify(
     Class::parse(model_class.unwrap_or(""))
 }
 
+/// Words that make an owner item urgent today: a deadline, or money about to leave.
+const URGENT_WORDS: &[&str] = &[
+    "오늘", "마감", "기한", "결제", "송금", "돈 나가", "due today", "overdue", "payment",
+];
+
+/// Whether an owner item goes to the owner now instead of waiting for the digest: it arrived
+/// less than [`STALE_AFTER_HOURS`] ago and is due before the end of the owner's local day, or
+/// its text names a deadline or a payment ([`URGENT_WORDS`]). Other classes are never urgent.
+pub fn is_urgent(
+    class: Class,
+    text: &str,
+    received: DateTime<Utc>,
+    due: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    if class != Class::Owner || is_stale(received, now) {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    due.is_some_and(|due| due < end_of_owner_day(now))
+        || URGENT_WORDS.iter().any(|word| lower.contains(word))
+}
+
+/// The next midnight in the owner's time zone after `now`.
+fn end_of_owner_day(now: DateTime<Utc>) -> DateTime<Utc> {
+    let zone = crate::locale::current().timezone;
+    let tomorrow = now.with_timezone(&zone).date_naive() + TimeDelta::days(1);
+    tomorrow
+        .and_hms_opt(0, 0, 0)
+        .and_then(|midnight| zone.from_local_datetime(&midnight).earliest())
+        .map_or(now + TimeDelta::hours(24), |end| end.with_timezone(&Utc))
+}
+
 /// JSON, then NDJSON, then YAML. Empty output is an empty list.
 pub fn decode_structured_output(bytes: &[u8]) -> Result<Value> {
     if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
@@ -429,6 +462,9 @@ struct PendingRow {
 /// `lead` is the session that receives an `inbox_urgent` event when an owner item is due
 /// within 24 hours (omo triage). Pass the owner DM; tests pass an explicit key so they do
 /// not depend on the process-wide default lead.
+///
+/// An owner item that [`is_urgent`] is marked `urgent`, so the next owner alert sweep sends it
+/// as an action at once ([`crate::owner_alert::alert_salience`]) instead of the digest.
 pub async fn classify_pending<F, Fut>(
     pool: &SqlitePool,
     judge: &crate::judge::Judge,
@@ -469,11 +505,8 @@ where
         let received = DateTime::parse_from_rfc3339(&received_at)
             .map(|value| value.with_timezone(&Utc))
             .unwrap_or(now);
-        let due = parse_due_at(
-            &format!("{} {}", title.as_deref().unwrap_or_default(), snippet),
-            received,
-        )
-        .filter(|due| *due >= now);
+        let text = format!("{} {}", title.as_deref().unwrap_or_default(), snippet);
+        let due = parse_due_at(&text, received).filter(|due| *due >= now);
         let thread = thread_ref.map(|thread| (source.clone(), thread, received_at.clone()));
         let subject = title.as_deref().unwrap_or(snippet.as_str());
         let rule = crate::report_rules::find_match(
@@ -496,12 +529,13 @@ where
                 None,
                 due,
                 thread,
+                false,
             ));
             continue;
         }
         let ci_failure = source == "github" && snippet.starts_with("[CI failed]");
         if !ci_failure && is_stale(received, now) {
-            ready.push((id, Class::Fyi, "stale".to_owned(), None, due, thread));
+            ready.push((id, Class::Fyi, "stale".to_owned(), None, due, thread, false));
             continue;
         }
         let judged = match &thread {
@@ -543,8 +577,9 @@ where
             Class::Owner | Class::Bot => action_for(&id, class).await?,
             Class::Fyi | Class::Ignore => None,
         };
+        let urgent = is_urgent(class, &text, received, due, now);
         judged_ids.push(id.clone());
-        ready.push((id, class, reason, action, due, thread));
+        ready.push((id, class, reason, action, due, thread, urgent));
     }
     for id in &judged_ids {
         // The report gate keys an inbox alert's topic `inbox:<item id>` (owner_alert).
@@ -552,8 +587,14 @@ where
             .await?;
     }
     let stored = ready.len();
-    for (id, class, reason, action, due, thread) in ready {
+    for (id, class, reason, action, due, thread, urgent) in ready {
         decide(pool, &id, class, &reason, action.as_deref()).await?;
+        if urgent {
+            sqlx::query("UPDATE inbox_decisions SET urgent = 1 WHERE item_id = ?")
+                .bind(&id)
+                .execute(pool)
+                .await?;
+        }
         if class == Class::Owner {
             if let Some((source, thread_ref, received_at)) = &thread {
                 supersede_in_thread(pool, &id, source, thread_ref, received_at).await?;
@@ -1612,5 +1653,154 @@ mod tests {
             !capped.contains("- 0x"),
             "the oldest earlier line is dropped"
         );
+    }
+}
+
+#[cfg(test)]
+mod urgent {
+    use super::*;
+
+    fn at(stamp: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(stamp).unwrap().with_timezone(&Utc)
+    }
+
+    async fn item(
+        pool: &SqlitePool,
+        id: &str,
+        source: &str,
+        room_type: Option<&str>,
+        snippet: &str,
+        received: DateTime<Utc>,
+    ) {
+        ingest(pool, id, source, id, snippet, &received.to_rfc3339())
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE inbox_items SET author = 'Kim', title = 'Room', thread_ref = ?, room_type = ?
+              WHERE id = ?",
+        )
+        .bind(format!("thread-{id}"))
+        .bind(room_type)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn gate_decision(pool: &SqlitePool, id: &str) -> Option<String> {
+        sqlx::query_scalar(
+            "SELECT decision FROM report_suppressions WHERE topic_key = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(format!("inbox:{id}"))
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn urgent_flag(pool: &SqlitePool, id: &str) -> bool {
+        sqlx::query_scalar("SELECT urgent FROM inbox_decisions WHERE item_id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn due_before_the_owners_midnight_or_money_words_make_an_owner_item_urgent() {
+        crate::locale::with(crate::locale::OwnerLocale::korean(), || {
+            // 2026-12-11 10:00 KST.
+            let now = at("2026-12-11T01:00:00Z");
+            let tonight = Some(at("2026-12-11T14:59:00Z"));
+            let tomorrow = Some(at("2026-12-11T15:00:00Z"));
+            assert!(is_urgent(Class::Owner, "서류 보내주세요", now, tonight, now));
+            assert!(!is_urgent(Class::Owner, "서류 보내주세요", now, tomorrow, now));
+            assert!(is_urgent(Class::Owner, "오늘 해줘여, 이거 돈 나가", now, None, now));
+            assert!(is_urgent(Class::Owner, "Your invoice is OVERDUE", now, None, now));
+            assert!(is_urgent(Class::Owner, "Payment failed", now, None, now));
+            assert!(!is_urgent(
+                Class::Owner,
+                "다음 주 회의 자료 검토 부탁드립니다",
+                now,
+                None,
+                now
+            ));
+            for class in [Class::Bot, Class::Fyi, Class::Ignore] {
+                assert!(!is_urgent(class, "오늘 결제 마감", now, tonight, now), "{class:?}");
+            }
+            let old = now - TimeDelta::hours(STALE_AFTER_HOURS + 1);
+            assert!(!is_urgent(Class::Owner, "오늘 결제 마감", old, tonight, now));
+        });
+    }
+
+    #[tokio::test]
+    async fn a_due_today_item_is_sent_in_the_same_run_and_a_next_week_item_goes_to_the_digest() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        let next_week = (now + TimeDelta::days(7)).format("%Y-%m-%d").to_string();
+        item(&pool, "pay", "mail", None, "오늘 안에 결제 부탁드립니다", now).await;
+        item(&pool, "group", "kakao", Some("MultiChat"), "오늘 해줘여, 이거 돈 나가", now).await;
+        let later = format!("회의 자료 검토 부탁드립니다 {next_week}");
+        item(&pool, "later", "mail", None, &later, now).await;
+        let judge = crate::judge::Judge::forced("owner_must_act");
+        let stored = classify_pending(&pool, &judge, now, "owner-dm", |_id, _class| async move {
+            Ok(None)
+        })
+        .await
+        .unwrap();
+        assert_eq!(stored, 3);
+        assert!(urgent_flag(&pool, "pay").await);
+        assert!(urgent_flag(&pool, "group").await);
+        assert!(!urgent_flag(&pool, "later").await);
+
+        let rules = crate::inbox_prefilter::PrefilterRules::default();
+        let swept = crate::owner_alert::sweep_with(&pool, "owner-dm", now, &rules)
+            .await
+            .unwrap();
+
+        // A KakaoTalk group message that does not name the owner is neither held nor sent to
+        // the digest once it is urgent.
+        assert_eq!(swept, 3);
+        assert_eq!(gate_decision(&pool, "pay").await.as_deref(), Some("sent"));
+        assert_eq!(gate_decision(&pool, "group").await.as_deref(), Some("sent"));
+        assert_eq!(gate_decision(&pool, "later").await.as_deref(), Some("digest"));
+        let queued: Vec<String> = sqlx::query_scalar("SELECT text FROM chat_outbox ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), 2, "{queued:?}");
+        assert!(queued.iter().any(|text| text.contains("돈 나가")), "{queued:?}");
+        assert!(queued.iter().all(|text| !text.contains("회의 자료")), "{queued:?}");
+    }
+
+    #[tokio::test]
+    async fn fyi_and_day_old_items_are_never_escalated() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        item(&pool, "news", "mail", None, "오늘 결제 마감 할인 안내", now).await;
+        let fyi = crate::judge::Judge::forced("fyi");
+        classify_pending(&pool, &fyi, now, "owner-dm", |_id, _class| async move { Ok(None) })
+            .await
+            .unwrap();
+        let day_old = now - TimeDelta::hours(30);
+        item(&pool, "old", "imessage", None, "오늘 송금 부탁해요", day_old).await;
+        let owner = crate::judge::Judge::forced("owner_must_act");
+        classify_pending(&pool, &owner, now, "owner-dm", |_id, _class| async move {
+            Ok(None)
+        })
+        .await
+        .unwrap();
+        assert!(!urgent_flag(&pool, "news").await);
+        assert!(!urgent_flag(&pool, "old").await);
+
+        let rules = crate::inbox_prefilter::PrefilterRules::default();
+        let swept = crate::owner_alert::sweep_with(&pool, "owner-dm", now, &rules)
+            .await
+            .unwrap();
+        assert_eq!(swept, 0);
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(queued, 0);
     }
 }

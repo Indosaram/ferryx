@@ -34,6 +34,10 @@ pub struct PendingAlert {
     pub room_type: Option<String>,
     /// The room's last read message id as PirateTalk last reported it (`kakao_room_reads`).
     pub last_read_log_id: Option<String>,
+    /// Triage marked the item due today or about money ([`crate::inbox::is_urgent`]): it is an
+    /// action whatever its source rules say, and a KakaoTalk one is not held back.
+    #[sqlx(default)]
+    pub urgent: bool,
 }
 
 pub(crate) fn source_label(source: &str) -> &str {
@@ -165,14 +169,15 @@ pub(crate) fn one_line(text: &str, max_chars: usize) -> String {
     cut
 }
 
-/// The open owner items not alerted yet. A KakaoTalk item is held until
-/// [`KAKAO_HOLD_MINUTES`] after it arrived, so its read check runs at send time.
+/// The open owner items not alerted yet, urgent ones first. A KakaoTalk item is held until
+/// [`KAKAO_HOLD_MINUTES`] after it arrived, so its read check runs at send time; an urgent one
+/// is not held.
 pub async fn pending_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<PendingAlert>> {
     let since = (now - Duration::hours(MAX_ALERT_AGE_HOURS)).to_rfc3339();
     let held_since = (now - Duration::minutes(KAKAO_HOLD_MINUTES)).to_rfc3339();
     let rows = sqlx::query_as::<_, PendingAlert>(
         "SELECT i.id AS item_id, i.source, i.source_ref, i.author, i.title, i.snippet, i.link, i.room_type,
-                r.last_read_log_id
+                r.last_read_log_id, d.urgent
            FROM inbox_decisions d
            JOIN inbox_items i ON i.id = d.item_id
            LEFT JOIN kakao_room_reads r ON i.source = 'kakao' AND r.room_id = i.thread_ref
@@ -180,7 +185,7 @@ pub async fn pending_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec
             AND d.status = 'open'
             AND i.source IN ('mail','kakao','imessage','slack','discord','telegram','github','cron')
             AND julianday(d.decided_at) >= julianday(?)
-            AND (i.source != 'kakao' OR julianday(i.received_at) <= julianday(?))
+            AND (i.source != 'kakao' OR d.urgent = 1 OR julianday(i.received_at) <= julianday(?))
             -- Earlier builds surfaced these through the action loop; do not repeat them.
             AND NOT EXISTS (SELECT 1 FROM action_loop_outcomes a WHERE a.item_key = 'inbox:' || i.id)
             AND NOT EXISTS (
@@ -188,7 +193,7 @@ pub async fn pending_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec
                  WHERE o.id = ? || i.id
                    AND o.state IN ('pending', 'attempting', 'delivered', 'suppressed')
             )
-          ORDER BY d.decided_at ASC
+          ORDER BY d.urgent DESC, d.decided_at ASC
           LIMIT ?",
     )
     .bind(since)
@@ -206,7 +211,7 @@ async fn reissuable_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<
     let since = (now - Duration::hours(MAX_ALERT_AGE_HOURS)).to_rfc3339();
     let rows = sqlx::query_as::<_, PendingAlert>(
         "SELECT i.id AS item_id, i.source, i.source_ref, i.author, i.title, i.snippet, i.link, i.room_type,
-                r.last_read_log_id
+                r.last_read_log_id, d.urgent
            FROM inbox_decisions d
            JOIN inbox_items i ON i.id = d.item_id
            JOIN delivery_obligations o ON o.id = ? || i.id AND o.state = 'pending'
@@ -228,6 +233,7 @@ async fn reissuable_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<
 }
 
 /// How much one owner item needs the owner. No model is asked; the rules are:
+/// - an urgent item (due today, or about a deadline or payment) is `Action` from any source;
 /// - mail is `Action` only when it is an account/security/billing notice
 ///   ([`crate::inbox_prefilter::is_account_critical`]) or its brief names an ask; other mail goes
 ///   to the daily digest as `Fyi`, still with its brief;
@@ -242,6 +248,9 @@ pub(crate) fn alert_salience(
     rules: &crate::inbox_prefilter::PrefilterRules,
 ) -> crate::report_gate::Salience {
     use crate::report_gate::Salience;
+    if alert.urgent {
+        return Salience::Action;
+    }
     match alert.source.as_str() {
         "mail" => {}
         "kakao" => {

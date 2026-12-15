@@ -314,8 +314,9 @@ async fn admit(pool: &sqlx::SqlitePool, judge: &Judge, producer: Producer, text:
             sqlx::query("UPDATE inbox_items SET author=?,title=?,thread_ref=?,link=? WHERE id=?")
                 .bind(&author).bind(&title).bind(&thread_ref).bind(&link).bind(&item_id).execute(&inbox).await?;
             ferryx_hub::inbox::classify_pending(&inbox, judge, at, &session.storage_key(), |_, _| async { Ok(None) }).await?;
-            let class: String = sqlx::query_scalar("SELECT class FROM inbox_decisions WHERE item_id=?")
-                .bind(&item_id).fetch_one(&inbox).await?;
+            let (class, urgent): (String, bool) =
+                sqlx::query_as("SELECT class, urgent FROM inbox_decisions WHERE item_id=?")
+                    .bind(&item_id).fetch_one(&inbox).await?;
             match class.as_str() {
                 "fyi" => return Ok(("digest".to_owned(), None)),
                 "ignore" | "bot" => return Ok(("internal".to_owned(), None)),
@@ -324,7 +325,7 @@ async fn admit(pool: &sqlx::SqlitePool, judge: &Judge, producer: Producer, text:
             }
             (session.storage_key(), ferryx_hub::owner_alert::alert_report(&ferryx_hub::owner_alert::PendingAlert {
                 source_ref: item_id.clone(), item_id, source, author, title, snippet, link, room_type,
-                last_read_log_id: None,
+                last_read_log_id: None, urgent,
             }, None, &ferryx_hub::inbox_prefilter::PrefilterRules::from_home()))
         }
         // schedule::deliver_run_output
