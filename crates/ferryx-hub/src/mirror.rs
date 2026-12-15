@@ -47,6 +47,12 @@ pub async fn mirror_to_session(
         "mirror": true,
         "mirror_source": source_label.unwrap_or("out_of_band"),
     });
+    // An assistant row is a copy of what went out, stored masked like every outbound copy.
+    let text = if role == "assistant" {
+        crate::outbound_redact::redact(text)
+    } else {
+        text.to_owned()
+    };
     let mut tx = pool.begin_write().await?;
     let sequence: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(sequence), 0) + 1 FROM messages")
         .fetch_one(&mut *tx)
@@ -57,7 +63,7 @@ pub async fn mirror_to_session(
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(session_key)
     .bind(role)
-    .bind(text)
+    .bind(&text)
     .bind(metadata.to_string())
     .bind(sequence)
     .bind(now_rfc3339())

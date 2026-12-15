@@ -2194,7 +2194,9 @@ pub async fn finish_run(
                 Value::String(signature.clone()),
             );
         }
-        tracing::warn!(%job_id, %signature, "breaker tripped; pause waits for its alert");
+        // The signature keeps the error's words; a token or code in it is masked in the log.
+        let logged = crate::outbound_redact::redact(&signature);
+        tracing::warn!(%job_id, signature = %logged, "breaker tripped; pause waits for its alert");
     }
     if let Some(reason) = pause {
         next = None;
@@ -2213,7 +2215,8 @@ pub async fn finish_run(
                 Value::String(signature.clone()),
             );
         }
-        tracing::warn!(%job_id, %reason, %signature, "cron circuit breaker paused the job");
+        let logged = crate::outbound_redact::redact(&signature);
+        tracing::warn!(%job_id, %reason, signature = %logged, "cron circuit breaker paused the job");
     }
     // A job that keeps skipping because its active window is over is retired: disabled, with
     // one line in the activity log instead of a skip notice on every run.

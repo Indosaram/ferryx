@@ -7,13 +7,19 @@ use sqlx::SqlitePool;
 use crate::error::Result;
 use crate::storage::now_rfc3339;
 
-/// Appends one message with the next global sequence number. Returns its id.
+/// Appends one message with the next global sequence number. Returns its id. An assistant
+/// message is what the hub sent out, so it is stored masked ([`crate::outbound_redact::redact`]).
 pub async fn record(
     pool: &SqlitePool,
     session_key: &str,
     role: &str,
     content: &str,
 ) -> Result<String> {
+    let content = if role == "assistant" {
+        crate::outbound_redact::redact(content)
+    } else {
+        content.to_owned()
+    };
     let id = uuid::Uuid::new_v4().to_string();
     let mut tx = pool.begin_write().await?;
     let sequence: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(sequence), 0) + 1 FROM messages")
@@ -25,7 +31,7 @@ pub async fn record(
     .bind(&id)
     .bind(session_key)
     .bind(role)
-    .bind(content)
+    .bind(&content)
     .bind(sequence)
     .bind(now_rfc3339())
     .execute(&mut *tx)
