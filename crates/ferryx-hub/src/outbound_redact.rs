@@ -51,7 +51,9 @@ static BEARER: LazyLock<Regex> =
     LazyLock::new(|| regex(r"(?i)(bearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}"));
 /// `NAME_TOKEN=`, `NAME_KEY: `, `NAME_SECRET=` assignments (quoted or bare values).
 static ENV_SECRETS: LazyLock<Regex> = LazyLock::new(|| {
-    regex(r#"([A-Z][A-Z0-9_]*_(?:TOKEN|KEY|SECRET)[ \t]*[=:][ \t]*)("[^"\n]*"|'[^'\n]*'|[^\s"'`\[][^\s"'`]*)"#)
+    regex(
+        r#"([A-Z][A-Z0-9_]*_(?:TOKEN|KEY|SECRET)[ \t]*[=:][ \t]*)("[^"\n]*"|'[^'\n]*'|[^\s"'`\[][^\s"'`]*)"#,
+    )
 });
 /// JSON members holding a secret (`"machine_token":"…"`, `"password": "…"`).
 static JSON_SECRETS: LazyLock<Regex> = LazyLock::new(|| {
@@ -67,9 +69,8 @@ static COOKIE_HEADER: LazyLock<Regex> =
 static SESSION_COOKIES: LazyLock<Regex> =
     LazyLock::new(|| regex(r"(?i)(^|[\s;,])((?:d|d-s|sid|[a-z_]*session[a-z_]*)=)([^;\s&,]{12,})"));
 /// The password of `scheme://user:password@host`.
-static URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
-    regex(r"(?i)([a-z][a-z0-9+.-]*://[^\s/:@<>|\[\]()]+:)([^\s/@<>|\[\]()]+)(@)")
-});
+static URL_USERINFO: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"(?i)([a-z][a-z0-9+.-]*://[^\s/:@<>|\[\]()]+:)([^\s/@<>|\[\]()]+)(@)"));
 /// Slack incoming-webhook URLs: everything after the kind is the secret.
 static SLACK_WEBHOOK: LazyLock<Regex> = LazyLock::new(|| {
     regex(r#"(?i)(https?://hooks\.slack\.com/(?:services|workflows|triggers)/)([^\s<>|)"'\[]+)"#)
@@ -97,9 +98,8 @@ static MOBILE: LazyLock<Regex> =
     LazyLock::new(|| regex(r"(?:\+82[- ]?|0)1[016789][-. ]?[0-9]{3,4}[-. ]?[0-9]{4}"));
 /// A candidate code: 4-8 digits, or the `123-456` / `123 456` form a code is often shown in.
 static CODE_DIGITS: LazyLock<Regex> = LazyLock::new(|| regex(r"[0-9]{3}[- ][0-9]{3}|[0-9]{4,8}"));
-static CODE_LABELS: LazyLock<Regex> = LazyLock::new(|| {
-    regex(r"(?i)passcode|verification|verify|otp|2fa|code|코드|인증|보안")
-});
+static CODE_LABELS: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"(?i)passcode|verification|verify|otp|2fa|code|코드|인증|보안"));
 /// `code` / `코드` that names software, not a code: "Claude Code", "소스 코드", "코드 리뷰".
 static SOFTWARE_CODE_BEFORE: LazyLock<Regex> =
     LazyLock::new(|| regex(r"(?i)(?:^|[^a-z])(?:claude|source|vs)[ \t]*$|소스[ \t]*$"));
@@ -133,24 +133,37 @@ pub fn redact_with(text: &str, literals: &str) -> String {
     }
     let keep_label = format!("${{1}}{REDACTED}");
     let keep_both = format!("${{1}}{REDACTED}${{3}}");
-    out = replace_ascii_bounded(&out, &COOKIE_HEADER, |caps| format!("{}{REDACTED}", &caps[1]));
+    out = replace_ascii_bounded(&out, &COOKIE_HEADER, |caps| {
+        format!("{}{REDACTED}", &caps[1])
+    });
     out = SESSION_COOKIES
         .replace_all(&out, |caps: &Captures| {
             // `d=2026-12-14T03:06:00Z` is a timestamp, not a cookie.
-            if caps[3].chars().all(|c| c.is_ascii_digit() || ":.TZ+-".contains(c)) {
+            if caps[3]
+                .chars()
+                .all(|c| c.is_ascii_digit() || ":.TZ+-".contains(c))
+            {
                 caps[0].to_owned()
             } else {
                 format!("{}{}{REDACTED}", &caps[1], &caps[2])
             }
         })
         .into_owned();
-    out = SLACK_WEBHOOK.replace_all(&out, keep_label.as_str()).into_owned();
-    out = URL_USERINFO.replace_all(&out, keep_both.as_str()).into_owned();
+    out = SLACK_WEBHOOK
+        .replace_all(&out, keep_label.as_str())
+        .into_owned();
+    out = URL_USERINFO
+        .replace_all(&out, keep_both.as_str())
+        .into_owned();
     out = replace_ascii_bounded(&out, &BEARER, |caps| format!("{}{REDACTED}", &caps[1]));
     out = replace_ascii_bounded(&out, &TOKENS, |_| REDACTED.to_owned());
     out = replace_ascii_bounded(&out, &ENV_SECRETS, |caps| format!("{}{REDACTED}", &caps[1]));
-    out = JSON_SECRETS.replace_all(&out, keep_both.as_str()).into_owned();
-    out = URL_PARAMS.replace_all(&out, keep_label.as_str()).into_owned();
+    out = JSON_SECRETS
+        .replace_all(&out, keep_both.as_str())
+        .into_owned();
+    out = URL_PARAMS
+        .replace_all(&out, keep_label.as_str())
+        .into_owned();
     out = replace_ascii_bounded(&out, &PASSWORDS, |caps| {
         let value = &caps[3];
         let has_separator = !caps[2].is_empty();
@@ -166,7 +179,9 @@ pub fn redact_with(text: &str, literals: &str) -> String {
     });
     out = replace_numbers(&out, &MOBILE, standalone_number);
     let labels = code_labels(&out);
-    replace_numbers(&out, &CODE_DIGITS, |text, range| is_code(text, range, &labels))
+    replace_numbers(&out, &CODE_DIGITS, |text, range| {
+        is_code(text, range, &labels)
+    })
 }
 
 /// Replaces `literal` everywhere except inside an existing [`REDACTED`] marker, so a literal
@@ -373,8 +388,14 @@ mod tests {
                 "임시 비밀번호가 3786349로 발급되었습니다",
                 "임시 비밀번호가 [redacted]로 발급되었습니다",
             ),
-            ("비밀번호가 3786349로 바뀌었어요", "비밀번호가 [redacted]로 바뀌었어요"),
-            ("비밀번호를 3786349로 변경했어요", "비밀번호를 [redacted]로 변경했어요"),
+            (
+                "비밀번호가 3786349로 바뀌었어요",
+                "비밀번호가 [redacted]로 바뀌었어요",
+            ),
+            (
+                "비밀번호를 3786349로 변경했어요",
+                "비밀번호를 [redacted]로 변경했어요",
+            ),
             ("비밀번호 안내: 3786349", "비밀번호 안내: [redacted]"),
             ("password: sgq3Lap!v.", "password: [redacted]"),
             ("the password is hunter2", "the password is [redacted]"),
@@ -402,7 +423,10 @@ mod tests {
                 "<https://hooks.slack.com/services/T000/B000/XXXXXXXXXXXXXXXXXXXXXXXX|webhook>",
                 "<https://hooks.slack.com/services/[redacted]|webhook>",
             ),
-            ("FERRYX_MACHINE_TOKEN: abc123def456", "FERRYX_MACHINE_TOKEN: [redacted]"),
+            (
+                "FERRYX_MACHINE_TOKEN: abc123def456",
+                "FERRYX_MACHINE_TOKEN: [redacted]",
+            ),
             (
                 r#"{"machine_token":"abc123def456"}"#,
                 r#"{"machine_token":"[redacted]"}"#,
@@ -425,8 +449,14 @@ mod tests {
                 "Your Slack confirmation code is below. Enter it in your open browser window \
                  and we will help you get signed in. [redacted]",
             ),
-            ("+82-10-1234-5678 / 010.1234.5678", "[redacted] / [redacted]"),
-            ("인증번호 [123456]를 입력하세요", "인증번호 [[redacted]]를 입력하세요"),
+            (
+                "+82-10-1234-5678 / 010.1234.5678",
+                "[redacted] / [redacted]",
+            ),
+            (
+                "인증번호 [123456]를 입력하세요",
+                "인증번호 [[redacted]]를 입력하세요",
+            ),
         ]);
     }
 
@@ -454,7 +484,10 @@ mod tests {
         println!("redact literal red: \"a red car\" => {once:?}");
         assert_eq!(once, "a [redacted] car");
         assert_eq!(redact_with(&once, "red"), once);
-        assert_eq!(redact_with("a [redacted] car", "red,acted"), "a [redacted] car");
+        assert_eq!(
+            redact_with("a [redacted] car", "red,acted"),
+            "a [redacted] car"
+        );
     }
 
     #[test]
@@ -742,7 +775,10 @@ mod tests {
                     .await
                     .unwrap();
             println!("stored chunk json: {chunks}");
-            assert!(chunks.contains("[redacted]") && !chunks.contains("3786349"), "{chunks}");
+            assert!(
+                chunks.contains("[redacted]") && !chunks.contains("3786349"),
+                "{chunks}"
+            );
             assert_masked(&posted_texts(&calls));
         }
     }
