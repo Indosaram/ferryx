@@ -23,6 +23,9 @@ const SLACK_POST_METHODS: [&str; 4] = [
     "chat.scheduleMessage",
 ];
 
+/// Slack body fields that are shown to readers (screen readers included) and so get masked.
+const SLACK_TEXT_KEYS: [&str; 5] = ["text", "alt_text", "fallback", "pretext", "title"];
+
 /// How many characters away from a code label (`코드`, `OTP`, ...) a digit run is still a code.
 const CODE_LABEL_REACH: usize = 24;
 /// The same for the split `169-399` / `169 399` shape, which is specific enough to count with
@@ -49,10 +52,10 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
 /// `Bearer <token>`: the scheme word stays.
 static BEARER: LazyLock<Regex> =
     LazyLock::new(|| regex(r"(?i)(bearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}"));
-/// `NAME_TOKEN=`, `NAME_KEY: `, `NAME_SECRET=` assignments (quoted or bare values).
+/// `NAME_TOKEN=`, `NAME_KEY: `, `NAME_SECRET=`, `DB_PASSWORD=` assignments (quoted or bare values).
 static ENV_SECRETS: LazyLock<Regex> = LazyLock::new(|| {
     regex(
-        r#"([A-Z][A-Z0-9_]*_(?:TOKEN|KEY|SECRET)[ \t]*[=:][ \t]*)("[^"\n]*"|'[^'\n]*'|[^\s"'`\[][^\s"'`]*)"#,
+        r#"([A-Z][A-Z0-9_]*_(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|PWD)[ \t]*[=:][ \t]*)("[^"\n]*"|'[^'\n]*'|[^\s"'`\[][^\s"'`]*)"#,
     )
 });
 /// JSON members holding a secret (`"machine_token":"…"`, `"password": "…"`).
@@ -87,7 +90,7 @@ static URL_PARAMS: LazyLock<Regex> = LazyLock::new(|| {
 /// "비밀번호를 변경하세요" or "password reset link" is left alone.
 static PASSWORDS: LazyLock<Regex> = LazyLock::new(|| {
     regex(concat!(
-        r"(?i)((?:임시[ \t]*)?비밀[ \t]*번호|패스워드|password|passwd|passcode|pass[ \t]+code)",
+        r"(?i)((?:임시[ \t]*)?비밀[ \t]*번호|비번|패스워드|password|passwd|passcode|pass[ \t]+code)",
         r"((?:[ \t]*(?:이|가|은|는|을|를|도))?(?:[ \t]*(?:안내|정보|확인|알림|발급|재설정|초기화))?",
         r"(?:[ \t]*(?:is|was|:|=|：|은|는|이|가|을|를))?[ \t]*)",
         r"([^\s가-힣<>,\[][^\s가-힣<>,]{3,})",
@@ -105,6 +108,12 @@ static SOFTWARE_CODE_BEFORE: LazyLock<Regex> =
     LazyLock::new(|| regex(r"(?i)(?:^|[^a-z])(?:claude|source|vs)[ \t]*$|소스[ \t]*$"));
 static SOFTWARE_CODE_AFTER: LazyLock<Regex> =
     LazyLock::new(|| regex(r"(?i)^[ \t]*(?:review|base|리뷰|베이스)"));
+/// Words around a number that make it a count or an identifier: `line 1234`, `PR 3790`, `2000 lines`.
+static NOT_CODE_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r"(?i)(?:^|[^a-z])(?:lines?|pr|issue|pid|port|exit|step|round|attempt)[ \t]*$")
+});
+static NOT_CODE_AFTER: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"(?i)^[ \t]*(?:lines?|bytes?|files?|줄)(?:[^a-z]|$)"));
 /// A month name right before a number: `Dec 2026` is a year.
 static MONTH_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
     regex(r"(?i)(?:^|[^a-z])(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?[ \t]+$")
@@ -309,7 +318,11 @@ fn is_code(text: &str, range: Range<usize>, labels: &[Range<usize>]) -> bool {
     {
         return false;
     }
-    if CURRENCY_AFTER.is_match(&text[range.end..]) {
+    let after = &text[range.end..];
+    if CURRENCY_AFTER.is_match(after)
+        || NOT_CODE_AFTER.is_match(after)
+        || NOT_CODE_BEFORE.is_match(tail(before, 12))
+    {
         return false;
     }
     let reach = if digits.contains(['-', ' ']) {
@@ -339,8 +352,9 @@ fn tail(text: &str, chars: usize) -> &str {
     &text[start..]
 }
 
-/// Redacts every `text` string of a Slack write body (`text`, `blocks[*].text.text`, rich-text
-/// `elements[*].text`, ...). Other methods and fields (channel, ts, button values) are untouched.
+/// Redacts every text string of a Slack write body (`text`, `blocks[*].text.text`, rich-text
+/// `elements[*].text`, image `alt_text`, legacy `attachments[*].fallback/pretext/title`, ...).
+/// Other methods and fields (channel, ts, button values) are untouched.
 pub fn redact_slack_body(method: &str, body: &mut Value) {
     if SLACK_POST_METHODS.contains(&method) {
         redact_text_fields(body);
@@ -352,7 +366,9 @@ fn redact_text_fields(value: &mut Value) {
         Value::Object(map) => {
             for (key, field) in map.iter_mut() {
                 match field {
-                    Value::String(text) if key == "text" => *text = redact(text),
+                    Value::String(text) if SLACK_TEXT_KEYS.contains(&key.as_str()) => {
+                        *text = redact(text);
+                    }
                     _ => redact_text_fields(field),
                 }
             }
@@ -399,6 +415,10 @@ mod tests {
             ("비밀번호 안내: 3786349", "비밀번호 안내: [redacted]"),
             ("password: sgq3Lap!v.", "password: [redacted]"),
             ("the password is hunter2", "the password is [redacted]"),
+            ("비번은 abcd1234!", "비번은 [redacted]"),
+            ("DB_PASSWORD=Abcd1234", "DB_PASSWORD=[redacted]"),
+            ("SMTP_PASSWORD: hunter22", "SMTP_PASSWORD: [redacted]"),
+            ("MYSQL_PWD='s3cret!'", "MYSQL_PWD=[redacted]"),
         ]);
     }
 
@@ -472,6 +492,10 @@ mod tests {
             "1500 USD verification fee",
             "d=2026-12-14T03:06:00Z 갱신",
             "localhost:8080 code",
+            "about 2000 lines of code",
+            "line 1234 of the code",
+            "코드 리뷰 3건 완료, PR 3790",
+            "exit code 101",
             "<@U0C9ST69M8B> 2026-12-14 03:06 170,000원 ts 1700000000.000001 code",
         ] {
             assert_eq!(masked(text), text);
@@ -649,6 +673,17 @@ mod tests {
         assert_eq!(body["blocks"][1]["elements"][0]["text"], "OTP [redacted]");
         assert_eq!(body["blocks"][2]["elements"][0]["value"], "code 123456");
         assert_eq!(body["ts"], "1700000000.000123");
+        let mut legacy = serde_json::json!({
+            "attachments": [{"fallback": "OTP 482913", "pretext": "코드 482913",
+                             "title": "인증번호 482913", "color": "#123456"}],
+            "blocks": [{"type": "image", "image_url": "https://x.y/a.png",
+                         "alt_text": "보안코드 482913"}],
+        });
+        redact_slack_body("chat.update", &mut legacy);
+        assert!(!legacy.to_string().contains("482913"), "{legacy}");
+        assert_eq!(legacy["attachments"][0]["title"], "인증번호 [redacted]");
+        assert_eq!(legacy["attachments"][0]["color"], "#123456");
+        assert_eq!(legacy["blocks"][0]["alt_text"], "보안코드 [redacted]");
         redact_slack_body("conversations.replies", &mut read);
         assert_eq!(read["text"], "인증번호 123456");
     }
