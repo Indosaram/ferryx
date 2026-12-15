@@ -1,5 +1,6 @@
 //! Slack lane thread refs. The lane stores `slack:<channel>:<root_ts>` and a
-//! status post carries the working, waiting, or done emoji.
+//! status post carries the working, waiting, verifying, done, or failed emoji. A claimed done is
+//! only verifying; done is shown once the claim is verified.
 use sqlx::SqlitePool;
 
 use crate::error::Result;
@@ -11,15 +12,28 @@ pub const REF_PREFIX: &str = "slack:";
 pub enum ThreadStatus {
     Working,
     Waiting,
+    /// The lane claimed done and the claim is not verified yet.
+    Verifying,
     Done,
+    Failed,
 }
 
 impl ThreadStatus {
+    pub const ALL: [ThreadStatus; 5] = [
+        Self::Working,
+        Self::Waiting,
+        Self::Verifying,
+        Self::Done,
+        Self::Failed,
+    ];
+
     pub fn prefix(self) -> &'static str {
         match self {
             Self::Working => "🔄 ",
             Self::Waiting => "⏸ ",
+            Self::Verifying => "🔎 ",
             Self::Done => "✅ ",
+            Self::Failed => "⛔ ",
         }
     }
 
@@ -27,8 +41,22 @@ impl ThreadStatus {
         match self {
             Self::Working => "arrows_counterclockwise",
             Self::Waiting => "double_vertical_bar",
+            Self::Verifying => "mag",
             Self::Done => "white_check_mark",
+            Self::Failed => "x",
         }
+    }
+
+    /// What the status means, in the owner's language.
+    pub fn owner_text(self) -> String {
+        let (korean, english) = match self {
+            Self::Working => ("진행 중", "working"),
+            Self::Waiting => ("대기 중", "waiting"),
+            Self::Verifying => ("완료 보고됨, 확인 중", "reported done, verifying"),
+            Self::Done => ("완료", "done"),
+            Self::Failed => ("실패", "failed"),
+        };
+        crate::locale::text(korean, english)
     }
 }
 
@@ -56,8 +84,8 @@ pub const DISCORD_THREAD_NAME_MAX_CHARS: usize = 100;
 
 pub fn strip_status_prefix(title: &str) -> &str {
     let trimmed = title.trim();
-    for prefix in ["🔄", "⏸", "✅"] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
+    for status in ThreadStatus::ALL {
+        if let Some(rest) = trimmed.strip_prefix(status.prefix().trim_end()) {
             return rest.strip_prefix(' ').unwrap_or(rest).trim();
         }
     }
@@ -77,10 +105,9 @@ pub fn thread_status_for_lane(status: crate::lanes::state::LaneStatus) -> Thread
     match status {
         LaneStatus::Working => ThreadStatus::Working,
         LaneStatus::Queued | LaneStatus::Blocked | LaneStatus::NotDone => ThreadStatus::Waiting,
-        LaneStatus::DoneClaimed
-        | LaneStatus::VerifiedDone
-        | LaneStatus::Closed
-        | LaneStatus::Failed => ThreadStatus::Done,
+        LaneStatus::DoneClaimed => ThreadStatus::Verifying,
+        LaneStatus::VerifiedDone | LaneStatus::Closed => ThreadStatus::Done,
+        LaneStatus::Failed => ThreadStatus::Failed,
     }
 }
 
@@ -149,6 +176,54 @@ mod tests {
         assert_eq!(
             thread_status_for_lane(crate::lanes::state::LaneStatus::Blocked),
             ThreadStatus::Waiting
+        );
+    }
+
+    #[test]
+    fn a_claimed_done_is_verifying_and_only_a_verified_lane_is_done() {
+        use crate::lanes::state::LaneStatus;
+        let shown: Vec<_> = LaneStatus::ALL
+            .into_iter()
+            .map(|status| (status, thread_status_for_lane(status)))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                (LaneStatus::Queued, ThreadStatus::Waiting),
+                (LaneStatus::Working, ThreadStatus::Working),
+                (LaneStatus::Blocked, ThreadStatus::Waiting),
+                (LaneStatus::DoneClaimed, ThreadStatus::Verifying),
+                (LaneStatus::NotDone, ThreadStatus::Waiting),
+                (LaneStatus::VerifiedDone, ThreadStatus::Done),
+                (LaneStatus::Closed, ThreadStatus::Done),
+                (LaneStatus::Failed, ThreadStatus::Failed),
+            ]
+        );
+        assert_eq!(ThreadStatus::Verifying.prefix(), "🔎 ");
+        assert_eq!(ThreadStatus::Verifying.reaction(), "mag");
+        assert_eq!(ThreadStatus::Verifying.owner_text(), "완료 보고됨, 확인 중");
+        assert_eq!(ThreadStatus::Failed.prefix(), "⛔ ");
+        assert_eq!(ThreadStatus::Failed.reaction(), "x");
+        assert_eq!(
+            crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
+                ThreadStatus::Verifying.owner_text()
+            }),
+            "reported done, verifying"
+        );
+        // A Discord title moves between every pair of statuses without stacking emoji.
+        for from in ThreadStatus::ALL {
+            for to in ThreadStatus::ALL {
+                let renamed = discord_thread_name(to, &discord_thread_name(from, "Ship it"));
+                assert_eq!(
+                    renamed,
+                    format!("{}Ship it", to.prefix()),
+                    "{from:?} -> {to:?}"
+                );
+            }
+        }
+        assert_eq!(
+            discord_thread_name(ThreadStatus::Verifying, "✅ Ship it"),
+            "🔎 Ship it"
         );
     }
 
