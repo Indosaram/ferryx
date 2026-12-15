@@ -2554,6 +2554,15 @@ async fn handle_events_socket(
     let mut history_open = true;
     loop {
         let msg = tokio::select! {
+            // The socket is read as well as written: a client that leaves (a close frame, or the
+            // connection ending) ends the socket at once, not at the next event it would be sent.
+            // An idle host may publish nothing for hours, and until this future returns the
+            // socket keeps holding its awake lease.
+            incoming = socket.recv() => match incoming {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                // Clients send nothing on this socket; reading answers their pings.
+                Some(Ok(_)) => continue,
+            },
             event = rx.recv() => match event {
                 Ok(msg) => msg,
                 Err(_) => break,
@@ -15618,6 +15627,10 @@ mod p19_insecure_direct_tests;
 #[cfg(test)]
 #[path = "p20_insecure_relay_tests.rs"]
 mod p20_insecure_relay_tests;
+
+#[cfg(test)]
+#[path = "events_socket_lease_tests.rs"]
+mod events_socket_lease_tests;
 
 #[cfg(test)]
 #[path = "token_lifetime_tests.rs"]
