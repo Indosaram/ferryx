@@ -317,16 +317,18 @@ async fn store_job_count(conn: &mut sqlx::SqliteConnection, count: i64) -> Resul
 }
 
 /// Remembers the job count, zero included, so the next start can tell a job table that went
-/// from some jobs to none across a stop from one the owner emptied on purpose. `hub stop`
-/// calls it; every self-check records the count it found.
+/// from some jobs to none across a stop from one the owner emptied on purpose. Only `hub stop`
+/// records a zero; a self-check records only a count it found jobs in (see [`jobs_missing`]).
 pub async fn record_job_count(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
     let mut conn = pool.acquire().await?;
     let count = job_count(&mut conn).await?;
     store_job_count(&mut conn, count).await
 }
 
-/// Jobs that were there at the last stop or start and are gone now. The count found is the
-/// next start's baseline.
+/// Jobs that were there at the last stop or start and are gone now. A count with jobs becomes
+/// the next baseline; an empty table never replaces a positive one, so every later self-check
+/// (a lease-change rerun before the line was delivered) still reports the loss until jobs come
+/// back or a stop records the empty table.
 async fn jobs_missing(
     conn: &mut sqlx::SqliteConnection,
 ) -> Result<Option<LivenessIssue>, sqlx::Error> {
@@ -338,7 +340,9 @@ async fn jobs_missing(
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(0);
     let now = job_count(conn).await?;
-    store_job_count(conn, now).await?;
+    if now > 0 || before == 0 {
+        store_job_count(conn, now).await?;
+    }
     Ok((before > 0 && now == 0).then(|| LivenessIssue {
         code: BOOT_JOBS_MISSING,
         count: before,
@@ -819,13 +823,7 @@ mod tests {
             ]
         );
         assert!(check.line().unwrap().contains("FERRYX_HUB_DISCORD_OWNER"));
-        // That check recorded the empty table as the new baseline; the start below compares
-        // with the count before the stop again.
-        sqlx::query("UPDATE hub_meta SET value = '1' WHERE key = ?")
-            .bind(LAST_JOB_COUNT_KEY)
-            .execute(&pool)
-            .await
-            .unwrap();
+        // That check kept the count before the stop, so the start below still finds it.
         assert!(start(&pool, &transport, &broken, true).await);
         let posts = transport.0.lock().unwrap();
         assert_eq!(posts.len(), 1, "{posts:?}");
@@ -916,6 +914,52 @@ mod tests {
             "{}",
             posts[0]
         );
+    }
+
+    #[tokio::test]
+    async fn a_lost_job_table_is_still_told_after_a_second_check_before_delivery() {
+        let pool = liveness_pool().await;
+        seed_job(&pool, "daily", 1, 0, "{}").await;
+        assert!(!start(&pool, &sent(true), &healthy(), true).await);
+        sqlx::query("DELETE FROM scheduled_jobs")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // The boot check queues the line, but no transport takes it.
+        assert!(start(&pool, &sent(false), &healthy(), true).await);
+        let lines = queued_lines(&pool).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(!lines[0].1, "{lines:?}");
+
+        // The lease changes before delivery: the rerun still finds the jobs missing.
+        let transport = sent(true);
+        let standby_now = BootFacts {
+            lease: Some(standby(Some("Laptop B"))),
+            ..healthy()
+        };
+        assert!(start(&pool, &transport, &standby_now, false).await);
+        let posts = transport.0.lock().unwrap().clone();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert!(
+            posts[0].contains("예약 작업이 0개예요(중지 전 1개)"),
+            "{}",
+            posts[0]
+        );
+        assert!(posts[0].contains("Laptop B"), "{}", posts[0]);
+        let live: Vec<_> = queued_lines(&pool)
+            .await
+            .into_iter()
+            .filter(|(_, cancelled)| !cancelled)
+            .collect();
+        assert_eq!(live.len(), 1, "{live:?}");
+        assert!(live[0].0.contains("예약 작업이 0개예요"), "{live:?}");
+        let baseline: String = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+            .bind(LAST_JOB_COUNT_KEY)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(baseline, "1", "a self-check never replaces a positive baseline with 0");
     }
 
     #[tokio::test]
