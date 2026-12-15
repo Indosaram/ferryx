@@ -1358,8 +1358,7 @@ pub async fn run_session_turn(
     let run = Box::pin(async {
         // Owned here so the relay ends when the turn's last sender drops.
         let progress = progress;
-        let result =
-            omo_client::run_turn_recovering(&omo, &request, Some(progress.clone())).await;
+        let result = omo_client::run_turn_recovering(&omo, &request, Some(progress.clone())).await;
         // mhc already retried the provider and walked its own configured model fallback. A
         // failed attempt is retried once more by the hub itself, so the owner never has to
         // resend; a failure after side effects resumes the session the failed run worked in.
