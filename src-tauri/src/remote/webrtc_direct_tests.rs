@@ -545,12 +545,6 @@ async fn webrtc_lifetime_cap_closes_session() {
         "the capped session is closed for the client too"
     );
 }
-    let closed = tokio::time::timeout(LIMIT, secure.recv_frame()).await;
-    assert!(
-        closed.expect("the client sees the close in time").is_err(),
-        "the capped session is closed for the client too"
-    );
-}
 
 /// `webrtc_suspension_closes_direct_sessions`: a lease revoke (a `402 REMOTE_SUSPENDED` from the
 /// account service) closes an attached session and refuses the next offer.
