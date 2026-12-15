@@ -196,7 +196,7 @@ async fn slack_turn_replay_suppresses_intermediate_and_keeps_final() {
             &provenance,
             json!({"ts":"100.1","evidence":"isolated turn fixture","producer":{
             "kind":"slack_turn","session":session,"trigger":"Why did the build fail?",
-            "status_ts":"99.1","background":false,"final_answer":final_answer}})
+            "status_ts":"99.1","final_answer":final_answer}})
             .to_string(),
         )
         .unwrap();

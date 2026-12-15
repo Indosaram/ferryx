@@ -7,9 +7,9 @@
 //! least [`MIN_INTERVAL_MS`] since it was written, a changed transcript hash, one in-flight call
 //! per session, a known model price and room under the `$1/day` summary cap (reserved atomically
 //! through [`spend_guard::reserve_summary_budget`]). The turn is a fresh stateless [`ModelTurn`]
-//! on the background small lane (`OMON_MODEL_SMALL`, else the background model), never the
-//! owner's default model, with input capped at [`MAX_INPUT_TOKENS`] estimated tokens. A provider
-//! error releases the reservation; a reply settles it.
+//! on mhc's default model ([`crate::model_policy::default_model`]), with input capped at
+//! [`MAX_INPUT_TOKENS`] estimated tokens. A provider error releases the reservation; a reply
+//! settles it.
 //!
 //! The free per-session preview (`last_action`) never comes from here: clients render it from
 //! daemon telemetry even when the hub is stopped.
@@ -30,8 +30,6 @@ use crate::supervisor::panel_contract::FleetSession;
 
 /// Opt-in switch. Only `1` or `true` enable live summaries.
 pub const ENABLE_KEY: &str = "FERRYX_HUB_SESSION_SUMMARIES";
-/// The background small lane model (`provider/model`).
-pub const SMALL_MODEL_KEY: &str = "OMON_MODEL_SMALL";
 /// New messages since the stored summary before another summary is due.
 pub const MIN_NEW_MESSAGES: u64 = 4;
 /// Minimum age of the stored summary before another one is due.
@@ -49,22 +47,19 @@ const CHARS_PER_TOKEN: u64 = 4;
 #[derive(Debug, Clone, Default)]
 pub struct SummaryConfig {
     pub enabled: bool,
-    /// The small background lane model the summary runs on.
+    /// mhc's default model (`provider/model`), which the summary runs on and is priced by.
     pub model: Option<String>,
-    /// The owner's own model (DM / reply threads). A summary never runs on it.
-    pub owner_model: Option<String>,
     /// Judge's remaining daily allowance in microdollars, when one is configured.
     pub judge_remaining_microusd: Option<i64>,
 }
 
 impl SummaryConfig {
-    /// Blocking: the opt-in switch is read fresh ([`enabled_now`]).
-    pub fn from_env() -> Self {
+    /// Blocking: the opt-in switch is read fresh ([`enabled_now`]). `model` is mhc's default
+    /// model, resolved by the caller.
+    pub fn from_env(model: Option<String>) -> Self {
         Self {
             enabled: enabled_now(),
-            model: trimmed(crate::hub_env::var(SMALL_MODEL_KEY).ok().as_deref())
-                .or_else(crate::model_policy::background_model),
-            owner_model: crate::model_policy::default_model(),
+            model,
             judge_remaining_microusd: None,
         }
     }
@@ -120,7 +115,6 @@ pub enum SkipReason {
 pub enum SummaryRefusal {
     DryRunRequired,
     ModelUnconfigured,
-    OwnerModelPinned,
     ModelUnavailable,
     Fenced,
     Budget(SummaryBudgetError),
@@ -131,7 +125,6 @@ impl SummaryRefusal {
         match self {
             Self::DryRunRequired => "DRY_RUN_REQUIRED",
             Self::ModelUnconfigured => "SUMMARY_MODEL_UNCONFIGURED",
-            Self::OwnerModelPinned => "SUMMARY_OWNER_MODEL_REFUSED",
             Self::ModelUnavailable => "SUMMARY_MODEL_UNAVAILABLE",
             Self::Fenced => "SUMMARY_SPEND_FENCED",
             Self::Budget(SummaryBudgetError::UnknownModelPricing) => "SUMMARY_UNKNOWN_PRICING",
@@ -643,14 +636,9 @@ fn cadence_skip(
     None
 }
 
-/// The small background lane model, refusing an unset model and the owner's own model.
+/// The summary model, refusing an unset one (mhc could not be asked).
 fn lane_model(config: &SummaryConfig) -> std::result::Result<String, SummaryRefusal> {
-    let model = trimmed(config.model.as_deref()).ok_or(SummaryRefusal::ModelUnconfigured)?;
-    let owner = trimmed(config.owner_model.as_deref());
-    if owner.is_some_and(|owner| owner.eq_ignore_ascii_case(&model)) {
-        return Err(SummaryRefusal::OwnerModelPinned);
-    }
-    Ok(model)
+    trimmed(config.model.as_deref()).ok_or(SummaryRefusal::ModelUnconfigured)
 }
 
 fn budget_refusal(error: SummaryBudgetError) -> Result<SummaryOutcome> {
@@ -779,7 +767,6 @@ mod tests {
     use super::*;
 
     const SMALL: &str = "openai/gpt-4o-mini";
-    const OWNER: &str = "mahoquot/claude-opus-5-5";
     const T0: i64 = 1_765_000_000_000;
 
     #[derive(Default)]
@@ -849,7 +836,6 @@ mod tests {
         SummaryConfig {
             enabled: true,
             model: Some(SMALL.to_owned()),
-            owner_model: Some(OWNER.to_owned()),
             judge_remaining_microusd: None,
         }
     }
@@ -1070,7 +1056,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_valid_trigger_caps_input_runs_on_the_small_lane_and_settles() {
+    async fn a_valid_trigger_caps_input_runs_on_the_mhc_model_and_settles() {
         let pool = crate::storage::memory().await.unwrap();
         let model = Arc::new(StubModel::default());
         let mut lines: Vec<TranscriptLine> = (0..200)
@@ -1114,7 +1100,6 @@ mod tests {
         assert_eq!(calls.len(), 1);
         let (prompt, lane) = &calls[0];
         assert_eq!(lane.as_deref(), Some(SMALL));
-        assert_ne!(lane.as_deref(), Some(OWNER));
         assert!(estimate_tokens(prompt) <= MAX_INPUT_TOKENS);
         assert!(prompt.contains("latest line"));
         assert!(!prompt.contains("hunter-sentinel"));
@@ -1135,7 +1120,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_owner_model_and_an_unset_lane_are_refused() {
+    async fn an_unresolved_model_is_refused() {
         let pool = crate::storage::memory().await.unwrap();
         let model = Arc::new(StubModel::default());
         let (summarizer, _) = summarizer(&model, transcript("a"));
@@ -1143,18 +1128,6 @@ mod tests {
             .dry_run_summary_estimate(&pool, &enabled(), "s1", 0, T0)
             .await
             .unwrap();
-        let owner = SummaryConfig {
-            model: Some(OWNER.to_owned()),
-            ..enabled()
-        };
-        let SummaryOutcome::Refused(refusal) = summarizer
-            .on_idle(&pool, &owner, "s1", 10, T0)
-            .await
-            .unwrap()
-        else {
-            panic!("expected a refusal");
-        };
-        assert_eq!(refusal.code(), "SUMMARY_OWNER_MODEL_REFUSED");
         let unset = SummaryConfig {
             model: None,
             ..enabled()

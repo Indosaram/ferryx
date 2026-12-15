@@ -102,7 +102,6 @@ async fn nudges_for_the_fixture_owner() {
             reply_thread: None,
             status_ts: None,
             text: format!("[LANE_EVENT]\n- kibitzer: {event}"),
-            background: false,
         };
         let report = turn_report(&turn, &format!("확인이 필요한 사항입니다. {index}"));
         assert_eq!(

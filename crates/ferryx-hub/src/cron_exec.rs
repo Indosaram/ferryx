@@ -22,11 +22,12 @@ use crate::lanes::kibitzer::ModelTurn;
 use crate::schedule::script_from_payload;
 
 /// Payload key holding the model the owner picked for one job. It is separate from the
-/// imported omo `model` key, which stays ignored so stored data cannot move a job off the
-/// background model by accident.
+/// imported omo `model` key, which stays ignored so stored data cannot move a job off mhc's
+/// default model by accident.
 pub const MODEL_OVERRIDE_KEY: &str = "model_override";
 
-/// Environment variable carrying the job's model to its script and monitor script.
+/// Environment variable carrying the job's `model_override` to its script and monitor script.
+/// Unset when the job has none, so the script calls mhc without `--model`.
 pub const CRON_MODEL_ENV: &str = "FERRYX_CRON_MODEL";
 
 /// Environment variable carrying the run id to the job's scripts. A script that reports to the
@@ -244,10 +245,9 @@ pub fn model_override(payload: &Value) -> Option<String> {
         .and_then(|model| validate_model_id(model).ok())
 }
 
-/// The model a job runs on: its `model_override`, else the background model. `None` means the
-/// default model.
+/// The model a job runs on: its `model_override`. `None` means mhc's default model.
 pub fn job_model(payload: &Value) -> Option<String> {
-    model_override(payload).or_else(crate::model_policy::background_model)
+    model_override(payload)
 }
 
 /// How `ferryx hub cron list` and `set_model_override` name the default model.
@@ -562,7 +562,7 @@ pub async fn run_payload(
         task.push('\n');
         task.push_str(&context);
     }
-    // An agent cron turn runs on the job's `model_override` or the background model; the
+    // An agent cron turn runs on the job's `model_override` or mhc's default model; the
     // imported payload `model` does not change it.
     let toolsets = payload
         .get("enabled_toolsets")
@@ -827,9 +827,10 @@ async fn run_script(
 ) -> Result<String> {
     let mut command = crate::child_env::command("sh");
     command.arg("-c").arg(script);
-    if let Some(model) = model {
-        command.env(CRON_MODEL_ENV, model);
-    }
+    match model {
+        Some(model) => command.env(CRON_MODEL_ENV, model),
+        None => command.env_remove(CRON_MODEL_ENV),
+    };
     if let Some(run) = exported_run() {
         command.env(CRON_RUN_ENV, run);
     }
@@ -985,12 +986,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_job_model_is_its_valid_override_else_the_background_model() {
-        let background = crate::model_policy::background_model();
-        assert_eq!(job_model(&serde_json::json!({"script": "x"})), background);
+    fn a_job_model_is_its_valid_override_else_the_mhc_default() {
+        assert_eq!(job_model(&serde_json::json!({"script": "x"})), None);
         assert_eq!(
             job_model(&serde_json::json!({"model": "mahoquot/gemini-3.8-flash-high"})),
-            background
+            None
         );
         assert_eq!(
             job_model(&serde_json::json!({"model_override": " mahoquot/claude-sonnet-5-5 "})),
@@ -998,7 +998,7 @@ mod tests {
         );
         assert_eq!(
             job_model(&serde_json::json!({"model_override": "sonnet"})),
-            background
+            None
         );
         assert!(validate_model_id("a b/c").is_err());
         assert!(validate_model_id("/c").is_err());
@@ -1027,7 +1027,6 @@ mod tests {
     #[tokio::test]
     async fn a_script_and_its_monitor_see_the_job_model() {
         let pool = crate::storage::memory().await.unwrap();
-        let background = crate::model_policy::background_model();
         let plain = run_payload(
             &pool,
             "plain",
@@ -1037,8 +1036,8 @@ mod tests {
         )
         .await
         .unwrap();
-        // The default model (no background model configured) exports no model.
-        assert_eq!(plain.output, background.unwrap_or_default());
+        // No override exports no model, so the script runs on mhc's default model.
+        assert_eq!(plain.output, "");
         let chosen = run_payload(
             &pool,
             "chosen",
@@ -1087,10 +1086,7 @@ mod tests {
             .is_err());
         assert_eq!(
             set_model_override(&pool, "j", None).await.unwrap(),
-            Some(
-                crate::model_policy::background_model()
-                    .unwrap_or_else(|| DEFAULT_MODEL_LABEL.into())
-            )
+            Some(DEFAULT_MODEL_LABEL.to_owned())
         );
         assert!(stored(pool.clone()).await.get("model_override").is_none());
         assert_eq!(
@@ -1496,8 +1492,8 @@ mod tests {
         assert_eq!(agent.output, "report");
         let (model_id, toolsets) = routed.0.lock().unwrap().clone();
         assert_eq!(
-            model_id,
-            crate::model_policy::background_model().unwrap_or_default()
+            model_id, "",
+            "no override passes no model, so mhc's default applies"
         );
         assert_ne!(model_id, "mahoquot/gemini-3.8-flash-high");
         assert_eq!(toolsets, vec!["terminal", "browser", "file"]);

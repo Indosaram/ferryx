@@ -22,7 +22,6 @@ impl Fixture {
             reply_thread: None,
             status_ts: None,
             text: "normal".into(),
-            background: false,
         };
         std::fs::write(script.session(), lifecycle).unwrap();
         let mut state = SessionState::default();
@@ -37,7 +36,6 @@ impl Fixture {
             omo: script.config.clone(),
             allowed_users: vec!["U1".into()],
             free_channels: Vec::new(),
-            default_model: None,
             allowed_channels: Vec::new(),
             ignored_channels: Vec::new(),
             thread_require_mention: false,

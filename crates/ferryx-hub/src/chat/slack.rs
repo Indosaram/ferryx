@@ -2559,7 +2559,6 @@ mod tests {
             // UOWNER is the hub's owner (the first allowed user); UTEAM is an allowed teammate.
             allowed_users: vec!["UOWNER".into(), "UTEAM".into()],
             free_channels: vec!["CHOME".into()],
-            default_model: Some("model-x".into()),
             allowed_channels: Vec::new(),
             ignored_channels: Vec::new(),
             thread_require_mention: false,
@@ -2754,11 +2753,13 @@ mod tests {
         assert!(frames.iter().all(|frame| frame.get("sessionId").is_none()));
         let prompts: Vec<_> = frames.iter().filter(|f| f["type"] == "prompt").collect();
         assert_eq!(prompts.len(), 2);
+        // No route names a model: mhc's default model runs, the hub passes none.
         assert!(launches.iter().all(|launch| {
-            let args = launch["args"].as_array().unwrap();
-            args.iter()
-                .position(|arg| arg == "--model")
-                .is_some_and(|flag| args[flag + 1] == "model-x")
+            !launch["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|arg| arg == "--model")
         }));
         assert!(!frames.iter().any(|f| matches!(
             f["type"].as_str(),

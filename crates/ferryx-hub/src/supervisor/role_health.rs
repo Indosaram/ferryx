@@ -7,8 +7,8 @@
 //! call at all. An owner cancellation ([`IGNORED_OUTCOMES`]) is not a model failure and neither
 //! counts nor resets.
 //!
-//! This is status, not a breaker: nothing here skips or delays a call (the model availability
-//! breaker is `model_health`'s). Following acard todo 10, entering and leaving `failing` is
+//! This is status, not a breaker: nothing here skips or delays a call (moving off an unavailable
+//! model is mhc's own fallback). Following acard todo 10, entering and leaving `failing` is
 //! logged (`warn` once on entry, `info` once on recovery) and listed in hub status
 //! (`supervisorRoles`, readiness-style code [`ROLE_FAILING`]). The owner is told too, once on
 //! entry and once on recovery ([`alert_owner`], run by the owner alert delivery tick, which

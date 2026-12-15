@@ -32,7 +32,7 @@ pub struct SessionDryRunEstimate {
 }
 
 /// What `cmd_summary_dry_run_estimate` reports. `reason` is one of `no_sessions`,
-/// `model_unavailable` (no small lane model, or it is the owner's own model), `unknown_pricing`,
+/// `model_unavailable` (mhc's default model could not be resolved), `unknown_pricing`,
 /// `disabled` (estimated; the switch is off) or `ready`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -74,7 +74,8 @@ pub struct SummaryOptInState {
 pub async fn cmd_summary_dry_run_estimate(
     session_id: Option<String>,
 ) -> Result<SummaryDryRunResult, String> {
-    let config = run_blocking(|| Ok::<_, IpcError>(SummaryConfig::from_env()))
+    let model = ferryx_hub::model_policy::default_model().await;
+    let config = run_blocking(move || Ok::<_, IpcError>(SummaryConfig::from_env(model)))
         .await
         .map_err(|error| error.to_string())?;
     let pool = crate::hub_runtime::operator_hub_pool().await?;

@@ -3,8 +3,8 @@
 //! Usage: `supervisor_eval [--runs N]` (N defaults to 16).
 //!
 //! It drives the installed mhc engine (`FERRYX_HUB_MHC_BIN`, else the mhc bundled next to this
-//! binary or installed by hub setup, else `mhc` on PATH; models from the same
-//! `FERRYX_HUB_MHC_*` variables the hub reads) through the app conversation with the real work
+//! binary or installed by hub setup, else `mhc` on PATH; its model is mhc's configured default,
+//! as in the hub) through the app conversation with the real work
 //! tools, against a throwaway hub store in the temp directory. Run it with an isolated `HOME`
 //! so no owner state is read; the engine still needs its own model credentials.
 //!
@@ -127,11 +127,6 @@ impl Trial {
             idle_sleep: None,
             ..MhcProfileConfig::default()
         };
-        config.route_models(&|key: &str| {
-            std::env::var(key)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-        });
         config.thinking_level = std::env::var("FERRYX_HUB_MHC_THINKING").ok();
         let supervisor = MhcSupervisor::new(
             MhcProfile::new(&dir.join("state"), config),

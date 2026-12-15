@@ -720,7 +720,6 @@ mod slack {
             omo: OmoClientConfig::new("ws://127.0.0.1:9"),
             allowed_users: vec!["UOWNER".into()],
             free_channels: Vec::new(),
-            default_model: None,
             allowed_channels: Vec::new(),
             ignored_channels: Vec::new(),
             thread_require_mention: false,
@@ -923,7 +922,6 @@ mod slack {
             reply_thread: None,
             status_ts: Some(ts.into()),
             text: "deploy it".into(),
-            background: false,
         };
         let never_acknowledged = || -> crate::Result<crate::meta::omo_client::TurnOutcome> {
             Err(crate::HubError::message(

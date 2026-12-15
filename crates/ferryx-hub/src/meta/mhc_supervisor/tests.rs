@@ -833,22 +833,12 @@ async fn a_provider_error_is_a_typed_fault_with_no_fallback() {
     assert_eq!(opens.len(), 1);
     assert!(opens[0].get("modelId").is_none() && opens[0].get("provider").is_none());
 
-    // An engine-side model fallback is refused and its turn aborted.
-    let swapped = supervisor.decide("MODEL_SWAP").await.unwrap_err();
-    assert!(
-        matches!(swapped, SupervisorFault::Provider { ref detail } if detail.contains("fell back")),
-        "{swapped:?}"
+    // mhc's own retry fallback (its configured chain) answers the turn; nothing is aborted.
+    assert_eq!(
+        supervisor.decide("MODEL_SWAP").await.unwrap(),
+        "answered by another model"
     );
-    harness
-        .peer
-        .wait_for("the abort of the substituted turn", |frames| {
-            frames
-                .iter()
-                .filter(|frame| frame["type"] == "abort")
-                .count()
-                == 1
-        })
-        .await;
+    assert!(harness.peer.of_type("abort").is_empty());
 }
 
 #[tokio::test]
@@ -2640,7 +2630,6 @@ fn the_owned_launch_is_stdio_rpc_in_the_profile_directory() {
             "--mode",
             "rpc",
             "--multi-session",
-            "--no-model-fallback",
             "--ttsr-rules-disabled=repetitive-turns",
             "--omo-senpi-onboarding-disabled"
         ]
@@ -2927,80 +2916,36 @@ async fn every_engine_turn_is_metered_with_its_cause_and_unknown_usage_stays_unk
     assert_eq!(rows, 2);
 }
 
+/// Every role opens on mhc's default model, and an answer from whatever model mhc's own retry
+/// fallback reached is accepted and recorded with the model it actually came from.
 #[tokio::test]
-async fn an_answer_from_another_model_than_the_configured_one_is_discarded() {
-    let harness = Harness::new("routing", all_capabilities());
-    let mut configured = config();
-    configured.background_model = Some(("anthropic".into(), "claude-test".into()));
-    let supervisor = MhcSupervisor::new(
-        harness.profile("/parent", configured),
-        harness.launcher.clone(),
-    );
-    assert_eq!(supervisor.decide("USAGE").await.unwrap(), "metered");
-    let routed = supervisor.decide("USAGE_ROUTED").await.unwrap_err();
-    assert!(
-        matches!(routed, SupervisorFault::Provider { ref detail } if detail.contains("other/other-model")),
-        "{routed:?}"
-    );
-    let calls = supervisor.unrecorded_calls();
-    assert_eq!(calls[1].outcome, routed.code());
-    assert_eq!(calls[1].model.as_deref(), Some("other-model"));
-}
-
-/// Background roles run on the background model and conversations on the conversation model:
-/// each session opens on its role's model, an answer from the other role's model is refused,
-/// and the model each call actually used is recorded.
-#[tokio::test]
-async fn each_role_opens_on_its_own_model_and_refuses_the_other_roles_model() {
+async fn every_role_runs_on_the_mhc_model_and_records_the_model_that_answered() {
     let harness = Harness::new("role-routing", all_capabilities());
-    // The harness engine answers USAGE as anthropic/claude-test and USAGE_ROUTED as
-    // other/other-model.
-    let mut configured = config();
-    configured.background_model = Some(("anthropic".into(), "claude-test".into()));
-    configured.conversation_model = Some(("other".into(), "other-model".into()));
     let supervisor = MhcSupervisor::new(
-        harness.profile("/parent", configured),
+        harness.profile("/parent", config()),
         harness.launcher.clone(),
     );
     let scope = ConversationScope {
         project_id: None,
         channel_key: "slack:T1:B1:D1:routing".to_owned(),
     };
-    let refused_code = SupervisorFault::provider("").code();
-
-    // A decision answered by the background model is accepted; by the conversation model,
-    // refused.
+    // The harness engine answers USAGE as anthropic/claude-test and USAGE_ROUTED as
+    // other/other-model, as a fallback model would.
     assert_eq!(supervisor.decide("USAGE").await.unwrap(), "metered");
-    let refused = supervisor.decide("USAGE_ROUTED").await.unwrap_err();
-    assert!(
-        matches!(refused, SupervisorFault::Provider { ref detail } if detail.contains("not the configured anthropic/claude-test")),
-        "{refused:?}"
-    );
-    // Convergence is a background role too.
+    assert_eq!(supervisor.decide("USAGE_ROUTED").await.unwrap(), "routed");
     assert_eq!(supervisor.converge("USAGE").await.unwrap(), "metered");
-    // A conversation answered by the conversation model is accepted; by the background model,
-    // refused.
     assert_eq!(
         supervisor.converse(&scope, "USAGE_ROUTED").await.unwrap(),
         "routed"
-    );
-    let refused = supervisor.converse(&scope, "USAGE").await.unwrap_err();
-    assert!(
-        matches!(refused, SupervisorFault::Provider { ref detail } if detail.contains("not the configured other/other-model")),
-        "{refused:?}"
     );
 
     let opens = harness.peer.of_type("open_session");
     assert!(!opens.is_empty());
     for open in opens {
-        let role = open["context"]["ferryx_role"].as_str().unwrap().to_owned();
-        let (provider, model) = if role == "conversation" {
-            ("other", "other-model")
-        } else {
-            ("anthropic", "claude-test")
-        };
-        assert_eq!(open["provider"], json!(provider), "{role}");
-        assert_eq!(open["modelId"], json!(model), "{role}");
+        assert!(
+            open.get("provider").is_none() && open.get("modelId").is_none(),
+            "{open}"
+        );
     }
     let calls = supervisor.unrecorded_calls();
     let used: Vec<_> = calls
@@ -3018,15 +2963,9 @@ async fn each_role_opens_on_its_own_model_and_refuses_the_other_roles_model() {
         used,
         [
             ("decision", Some("anthropic"), Some("claude-test"), "ok"),
-            ("decision", Some("other"), Some("other-model"), refused_code),
+            ("decision", Some("other"), Some("other-model"), "ok"),
             ("convergence", Some("anthropic"), Some("claude-test"), "ok"),
             ("conversation", Some("other"), Some("other-model"), "ok"),
-            (
-                "conversation",
-                Some("anthropic"),
-                Some("claude-test"),
-                refused_code
-            ),
         ]
     );
 }
@@ -4089,59 +4028,21 @@ mod lead_sleep {
     }
 }
 
-/// A background role whose model's pool reported exhaustion is skipped with a typed
-/// `MODEL_UNAVAILABLE` fault and no prompt until the window ends; the owner's conversation, on
-/// its own model, is not affected.
+/// An exhausted model pool never makes the hub skip a role: the next turn still goes to mhc,
+/// whose configured retry fallback decides which model answers.
 #[tokio::test]
-async fn an_exhausted_background_model_is_skipped_without_a_prompt_until_its_window_ends() {
-    let (registry, clock) = crate::model_health::testing::ManualClock::registry(0);
-    crate::model_health::TEST_REGISTRY
-        .scope(registry.clone(), async {
-            let harness = Harness::new("model-breaker", all_capabilities());
-            let mut configured = config();
-            configured.background_model = Some(("anthropic".into(), "claude-test".into()));
-            configured.conversation_model = Some(("other".into(), "other-model".into()));
-            let supervisor = MhcSupervisor::new(
-                harness.profile("/parent", configured),
-                harness.launcher.clone(),
-            );
-            let exhausted = supervisor
-                .decide(r#"PROVIDER_ERROR:503: {"message":"no available accounts for this model"}"#)
-                .await
-                .unwrap_err();
-            assert_eq!(exhausted.code(), "MHC_PROVIDER", "{exhausted:?}");
-            assert!(!registry.is_available("anthropic/claude-test"));
-            let prompts = harness.peer.of_type("prompt").len();
-
-            let skipped = supervisor.decide("USAGE").await.unwrap_err();
-            assert_eq!(skipped.code(), "MODEL_UNAVAILABLE", "{skipped:?}");
-            assert!(
-                skipped.to_string().contains("anthropic/claude-test"),
-                "{skipped}"
-            );
-            assert_eq!(
-                supervisor.converge("USAGE").await.unwrap_err().code(),
-                "MODEL_UNAVAILABLE"
-            );
-            assert_eq!(
-                harness.peer.of_type("prompt").len(),
-                prompts,
-                "a skipped role sends nothing"
-            );
-
-            let scope = ConversationScope {
-                project_id: None,
-                channel_key: "slack:T1:B1:D1:breaker".to_owned(),
-            };
-            assert_eq!(
-                supervisor.converse(&scope, "USAGE_ROUTED").await.unwrap(),
-                "routed"
-            );
-
-            clock.advance(std::time::Duration::from_secs(30 * 60));
-            assert_eq!(supervisor.decide("USAGE").await.unwrap(), "metered");
-        })
-        .await;
+async fn an_exhausted_model_never_holds_back_the_next_turn() {
+    let harness = Harness::new("model-exhausted", all_capabilities());
+    let supervisor = harness.supervisor();
+    let exhausted = supervisor
+        .decide(r#"PROVIDER_ERROR:503: {"message":"no available accounts for this model"}"#)
+        .await
+        .unwrap_err();
+    assert_eq!(exhausted.code(), "MHC_PROVIDER", "{exhausted:?}");
+    let prompts = harness.peer.of_type("prompt").len();
+    assert_eq!(supervisor.decide("USAGE").await.unwrap(), "metered");
+    assert_eq!(supervisor.converge("USAGE").await.unwrap(), "metered");
+    assert_eq!(harness.peer.of_type("prompt").len(), prompts + 2);
 }
 
 /// A turn's task that dies without answering (a panic) is a lost call its caller backs off

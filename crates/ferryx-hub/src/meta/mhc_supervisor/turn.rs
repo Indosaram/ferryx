@@ -45,17 +45,6 @@ impl TurnCollector {
                 if let Some(model) = text_of("model") {
                     self.model = Some(model);
                 }
-                // No silent routing change: an answer from another provider or model than the
-                // configured policy is discarded, whatever made the engine switch.
-                if let (Some((provider, model)), Some(seen_provider), Some(seen_model)) =
-                    (&self.expected, &self.provider, &self.model)
-                {
-                    if seen_provider != provider || seen_model != model {
-                        return Step::Refuse(SupervisorFault::provider(&format!(
-                            "the engine answered with {seen_provider}/{seen_model}, not the configured {provider}/{model}; the turn was discarded"
-                        )));
-                    }
-                }
                 if let Some(pinned) = &self.pinned {
                     let reported =
                         self.model
@@ -92,21 +81,6 @@ impl TurnCollector {
                         self.text = text;
                         self.error = None;
                     }
-                }
-                Step::More
-            }
-            // The engine substituted a model: the plan forbids any fallback, so the answer is
-            // discarded rather than attributed to the configured model.
-            // Any model change outside the configured chain is a spend refusal, not a retry.
-            Some("model_changed") => {
-                let model = event
-                    .get("model")
-                    .and_then(|m| m.get("id").and_then(Value::as_str).or_else(|| m.as_str()))
-                    .unwrap_or_default();
-                if crate::spend_guard::refuse_model_switch(model).is_err() {
-                    return Step::Refuse(SupervisorFault::provider(&format!(
-                        "the engine fell back to {model} outside the configured fallback chain; the turn was discarded"
-                    )));
                 }
                 Step::More
             }
@@ -180,15 +154,6 @@ pub(super) fn cleanup(
         close,
         reset,
     })
-}
-
-/// The `provider/model` id of a role's route, as the availability breaker keys it.
-pub(super) fn route_id(provider: &str, model: &str) -> String {
-    if provider.trim().is_empty() {
-        model.trim().to_owned()
-    } else {
-        format!("{}/{}", provider.trim(), model.trim())
-    }
 }
 
 /// mhc runs a prompt that starts with `/` as a slash command (`/model` would switch the

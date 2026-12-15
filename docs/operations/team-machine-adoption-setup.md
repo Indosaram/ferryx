@@ -401,7 +401,7 @@ Gates checked before any model call: at least 4 new messages and 10 min since th
 summary, a changed transcript, one in-flight call per session, a known model price, at most
 `6,000` estimated input tokens and `300` output tokens, and room under the `$1/day` summary cap,
 reserved atomically and nested inside the Judge/owner daily caps. The turn is a fresh stateless
-call on the background small lane (`OMON_MODEL_SMALL`), never the owner's own model. Lines that
+call on mhc's default model (the hub chooses no model of its own). Lines that
 look like secret prompts (passwords, tokens, OTPs) or are flagged as secret requests are dropped
 from the prompt.
 
@@ -424,8 +424,8 @@ from the prompt.
 * Fallback chain: **empty by default**, which keeps today's behavior exactly. Automatic
   weighted round-robin applies only to hub launches and only within the owner-listed chain;
   out-of-chain switches stay refused. Manual launches on desktop and phone are never refused.
-* Model pins are untouched: owner DM and reply threads stay on the owner model, background
-  Judge and filters stay on `OMON_MODEL_SMALL`.
+* Model choice is untouched: every hub turn runs on mhc's configured default model and its
+  retry fallback chain.
 
 The desktop registers the account commands (`cmd_agent_accounts_list`, `_upsert`, `_delete`,
 `_set_chain`, `_probe_now`, `_toggle`). On the phone, the Fleet tab switches an account on a

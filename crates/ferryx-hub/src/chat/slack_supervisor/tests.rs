@@ -221,7 +221,6 @@ fn slack_config(allow_all_users: bool) -> SlackTurnConfig {
         omo: OmoClientConfig::new("ws://127.0.0.1:9"),
         allowed_users: vec!["UOWNER".into()],
         free_channels: Vec::new(),
-        default_model: None,
         allowed_channels: Vec::new(),
         ignored_channels: Vec::new(),
         thread_require_mention: false,
