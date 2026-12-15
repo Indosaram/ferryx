@@ -3,25 +3,29 @@
 //!
 //! [`build`] reads the fleet sessions, the project's goals, its lanes' pull requests (and, when
 //! given, the PR lane's checks and reviews) and its record entries whose follow-up is due, and
-//! renders them as sorted fact lines. The hash covers every line but the agent's last line, which
-//! is display-only, and a session's time in its state is bucketed to 15 minutes, so the hash
+//! renders them as sorted fact lines. The hash covers every line but two display-only parts: the
+//! agent's last line and a session's time in its state (shown in 15-minute buckets), so the hash
 //! changes when a fact changes and not when the clock moves. Nothing here calls a model or the
 //! network, and no line holds a judgment: the assistant judges the facts.
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::SqlitePool;
 
 use super::panel_contract::FleetSession;
 use super::pr_lane::{CheckState, PrLane};
-use super::system_work::project_of;
-use super::{project_record, SupervisorError};
+use super::system_work::{comparable_path, project_of};
+use super::SupervisorError;
 use crate::report_gate::state_hash;
 
 /// Longest digest text; the migration's `digest_text` column holds at most this many.
 pub const MAX_TEXT_CHARS: usize = 8_000;
+/// Longest shown line, so one long title cannot push the later sections past the text cap.
+const MAX_LINE_CHARS: usize = 200;
 /// Longest shown agent line.
 const LAST_LINE_CHARS: usize = 120;
+/// Most due follow-ups listed, oldest due first.
+const MAX_FOLLOW_UPS: i64 = 20;
 /// Width of one bucket of a session's time in its state.
 const STATE_BUCKET_MINUTES: i64 = 15;
 /// Shown prefix of a goal id.
@@ -51,6 +55,10 @@ impl LanePr {
         format!("{}#{}", self.repo, self.number)
     }
 }
+
+/// A rendered line and how many of its leading bytes are hashed: all of a fact line, none of an
+/// agent's last line, and a session line up to its time in state.
+type Line = (String, usize);
 
 type PrRow = (
     String,
@@ -143,18 +151,24 @@ pub async fn build(
             .iter()
             .filter(|pr| pr.project_id == project_id)
             .collect();
-        let follow_ups: Vec<String> = project_record::open_entries(pool, &project_id)
-            .await?
+        // Its own query: the record's listing holds only the newest open entries, and a due
+        // follow-up on an older one must still show. Stored times share one text form
+        // (UTC, milliseconds), so they compare as text.
+        let due: Vec<(i64, String, String, String)> = sqlx::query_as(
+            "SELECT id, kind, follow_up_at, text FROM supervisor_project_record
+              WHERE project_id = ? AND closed_at IS NULL AND follow_up_at <= ?
+              ORDER BY follow_up_at, id
+              LIMIT ?",
+        )
+        .bind(&project_id)
+        .bind(now.to_rfc3339_opts(SecondsFormat::Millis, true))
+        .bind(MAX_FOLLOW_UPS)
+        .fetch_all(pool)
+        .await?;
+        let follow_ups: Vec<String> = due
             .into_iter()
-            .filter_map(|entry| {
-                let due = entry.follow_up_at.filter(|due| *due <= now)?;
-                Some(format!(
-                    "R{} {} | due {} | {}",
-                    entry.id,
-                    entry.kind.as_str(),
-                    due.format("%Y-%m-%d"),
-                    one_line(&entry.text)
-                ))
+            .map(|(id, kind, due, text)| {
+                format!("R{id} {kind} | due {} | {}", prefix(&due, 10), one_line(&text))
             })
             .collect();
         let lines = render(
@@ -168,11 +182,14 @@ pub async fn build(
         );
         let hashed: Vec<&str> = lines
             .iter()
-            .filter(|(_, hashed)| *hashed)
-            .map(|(line, _)| line.as_str())
+            .filter(|(_, hashed)| *hashed > 0)
+            .map(|(line, hashed)| &line[..*hashed])
             .collect();
         let hash = state_hash(&hashed.join("\n"));
-        let shown: Vec<String> = lines.into_iter().map(|(line, _)| line).collect();
+        let shown: Vec<String> = lines
+            .into_iter()
+            .map(|(line, _)| clip(&line, MAX_LINE_CHARS))
+            .collect();
         digests.push(ProjectDigest {
             project_id,
             name,
@@ -183,25 +200,30 @@ pub async fn build(
     Ok(digests)
 }
 
-/// The digest's lines under `header`, each with whether it is hashed. Every section is sorted.
+/// The digest's lines under `header`, each with its hashed length. Every section is sorted but
+/// the follow-ups, which stay in due order.
 fn render(
     header: String,
     sessions: &[&FleetSession],
     mut goals: Vec<String>,
     lane_prs: &[&LanePr],
     prs: Option<&PrLane>,
-    mut follow_ups: Vec<String>,
+    follow_ups: Vec<String>,
     now: DateTime<Utc>,
-) -> Vec<(String, bool)> {
+) -> Vec<Line> {
+    // Only live sessions count toward a fact. The sessions are already this project's, so a
+    // branch is keyed by name; a checkout is one path on one host.
     let live: Vec<&&FleetSession> = sessions.iter().filter(|session| !session.stale).collect();
     let mut facts = Vec::new();
     let mut branches: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut checkouts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut checkouts: BTreeMap<(&str, String), usize> = BTreeMap::new();
     for session in &live {
         if let Some(branch) = session.branch.as_deref() {
             *branches.entry(branch).or_default() += 1;
         }
-        *checkouts.entry(session.cwd.as_str()).or_default() += 1;
+        *checkouts
+            .entry((session.host_id.as_str(), comparable_path(&session.cwd)))
+            .or_default() += 1;
     }
     facts.extend(
         branches
@@ -213,7 +235,9 @@ fn render(
         checkouts
             .into_iter()
             .filter(|(_, count)| *count > 1)
-            .map(|(cwd, count)| format!("same checkout in {count} sessions: {cwd}")),
+            .map(|((host, cwd), count)| {
+                format!("same checkout in {count} sessions: {host} {cwd}")
+            }),
     );
     let mut pr_lines = Vec::new();
     for pr in lane_prs {
@@ -248,7 +272,7 @@ fn render(
         }
         pr_lines.push(line);
     }
-    let mut session_lines: Vec<(String, Option<String>)> = sessions
+    let mut session_lines: Vec<(Line, Option<String>)> = sessions
         .iter()
         .map(|session| (session_line(session, now), last_line(session)))
         .collect();
@@ -257,18 +281,17 @@ fn render(
     session_lines.sort();
     goals.sort();
     pr_lines.sort();
-    follow_ups.sort();
 
-    let mut lines = vec![(header, true)];
+    let mut lines = vec![hashed(header)];
     section(&mut lines, "Facts:", facts);
-    lines.push(("Sessions:".to_owned(), true));
+    lines.push(hashed("Sessions:".to_owned()));
     if session_lines.is_empty() {
-        lines.push(("- none".to_owned(), true));
+        lines.push(hashed("- none".to_owned()));
     }
     for (line, last) in session_lines {
-        lines.push((format!("- {line}"), true));
+        lines.push(line);
         if let Some(last) = last {
-            lines.push((format!("  last: {last}"), false));
+            lines.push((format!("  last: {last}"), 0));
         }
     }
     section(&mut lines, "Open goals:", goals);
@@ -277,15 +300,22 @@ fn render(
     lines
 }
 
-fn section(lines: &mut Vec<(String, bool)>, title: &str, items: Vec<String>) {
-    lines.push((title.to_owned(), true));
-    if items.is_empty() {
-        lines.push(("- none".to_owned(), true));
-    }
-    lines.extend(items.into_iter().map(|item| (format!("- {item}"), true)));
+fn hashed(line: String) -> Line {
+    let len = line.len();
+    (line, len)
 }
 
-fn session_line(session: &FleetSession, now: DateTime<Utc>) -> String {
+fn section(lines: &mut Vec<Line>, title: &str, items: Vec<String>) {
+    lines.push(hashed(title.to_owned()));
+    if items.is_empty() {
+        lines.push(hashed("- none".to_owned()));
+    }
+    lines.extend(items.into_iter().map(|item| hashed(format!("- {item}"))));
+}
+
+/// A session's line; its time in state is shown last and not hashed, so the clock alone never
+/// changes the hash.
+fn session_line(session: &FleetSession, now: DateTime<Utc>) -> Line {
     let in_state = session.state_since_ms.map_or_else(
         || "-".to_owned(),
         |since| {
@@ -294,8 +324,8 @@ fn session_line(session: &FleetSession, now: DateTime<Utc>) -> String {
             format!("{low}-{}m", low + STATE_BUCKET_MINUTES)
         },
     );
-    format!(
-        "{} | {} | {} | {} | branch {} | prompt {} | in state {in_state} | stale {}",
+    let facts = format!(
+        "- {} | {} | {} | {} | branch {} | prompt {} | stale {}",
         one_line(&session.host_label),
         one_line(&session.title),
         session.agent,
@@ -303,20 +333,24 @@ fn session_line(session: &FleetSession, now: DateTime<Utc>) -> String {
         session.branch.as_deref().unwrap_or("-"),
         yes_no(session.pending_prompt.is_some()),
         yes_no(session.stale)
-    )
+    );
+    let len = facts.len();
+    (format!("{facts} | in state {in_state}"), len)
 }
 
 fn last_line(session: &FleetSession) -> Option<String> {
     let line = one_line(session.last_assistant_line.as_deref()?.trim());
-    if line.is_empty() {
-        return None;
+    (!line.is_empty()).then(|| clip(&line, LAST_LINE_CHARS))
+}
+
+/// `text` cut to at most `max` chars, ending in "..." when cut.
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
     }
-    if line.chars().count() <= LAST_LINE_CHARS {
-        return Some(line);
-    }
-    let mut cut: String = line.chars().take(LAST_LINE_CHARS).collect();
+    let mut cut: String = text.chars().take(max - 3).collect();
     cut.push_str("...");
-    Some(cut)
+    cut
 }
 
 fn check_state(state: CheckState) -> &'static str {
@@ -380,7 +414,7 @@ mod tests {
 
     use super::*;
     use crate::supervisor::pr_lane::{PrLaneKind, PullRequest};
-    use crate::supervisor::project_record::{NewEntry, Origin};
+    use crate::supervisor::project_record::{self, NewEntry, Origin};
     use crate::supervisor::{bind_project_host, create_project, ensure_identity};
 
     const OWNER: &str = "desktop:owner";
@@ -658,7 +692,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn small_clock_movement_does_not_change_the_hash() {
+    async fn clock_movement_without_a_state_change_keeps_the_hash() {
         let fixture = fixture().await;
         let due = now() - Duration::hours(1);
         project_record::add(
@@ -681,16 +715,101 @@ mod tests {
         assert!(first
             .text
             .contains(" risk | due 2026-12-15 | the relay certificate"));
-        assert!(first.text.contains("in state 15-30m"));
-        let later = only(&fixture, &sessions, None, now() + Duration::minutes(2)).await;
+        assert!(first.text.contains("| stale no | in state 15-30m"));
+        // Two hours on the clock with no state change: the time in state is shown, not hashed.
+        let later = only(&fixture, &sessions, None, now() + Duration::hours(2)).await;
+        assert!(later.text.contains("| in state 135-150m"));
         assert_eq!(later.hash, first.hash);
         // The agent's last line is shown but not hashed.
         let mut chatty = sessions.clone();
         chatty[0].last_assistant_line = Some("a different line".into());
         assert_eq!(only(&fixture, &chatty, None, now()).await.hash, first.hash);
-        // Crossing a bucket is a change.
-        let much_later = only(&fixture, &sessions, None, now() + Duration::minutes(20)).await;
-        assert_ne!(much_later.hash, first.hash);
+        // The stale flag is hashed.
+        let mut stale = sessions.clone();
+        stale[0].stale = true;
+        assert_ne!(only(&fixture, &stale, None, now()).await.hash, first.hash);
+    }
+
+    #[tokio::test]
+    async fn a_due_follow_up_behind_many_newer_entries_is_listed() {
+        let fixture = fixture().await;
+        let oldest = project_record::add(
+            &fixture.pool,
+            &NewEntry {
+                project_id: &fixture.project_id,
+                kind: "risk",
+                text: "the oldest entry, due an hour ago",
+                source: "observed",
+                evidence: &[],
+                follow_up_at: Some(now() - Duration::hours(1)),
+            },
+            Origin::Hub,
+            now() - Duration::days(3),
+        )
+        .await
+        .unwrap();
+        for n in 1..45 {
+            let text = format!("note {n}");
+            project_record::add(
+                &fixture.pool,
+                &NewEntry {
+                    project_id: &fixture.project_id,
+                    kind: "note",
+                    text: &text,
+                    source: "observed",
+                    evidence: &[],
+                    follow_up_at: None,
+                },
+                Origin::Hub,
+                now() - Duration::days(2) + Duration::minutes(n),
+            )
+            .await
+            .unwrap();
+        }
+        let digest = only(&fixture, &[], None, now()).await;
+        assert!(digest.text.contains(&format!(
+            "Follow-ups due:\n- R{oldest} risk | due 2026-12-15 | the oldest entry"
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_checkout_is_one_path_on_one_host() {
+        let fixture = fixture().await;
+        bind_project_host(&fixture.pool, &fixture.project_id, "lin", "/work/ferryx/.git")
+            .await
+            .unwrap();
+        bind_project_host(&fixture.pool, &fixture.project_id, "box", "C:\\W\\F\\.git")
+            .await
+            .unwrap();
+        let two_hosts = [
+            session("s1", "mac", "/work/ferryx", Some("feat/a")),
+            session("s2", "lin", "/work/ferryx", Some("feat/b")),
+        ];
+        let digest = only(&fixture, &two_hosts, None, now()).await;
+        assert!(digest.text.contains("task s1") && digest.text.contains("task s2"));
+        assert!(!digest.text.contains("same checkout"));
+        let one_host = [
+            session("w1", "box", "C:\\W\\F", None),
+            session("w2", "box", "c:/w/f", None),
+        ];
+        let digest = only(&fixture, &one_host, None, now()).await;
+        println!("--- rendered digest (one checkout) ---\n{}", digest.text);
+        assert!(digest
+            .text
+            .contains("- same checkout in 2 sessions: box c:/w/f"));
+    }
+
+    #[tokio::test]
+    async fn a_long_title_does_not_hide_later_sections() {
+        let fixture = fixture().await;
+        let mut long = session("s1", "mac", "/work/ferryx", None);
+        long.title = "x".repeat(20_000);
+        let digest = only(&fixture, &[long], None, now()).await;
+        assert!(digest.text.contains("Follow-ups due:\n- none"));
+        assert!(digest
+            .text
+            .lines()
+            .all(|line| line.chars().count() <= MAX_LINE_CHARS));
     }
 
     #[tokio::test]

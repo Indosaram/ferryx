@@ -154,8 +154,9 @@ pub async fn is_cron_lane(pool: &SqlitePool, lane_key: &str) -> Result<bool, sql
 }
 
 /// The supervisor project and host whose checkout contains a cron job's working directory
-/// `cwd`: the deepest checkout wins, and of one checkout mapped on several hosts this machine's
-/// (`local`) is taken, else the first by host id. `None` when no project contains it.
+/// `cwd`, by [`project_of`] on this machine (`local`): checkouts on this machine first, then any
+/// host's; within that set the deepest checkout wins, then host id order. `None` when no project
+/// contains it.
 pub async fn cron_project(
     pool: &SqlitePool,
     cwd: &str,
@@ -171,10 +172,9 @@ pub async fn cron_project(
 }
 
 /// The `(project_id, host_id)` whose checkout holds `cwd` on `host_id`, from
-/// `(project_id, host_id, git_common_dir)` rows. A checkout on `host_id` itself wins; only when
-/// none holds `cwd` does any other host's checkout count. Among the candidates the deepest
-/// checkout wins, then host id order. Paths compare with `\` read as `/`, and a Windows-style
-/// path (a drive letter) compares case-insensitively.
+/// `(project_id, host_id, git_common_dir)` rows. Rows on `host_id` itself come first; only when
+/// none holds `cwd` does any other host's checkout count. Within that set the deepest checkout
+/// wins, then host id order. Paths compare by [`comparable_path`].
 pub(crate) fn project_of<'a>(
     hosts: &'a [(String, String, String)],
     host_id: &str,
@@ -193,7 +193,7 @@ pub(crate) fn project_of<'a>(
 }
 
 /// `path` with `/` separators, lowercased when it is a Windows-style (drive letter) path.
-fn comparable_path(path: &str) -> String {
+pub(crate) fn comparable_path(path: &str) -> String {
     let path = path.replace('\\', "/");
     let bytes = path.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
