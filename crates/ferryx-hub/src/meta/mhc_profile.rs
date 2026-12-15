@@ -1664,7 +1664,7 @@ mod tests {
             section.contains(&kind_list),
             "missing record kind list {kind_list}"
         );
-        println!("--- SECTION BEGIN ---\n{section}\n--- SECTION END ---");
+        eprintln!("--- SECTION BEGIN ---\n{section}\n--- SECTION END ---");
         assert!(section.lines().count() < 45, "must be under 45 lines");
     }
 

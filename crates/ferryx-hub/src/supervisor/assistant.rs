@@ -443,7 +443,7 @@ mod tests {
 
     #[test]
     fn only_owner_conversations_are_owner_scopes() {
-        assert!(!ASSISTANT_TURNS.owner_authored);
+        const { assert!(!ASSISTANT_TURNS.owner_authored) };
         assert_eq!(assistant_scope().channel_key, ASSISTANT_CHANNEL);
         assert_eq!(assistant_scope().project_id, None);
         assert_ne!(assistant_scope().key(), system_scope().key());

@@ -304,8 +304,6 @@ mod tests {
             .await
             .unwrap();
         let loaded = load(&pool).await.unwrap();
-        println!("stored settings without assistant: {stored}");
-        println!("loaded assistant settings: {:?}", loaded.assistant);
         assert!(loaded.enabled, "the stored fields still load");
         let assistant = loaded.assistant;
         assert_eq!(assistant, AssistantSettings::default());

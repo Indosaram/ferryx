@@ -605,7 +605,7 @@ mod tests {
             stale,
         ];
         let digest = only(&fixture, &sessions[..2], None, now()).await;
-        println!(
+        eprintln!(
             "--- rendered digest (2 sessions) ---\n{}\n--- hash {}",
             digest.text, digest.hash
         );
@@ -800,7 +800,7 @@ mod tests {
             session("w2", "box", "c:/w/f", None),
         ];
         let digest = only(&fixture, &one_host, None, now()).await;
-        println!("--- rendered digest (one checkout) ---\n{}", digest.text);
+        eprintln!("--- rendered digest (one checkout) ---\n{}", digest.text);
         assert!(digest
             .text
             .contains("- same checkout in 2 sessions: box c:/w/f"));
