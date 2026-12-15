@@ -145,7 +145,10 @@ fn symmetric_nat_skip_requires_both_ends() {
     }
     let old: Capabilities = serde_json::from_str("{}").unwrap();
     assert_eq!(old.direct_nat_class, Unknown);
-    assert_eq!(check_nat_pair(EndpointDependent, old.direct_nat_class), Ok(()));
+    assert_eq!(
+        check_nat_pair(EndpointDependent, old.direct_nat_class),
+        Ok(())
+    );
 }
 
 #[test]
@@ -166,7 +169,10 @@ fn nat_diagnosis_reports_classes_and_blocked_udp() {
     let symmetric = NatDiagnosis::from_mapped(&[addr(40000), addr(40001)]);
     assert_eq!(symmetric.mapping, NatClass::EndpointDependent);
     let half = NatDiagnosis::from_mapped(&[addr(40000), None]);
-    assert_eq!((half.mapping, half.udp_out), (NatClass::Unknown, UdpOut::Ok));
+    assert_eq!(
+        (half.mapping, half.udp_out),
+        (NatClass::Unknown, UdpOut::Ok)
+    );
     let blocked = NatDiagnosis::from_mapped(&[None, None]);
     assert_eq!(
         serde_json::to_value(&blocked).unwrap()["udp_out"],

@@ -84,8 +84,14 @@ pub struct NatDiagnosis {
 impl NatDiagnosis {
     pub fn from_mapped(mapped: &[Option<SocketAddrV4>]) -> Self {
         Self {
-            servers: DEFAULT_STUN_SERVERS.iter().map(|name| (*name).to_owned()).collect(),
-            mapped_v4: mapped.iter().map(|addr| addr.map(|addr| addr.to_string())).collect(),
+            servers: DEFAULT_STUN_SERVERS
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+            mapped_v4: mapped
+                .iter()
+                .map(|addr| addr.map(|addr| addr.to_string()))
+                .collect(),
             mapping: NatClass::from_mapped(mapped),
             udp_out: if mapped.iter().any(Option::is_some) {
                 UdpOut::Ok

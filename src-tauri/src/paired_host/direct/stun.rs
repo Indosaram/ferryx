@@ -313,8 +313,10 @@ mod tests {
         response[20..22].copy_from_slice(&STUN_ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
         response[22..24].copy_from_slice(&8u16.to_be_bytes());
         response[25] = 1;
-        response[26..28].copy_from_slice(&(mapped.port() ^ STUN_MAGIC_COOKIE_UPPER_16).to_be_bytes());
-        response[28..32].copy_from_slice(&(u32::from(*mapped.ip()) ^ STUN_MAGIC_COOKIE).to_be_bytes());
+        response[26..28]
+            .copy_from_slice(&(mapped.port() ^ STUN_MAGIC_COOKIE_UPPER_16).to_be_bytes());
+        response[28..32]
+            .copy_from_slice(&(u32::from(*mapped.ip()) ^ STUN_MAGIC_COOKIE).to_be_bytes());
         response
     }
 
@@ -337,7 +339,10 @@ mod tests {
             NatClass::EndpointDependent
         );
         // A missing answer is unknown, never a guess.
-        assert_eq!(NatClass::from_mapped(&[addr(7, 40000), None]), NatClass::Unknown);
+        assert_eq!(
+            NatClass::from_mapped(&[addr(7, 40000), None]),
+            NatClass::Unknown
+        );
         assert_eq!(NatClass::from_mapped(&[None, None]), NatClass::Unknown);
         assert_eq!(NatClass::from_mapped(&[addr(7, 40000)]), NatClass::Unknown);
         assert_eq!(NatClass::from_mapped(&[]), NatClass::Unknown);
@@ -380,7 +385,10 @@ mod tests {
                 let (len, from) = socket.recv_from(&mut request).await.unwrap();
                 assert_eq!(len, 20);
                 let mapped = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), port);
-                socket.send_to(&binding_response(&request, mapped), from).await.unwrap();
+                socket
+                    .send_to(&binding_response(&request, mapped), from)
+                    .await
+                    .unwrap();
                 from
             }
         };
@@ -389,7 +397,10 @@ mod tests {
             answer("first", 40000),
             answer("second", 40001)
         );
-        assert_eq!(from_first, from_second, "both servers must see the same local socket");
+        assert_eq!(
+            from_first, from_second,
+            "both servers must see the same local socket"
+        );
         assert_eq!(
             mapped,
             vec![
@@ -405,7 +416,10 @@ mod tests {
         let silent_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let silent_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let servers = [silent_a.local_addr().unwrap(), silent_b.local_addr().unwrap()];
+        let servers = [
+            silent_a.local_addr().unwrap(),
+            silent_b.local_addr().unwrap(),
+        ];
         let start = tokio::time::Instant::now();
         let mapped = tokio::time::timeout(
             Duration::from_secs(5),
