@@ -243,7 +243,7 @@ W=$T/relay-perf-$label-$(date +%Y%m%d)-$$
 git -C "$C" fetch -q origin "$rev"
 git -C "$C" worktree add -q --detach "$W" FETCH_HEAD
 harness_commit=$(git -C "$W" rev-parse HEAD)
-if ! (cd "$W" && git submodule update --init -q src-tauri/vendor/ghostty && cd src-tauri \
+if ! (cd "$W" && git -c protocol.file.allow=always submodule update --init -q src-tauri/vendor/ghostty && cd src-tauri \
       && CARGO_TARGET_DIR=$TARGET CARGO_BUILD_BUILD_DIR=$BUILD_DIR cargo build --release --example relay_perf --no-default-features --features server) >build.log 2>&1; then
   tail -40 build.log; log "harness build failed"; exit 1
 fi
