@@ -15984,7 +15984,9 @@ mod tests {
 
         // A known token whose write is refused does not count either.
         let refused = client
-            .post(format!("{base}/api/v1/structured-chat/sessions/sess-1/turns"))
+            .post(format!(
+                "{base}/api/v1/structured-chat/sessions/sess-1/turns"
+            ))
             .header("Authorization", format!("Bearer {viewer}"))
             .json(&serde_json::json!({ "text": "hi" }))
             .send()
@@ -16046,7 +16048,10 @@ mod tests {
                 request_is_remote_device(&bearer)
             })
             .await;
-        assert!(!desktop, "the desktop bridge is local use even with a bearer");
+        assert!(
+            !desktop,
+            "the desktop bridge is local use even with a bearer"
+        );
         let cookie = COOKIE_AUTHENTICATED_DEVICE
             .scope(
                 CookieAuthenticatedDevice(desktop_reference_device()),
