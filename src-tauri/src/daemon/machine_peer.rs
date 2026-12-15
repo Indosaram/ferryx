@@ -12,8 +12,19 @@ impl LegacyPeer {
         token: &str,
         body: &[u8],
     ) -> Result<(u16, Vec<u8>), String> {
-        self.machine_http("DELETE", &["api", "v1", "sessions", id], token, body, 64 * 1024)
-            .await
+        let (status, body) = self
+            .machine_http("DELETE", &["api", "v1", "sessions", id], token, body, 64 * 1024)
+            .await?;
+        // A predecessor that closed the session no longer routes it. Keeping the id would have
+        // every later listing name it from the route once the predecessor stops answering (it
+        // retires after its last session), and a Close for it would dial a socket that is gone.
+        if status == 204 {
+            self.remove_session(id);
+            if let Err(error) = self.persist_sessions().await {
+                tracing::warn!(session_id = id, %error, "Closed a predecessor's session but could not update its handover route");
+            }
+        }
+        Ok((status, body))
     }
 
     /// The predecessor's own machine inventory, read through its gateway with the caller's
