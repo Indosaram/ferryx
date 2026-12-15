@@ -619,6 +619,13 @@ pub async fn handle_owner_message(
         None => Vec::new(),
     };
     let task_only = report_rules::is_task_only(text);
+    if !task_only {
+        // A whole-source stop directive ("모든 메일 알림 stop") mutes that source whatever alert it
+        // replies to, with no judge call; the reply quotes the rule.
+        if let Some(reply) = crate::owner_directives::apply_source_mutes(pool, text).await? {
+            return Ok(Some(reply));
+        }
+    }
     let judged = if task_only {
         crate::supervisor::memory::split_task_only(text).1.join("\n")
     } else {
