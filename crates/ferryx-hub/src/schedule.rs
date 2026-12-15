@@ -2181,6 +2181,9 @@ pub async fn drive_due_outcome_with(
     model: &dyn crate::lanes::kibitzer::ModelTurn,
     skills_root: Option<&std::path::Path>,
 ) -> Result<DriveOutcome> {
+    if let Err(error) = confirm_due_outages(pool, now).await {
+        tracing::warn!(%error, "due cron outages were not confirmed");
+    }
     let claimed = claim_due(pool, now, std::process::id()).await?;
     let claimed_count = claimed.len();
     if claimed.is_empty() {
@@ -2385,17 +2388,57 @@ pub(crate) async fn note_run_health(
     // The outage row, keyed by the failure signature, decides whether the owner hears about
     // this failure: once it held for two runs, never while it repeats or flaps, again only on a
     // new cause. It is confirmed on a later run than the one that opened the problem.
-    let notice = crate::outages::observe(pool, job_id, &signature, true, Utc::now()).await?;
+    // A job with no next run (a one-shot, or one past its retry limit) is never observed again,
+    // so its failure is confirmed now.
+    let last = sqlx::query_scalar::<_, bool>("SELECT next_run_at IS NULL FROM scheduled_jobs WHERE id = ?")
+        .bind(job_id)
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or(false);
+    let notice =
+        crate::outages::observe_final(pool, job_id, &signature, true, last, Utc::now()).await?;
     if notice.is_some() {
-        // omo-gateway triages every new problem (cron_remediate via the queued event), so
-        // the announcement says remediation is under way when a remediator is running.
-        let remediating = crate::cron_remediate::installed().is_some();
-        let detail = crate::cron_remediate::strip_ansi(&detail);
-        let text = crate::locale::text(
-            &format!("실행이 실패했습니다. 오류: {detail}\n같은 원인으로 반복되는 동안은 다시 알리지 않고, 복구되면 알려드립니다."),
-            &format!("failed. Error: {detail}\nI will not repeat this while the same cause continues, and will tell you when it recovers."),
-        );
-        announce_cron_failure(pool, job_id, &text, remediating).await;
+        announce_outage(pool, job_id, &detail).await;
+    }
+    Ok(())
+}
+
+/// Announces a confirmed cron outage with the failure's detail.
+async fn announce_outage(pool: &SqlitePool, job_id: &str, detail: &str) {
+    // omo-gateway triages every new problem (cron_remediate via the queued event), so
+    // the announcement says remediation is under way when a remediator is running.
+    let remediating = crate::cron_remediate::installed().is_some();
+    let detail = crate::cron_remediate::strip_ansi(detail);
+    let text = crate::locale::text(
+        &format!("실행이 실패했습니다. 오류: {detail}\n같은 원인으로 반복되는 동안은 다시 알리지 않고, 복구되면 알려드립니다."),
+        &format!("failed. Error: {detail}\nI will not repeat this while the same cause continues, and will tell you when it recovers."),
+    );
+    announce_cron_failure(pool, job_id, &text, remediating).await;
+}
+
+/// The scheduler tick's half of the outage hysteresis: a cron failure 10 minutes old is
+/// announced although its job has not run again, and a recovery clean as long is reported.
+pub(crate) async fn confirm_due_outages(pool: &SqlitePool, now: DateTime<Utc>) -> Result<()> {
+    for (job_id, cause, notice) in crate::outages::confirm_due(pool, now).await? {
+        let detail: Option<String> = sqlx::query_scalar(
+            "SELECT detail FROM cron_problems WHERE job_id = ? AND signature = ?
+              ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 1",
+        )
+        .bind(&job_id)
+        .bind(&cause)
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+        match notice.state {
+            crate::outages::OutageState::Active => {
+                announce_outage(pool, &job_id, detail.as_deref().unwrap_or(&cause)).await
+            }
+            crate::outages::OutageState::Recovered => {
+                let recovered =
+                    crate::locale::text("다시 정상적으로 실행됐습니다.", "runs normally again.");
+                announce_cron_failure(pool, &job_id, &recovered, false).await;
+            }
+        }
     }
     Ok(())
 }
@@ -3725,6 +3768,40 @@ mod tests {
         assert!(queued[0].1.contains("오류: socket refused"), "{queued:?}");
         let session = crate::chat::session::SessionKey::from_storage_key(&queued[0].0).unwrap();
         assert_eq!(session.channel_id, "CHOME");
+    }
+
+    /// A one-shot job is never observed again, so its failure is announced at once; a daily job
+    /// that failed once is announced by the scheduler tick 10 minutes later, not a day late.
+    #[tokio::test]
+    async fn a_one_shot_failure_is_announced_at_once_and_a_daily_one_after_ten_minutes() {
+        let pool = crate::storage::memory().await.unwrap();
+        let tomorrow = (Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+        sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at) VALUES('once-job','once:2026-12-08T00:00:00Z','{}',1,NULL), ('daily','0 9 * * *','{}',1,?)")
+            .bind(&tomorrow)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let logged = |pool: SqlitePool| async move {
+            sqlx::query_scalar::<_, String>("SELECT message FROM hub_log ORDER BY rowid")
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+        };
+        for job in ["once-job", "daily"] {
+            note_run_health(&pool, job, "run-1", "failed", "", Some("disk full"), &serde_json::json!({}))
+                .await
+                .unwrap();
+        }
+        let lines = logged(pool.clone()).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("[크론 once-job] 실행이 실패했습니다"), "{lines:?}");
+        confirm_due_outages(&pool, Utc::now() + chrono::Duration::minutes(5)).await.unwrap();
+        assert_eq!(logged(pool.clone()).await.len(), 1, "not yet 10 minutes");
+        confirm_due_outages(&pool, Utc::now() + chrono::Duration::minutes(11)).await.unwrap();
+        let lines = logged(pool.clone()).await;
+        println!("hub_log after the 10-minute sweep: {lines:?}");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].starts_with("[크론 daily] 실행이 실패했습니다. 오류: disk full"), "{lines:?}");
     }
 
     /// A failing job is one outage: one notice once it failed two runs in a row, nothing while

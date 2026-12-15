@@ -8,3 +8,7 @@ ALTER TABLE outages ADD COLUMN fail_streak INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE outages ADD COLUMN ok_streak INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE outages ADD COLUMN flap_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE outages ADD COLUMN alerted_at TEXT;
+-- When the subject's current failure streak and the row's clean streak began: either is
+-- confirmed 10 minutes later without a second observation.
+ALTER TABLE outages ADD COLUMN failing_since TEXT;
+ALTER TABLE outages ADD COLUMN ok_since TEXT;
