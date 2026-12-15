@@ -8417,9 +8417,10 @@ fn browser_frame_is_client_input(text: &str) -> bool {
         #[serde(rename = "type", borrow)]
         kind: std::borrow::Cow<'a, str>,
     }
-    serde_json::from_str::<Kind>(text).is_ok_and(|frame| {
-        !matches!(frame.kind.as_ref(), "browserHeartbeat" | "browserFrameAck")
-    })
+    let Ok(frame) = serde_json::from_str::<Kind>(text) else {
+        return false;
+    };
+    !matches!(frame.kind.as_ref(), "browserHeartbeat" | "browserFrameAck")
 }
 
 async fn run_browser_ws_session(
@@ -14455,10 +14456,7 @@ async fn token_lifetime_middleware(
         None => next.run(request).await,
     };
     if authenticated
-        && !matches!(
-            response.status(),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-        )
+        && !matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
     {
         state.activity_lease.touch();
     }
@@ -15851,16 +15849,14 @@ mod tests {
             .await
             .unwrap();
         let ticket: serde_json::Value = resp.json().await.unwrap();
-        assert!(
-            state.activity_lease.wanted(),
-            "an authenticated request keeps the host awake"
-        );
+        assert!(state.activity_lease.wanted(), "an authenticated request keeps the host awake");
 
         let ticket = ticket["ticket"].as_str().expect("ticket");
-        let (mut ws, _) =
-            tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/events?ticket={ticket}"))
-                .await
-                .expect("ws upgrade");
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/api/v1/events?ticket={ticket}"
+        ))
+        .await
+        .expect("ws upgrade");
         ws.next().await.expect("snapshot").expect("snapshot frame");
         assert_eq!(state.activity_lease.sockets(), 1);
 

@@ -342,7 +342,11 @@ async fn drive(shared: Arc<Shared>) {
                 .await
                 .unwrap_or(false);
             if low != battery_low {
-                tracing::debug!(low, floor = BATTERY_FLOOR_PERCENT, "remote awake lease battery state");
+                tracing::debug!(
+                    low,
+                    floor = BATTERY_FLOOR_PERCENT,
+                    "remote awake lease battery state"
+                );
             }
             battery_low = low;
             battery_read_at = Some(now);
@@ -359,7 +363,9 @@ async fn drive(shared: Arc<Shared>) {
                 if inhibiting {
                     tracing::debug!("remote awake lease acquired");
                 } else {
-                    tracing::warn!("remote awake lease acquired, but the OS refused the sleep assertion");
+                    tracing::warn!(
+                        "remote awake lease acquired, but the OS refused the sleep assertion"
+                    );
                 }
             }
         } else if !hold {
